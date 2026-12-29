@@ -287,7 +287,11 @@ void *__wrap_calloc(size_t count, size_t size) {
     if (!memory_is_next || count * size < 64 << 20) return __real_calloc(count, size);
     memory_is_next = 0;
     memory = mmap(NULL, count * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    return memory == MAP_FAILED ? NULL : memory;
+    if (memory == MAP_FAILED) return NULL;
+    // A machine that boots writes to thousands of pages. With large ones it takes a tenth more memory, and a sixth less time.
+    const char *small = getenv("LINUX_SMALL");
+    if (!small || !*small) madvise(memory, count * size, MADV_HUGEPAGE);
+    return memory;
 }
 void __wrap_free(void *p) {
     if (!p || p != memory) __real_free(p);
