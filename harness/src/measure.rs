@@ -67,6 +67,8 @@ fn command(tools: &Tools, engine: &str, script: &Path) -> Command {
             match engine {
                 "blood0" => c.env("LINUX_JIT", "0"),
                 "first" => c.env_remove("LINUX_CODE"),
+                "random" => c.env("LINUX_CMDLINE", RANDOM),
+                "random.first" => c.env("LINUX_CMDLINE", RANDOM).env_remove("LINUX_CODE"),
                 _ => &mut c,
             };
             c
@@ -123,12 +125,17 @@ fn others(tools: &Tools) -> Vec<&'static str> {
     found
 }
 
-/// Boots again and again: the guest's addresses are random, and so is what goes wrong with them.
+/// The command line of a kernel that gives every program random addresses.
+const RANDOM: &str = "console=hvc0 rdinit=/init kw.aslr=1";
+
+/// Boots again and again, with and without kept code. Half of these machines have random addresses, and so what goes wrong with
+/// them is random too.
 pub fn boots(tools: &Tools, results: &mut Results) -> Result<()> {
     let mut failed = 0;
     let _ = fs::remove_file(tools.build().join("code")); // The first of these leaves its own for the others.
     for i in 0..BOOTS {
-        match session(tools, if i % 2 == 0 { "blood" } else { "first" }, "uname -a\nls /\nls -l /bin | head -3\n") {
+        let engine = ["blood", "first", "random", "random.first"][i as usize % 4];
+        match session(tools, engine, "uname -a\nls /\nls -l /bin | head -3\n") {
             Ok(u) if u.lines.iter().any(|l| l.1.starts_with("Linux ")) => {}
             Ok(u) => {
                 eprintln!("a boot without an answer:\n{}", u.stdout);

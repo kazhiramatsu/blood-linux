@@ -99,7 +99,7 @@ pub const KPIS: [Kpi; 21] = [
         kind: Kind::Must,
         limit: Limit::AtMost(0.0),
         noise: 0.0,
-        how: "Of 40 boots, each with other random addresses and every other one with code from an earlier boot, those that did not get to a shell and a clean end",
+        how: "Of 40 boots, half of them with random addresses and every other one with code from an earlier boot, those that did not get to a shell and a clean end",
         value: |r| get(r, "boots.failed"),
     },
     Kpi {

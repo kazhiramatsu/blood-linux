@@ -41,6 +41,7 @@ The machine is `target/machine/blood-linux`. `poweroff -f` ends it, and `echo o 
 | Variable | Meaning |
 |---|---|
 | `LINUX_INITRD` | the initramfs, `target/machine/initrd` |
+| `LINUX_CMDLINE` | the kernel's command line, `console=hvc0 rdinit=/init norandmaps`. As in unkernel, programs get the same addresses every time, and find the code again that was translated for earlier ones; `kw.aslr=1` in place of `norandmaps` gives them random ones |
 | `LINUX_JIT` | `0`: interpret the guest's code instead of translating it |
 | `LINUX_CODE` | file for the translated code of machines that boot: the first one writes it when it ends, later ones use it |
 | `LINUX_SAVE` | keep the machine in this file once its console input has ended and it has nothing left to do |

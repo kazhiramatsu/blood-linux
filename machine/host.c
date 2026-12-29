@@ -18,7 +18,9 @@ enum { PREOPEN = 3, INITRD = 4 };
 static uint8_t *initrd;
 static size_t initrd_size, initrd_at;
 static int initrd_open, input_ended;
-static const char *args[2] = {"vmlinux", "console=hvc0 rdinit=/init"};
+// The initramfs of unkernel turns random addresses off, so that programs find the code again that was translated for earlier ones.
+// `norandmaps` does that for the program that turns them off, too. `kw.aslr=1` in place of it turns them on.
+static const char *args[2] = {"vmlinux", "console=hvc0 rdinit=/init norandmaps"};
 uint64_t wasm2blood_start;
 #define start wasm2blood_start
 int wasm2blood_restoring(void), wasm2blood_ask_snapshot(uint8_t *m);
