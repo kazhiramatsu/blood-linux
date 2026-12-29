@@ -120,10 +120,10 @@ pub const KPIS: [Kpi; 19] = [
     Kpi {
         id: "golinux.time.worst",
         title: "Run time vs go-linux (worst)",
-        kind: Kind::Goal,
-        limit: Limit::AtMost(1.0),
+        kind: Kind::Must,
+        limit: Limit::Below(1.0),
         noise: TIME,
-        how: "Worst time ratio to go-linux with its JIT for basic blocks",
+        how: "Worst time ratio among the workloads to go-linux with its JIT for basic blocks. Below 1, blood-linux is faster in every one of them",
         value: |r| worst(r, "run", GOLINUX, &WORKLOADS, "ms"),
     },
     Kpi {
@@ -314,7 +314,21 @@ pub fn definitions() -> String {
 /// Raw numbers side by side, for reading a KPI's cause.
 pub fn details(results: &Results) -> String {
     let show = |key: String, digits: usize| get(results, &key).map_or("—".into(), |v| format!("{v:.digits$}"));
-    let mut out = String::new();
+    let mut out = String::from("**Run time compared with others**, below 1 is faster\n\n| Compared with |");
+    WORKLOADS.iter().for_each(|w| write!(out, " {w} |").unwrap());
+    out += "\n|---|";
+    WORKLOADS.iter().for_each(|_| out += "---:|");
+    for (title, pair) in [("unkernel", UNKERNEL), ("go-linux", GOLINUX)] {
+        write!(out, "\n| {title} |").unwrap();
+        for w in WORKLOADS {
+            match ratio(results, "run", pair, w, "ms") {
+                Some(r) if r < 1.0 => write!(out, " {r:.2} |").unwrap(),
+                Some(r) => write!(out, " **{r:.2}** ❌ |").unwrap(),
+                None => out += " — |",
+            }
+        }
+    }
+    out += "\n\n";
     for (what, title) in [("ms", "Run time, ms"), ("peak_mb", "Peak memory of the process, MB"), ("minstr", "Million instructions, boot not included")] {
         write!(out, "**{title}**\n\n| Engine |").unwrap();
         WORKLOADS.iter().for_each(|w| write!(out, " {w} |").unwrap());
