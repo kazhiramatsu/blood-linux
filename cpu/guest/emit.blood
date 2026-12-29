@@ -33,7 +33,7 @@ const FPSR: u32 = 352
 const RUN_KEPT: u32 = 360
 /// How many entries of the TLB were filled since it was emptied; the first of them are listed.
 const TLB_USED: u32 = 416
-const TLB_LIST: u32 = 393856
+const TLB_LIST: u32 = 426112
 const TLB_LISTED: u64 = 512
 // For the walk through the kernel's page tables: how many pages there are, where the first table and the first page are,
 // where to go if the kernel has to see to the page, and two registers.
@@ -42,14 +42,24 @@ const ROOT: u32 = 440
 const PHYSICAL: u32 = 448
 const FAILED: u32 = 456
 const SPILLED: u32 = 464
+/// Not 0: the access that came back goes to other pages again and again, or is not a multiple of its size.
+const WANDERED: u32 = 480
+/// The address of the state.
+const ITSELF: u32 = 488
+/// For each access in the code, as long as there are enough: the address of the TLB's pair that it needed last.
+const SLOTS: u32 = 512
+const SLOT_COUNT: u32 = 4000
 /// Pairs for reading and pairs for writing: the page, and what to add to get an address of the host.
-const TLB: u32 = 480
+const TLB: u32 = 32768
 const TLB_ENTRIES: u64 = 4096
 /// Pairs: an address of the guest, and the code of the host for it.
-const JUMPS: u32 = 131552
+const JUMPS: u32 = 163840
 const JUMP_ENTRIES: u64 = 8192
 /// Another table of as many entries, for addresses whose entry in the first one is taken.
-const SECOND_JUMPS: u32 = 262624
+const SECOND_JUMPS: u32 = 294912
+/// How often each slot was wrong. At the limit the access is translated so that it does without.
+const WRONG: u32 = 438272
+priv const WRONG_BITS: u32 = 12
 
 // Why translated code came back.
 const LOOKUP: u32 = 1
@@ -155,7 +165,7 @@ fn keep(mut c: [u32], mut o: Out, r: u32, spare: u32) { if r != 31 && !held(r) {
 
 /// Where the pieces every block uses are.
 @derive(Copy)
-struct Common { enter: u64 = 0, second: u64 = 0, walk_read: u64 = 0, walk_write: u64 = 0, leave: u64 = 0, vectors: u64 = 0, end: u64 = 0 }
+struct Common { enter: u64 = 0, second: u64 = 0, walk_read: u64 = 0, walk_write: u64 = 0, find_read: u64 = 0, find_write: u64 = 0, leave: u64 = 0, vectors: u64 = 0, end: u64 = 0 }
 
 /// Places of the registers in pairs that can be moved at once.
 priv const PAIRS: [u32; 11] = [0, 2, 4, 6, 8, 10, 12, 19, 21, 23, 29]
@@ -229,16 +239,18 @@ fn common(mut c: [u32]) -> Common {
     store(mut c, mut o, T0, LIVE)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
     made.walk_read = o.at
-    walk_tables(mut c, mut o, false)
+    made.find_read = walk_tables(mut c, mut o, false)
     made.walk_write = o.at
-    walk_tables(mut c, mut o, true)
+    made.find_write = walk_tables(mut c, mut o, true)
     made.end = o.at
     made
 }
 
 /// Puts the page of the address in ADDRESS into the TLB and goes to T2, or to T0 if the kernel has to see to the page.
 /// T0 to T2 are lost. The flags stay as they are.
-fn walk_tables(mut c: [u32], mut o: Out, writes: bool) {
+/// Returns where to go instead if the access has a slot, whose offset in the state is in T1. The page may only be another
+/// one than the last time.
+fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     let a: u32 = 9
     let b: u32 = 10
     let outs: [u64; 16] = [0; 16]
@@ -246,6 +258,7 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) {
     store(mut c, mut o, T0, FAILED)
     store(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9000000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
+    let inside = o.at
     load(mut c, mut o, a, ADDRESS)
     put(mut c, mut o, 0xd370fc00 | a << 5 | b) // lsr b, a, #48
     outs[n] = o.at
@@ -254,8 +267,9 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) {
     // The entry. If the page is there already, the access goes on into the next page.
     put(mut c, mut o, 0xd3400000 | 12 << 16 | 23 << 10 | a << 5 | b)
     add(mut c, mut o, T0, ST, b, 5)
-    let mine = TLB / 8 + (if writes { 2u32 } else { 0u32 })
-    let other = TLB / 8 + (if writes { 0u32 } else { 2u32 })
+    put(mut c, mut o, 0x91400000 | TLB / 4096 << 10 | T0 << 5 | T0)
+    let mine: u32 = if writes { 2 } else { 0 }
+    let other: u32 = if writes { 0 } else { 2 }
     put(mut c, mut o, 0xf9400000 | mine << 10 | T0 << 5 | T1)
     put(mut c, mut o, 0xd34cfc00 | a << 5 | b)
     put(mut c, mut o, 0xcb400000 | T1 << 16 | 12 << 10 | b << 5 | b)
@@ -314,11 +328,61 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) {
     load(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
+    let failed = o.at
     for i in 0u64..n {
-        let _ok = aim(mut c, outs[i], o.at)
+        let _ok = aim(mut c, outs[i], failed)
     }
     load(mut c, mut o, T0, FAILED)
     load(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
     put(mut c, mut o, 0xd61f0000 | T0 << 5)
+    find_pair(mut c, mut o, writes, inside, failed)
+}
+
+/// Points the slot at the pair for the address in ADDRESS. If the page is not there either, walks on `inside`.
+priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u64) -> u64 {
+    let a: u32 = 9
+    let b: u32 = 10
+    let start = o.at
+    store(mut c, mut o, T0, FAILED)
+    store(mut c, mut o, T2, RESUME)
+    put(mut c, mut o, 0xa9000000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
+    load(mut c, mut o, a, ADDRESS)
+    put(mut c, mut o, 0xd3400000 | 12 << 16 | 23 << 10 | a << 5 | b)
+    add(mut c, mut o, b, ST, b, 5)
+    put(mut c, mut o, 0x91400000 | TLB / 4096 << 10 | b << 5 | b)
+    if writes { add_number(mut c, mut o, b, b, 16) }
+    put(mut c, mut o, 0xf8606800 | T1 << 16 | ST << 5 | T0) // ldr T0, [ST, T1]
+    put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b) // str b, [ST, T1]
+    sub(mut c, mut o, T0, T0, b)
+    put(mut c, mut o, 0xf9400000 | b << 5 | T2)
+    sub(mut c, mut o, T2, a, T2)
+    put(mut c, mut o, 0xd34cfc00 | T2 << 5 | T2)
+    put(mut c, mut o, 0xb5000000 | T2)
+    let _walk = aim(mut c, o.at - 1, inside)
+    // The slot was right: the access goes on into the next page or is not a multiple of its size.
+    let right = o.at
+    put(mut c, mut o, 0xb4000000 | T0)
+    // From one page to the next is how it should be. Anything else counts.
+    add_number(mut c, mut o, T0, T0, 32)
+    let next = o.at
+    put(mut c, mut o, 0xb4000000 | T0)
+    add(mut c, mut o, T1, ST, T1, 0)
+    put(mut c, mut o, 0x91400000 | WRONG / 4096 << 10 | T1 << 5 | T1)
+    put(mut c, mut o, 0xf9400000 | T1 << 5 | T0)
+    add_number(mut c, mut o, T0, T0, 1)
+    put(mut c, mut o, 0xf9000000 | T1 << 5 | T0)
+    put(mut c, mut o, 0xd340fc00 | WRONG_BITS << 16 | T0 << 5 | T0)
+    let limit = o.at
+    put(mut c, mut o, 0xb5000000 | T0)
+    let _near = aim(mut c, next, o.at)
+    load(mut c, mut o, T2, RESUME)
+    put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
+    put(mut c, mut o, 0xd61f0000 | T2 << 5)
+    let _limit = aim(mut c, limit, o.at)
+    put(mut c, mut o, 0xf9000000 | T1 << 5 | 31)
+    let _right = aim(mut c, right, o.at)
+    store(mut c, mut o, T1, WANDERED)
+    jump(mut c, mut o, failed)
+    start
 }

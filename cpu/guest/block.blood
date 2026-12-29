@@ -11,13 +11,15 @@ const PARTS_AT: u32 = 17408
 const STARTS_AT: u32 = 32768
 /// Behind the starts, a bit for each instruction of a page: no run of accesses begins there.
 const CAREFUL_AT: u32 = 4227072
+/// And another bit: the access there goes to many pages, so it has no slot.
+const WANDERS_AT: u32 = 4358144
 /// The longest run of accesses, in bytes.
 const LONGEST_RUN: i64 = 512
 
 /// Words of a part, code that is seldom reached and so follows the block.
 const PART_WORDS: u32 = 8
 /// The branch that gets there; why; instructions of the block done by then, later those left; the address of the
-/// guest in two halves; where to go on; and what the reason needs.
+/// guest in two halves; where to go on; and what the reason needs. Above the size is the word of the slot, if there is one.
 const PART_FROM: u32 = 0
 const PART_WHY: u32 = 1
 const PART_DONE: u32 = 2
@@ -48,6 +50,8 @@ struct Block {
     done: u32 = 0
     parts: u32 = 0
     first_part: u32 = 0
+    /// The next slot to give away.
+    slot: u32 = 0
     vectors: bool = false
     /// The run of accesses that goes on: up to which instruction, its base register, and by how much that has changed.
     run_last: u64 = 0
@@ -191,7 +195,8 @@ fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u3
     if count < 2 { return false }
     let va = address(mut c, mut b, rn, low)
     check(mut c, mut p, mut b, va, (high - low).to_u32(), writes)
-    p[PARTS_AT + (b.parts - 1) * PART_WORDS + PART_SIZE] = (high - low).to_u32() | 4096
+    let of = PARTS_AT + (b.parts - 1) * PART_WORDS + PART_SIZE
+    p[of] = p[of] | 4096
     add(mut c, mut b.o, RUN, va, T2, 0)
     if low != 0 { add_number(mut c, mut b.o, RUN, RUN, 0 - low) }
     b.run_last = last
@@ -284,15 +289,45 @@ fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
 }
 
 /// Finds the page of the guest's address in `va`: T2 is then what to add to it. T1 is lost.
+/// Most accesses need the page they needed last, so each has a slot that remembers where that is in the TLB. Then the
+/// processor need not know the address to get there, and goes on with a guess while it computes one from the other.
+/// The slot may lead to any page, also to the next one, so both ends of the access have to be in it. For one that is a
+/// multiple of its size a single mask tells; others lose their slot.
 fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: bool) {
-    put(mut c, mut b.o, 0xd3400000 | 12 << 16 | 23 << 10 | va << 5 | T1)
-    add(mut c, mut b.o, T1, ST, T1, 5)
-    put(mut c, mut b.o, 0xa9400000 | (TLB / 8 + (if writes { 2u32 } else { 0u32 })) << 15 | T2 << 10 | T1 << 5 | T1)
-    sub(mut c, mut b.o, T1, va, T1)
-    if size > 1 { add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64()) }
-    put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
+    let at = (b.pc & 4095).to_u32() / 4
+    let slot: u32 = 0
+    let busy = b.pc <= b.run_last && b.run_last != 0
+    let masked = size & (size - 1) == 0 && size <= 8 || size == 64 || busy && size & (size - 1) == 0
+    let half: u32 = if writes { 1 } else { 0 }
+    if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
+        put(mut c, mut b.o, 0xd3400000 | 12 << 16 | 23 << 10 | va << 5 | T1)
+        add(mut c, mut b.o, T1, ST, T1, 5)
+        put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
+        put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
+        sub(mut c, mut b.o, T1, va, T1)
+        if size > 1 { add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64()) }
+        put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
+    } else {
+        // Those of the two halves of the TLB are never mixed: what may be read may not always be written.
+        let n = b.slot + ((b.slot ^ half) & 1)
+        if n >= SLOT_COUNT { n = half }
+        b.slot = n + 1
+        slot = SLOTS / 8 + n
+        load(mut c, mut b.o, T1, slot * 8)
+        put(mut c, mut b.o, 0xa9400000 | T2 << 10 | T1 << 5 | T1)
+        sub(mut c, mut b.o, T1, va, T1)
+        if masked {
+            // and T1, T1, #(~4095 | size - 1)
+            put(mut c, mut b.o, 0x92400000 | 52 << 16 | (51 + size.trailing_zeros()) << 10 | T1 << 5 | T1)
+        } else {
+            // RUN is free as long as there is no run.
+            add_number(mut c, mut b.o, RUN, T1, (size - 1).to_i64())
+            put(mut c, mut b.o, 0xaa000000 | RUN << 16 | T1 << 5 | T1)
+            put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
+        }
+    }
     put(mut c, mut b.o, 0xb5000000 | T1)
-    part(mut p, mut b, if writes { MISS_WRITE } else { MISS_READ }, b.pc, b.done, va, size)
+    part(mut p, mut b, if writes { MISS_WRITE } else { MISS_READ }, b.pc, b.done, va, size | slot << 16)
 }
 
 /// Leaves translated code after this instruction if the stack pointer is no longer a multiple of 16.
@@ -856,10 +891,13 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
             let here = b.o.at
             put(mut c, mut b.o, 0x10000000 | T2)
             let _ok = aim(mut c, here, back)
+            let slot = p[at + PART_SIZE] >> 16
+            if slot != 0 { number(mut c, mut b.o, T1, slot.to_u64() * 8) }
             // Its page may be known to the kernel already. If not, on behind the jump.
             put(mut c, mut b.o, 0x10000040 | T0)
-            jump(mut c, mut b.o, if why == MISS_WRITE { b.common.walk_write } else { b.common.walk_read })
-            leave(mut c, mut b, pc, why.to_u64() | left << 8 | p[at + PART_SIZE].to_u64() << 16 | done << 32)
+            let m = b.common
+            jump(mut c, mut b.o, if slot != 0 { if why == MISS_WRITE { m.find_write } else { m.find_read } } else if why == MISS_WRITE { m.walk_write } else { m.walk_read })
+            leave(mut c, mut b, pc, why.to_u64() | left << 8 | (p[at + PART_SIZE] & 0xffff).to_u64() << 16 | done << 32)
         }
         _ => leave(mut c, mut b, pc, why.to_u64() | left << 8)
     }

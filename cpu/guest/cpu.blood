@@ -20,18 +20,24 @@ const NEXT_WORD: u32 = 49
 const NEXT_PAGE: u32 = 50
 const ROUND: u32 = 51
 /// How many entries of the table of jumps were filled since it was emptied. The first of them are listed.
-const JUMPS_USED: u32 = 49221
+const JUMPS_USED: u32 = 53253
 /// Where the walks through the page tables begin, in the common code.
-const WALKS: u32 = 49222
+const WALKS: u32 = 53254
+/// Where the searches for another page begin, there too.
+const FINDS: u32 = 53255
+/// What an empty entry of the TLB adds.
+const NOWHERE: u32 = 53256
+/// The next slot to give to an access.
+const NEXT_SLOT: u32 = 53257
 /// The address of the first word of code.
 const CODE_ADDRESS: u32 = 54
 // Counters, behind the tables.
-const COUNT_ENTERED: u32 = 49216
-const COUNT_INTERPRETED: u32 = 49217
-const COUNT_TRANSLATED: u32 = 49218
-const COUNT_FILLED: u32 = 49219
-const COUNT_FLUSHED: u32 = 49220
-const JUMPS_LIST: u64 = 49744
+const COUNT_ENTERED: u32 = 53248
+const COUNT_INTERPRETED: u32 = 53249
+const COUNT_TRANSLATED: u32 = 53250
+const COUNT_FILLED: u32 = 53251
+const COUNT_FLUSHED: u32 = 53252
+const JUMPS_LIST: u64 = 53776
 const JUMPS_LISTED: u64 = 512
 
 const BUDGET_EVENT: u32 = 0
@@ -46,10 +52,17 @@ priv fn jump_entry(pc: u64) -> u64 { (JUMPS / 8).to_u64() + (pc >> 2 & (JUMP_ENT
 @inline
 priv fn second_entry(pc: u64) -> u64 { (SECOND_JUMPS / 8).to_u64() + ((pc ^ pc >> 13) >> 2 & (JUMP_ENTRIES - 1)) * 2 }
 
-// An empty entry holds a page, or an address, that belongs to another entry: nothing that is looked up here is there.
-// That page may not be the next one: a run of accesses that begins at the end of a page and goes on into the next one
-// would find itself there.
-const ELSEWHERE: u64 = 2048
+/// The page of an empty entry of the TLB. No address of a guest is that high, so nothing is there: a slot may lead any
+/// address to any entry. Should a program try, it gets a page that is nobody's, and does no harm.
+const EMPTY: u64 = 0xa55a0000000000
+
+@inline
+priv fn empty_pair(mut s: [u64], at: u64) {
+    s[at] = EMPTY
+    s[at + 1] = s[NOWHERE]
+}
+
+// An empty entry of the jumps holds an address that belongs to another entry.
 priv fn empty_tlb(mut s: [u64]) {
     let used = s[TLB_USED / 8]
     s[TLB_USED / 8] = 0
@@ -57,8 +70,8 @@ priv fn empty_tlb(mut s: [u64]) {
     for i in 0u64..count {
         let entry = if used > TLB_LISTED { i } else { s[(TLB_LIST / 8).to_u64() + i] }
         let at = tlb_entry(entry)
-        s[at] = (entry ^ ELSEWHERE) << 12
-        s[at + 2] = (entry ^ ELSEWHERE) << 12
+        empty_pair(mut s, at)
+        empty_pair(mut s, at + 2)
     }
 }
 
@@ -116,6 +129,8 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
         Machine.close(c, 0, made.end)
         s[CODE] = made.leave | made.vectors << 16 | made.end << 32 | made.second << 48
         s[WALKS] = made.walk_read | made.walk_write << 16
+        s[FINDS] = made.find_read | made.find_write << 16
+        for i in 0u32..SLOT_COUNT { s[SLOTS / 8 + i] = s[ITSELF / 8] + (TLB + (i & 1) * 16).to_u64() }
         s[TLB_USED / 8] = TLB_ENTRIES
         s[JUMPS_USED] = JUMP_ENTRIES
         empty_tlb(mut s)
@@ -136,8 +151,8 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
     }
     for page in first..first + pages {
         let at = tlb_entry(page)
-        s[at] = (page ^ ELSEWHERE) << 12
-        s[at + 2] = (page ^ ELSEWHERE) << 12
+        empty_pair(mut s, at)
+        empty_pair(mut s, at + 2)
         let of = p[(page & 1023)]
         while of != 0 {
             let record = PAGES_AT + (of - 1) * PAGE_WORDS
@@ -185,11 +200,14 @@ priv fn fill(m: [u8], mut s: [u64], cpu: u64, va: u64, writes: bool) -> bool {
     let stores = entry & 0x84 == 0x84
     if writes && !stores || !writes && !reads { return false }
     let at = tlb_entry(page >> 12)
-    let other = page ^ ELSEWHERE << 12
-    s[at] = if reads { page } else { other }
-    s[at + 1] = add
-    s[at + 2] = if stores { page } else { other }
-    s[at + 3] = add
+    if reads {
+        s[at] = page
+        s[at + 1] = add
+    } else { empty_pair(mut s, at) }
+    if stores {
+        s[at + 2] = page
+        s[at + 3] = add
+    } else { empty_pair(mut s, at + 2) }
     note_page(mut s, page >> 12)
     s[COUNT_FILLED] += 1
     true
@@ -237,6 +255,8 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
     for i in starts..starts + 1024 { p[i] = 0 }
     let careful = (CAREFUL_AT + number * 32).to_u64()
     for i in careful..careful + 32 { p[i] = 0 }
+    let wanders = (WANDERS_AT + number * 32).to_u64()
+    for i in wanders..wanders + 32 { p[i] = 0 }
     number + 1
 }
 
@@ -257,13 +277,13 @@ priv fn pc_page(p: [u32], s: [u64], pc: u64) -> u32 {
     0
 }
 
-/// No run of accesses begins at `pc` any more. The block with it, `done` instructions before, is translated once more
-/// when it is next reached.
+/// Sets the bit of `pc` in the bits at `bits`: no run of accesses begins there any more, or the access has no slot. The
+/// block with it, `done` instructions before, is translated once more when it is next reached.
 @overflow(wrap)
-priv fn take_care(mut s: [u64], mut c: [u32], mut p: [u32], made: Common, of: u32, pc: u64, done: u64) needs { Machine } {
+priv fn take_care(mut s: [u64], mut c: [u32], mut p: [u32], made: Common, bits: u32, of: u32, pc: u64, done: u64) needs { Machine } {
     if of == 0 { return }
     let at = (pc & 4095).to_u32() / 4
-    let word = CAREFUL_AT + (of - 1) * 32 + at / 32
+    let word = bits + (of - 1) * 32 + at / 32
     p[word] = p[word] | 1 << (at & 31)
     let begin = STARTS_AT + (of - 1) * 1024 + at - done.to_u32()
     let old = p[begin].to_u64()
@@ -322,7 +342,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
     s[PHYSICAL / 8] = s[MEMORY] + physical
     s[LIMIT / 8] = m.len() - physical >> 12
     let host = s[HOST].to_u32()
-    let made = Common { leave: s[CODE] & 0xffff, vectors: s[CODE] >> 16 & 0xffff, end: s[CODE] >> 32 & 0xffff, second: s[CODE] >> 48, walk_read: s[WALKS] & 0xffff, walk_write: s[WALKS] >> 16 }
+    let made = Common { leave: s[CODE] & 0xffff, vectors: s[CODE] >> 16 & 0xffff, end: s[CODE] >> 32 & 0xffff, second: s[CODE] >> 48, walk_read: s[WALKS] & 0xffff, walk_write: s[WALKS] >> 16, find_read: s[FINDS] & 0xffff, find_write: s[FINDS] >> 16 }
     get_registers(m, mut s, regs)
     s[VECTORS / 8] = s[MEMORY] + regs + 288
     s[MONITOR / 8] = 0xffffffffffffffff
@@ -357,11 +377,12 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     }
                     let entry = walk(m, cpu, pc)
                     let from = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
-                    let b = Block { o: Out { at: s[NEXT_WORD] }, common: made, host, page: page - 1, pc }
+                    let b = Block { o: Out { at: s[NEXT_WORD] }, common: made, host, page: page - 1, pc, slot: s[NEXT_SLOT].to_u32() }
                     Machine.open()
                     at = translate(m, from, mut c, mut p, mut b)
                     Machine.close(c, at, b.o.at)
                     s[NEXT_WORD] = b.o.at
+                    s[NEXT_SLOT] = b.slot.to_u64()
                     s[COUNT_TRANSLATED] += 1
                 }
                 if link != 0 {
@@ -388,9 +409,17 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
             if why == MISS_READ || why == MISS_WRITE {
                 let va = s[ADDRESS / 8]
                 let size = info >> 16 & 0xffff
+                let stuck = s[WANDERED / 8] != 0
+                s[WANDERED / 8] = 0
+                if stuck && (va & 4095) + (size & 4095) <= 4096 {
+                    // Translate the block again, this access without a slot.
+                    take_care(mut s, mut c, mut p, made, WANDERS_AT, pc_page(p, s, s[PC / 8]), s[PC / 8], info >> 32 & 255)
+                    s[LIVE / 8] = 0
+                    break
+                }
                 if size >= 4096 && (va & 4095) + (size & 4095) > 4096 {
                     // This run of accesses may lie across two pages: translate the block again without it.
-                    take_care(mut s, mut c, mut p, made, pc_page(p, s, s[PC / 8]), s[PC / 8], info >> 32 & 255)
+                    take_care(mut s, mut c, mut p, made, CAREFUL_AT, pc_page(p, s, s[PC / 8]), s[PC / 8], info >> 32 & 255)
                     s[LIVE / 8] = 0
                     break
                 }
