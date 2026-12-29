@@ -6,16 +6,23 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <sys/random.h>
 #endif
+#if defined(__linux__)
+#define ALL_AT_ONCE MAP_POPULATE
+#else
+#define ALL_AT_ONCE 0
+#endif
 
 enum { OK = 0, AGAIN = 6, BADF = 8, INVAL = 28, NOENT = 44, NOTDIR = 54, ROFS = 69 };
 enum { PREOPEN = 3, INITRD = 4 };
 
-static uint8_t *initrd;
+static const uint8_t *initrd;
 static size_t initrd_size, initrd_at;
 static int initrd_open, input_ended;
 // The initramfs of unkernel turns random addresses off, so that programs find the code again that was translated for earlier ones.
@@ -42,20 +49,49 @@ static uint64_t now(clockid_t id) {
 
 static uint64_t clock_ns(int32_t id) { return id == 0 ? now(CLOCK_REALTIME) : now(CLOCK_MONOTONIC) - start; }
 
+// This part of a file is not needed any more. The system may have the memory; it reads the file again if it is, after all.
+static void drop(const uint8_t *from, const uint8_t *to) {
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE), a = ((uintptr_t)from + page - 1) & -page, b = (uintptr_t)to & -page;
+    if (b > a) madvise((void *)a, b - a, MADV_DONTNEED);
+}
+
 __attribute__((constructor)) static void begin(void) {
     start = now(CLOCK_MONOTONIC);
     wasm2blood_stamp("program");
     if (wasm2blood_restoring()) return;
     if (getenv("LINUX_CMDLINE")) args[1] = getenv("LINUX_CMDLINE");
     const char *path = getenv("LINUX_INITRD");
-    FILE *f = fopen(path ? path : "initrd", "rb");
-    if (!f) return;
-    fseek(f, 0, SEEK_END);
-    initrd_size = (size_t)ftell(f);
-    rewind(f);
-    initrd = malloc(initrd_size);
-    if (fread(initrd, 1, initrd_size, f) != initrd_size) abort();
-    fclose(f);
+    int f = open(path ? path : "initrd", O_RDONLY | O_CLOEXEC);
+    struct stat s;
+    if (f < 0) return;
+    if (!fstat(f, &s) && s.st_size) {
+        void *p = mmap(NULL, (size_t)s.st_size, PROT_READ, MAP_PRIVATE | ALL_AT_ONCE, f, 0);
+        if (p != MAP_FAILED) { initrd = p; initrd_size = (size_t)s.st_size; }
+    }
+    close(f);
+}
+
+// The kernel's data, as the harness has written it: how many pieces there are, the address and the size of each, and then all of
+// them. The program has them as bytes, not as the text that they are in the kernel's source.
+__asm__(
+#if defined(__APPLE__)
+    ".section __TEXT,__const\n.globl _wasm2blood_pieces\n.p2align 14\n_wasm2blood_pieces:\n"
+#else
+    ".section .rodata.pieces,\"a\",%progbits\n.globl wasm2blood_pieces\n.p2align 14\nwasm2blood_pieces:\n"
+#endif
+    ".incbin \"data\"\n.text\n");
+extern const uint8_t wasm2blood_pieces[];
+
+void wasm2blood_data(uint8_t *m, size_t len) {
+    uint64_t n = get64(wasm2blood_pieces);
+    const uint8_t *piece = wasm2blood_pieces + 8, *from = piece + 16 * n;
+    for (; n; n--, piece += 16) {
+        uint64_t at = get64(piece), size = get64(piece + 8);
+        if (at > len || size > len - at) abort();
+        memcpy(m + at, from, size);
+        from += size;
+    }
+    drop(wasm2blood_pieces, from);
 }
 
 int32_t wasm2blood_args_sizes_get(uint8_t *m, size_t len, uint32_t count, uint32_t size) {
@@ -151,6 +187,7 @@ int32_t wasm2blood_fd_read(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, ui
 int32_t wasm2blood_fd_close(int32_t fd) {
     if (fd != INITRD || !initrd_open) return BADF;
     initrd_open = 0;
+    drop(initrd, initrd + initrd_size);
     return OK;
 }
 

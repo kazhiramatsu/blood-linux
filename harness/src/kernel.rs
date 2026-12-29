@@ -328,7 +328,42 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     Ok(())
 }
 
-/// Writes the package of the kernel, and its initramfs next to the machine.
+/// The bytes of a string that wasm2blood has written: four characters for three of them.
+fn unpack(text: &[u8], size: usize) -> Vec<u8> {
+    let digit = |c: &u8| if *c == b'~' { 52 } else { u32::from(*c) - 40 };
+    let words = text.chunks(4).map(|four| four.iter().rev().fold(0, |word, c| word << 6 | digit(c)));
+    let mut bytes: Vec<u8> = words.flat_map(|word| word.to_le_bytes().into_iter().take(3)).collect();
+    bytes.truncate(size);
+    bytes
+}
+
+/// Takes the kernel's data out of its source, where it is text that a machine would have to read whenever it boots. The bytes go
+/// into the file `to`, which becomes part of the program: how many pieces there are, the address and the size of each, and all
+/// of them one after the other.
+fn take_data(package: &Path, to: &Path) -> Result<()> {
+    if package.join("data_1.blood").exists() {
+        return fail("the kernel has more data than blood-linux knows");
+    }
+    let path = package.join("data_0.blood");
+    let source = fs::read_to_string(&path)?;
+    let (mut pieces, mut bytes, mut count) = (vec![], vec![], 0u64);
+    for line in source.lines().filter(|l| l.contains("unpack(")) {
+        let numbers = between(line, "unpack(mut m, ", "u64, b")?;
+        let (at, size) = numbers.split_once("u64, ").ok_or("data of another shape")?;
+        let (at, size): (u64, u64) = (at.parse()?, size.parse()?);
+        let piece = unpack(between(line, "b\"", "\"")?.as_bytes(), size as usize);
+        if piece.len() as u64 != size {
+            return fail("a piece of the kernel's data has another size than it should");
+        }
+        pieces.extend([at, size].map(u64::to_le_bytes).concat());
+        bytes.extend(piece);
+        count += 1;
+    }
+    fs::write(to, [&count.to_le_bytes()[..], &pieces, &bytes].concat())?;
+    Ok(fs::write(path, "namespace kernel\n\npriv fn data_0(mut m: [u8]) needs { Host } { Host.data(mut m) }\n")?)
+}
+
+/// Writes the package of the kernel, and its data and its initramfs next to the machine.
 pub fn translate(tools: &Tools) -> Result<()> {
     let parts = prepare(&fs::read(tools.unkernel().join("dist/unkernel.wasm"))?, 4096)?;
     let work = tools.build();
@@ -342,5 +377,6 @@ pub fn translate(tools: &Tools) -> Result<()> {
     let initramfs = parts.files.iter().find(|f| f.0 == "initrd").ok_or("the kernel carries no initramfs")?;
     fs::write(work.join("initrd"), &initramfs.1)?;
     run(std::process::Command::new(tools.wasm2blood()).arg(work.join("kernel.wasm")).arg("-o").arg(&package).args(["--name", "kernel"]))?;
+    take_data(&package, &work.join("data"))?;
     connect(&package, &tools.root.join("machine"), &parts)
 }

@@ -25,7 +25,7 @@ fn library(tools: &Tools, name: &str, dir: &Path, package: &str) -> Result<()> {
 /// done before it runs.
 fn link(tools: &Tools) -> Result<()> {
     let mut c = Command::new("clang");
-    c.args(["-O2", "-Wall", "-I"]).arg(tools.build().join("kernel"));
+    c.args(["-O2", "-Wall", "-I"]).arg(tools.build().join("kernel")).arg("-I").arg(tools.build());
     c.args(["main.c", "tasks.c", "host.c", "snapshot.c", "loader.c"].map(|file| tools.root.join("machine").join(file)));
     c.arg(tools.library("kernel")).arg(tools.library("guest"));
     if cfg!(target_os = "linux") {
