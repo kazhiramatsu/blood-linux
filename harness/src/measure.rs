@@ -41,6 +41,8 @@ pub const STARTS: [(&str, &str); 7] = [
 ];
 
 pub const BOOTS: u32 = 40;
+/// Machines that go on from a snapshot with several processes.
+const PROCESSES: u32 = 10;
 pub const POWER_OFF: &str = "poweroff -f\n";
 /// The same without starting a program for it: the shell itself asks the kernel.
 pub const POWER_OFF_FAST: &str = "echo o > /proc/sysrq-trigger\n";
@@ -159,13 +161,42 @@ pub fn snapshot(tools: &Tools) -> Result<std::path::PathBuf> {
 
 /// The same in the file `name`. It learns which pages a start writes from a machine that gets the input `trial`.
 pub fn snapshot_tried(tools: &Tools, name: &str, trial: &str) -> Result<std::path::PathBuf> {
+    snapshot_of(machine(tools).env("LINUX_TRY", trial), tools, name, "")
+}
+
+/// The same of a `machine` with other settings, whose shell has run the commands in `before`.
+fn snapshot_of(machine: &mut Command, tools: &Tools, name: &str, before: &str) -> Result<std::path::PathBuf> {
     let path = tools.build().join(name);
     // The machine is written when its console input has ended, so that is a file here. At a prompt, BusyBox sleeps for 20 ms
     // after each line, whatever machine it is on. `read` does not, so the shell of the snapshot waits in one.
     let input = tools.build().join("first");
-    fs::write(&input, "while read -r line; do eval \"$line\"; done\n")?;
-    run(machine(tools).env("LINUX_SAVE", &path).env("LINUX_TRY", trial).stdin(fs::File::open(input)?))?;
+    fs::write(&input, format!("{before}while read -r line; do eval \"$line\"; done\n"))?;
+    run(machine.env("LINUX_SAVE", &path).stdin(fs::File::open(input)?))?;
     Ok(path)
+}
+
+/// How many of some machines do not go on from a snapshot with all their processes, each in its own memory. With random addresses,
+/// no two of the processes have their code at the same place.
+fn processes(tools: &Tools) -> Result<u32> {
+    // A snapshot is written when nothing happens for 20 ms, so they have to sleep for longer.
+    let count = "n=$0; while :; do usleep 200000; n=$((n + 1)); echo $n > /tmp/n$0; done";
+    let before = format!("for i in 1 2 3 4; do sh -c '{count}' ${{i}}0000 & done; usleep 500000\n");
+    let path = snapshot_of(machine(tools).env("LINUX_CMDLINE", RANDOM), tools, "processes", &before)?;
+    let read = "for i in 1 2 3 4; do until read -r n < /tmp/n${i}0000; do :; done; echo $((n / 10000)) $((n % 10000)); done";
+    let input = format!("{read}; usleep 500000; {read}; echo ready\n{POWER_OFF}");
+    let mut failed = 0;
+    for _ in 0..PROCESSES {
+        let usage = process::measure(machine(tools).env("LINUX_SNAPSHOT", &path), input.as_bytes())?;
+        let pairs = usage.lines.iter().filter_map(|l| l.1.split_once(' ')).filter_map(|(a, b)| a.parse().ok().zip(b.parse().ok()));
+        let seen: Vec<(usize, u32)> = pairs.collect();
+        let good = seen.len() == 8 && (0..4).all(|i| seen[i].0 == i + 1 && seen[i + 4].0 == i + 1 && seen[i].1 < seen[i + 4].1);
+        if !good {
+            eprintln!("a machine with several processes did not go on:\n{}", usage.stdout);
+            failed += 1;
+        }
+    }
+    println!("processes: {failed} of {PROCESSES} machines did not go on with all of them");
+    Ok(failed)
 }
 
 /// Starts a machine from the snapshot and lets it end. Returns when its shell answered and when it ended, in ms.
@@ -287,6 +318,7 @@ fn work(tools: &Tools, engines: &[&str], results: &mut Results) -> Result<()> {
             mismatches += 1;
         }
     }
+    mismatches += processes(tools)?;
     results.insert("mismatches".into(), f64::from(mismatches));
     Ok(())
 }
