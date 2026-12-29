@@ -40,9 +40,11 @@ pub const STARTS: [(&str, &str); 6] = [
 ];
 
 pub const BOOTS: u32 = 40;
-const POWER_OFF: &str = "poweroff -f\n";
+pub const POWER_OFF: &str = "poweroff -f\n";
+/// The same without starting a program for it: the shell itself asks the kernel.
+pub const POWER_OFF_FAST: &str = "echo o > /proc/sysrq-trigger\n";
 /// The console echoes what is typed; only the answer is the word "ready".
-const ASK: &str = "echo re''ady\n";
+pub const ASK: &str = "echo re''ady\n";
 
 fn command(tools: &Tools, engine: &str, script: &Path) -> Command {
     match engine {
@@ -141,24 +143,29 @@ pub fn boots(tools: &Tools, results: &mut Results) -> Result<()> {
 
 /// Writes a snapshot of a machine whose shell waits for its first command.
 pub fn snapshot(tools: &Tools) -> Result<std::path::PathBuf> {
-    let path = tools.build().join("snapshot");
+    snapshot_tried(tools, "snapshot", "\n")
+}
+
+/// The same in the file `name`. It learns which pages a start writes from a machine that gets the input `trial`.
+pub fn snapshot_tried(tools: &Tools, name: &str, trial: &str) -> Result<std::path::PathBuf> {
+    let path = tools.build().join(name);
     // The machine is written when its console input has ended, so that is a file here. At a prompt, BusyBox sleeps for 20 ms
     // after each line, whatever machine it is on. `read` does not, so the shell of the snapshot waits in one.
     let input = tools.build().join("first");
     fs::write(&input, "while read -r line; do eval \"$line\"; done\n")?;
-    run(machine(tools).env("LINUX_SAVE", &path).stdin(fs::File::open(input)?))?;
+    run(machine(tools).env("LINUX_SAVE", &path).env("LINUX_TRY", trial).stdin(fs::File::open(input)?))?;
     Ok(path)
 }
 
 /// Starts a machine from the snapshot and lets it end. Returns when its shell answered and when it ended, in ms.
 pub fn start(tools: &Tools, snapshot: &Path) -> Result<(f64, f64)> {
-    start_with(&mut machine(tools), snapshot)
+    start_with(&mut machine(tools), snapshot, &format!("{ASK}{POWER_OFF}"))
 }
 
-/// The same with a machine that has other settings.
-pub fn start_with(machine: &mut Command, snapshot: &Path) -> Result<(f64, f64)> {
-    let usage = process::measure(machine.env("LINUX_SNAPSHOT", snapshot), format!("{ASK}{POWER_OFF}").as_bytes())?;
-    let answer = usage.lines.iter().find(|l| l.1.ends_with("ready")).ok_or("no answer")?.0;
+/// The same with a machine that has other settings, or gets other input.
+pub fn start_with(machine: &mut Command, snapshot: &Path, input: &str) -> Result<(f64, f64)> {
+    let usage = process::measure(machine.env("LINUX_SNAPSHOT", snapshot), input.as_bytes())?;
+    let answer = usage.lines.iter().find(|l| l.1.ends_with("ready") || l.1.starts_with("Linux ")).ok_or("no answer")?.0;
     Ok((answer, usage.wall_ms))
 }
 

@@ -1,7 +1,7 @@
 //! Where the time goes, for people who tune. Needs Linux with `perf`, and `sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0`.
 
 use crate::{
-    Result, build, measure, order,
+    Result, build, check, measure, order,
     tools::{Tools, output, run},
 };
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
@@ -13,18 +13,37 @@ pub fn starts(tools: &Tools) -> Result<()> {
     // What the kernel wrote, read and waited for, once.
     let input = tools.build().join("once.sh");
     fs::write(&input, "echo re''ady\npoweroff -f\n")?;
-    let once = measure::machine(tools).env("LINUX_SNAPSHOT", &snapshot).env("LINUX_TIME", "1").stdin(fs::File::open(&input)?).output()?;
+    let once =
+        measure::machine(tools).env("LINUX_SNAPSHOT", &snapshot).env("LINUX_TIME", "1").env("LINUX_COUNTS", "1").stdin(fs::File::open(&input)?).output()?;
     println!("{}", String::from_utf8_lossy(&once.stderr));
-    // With and without the pages that the snapshot knows a start will write, by turns.
-    let mut times = [Vec::new(), Vec::new()];
-    for i in 0..400 {
-        let mut machine = measure::machine(tools);
-        times[i % 2].push(measure::start_with(machine.env("LINUX_HOT", if i % 2 == 0 { "1" } else { "0" }), &snapshot)?);
+    // Snapshots that learned the pages of a start from other input, by turns, and one without these pages. Each machine answers and
+    // ends in one of two ways: `echo` and a program that switches off, or a program and the shell itself switches off.
+    let trials = [("a line", "\n"), ("uname", "uname -a\n"), ("uname and the end", "uname -a\npoweroff -f\n")];
+    let mut kinds = vec![("nothing", snapshot.clone(), "0")];
+    for (i, (name, trial)) in trials.iter().enumerate() {
+        kinds.push((name, measure::snapshot_tried(tools, &format!("snapshot{i}"), trial)?, "1"));
     }
-    for (name, times) in ["at once", "one by one"].iter().zip(&mut times) {
-        times.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let middle = times[times.len() / 2];
-        println!("pages {name}: answer after {:.2} ms, end after {:.2} ms; best answer {:.2} ms", middle.0, middle.1, times[0].0);
+    let inputs = [("echo", format!("{}{}", measure::ASK, measure::POWER_OFF)), ("uname", format!("uname -a\n{}", measure::POWER_OFF_FAST))];
+    let mut times = vec![vec![Vec::new(); inputs.len()]; kinds.len()];
+    let (sh, mut native) = (check::busybox(tools)?, Vec::new());
+    for _ in 0..150 {
+        native.push(measure::start_with(Command::new(&sh).arg("sh"), Path::new(""), &format!("{}exit\n", measure::ASK))?.0);
+        for (k, (_, snapshot, hot)) in kinds.iter().enumerate() {
+            for (i, (_, input)) in inputs.iter().enumerate() {
+                times[k][i].push(measure::start_with(measure::machine(tools).env("LINUX_HOT", hot), snapshot, input)?);
+            }
+        }
+    }
+    native.sort_by(f64::total_cmp);
+    println!("start, a native process: answer after {:.2} ms; best {:.2} ms", native[native.len() / 2], native[0]);
+    for ((name, ..), times) in kinds.iter().zip(&mut times) {
+        for ((input, _), times) in inputs.iter().zip(times) {
+            times.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (answer, best) = (times[times.len() / 2].0, times[0].0);
+            times.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let end = times[times.len() / 2].1;
+            println!("start, learned from {name}, {input}: answer after {answer:.2} ms, end after {end:.2} ms; best answer {best:.2} ms");
+        }
     }
     faults(tools, &snapshot, &input)?;
     let data = tools.build().join("starts.data");
@@ -47,10 +66,8 @@ pub fn starts(tools: &Tools) -> Result<()> {
     run(Command::new("perf").args(["record", "-q", "-g", "-F", "15000", "-o"]).arg(&data).arg(&itself).args(["repeat-starts", "300"]))?;
     let calls = ["perf", "report", "--stdio", "--children", "-g", "none", "--percent-limit", "0.2", "--comm", "blood-linux", "--sort", "symbol", "-i"];
     let text = output(Command::new(calls[0]).args(&calls[1..]).arg(&data))?;
-    let wanted =
-        ["__arm64_sys_", "do_page_fault", "do_translation_fault", "do_mem_abort", "exit_mmap", "begin_new_exec", "do_exit", "load_elf_binary", "ret_to_user"];
     println!("Of all samples, with what is called:");
-    text.lines().filter(|l| l.contains("[k]") && wanted.iter().any(|w| l.contains(w))).for_each(|l| println!("{}", l.trim_end()));
+    text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).take(140).for_each(|l| println!("{}", l.trim_end()));
     Ok(())
 }
 
@@ -101,7 +118,7 @@ fn faults(tools: &Tools, snapshot: &Path, input: &Path) -> Result<()> {
     for line in output(Command::new("perf").args(["script", "-F", "addr,ip,sym", "-i"]).arg(&data))?.lines() {
         let mut words = line.split_whitespace();
         let at = words.next().and_then(|a| u64::from_str_radix(a, 16).ok()).unwrap_or(0);
-        let symbol = words.nth(1).unwrap_or("?").split('$').take(2).collect::<Vec<_>>().join("$");
+        let symbol = words.next_back().unwrap_or("?").split('$').take(2).collect::<Vec<_>>().join("$");
         let part = maps.iter().find(|m| m.0 <= at && at < m.1).cloned().unwrap_or((at >> 20 << 20, (at >> 20 << 20) + 1, "not mapped at the end".into()));
         *parts.entry(part).or_default().entry(symbol).or_default() += 1;
     }
@@ -140,7 +157,7 @@ pub fn work(tools: &Tools, name: &str) -> Result<()> {
     let counted = machine(&["perf", "stat", "-e", events])?.output()?;
     String::from_utf8_lossy(&counted.stderr)
         .lines()
-        .filter(|l| l.contains(":u") || l.starts_with("cpu:") || l.starts_with("guards:"))
+        .filter(|l| l.contains(":u") || l.starts_with("cpu:") || l.starts_with("handed over:") || l.starts_with("guards:"))
         .for_each(|l| println!("{l}"));
     let path = data.to_string_lossy().into_owned();
     let recorded = machine(&["perf", "record", "-q", "-e", "cycles:u", "-o", &path])?.env("LINUX_DUMP", &code).output()?;

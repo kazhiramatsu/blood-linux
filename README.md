@@ -36,13 +36,14 @@ cargo harness setup   # download the pinned Blood, wasm2blood and unkernel into 
 cargo harness run     # translate the kernel, build the machine, boot it to a shell
 ```
 
-The machine is `target/machine/blood-linux`. `poweroff -f` ends it. It takes its settings from the environment:
+The machine is `target/machine/blood-linux`. `poweroff -f` ends it, and `echo o > /proc/sysrq-trigger` does so without starting a program. It takes its settings from the environment:
 
 | Variable | Meaning |
 |---|---|
 | `LINUX_INITRD` | the initramfs, `target/machine/initrd` |
 | `LINUX_JIT` | `0`: interpret the guest's code instead of translating it |
 | `LINUX_SAVE` | keep the machine in this file once its console input has ended and it has nothing left to do |
+| `LINUX_TRY` | console input for the first machine from a new snapshot, which finds out what a start writes; an empty line if not set |
 | `LINUX_SNAPSHOT` | go on from this file instead of booting |
 
 ### Starting from a snapshot
@@ -57,7 +58,7 @@ printf 'uname -a; poweroff -f\n' | LINUX_SNAPSHOT=booted target/machine/blood-li
 
 The shell of this one waits in `read`. At its prompt BusyBox sleeps for 20 ms after each line, on any machine, which is ten times as long as the start itself.
 
-The file is mapped copy-on-write, so a machine only takes time and memory for the pages it touches, and machines share the rest. Each new snapshot is tried once to learn which pages a machine writes first, and later machines get these at once. The code that was translated for the guest is in the file too. The kernel sets its clock and seeds its random numbers again. A snapshot only works with the build that made it.
+The file is mapped copy-on-write, so a machine only takes time and memory for the pages it touches, and machines share the rest. Each new snapshot is tried once to learn which pages a machine writes first, and later machines get these at once. `LINUX_TRY` makes that trial more like what the machines will do. The code that was translated for the guest is in the file too. The kernel sets its clock and seeds its random numbers again. A snapshot only works with the build that made it.
 
 ## How it works
 

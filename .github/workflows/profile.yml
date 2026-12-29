@@ -34,25 +34,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
           sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
       - run: cargo harness build
-      - name: The program
-        run: |
-          ls -l target/machine/blood-linux; file target/machine/blood-linux; readelf -lW target/machine/blood-linux | grep -A20 "Program Headers"
-          readelf -SW target/machine/libkernel.a | grep -c "\.text\." || true
-      - name: Where a program of the guest lies
-        run: |
-          for i in 1 2 3; do printf '\ncat /proc/self/maps; cat /proc/sys/kernel/randomize_va_space\npoweroff -f\n' | LINUX_INITRD=target/machine/initrd timeout 20 target/machine/blood-linux | grep -a "^[0-9a-f]*-\|^[0-9]" | tr -d '\r'; echo; done || true
-      - run: cargo harness profile loop
-        if: always()
-      - run: cargo harness profile clock
-        if: always()
-      - run: cargo harness profile spawn
-        if: always()
-      - run: cargo harness profile file
-        if: always()
       - run: cargo harness profile starts
-        if: always()
+      # These take their time. The message of the commit asks for them.
+      - name: Each workload
+        if: contains(github.event.head_commit.message, 'workloads')
+        run: for name in loop clock spawn file; do echo "Run cargo harness profile $name"; cargo harness profile $name; done
       - name: The order of functions
-        if: always()
+        if: contains(github.event.head_commit.message, 'order')
         timeout-minutes: 3
         run: |
           time cargo harness profile order
