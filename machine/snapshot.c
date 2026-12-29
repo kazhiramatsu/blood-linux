@@ -316,8 +316,12 @@ static int memory_is_next;
 void *__wrap_calloc(size_t count, size_t size) {
     if (!memory_is_next || count * size < 64 << 20) return __real_calloc(count, size);
     memory_is_next = 0;
-    memory = mmap(NULL, count * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (memory == MAP_FAILED) return NULL;
+    // It begins where a large page can. So the large pages hold the same parts of the guest's memory in every machine, and where the
+    // guest's memory is full, so are they.
+    const size_t large = 2 << 20;
+    void *p = mmap(NULL, count * size + large, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    memory = (void *)(((uintptr_t)p + large - 1) & -(uintptr_t)large);
     // A machine that boots writes to thousands of pages. With large ones it takes a tenth more memory, and a sixth less time.
     const char *small = getenv("LINUX_SMALL");
     if (!small || !*small) madvise(memory, count * size, MADV_HUGEPAGE);
