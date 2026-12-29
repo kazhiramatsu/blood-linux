@@ -8,6 +8,7 @@ mod history;
 mod kernel;
 mod kpi;
 mod measure;
+mod order;
 mod process;
 mod profile;
 mod tools;
@@ -78,6 +79,7 @@ fn dispatch(args: Vec<String>) -> Result<ExitCode> {
         Some("render") => render(&out)?,
         Some("profile") => match args.get(1).map(String::as_str) {
             Some("starts") => profile::starts(&tools)?,
+            Some("order") => profile::order(&tools)?,
             name => profile::work(&tools, name.ok_or("profile what?")?)?,
         },
         // A step of `profile`, which watches it from outside.

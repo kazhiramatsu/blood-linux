@@ -1,7 +1,7 @@
 //! Builds the machine: the translated kernel, the translator of the guest's code, and the test of the latter.
 
 use crate::{
-    Result, fail, kernel,
+    Result, fail, kernel, order,
     tools::{Tools, output, run},
 };
 use std::{fs, path::Path, process::Command};
@@ -34,7 +34,9 @@ fn link(tools: &Tools) -> Result<()> {
         for file in ["crt1.o", "crti.o", "crtn.o"] {
             c.arg(output(Command::new("clang").arg(format!("-print-file-name={file}")))?.trim());
         }
+        c.args(["-ffunction-sections", "-Wl,--no-warn-symbol-ordering"]);
         c.arg("-Wl,--wrap=calloc,--wrap=free");
+        c.arg(format!("-Wl,--symbol-ordering-file={}", order::for_linker(tools)?.display()));
     }
     run(c.arg("-o").arg(tools.machine()))
 }

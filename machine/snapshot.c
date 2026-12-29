@@ -75,6 +75,10 @@ void wasm2blood_stamps(void) {
     }
     for (int i = 0; i < stamped; i++) fprintf(stderr, "%s%s %.3f ms", i ? ", " : "stamps: ", stamps[i].what, (double)(stamps[i].at - stamps[0].at) / 1e6);
     fprintf(stderr, ", end %.3f ms\n", (double)(now() - stamps[0].at) / 1e6);
+    if (strcmp(getenv("LINUX_TIME"), "maps")) return;
+    int maps = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    char part[4096];
+    for (ssize_t n; maps >= 0 && (n = read(maps, part, sizeof part)) > 0;) fwrite(part, 1, (size_t)n, stderr);
 }
 
 int wasm2blood_restoring(void) { return getenv("LINUX_SNAPSHOT") != NULL; }
@@ -263,7 +267,6 @@ void wasm2blood_restore(void) {
     else close(f);
     wasm2blood_start = now() - h->clock;
     wasm2blood_stamp("mapped");
-    if (wasm2blood_timing()) fprintf(stderr, "map %p memory, %llu parts\n", (void *)m, (unsigned long long)h->runs);
     memcpy(globals, h->globals, sizeof globals);
     wasm2blood_resume(m, h->length, globals);
     fprintf(stderr, "the kernel returned\n");

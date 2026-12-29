@@ -386,8 +386,25 @@ static u32 one_step(regs_t *r) {
     if (native(&c, w)) { printf("illegal %08x at %llx\n", w, (unsigned long long)pc); exit(1); }
     c.pc = pc + 4; *r = c; return 0;
 }
+// MIX=1 with REF=1: what kinds of instructions a program runs, and where its branches go.
+static u64 mixed[16], mix_blocks; static const char *const kinds[16] = {"other", "load or store, base sp", "load or store, other base", "b here", "b to another page", "bl here", "bl to another page", "ret", "br or blr", "conditional, taken here", "conditional, taken to another page", "conditional, not taken", "taken backwards", "exclusive or atomic", "vector register to or from memory", "the same base as the access before"};
+static void show_mix(void) { u64 all = 0; for (int i = 0; i < 12; i++) all += mixed[i]; for (int i = 0; i < 16; i++) fprintf(stderr, "%6.2f%%  %s\n", 100.0 * (double)mixed[i] / (double)all, kinds[i]); fprintf(stderr, "%.2f instructions from one jump to the next\n", (double)all / (double)mix_blocks); }
+static void mix(u32 w, u64 pc, u64 next) {
+    static int begun, before = -1; if (!begun++) atexit(show_mix);
+    int far = next >> 12 != pc >> 12, went = next != pc + 4, kind = 0;
+    if ((w >> 25 & 5) == 4) { int base = w >> 5 & 31; kind = base == 31 ? 1 : 2; if (base == before) mixed[15]++; before = base; if (w >> 26 & 1) mixed[14]++; if ((w >> 24 & 0x3f) == 8 || (w & 0x3b200c00) == 0x38200000) mixed[13]++; }
+    else if (w >> 26 == 5) kind = 3 + far; else if (w >> 26 == 37) kind = 5 + far;
+    else if ((w & 0xfffffc1f) == 0xd65f0000) kind = 7; else if ((w & 0xffdffc1f) == 0xd61f0000) kind = 8;
+    else if (w >> 24 == 0x54 || (w >> 25 & 0x3f) == 0x1a || (w >> 25 & 0x3f) == 0x1b) kind = went ? 9 + far : 11;
+    if (kind >= 3 && kind != 11) { mix_blocks++; before = -1; if (next <= pc) mixed[12]++; }
+    mixed[kind]++;
+}
 static u32 one_instruction(u64 cpu, regs_t *r) {
     if (getenv("HANDED") && !getenv("REF")) { u64 a = place(r->pc); u32 w = a ? *(u32 *)(m + a) : 0; fprintf(stderr, "handed %08x at %llx, %llu left\n", w, (unsigned long long)r->pc, (unsigned long long)*q(cpu + 24)); }
+    if (getenv("MIX")) while (*q(cpu + 24)) {
+        u64 pc = r->pc, at = place(pc); u32 w = at ? *(u32 *)(m + at) : 0;
+        --*q(cpu + 24); u32 e = one_step(r); mix(w, pc, r->pc); if (e) return e;
+    }
     while (*q(cpu + 24)) { --*q(cpu + 24); u32 e = one_step(r); if (e) return e; }
     return 0;
 }
