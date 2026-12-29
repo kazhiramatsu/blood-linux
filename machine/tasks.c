@@ -8,7 +8,11 @@
 #ifndef MAP_NORESERVE
 #define MAP_NORESERVE 0
 #endif
+#if defined(__linux__) && !defined(MADV_GUARD_INSTALL)
+#define MADV_GUARD_INSTALL 102 // Since Linux 6.13.
+#endif
 #define STACK (4u << 20)
+#define GUARD 65536
 #define TASKS 4096
 
 void wasm2blood_begin(uint8_t *m, size_t len, void *g, int64_t prev, int64_t next);
@@ -68,18 +72,38 @@ void wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const u
 int wasm2blood_timing(void);
 uint64_t wasm2blood_now(void);
 
+// Tasks lie next to each other in the kernel's memory, 2 KB or more apart. So their places do as well, on few pages.
+static unsigned first_place(int64_t task) { return (unsigned)((uint64_t)task >> 11) % TASKS; }
+
+// An empty place has the task 0, where a search ends, and one that was left before others has -1, where it goes on.
 static parked *find(int64_t task) {
-    for (unsigned i = (unsigned)((uint64_t)task >> 6) * 2654435761u % TASKS, n = 0; n < TASKS; n++, i = (i + 1) % TASKS)
+    for (unsigned i = first_place(task), n = 0; n < TASKS && waiting[i].task; n++, i = (i + 1) % TASKS)
         if (waiting[i].task == task) return &waiting[i];
     return NULL;
 }
 
-// An empty place has the task 0 and one that was left has -1, so that a search goes on behind it.
 static parked *place(int64_t task) {
-    for (unsigned i = (unsigned)((uint64_t)task >> 6) * 2654435761u % TASKS, n = 0; n < TASKS; n++, i = (i + 1) % TASKS)
+    for (unsigned i = first_place(task), n = 0; n < TASKS; n++, i = (i + 1) % TASKS)
         if (waiting[i].task == 0 || waiting[i].task == -1) { waiting[i].task = task; return &waiting[i]; }
     fprintf(stderr, "too many tasks\n");
     abort();
+}
+
+static void leave(parked *p) {
+    unsigned i = (unsigned)(p - waiting);
+    p->task = -1;
+    if (waiting[(i + 1) % TASKS].task) return;
+    for (; waiting[i].task == -1; i = (i + TASKS - 1) % TASKS) waiting[i].task = 0; // No search has to go on from here.
+}
+
+// Makes the pages at the end of a stack fail. To do this without splitting the mapping is much faster, where the system can.
+static void guard(char *p) {
+#if defined(__linux__)
+    static int cannot;
+    if (!cannot && !madvise(p, GUARD, MADV_GUARD_INSTALL)) return;
+    cannot = 1;
+#endif
+    if (mprotect(p, GUARD, PROT_NONE)) { perror("stack"); abort(); }
 }
 
 static void *new_stack(void) {
@@ -89,19 +113,23 @@ static void *new_stack(void) {
     static size_t left;
     if (!left) {
         left = 32;
-        piece = mmap(NULL, left * (STACK + 65536), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        piece = mmap(NULL, left * (STACK + GUARD), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
         if (piece == MAP_FAILED) { perror("stack"); abort(); }
     }
     char *p = piece;
-    piece += STACK + 65536;
+    piece += STACK + GUARD;
     left--;
-    mprotect(p, 65536, PROT_NONE);
+    guard(p);
+#if defined(MADV_POPULATE_WRITE)
+    // Every task uses this much. Where the system cannot do this, the pages come one by one.
+    madvise(p + GUARD + STACK - 8192, 8192, MADV_POPULATE_WRITE);
+#endif
     return p;
 }
 
 static void give_back(void *stack) {
     if (!stack) return;
-    if (spares < TASKS) spare[spares++] = stack; else munmap(stack, STACK + 65536);
+    if (spares < TASKS) spare[spares++] = stack; else munmap(stack, STACK + GUARD);
 }
 
 int64_t wasm2blood_switch_to(uint8_t *m, size_t len, void *g, int64_t prev, int64_t next, int32_t is_new, int32_t prev_dead) {
@@ -114,12 +142,12 @@ int64_t wasm2blood_switch_to(uint8_t *m, size_t len, void *g, int64_t prev, int6
     void **save = &nowhere, *mine = current_stack, *to;
     if (is_new) { // A task that starts again leaves its old stack behind.
         parked *old = find(next);
-        if (old) { give_back(old->stack); old->task = -1; }
+        if (old) { give_back(old->stack); leave(old); }
     }
     if (!prev_dead) { parked *p = place(prev); p->stack = mine; save = &p->sp; }
     if (is_new) {
         char *stack = new_stack();
-        void **top = (void **)(stack + 65536 + STACK) - FRAME;
+        void **top = (void **)(stack + GUARD + STACK) - FRAME;
         for (int i = 0; i < FRAME; i++) top[i] = NULL;
         top[RETURN] = (void *)wasm2blood_first;
         fresh.m = m; fresh.len = len; fresh.g = g; fresh.prev = prev; fresh.next = next;
@@ -130,7 +158,7 @@ int64_t wasm2blood_switch_to(uint8_t *m, size_t len, void *g, int64_t prev, int6
         if (!p) { fprintf(stderr, "switch to an unknown task\n"); abort(); }
         to = p->sp;
         current_stack = p->stack;
-        p->task = -1;
+        leave(p);
     }
     // Nothing takes a stack between here and the swap, so the one that is running may go back already.
     if (prev_dead) give_back(mine);
