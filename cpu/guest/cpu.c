@@ -36,16 +36,13 @@ static void *map(size_t size, int prot, int flags) {
     return p;
 }
 
-// The code, on large pages, which only a place that begins with one can have. The tables have small ones: a machine that
-// goes on from a snapshot touches little of them, and to clear a large page takes a while.
+// The code begins where a large page can. The tables never have large ones: a machine that goes on from a snapshot touches
+// little of them, and to clear a large page takes a while.
 static void *map_code(size_t size, int prot, int flags) {
 #if defined(__linux__)
     size_t large = 2ul << 20;
     uint8_t *p = map(size + large, prot, flags);
-    p += -(uintptr_t)p & (large - 1);
-    const char *small = getenv("LINUX_SMALL");
-    if (!small || !*small) madvise(p, size, MADV_HUGEPAGE);
-    return p;
+    return p + (-(uintptr_t)p & (large - 1));
 #else
     return map(size, prot, flags);
 #endif
@@ -64,6 +61,7 @@ _Static_assert(sizeof(kept) <= PART, "the head of kept code");
 static union { kept h; uint8_t bytes[PART]; } head;
 static int kept_file = -1;
 static uint64_t kept_at;
+static int loaded;
 
 static uint64_t up(uint64_t n) { return (n + PART - 1) & ~(uint64_t)(PART - 1); }
 
@@ -119,6 +117,7 @@ static void load(void) {
     }
     close(kept_file);
     state[NEXT_WORD] = h->next_word; state[NEXT_PAGE] = h->next_page;
+    loaded = 1;
     state[ROUND] = h->round + 1; // Every page is compared with its copy before its code runs.
 }
 #else // Memory for code cannot be a file's here.
@@ -126,6 +125,16 @@ uint64_t wasm2blood_guest_save(int f, uint64_t at) { return 0; }
 void wasm2blood_guest_load(int f, uint64_t at) { close(f); }
 static void load(void) {}
 #endif
+
+// Asks for large pages for the code. Not before the code of a snapshot is in its place: the first words that are written
+// would clear a whole large page, only to lose it to the file.
+static void large_code(void) {
+#if defined(__linux__)
+    const char *small = getenv("LINUX_SMALL");
+    size_t files = loaded ? up(head.h.next_word * 4) : 0; // This much is the file's.
+    if (!small || !*small) madvise((uint8_t *)code + files, CODE_WORDS * 4ul - files, MADV_HUGEPAGE);
+#endif
+}
 
 static uint32_t last_guard, ended_guards, asked_guards; static int guard_error; static uint8_t *memory; static uint64_t page_size; // See below.
 
@@ -177,6 +186,9 @@ void wasm2blood_guest_begin(uint8_t *m) {
 #if defined(__aarch64__)
     if (wanted && *wanted == '0') return;
     state = map(STATE_WORDS * 8, PROT_READ | PROT_WRITE, 0);
+#if defined(MADV_POPULATE_WRITE)
+    madvise(state, STATE_WORDS * 8, MADV_POPULATE_WRITE); // All of it is used soon, and a fault for each page is slow.
+#endif
     tables = map(TABLE_WORDS * 4ul, PROT_READ | PROT_WRITE, 0);
     copies = map(PAGES * 4096ul, PROT_READ | PROT_WRITE, 0);
 #if defined(__APPLE__)
@@ -194,6 +206,7 @@ void wasm2blood_guest_begin(uint8_t *m) {
     state[NOWHERE] = (uint64_t)nobodys - EMPTY;
     wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);
     load();
+    large_code();
     ready = 1;
     if (getenv("LINUX_COUNTS")) { counting = 1; atexit(counts); signal(SIGTERM, on_end); }
 #endif
