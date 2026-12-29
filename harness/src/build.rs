@@ -35,7 +35,7 @@ fn link(tools: &Tools) -> Result<()> {
             c.arg(output(Command::new("clang").arg(format!("-print-file-name={file}")))?.trim());
         }
         c.args(["-ffunction-sections", "-Wl,--no-warn-symbol-ordering"]);
-        c.arg("-Wl,--wrap=calloc,--wrap=free");
+        c.arg("-Wl,--wrap=calloc,--wrap=free,--wrap=_dl_get_origin,--wrap=_dl_init_paths");
         c.arg(format!("-Wl,--symbol-ordering-file={}", order::for_linker(tools)?.display()));
     }
     run(c.arg("-o").arg(tools.machine()))

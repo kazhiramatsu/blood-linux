@@ -24,7 +24,7 @@
 #define MAP_NORESERVE 0
 #endif
 
-enum { PAGE = 4096, PART = 16384, HEAD = 65536, RUNS = 2000, NEAR = 4, SPANS = 1800 };
+enum { PAGE = 4096, PART = 16384, HEAD = 65536, RUNS = 2000, NEAR = 32, SPANS = 1800 };
 enum { IRQ_SNAPSHOT = 8, IRQ_DROP_CACHES = 11 };
 
 typedef struct { uint64_t at, size, from; } run;
@@ -256,6 +256,10 @@ void *__wrap_calloc(size_t count, size_t size) {
 void __wrap_free(void *p) {
     if (!p || p != memory) __real_free(p);
 }
+
+// Before main, the C library finds out where this program lies and where shared libraries would be. Nothing here loads any.
+const char *__wrap__dl_get_origin(void) { return (const char *)-1; }
+void __wrap__dl_init_paths(const char *path, const char *source, const char *first, const char *mask) {}
 #endif
 
 void wasm2blood_restore(void) {
