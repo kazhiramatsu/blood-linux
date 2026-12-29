@@ -143,7 +143,7 @@ pub fn boots(tools: &Tools, results: &mut Results) -> Result<()> {
 
 /// Writes a snapshot of a machine whose shell waits for its first command.
 pub fn snapshot(tools: &Tools) -> Result<std::path::PathBuf> {
-    snapshot_tried(tools, "snapshot", "\n")
+    snapshot_tried(tools, "snapshot", "")
 }
 
 /// The same in the file `name`. It learns which pages a start writes from a machine that gets the input `trial`.

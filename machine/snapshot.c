@@ -4,10 +4,12 @@
 // nothing left to do. LINUX_SNAPSHOT names one to go on from. Its pages are mapped, not read, so that a machine costs what
 // it touches. The code that the translator made for the guest is kept behind the pages.
 //
-// A machine that goes on writes to the same pages every time, and to get each one by a fault of its own is slow. So a new
-// snapshot is tried once: that machine gets an empty line, or what LINUX_TRY says. When it comes to rest or ends, it notes
-// which pages it has written, puts the code that it has translated into the snapshot, and is thrown away. All later ones get
-// these pages at once.
+// Machines that go on from the same file write to the same pages first, and to get each one by a fault of its own is slow. So
+// a new snapshot is tried by two machines that are thrown away. They run `echo` and a small program, or what LINUX_TRY says.
+// - The first translates all code again. That takes the place of the code in the snapshot, most of which only the boot has
+//   needed.
+// - The second does only the first line, and notes which pages it has written: of its memory, of this program's data and of
+//   what the translator has. All later machines get these at once. To do the same for pages that are only read is no faster.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -24,11 +26,12 @@
 #define MAP_NORESERVE 0
 #endif
 
-enum { PAGE = 4096, PART = 16384, HEAD = 65536, RUNS = 2000, NEAR = 32, SPANS = 1800 };
+enum { PAGE = 4096, PART = 16384, HEAD = 65536, RUNS = 1000, NEAR = 32, SPANS = 2000 };
 enum { IRQ_SNAPSHOT = 8, IRQ_DROP_CACHES = 11 };
 
 typedef struct { uint64_t at, size, from; } run;
-typedef struct { uint32_t page, pages; } span;
+typedef struct { uint32_t page, pages; } span; // The page's number in its area, of which there are eight: AREA * area + page.
+enum { AREA = 1 << 29 };
 typedef struct {
     char magic[16], id[72];
     uint64_t length, clock, runs, translated; // `translated`: where that code is, or 0
@@ -40,14 +43,15 @@ typedef struct {
 _Static_assert(sizeof(head) <= HEAD, "the head of a snapshot");
 
 uint64_t wasm2blood_guest_save(int f, uint64_t at);
-void wasm2blood_guest_load(int f, uint64_t at), wasm2blood_resume(uint8_t *m, size_t len, void *g);
+void wasm2blood_guest_load(int f, uint64_t at), wasm2blood_guest_begin(uint8_t *m), wasm2blood_guest_memory(void *at[4], uint64_t size[4]);
+void wasm2blood_resume(uint8_t *m, size_t len, void *g);
 void wasm2blood_reset(uint8_t *m, size_t len, void *g, uint64_t cpu);
 extern uint64_t wasm2blood_start, wasm2blood_irq_word, wasm2blood_processor;
 
 static union { head h; uint8_t bytes[HEAD]; } file __attribute__((aligned(16)));
 static uint64_t globals[32]; // Of the kernel that goes on.
 static int asked;
-static const uint8_t *restored; // The memory of a machine that goes on.
+static struct { uint8_t *at; uint64_t size; } area[6]; // Of a machine that goes on: its memory, this program, and what the translator has.
 
 // LINUX_TIME: when things happened, from the start of the program. First the stages, then what the kernel wrote, read and
 // waited for.
@@ -93,7 +97,12 @@ int wasm2blood_ask_snapshot(uint8_t *m) {
     return 1;
 }
 
-int wasm2blood_learning(void) { static int on = -1; if (on < 0) on = getenv("LINUX_LEARN") != NULL && getenv("LINUX_SNAPSHOT") != NULL; return on; }
+// Which of the machines this is that try a new snapshot, or 0.
+int wasm2blood_learning(void) {
+    static int which = -1;
+    if (which < 0) which = getenv("LINUX_LEARN") && getenv("LINUX_SNAPSHOT") ? atoi(getenv("LINUX_LEARN")) : 0;
+    return which;
+}
 
 static _Noreturn void fail(const char *what) { fprintf(stderr, "snapshot: %s: %s\n", what, strerror(errno)); exit(5); }
 
@@ -111,18 +120,20 @@ static int held(const uint8_t *m, uint64_t page, const uint8_t *map, uint64_t bi
     return memcmp(m + page * PAGE, zero, PAGE) != 0;
 }
 
-// This program becomes a machine that goes on from the new snapshot and learns what it writes.
-static _Noreturn void try(const char *path) {
+// This program becomes the machine `which` that tries the new snapshot.
+static _Noreturn void try(const char *path, const char *which) {
 #if defined(__linux__)
     int line[2], nothing = open("/dev/null", O_WRONLY | O_CLOEXEC);
     const char *input = getenv("LINUX_TRY");
     size_t size = input && *input ? strlen(input) : 0;
-    if (!size || size > 4096) { input = "\n"; size = 1; } // More might not fit into the pipe.
+    if (!size || size > 4096) { input = "echo 'a' \"b\"\nuname -a\n"; size = strlen(input); } // More might not fit into the pipe.
+    const char *end = strchr(input, '\n');
+    if (*which != '1' && end) size = (size_t)(end + 1 - input);
     if (nothing < 0 || pipe(line) || write(line[1], input, size) != (ssize_t)size) fail("try");
     close(line[1]);
     unsetenv("LINUX_SAVE");
     setenv("LINUX_SNAPSHOT", path, 1);
-    setenv("LINUX_LEARN", "1", 1);
+    setenv("LINUX_LEARN", which, 1);
     dup2(line[0], 0);
     dup2(nothing, 1);
     char *args[] = {"blood-linux", NULL};
@@ -143,7 +154,7 @@ int32_t wasm2blood_snapshot(uint8_t *m, size_t len, void *g, int32_t result, int
     memcpy(&pages64, g, 4);
     uint64_t parts = (uint64_t)pages64 * 65536 / PART, at = HEAD, last = 0;
     memset(h, 0, sizeof *h);
-    memcpy(h->magic, "blood-linux 3", 14);
+    memcpy(h->magic, "blood-linux 4", 14);
     strncpy(h->id, KERNEL_ID, sizeof h->id - 1);
     h->length = len;
     h->clock = now() - wasm2blood_start;
@@ -172,7 +183,7 @@ int32_t wasm2blood_snapshot(uint8_t *m, size_t len, void *g, int32_t result, int
     put(f, file.bytes, HEAD, 0);
     if (close(f) || rename(next, path)) fail(path);
     fprintf(stderr, "snapshot: %.1f MB in %llu parts, %.1f MB of it translated code\n", (double)at / 1e6, (unsigned long long)h->runs, (double)code / 1e6);
-    try(path);
+    try(path, "1");
 }
 
 #if defined(__linux__)
@@ -186,7 +197,7 @@ static int with_new_code(int f, const char *path, char *next, size_t size) {
     for (uint64_t at = 0; at < h->translated;) {
         ssize_t n = pread(f, part, h->translated - at < sizeof part ? h->translated - at : sizeof part, (off_t)at);
         if (n <= 0) fail("read");
-        put(to, part, (size_t)n, at);
+        for (ssize_t i = 0; i < n; i++) if (part[i]) { put(to, part, (size_t)n, at); break; } // Holes stay holes.
         at += (uint64_t)n;
     }
     if (!wasm2blood_guest_save(to, h->translated)) fail("the translated code");
@@ -194,48 +205,73 @@ static int with_new_code(int f, const char *path, char *next, size_t size) {
 }
 #endif
 
-// Notes which pages of the memory were written since they were mapped, in the snapshot that this machine came from.
+#if defined(__linux__)
+static void *memory_for(size_t size) {
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) fail("memory");
+    return p;
+}
+
+// Notes the pages that were written since they were mapped. Those with fewer than `gap` between them count as one part.
+static int note(head *h, uint64_t entry[4096], uint32_t gap) {
+    int pages = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    h->spans = 0;
+    for (uint32_t a = 0; pages >= 0 && a < sizeof area / sizeof *area; a++)
+        for (uint64_t i = 0, n = area[a].size / PAGE; i < n; i += 4096) {
+            ssize_t got = pread(pages, entry, 4096 * sizeof *entry, (off_t)(((uint64_t)area[a].at / PAGE + i) * 8));
+            for (uint64_t k = 0; got > 0 && k < (uint64_t)got / 8 && i + k < n; k++) {
+                if (!(entry[k] >> 62) || entry[k] >> 61 & 1) continue; // Not there, or still the file's.
+                uint32_t at = a * AREA + (uint32_t)(i + k);
+                if (madvise(area[a].at + (i + k) * PAGE, PAGE, MADV_POPULATE_WRITE)) continue; // Must not be written any more.
+                span *last = h->spans ? &h->span[h->spans - 1] : NULL;
+                if (last && last->page / AREA == a && at - (last->page + last->pages) < gap) last->pages = at + 1 - last->page;
+                else if (h->spans == SPANS) { close(pages); return 0; }
+                else h->span[h->spans++] = (span){at, 1};
+            }
+        }
+    if (pages >= 0) close(pages);
+    return 1;
+}
+
+// Gets the pages at once that are known to be needed in the areas from `a` up to `b`. Where the system cannot do this, they
+// come one by one.
+static void populate(const head *h, uint32_t a, uint32_t b) {
+    if (sysconf(_SC_PAGESIZE) != PAGE) return;
+    for (uint64_t i = 0; i < h->spans; i++) {
+        uint32_t in = h->span[i].page / AREA;
+        uint64_t at = (uint64_t)(h->span[i].page % AREA) * PAGE, size = (uint64_t)h->span[i].pages * PAGE;
+        if (in >= a && in < b && at + size <= area[in].size && madvise(area[in].at + at, size, MADV_POPULATE_WRITE)) return;
+    }
+}
+#endif
+
+// Puts what this machine has learned into the snapshot that it came from.
 void wasm2blood_learn(void) {
 #if defined(__linux__)
-    head *h = &file.h;
-    const uint8_t *m = restored;
+    int which = wasm2blood_learning();
+    head *h = &file.h, *found = memory_for(sizeof *found); // Not in this program's own data, which is noted as well.
+    uint64_t *entry = memory_for(4096 * sizeof *entry);
+    if (which > 1 && sysconf(_SC_PAGESIZE) == PAGE) for (uint32_t gap = 1; !note(found, entry, gap); gap *= 2) {}
     const char *path = getenv("LINUX_SNAPSHOT");
-    char next[4096];
     int f = open(path, O_RDWR | O_CLOEXEC);
     if (f < 0 || pread(f, file.bytes, HEAD, 0) != HEAD) fail("the new snapshot");
-    uint64_t size = (uint64_t)sysconf(_SC_PAGESIZE), n = h->length / size;
-    int pages = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-    static uint64_t entry[4096];
-    static span all[1 << 17];
-    uint64_t found = 0;
-    for (uint64_t i = 0; pages >= 0 && i < n; i += 4096) {
-        ssize_t got = pread(pages, entry, sizeof entry, (off_t)(((uint64_t)m / size + i) * 8));
-        if (got <= 0) break;
-        for (uint64_t k = 0; k < (uint64_t)got / 8 && i + k < n; k++) {
-            if (!(entry[k] >> 62) || entry[k] >> 61 & 1) continue; // Not there, or still the file's.
-            uint32_t at = (uint32_t)((i + k) * (size / PAGE)), count = (uint32_t)(size / PAGE);
-            if (found && all[found - 1].page + all[found - 1].pages == at) all[found - 1].pages += count;
-            else if (found < sizeof all / sizeof *all) all[found++] = (span){at, count};
-        }
+    if (which == 1) {
+        char next[4096];
+        int again = h->translated != 0;
+        if (again) f = with_new_code(f, path, next, sizeof next);
+        put(f, file.bytes, HEAD, 0);
+        off_t end = lseek(f, 0, SEEK_END);
+        if (close(f) || (again && rename(next, path))) fail(path);
+        if (again) fprintf(stderr, "snapshot: a start needs %.1f MB of translated code\n", (double)((uint64_t)end - h->translated) / 1e6);
+        try(path, "2");
     }
-    // If there are too many, those that lie nearest to each other become one.
-    for (uint32_t gap = 1; found > SPANS; gap++) {
-        uint64_t kept = 0;
-        for (uint64_t i = 1; i < found; i++) {
-            if (all[i].page - (all[kept].page + all[kept].pages) <= gap) all[kept].pages = all[i].page + all[i].pages - all[kept].page;
-            else all[++kept] = all[i];
-        }
-        found = kept + 1;
-    }
-    h->spans = found;
-    memcpy(h->span, all, found * sizeof *all);
-    int again = h->translated != 0;
-    if (again) f = with_new_code(f, path, next, sizeof next);
+    h->spans = found->spans;
+    memcpy(h->span, found->span, sizeof found->span);
     put(f, file.bytes, HEAD, 0);
-    if (close(f) || (again && rename(next, path))) fail(path);
+    if (close(f)) fail(path);
     uint64_t sum = 0;
-    for (uint64_t i = 0; i < found; i++) sum += all[i].pages;
-    fprintf(stderr, "snapshot: a start writes %.1f MB in %llu parts\n", (double)sum * PAGE / 1e6, (unsigned long long)found);
+    for (uint64_t i = 0; i < h->spans; i++) sum += h->span[i].pages;
+    fprintf(stderr, "snapshot: a start writes %.1f MB in %llu parts\n", (double)sum * PAGE / 1e6, (unsigned long long)h->spans);
 #endif
     exit(0);
 }
@@ -260,6 +296,8 @@ void __wrap_free(void *p) {
 // Before main, the C library finds out where this program lies and where shared libraries would be. Nothing here loads any.
 const char *__wrap__dl_get_origin(void) { return (const char *)-1; }
 void __wrap__dl_init_paths(const char *path, const char *source, const char *first, const char *mask) {}
+
+extern char __executable_start[], _end[]; // From the linker.
 #endif
 
 void wasm2blood_restore(void) {
@@ -273,7 +311,7 @@ void wasm2blood_restore(void) {
     if (f < 0 || fstat(f, &s)) fail(path);
     const head *h = s.st_size < HEAD ? NULL : mmap(NULL, HEAD, PROT_READ, MAP_PRIVATE, f, 0);
     if (h == MAP_FAILED) fail(path);
-    if (!h || strcmp(h->magic, "blood-linux 3") || h->runs > RUNS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
+    if (!h || strcmp(h->magic, "blood-linux 4") || h->runs > RUNS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
     if (strcmp(h->id, KERNEL_ID)) { fprintf(stderr, "snapshot: %s belongs to another kernel\n", path); exit(5); }
     uint8_t *m = mmap(NULL, h->length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (m == MAP_FAILED) fail("memory");
@@ -288,21 +326,30 @@ void wasm2blood_restore(void) {
             done += (uint64_t)n;
         }
     }
-#if defined(MADV_POPULATE_WRITE)
-    // Where the system cannot do this, the pages come one by one.
+    area[0].at = m;
+    area[0].size = h->length;
+    int translated = h->translated && wasm2blood_learning() != 1;
+#if defined(__linux__)
     const char *hot = getenv("LINUX_HOT");
-    if (h->spans <= SPANS && !(hot && *hot == '0'))
-        for (uint64_t i = 0; i < h->spans; i++) {
-            uint64_t at = (uint64_t)h->span[i].page * PAGE, size = (uint64_t)h->span[i].pages * PAGE;
-            if (at + size > h->length || madvise(m + at, size, MADV_POPULATE_WRITE)) break;
-        }
+    int known = !(hot && *hot == '0') && h->spans <= SPANS;
+    area[1].at = (uint8_t *)__executable_start;
+    area[1].size = (uint64_t)(_end - __executable_start);
+    if (translated) {
+        void *at[4];
+        uint64_t size[4];
+        wasm2blood_guest_memory(at, size);
+        for (int i = 0; i < 4; i++) { area[2 + i].at = at[i]; area[2 + i].size = at[i] ? size[i] : 0; }
+    }
+    if (known) populate(h, 0, 3); // The rest of what the translator has is not in its place yet.
 #endif
-    if (h->translated) wasm2blood_guest_load(f, h->translated);
+    if (translated) { wasm2blood_guest_load(f, h->translated); wasm2blood_guest_begin(m); }
     else close(f);
+#if defined(__linux__)
+    if (known) populate(h, 3, 6);
+#endif
     wasm2blood_start = now() - h->clock;
     wasm2blood_stamp("mapped");
     memcpy(globals, h->globals, sizeof globals);
-    restored = m;
     wasm2blood_resume(m, h->length, globals);
     fprintf(stderr, "the kernel returned\n");
     abort();

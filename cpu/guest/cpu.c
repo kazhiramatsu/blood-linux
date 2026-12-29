@@ -36,16 +36,10 @@ static void *map(size_t size, int prot, int flags) {
     return p;
 }
 
-// The code begins where a large page can. The tables never have large ones: a machine that goes on from a snapshot touches
-// little of them, and to clear a large page takes a while.
-static void *map_code(size_t size, int prot, int flags) {
-#if defined(__linux__)
-    size_t large = 2ul << 20;
-    uint8_t *p = map(size + large, prot, flags);
-    return p + (-(uintptr_t)p & (large - 1));
-#else
-    return map(size, prot, flags);
-#endif
+// The same at a multiple of `by`.
+static void *map_at(size_t by, size_t size, int prot) {
+    uint8_t *p = map(size + by, prot, 0);
+    return p + (-(uintptr_t)p & (by - 1));
 }
 
 #if defined(__linux__)
@@ -173,6 +167,27 @@ static FILE *trace;
 static uint64_t runs, trace_at, trace_step;
 typedef struct { uint64_t number, pc, before, event, after_pc, after, budget, left; } traced;
 
+/// Where the translator's memory lies: the state, the tables, the copies of pages, the code. It is mapped here, but holds
+/// nothing before `begin`.
+void wasm2blood_guest_memory(void *at[4], uint64_t size[4]) {
+#if defined(__aarch64__)
+    if (!state) {
+        state = map(STATE_WORDS * 8, PROT_READ | PROT_WRITE, 0);
+        // Parts of a file at the same places of the windows in which the system maps files. The tables never have large pages: a
+        // machine that goes on from a snapshot touches little of them, and to clear a large page takes a while.
+        tables = map_at(65536, TABLE_WORDS * 4ul, PROT_READ | PROT_WRITE);
+        copies = map_at(65536, PAGES * 4096ul, PROT_READ | PROT_WRITE);
+#if defined(__APPLE__)
+        code = map(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
+#else
+        code = map_at(2ul << 20, CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC); // Where a large page can begin.
+#endif
+    }
+#endif
+    at[0] = state; at[1] = tables; at[2] = copies; at[3] = code;
+    size[0] = STATE_WORDS * 8; size[1] = TABLE_WORDS * 4ul; size[2] = PAGES * 4096ul; size[3] = CODE_WORDS * 4ul;
+}
+
 /// Before the first program runs, in the memory `m`.
 void wasm2blood_guest_begin(uint8_t *m) {
     if (ready) return;
@@ -185,17 +200,12 @@ void wasm2blood_guest_begin(uint8_t *m) {
     ready = -1;
 #if defined(__aarch64__)
     if (wanted && *wanted == '0') return;
-    state = map(STATE_WORDS * 8, PROT_READ | PROT_WRITE, 0);
-#if defined(MADV_POPULATE_WRITE)
-    madvise(state, STATE_WORDS * 8, MADV_POPULATE_WRITE); // All of it is used soon, and a fault for each page is slow.
-#endif
-    tables = map(TABLE_WORDS * 4ul, PROT_READ | PROT_WRITE, 0);
-    copies = map(PAGES * 4096ul, PROT_READ | PROT_WRITE, 0);
+    void *at[4];
+    uint64_t size[4];
+    wasm2blood_guest_memory(at, size);
 #if defined(__APPLE__)
-    code = map_code(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
     state[HOST] = 1 | 2 | 4 | 8 | 16;
 #else
-    code = map_code(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, 0);
     unsigned long has = getauxval(AT_HWCAP);
     state[HOST] = (has >> 7 & 1) | (has >> 8 & 1) << 1 | (has >> 3 & 1) << 2 | (has >> 6 & has >> 5 & 1) << 3 | (has >> 20 & 1) << 4;
 #endif
