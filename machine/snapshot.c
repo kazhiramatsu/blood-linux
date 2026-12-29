@@ -3,6 +3,10 @@
 // LINUX_SAVE names the file to write: the kernel boots, takes its console input to the end, and is written when it has
 // nothing left to do. LINUX_SNAPSHOT names one to go on from. Its pages are mapped, not read, so that a machine costs what
 // it touches. The code that the translator made for the guest is kept behind the pages.
+//
+// A machine that goes on writes to the same pages every time, and to get each one by a fault of its own is slow. So a new
+// snapshot is tried once: that machine gets an empty line, notes which pages it has written when it comes to rest, and is
+// thrown away. All later ones get these pages at once.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -19,15 +23,18 @@
 #define MAP_NORESERVE 0
 #endif
 
-enum { PAGE = 4096, PART = 16384, HEAD = 65536, RUNS = 2000, NEAR = 4 };
+enum { PAGE = 4096, PART = 16384, HEAD = 65536, RUNS = 2000, NEAR = 4, SPANS = 1800 };
 enum { IRQ_SNAPSHOT = 8, IRQ_DROP_CACHES = 11 };
 
 typedef struct { uint64_t at, size, from; } run;
+typedef struct { uint32_t page, pages; } span;
 typedef struct {
     char magic[16], id[72];
     uint64_t length, clock, runs, translated; // `translated`: where that code is, or 0
     uint8_t globals[256];
     run run[RUNS];
+    uint64_t spans;
+    span span[SPANS]; // The pages that a machine writes first.
 } head;
 _Static_assert(sizeof(head) <= HEAD, "the head of a snapshot");
 
@@ -77,7 +84,9 @@ int wasm2blood_ask_snapshot(uint8_t *m) {
     return 1;
 }
 
-static void fail(const char *what) { fprintf(stderr, "snapshot: %s: %s\n", what, strerror(errno)); exit(5); }
+int wasm2blood_learning(void) { static int on = -1; if (on < 0) on = getenv("LINUX_LEARN") != NULL && getenv("LINUX_SNAPSHOT") != NULL; return on; }
+
+static _Noreturn void fail(const char *what) { fprintf(stderr, "snapshot: %s: %s\n", what, strerror(errno)); exit(5); }
 
 static void put(int f, const uint8_t *p, size_t n, uint64_t at) {
     while (n) {
@@ -93,6 +102,24 @@ static int held(const uint8_t *m, uint64_t page, const uint8_t *map, uint64_t bi
     return memcmp(m + page * PAGE, zero, PAGE) != 0;
 }
 
+// This program becomes a machine that goes on from the new snapshot and learns what it writes.
+static _Noreturn void try(const char *path) {
+#if defined(__linux__)
+    int line[2], nothing = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (nothing < 0 || pipe(line) || write(line[1], "\n", 1) != 1) fail("try");
+    close(line[1]);
+    unsetenv("LINUX_SAVE");
+    setenv("LINUX_SNAPSHOT", path, 1);
+    setenv("LINUX_LEARN", "1", 1);
+    dup2(line[0], 0);
+    dup2(nothing, 1);
+    char *args[] = {"blood-linux", NULL};
+    execv("/proc/self/exe", args);
+    fail("try");
+#endif
+    exit(0);
+}
+
 // Every task is at rest: what is in memory is the whole machine.
 int32_t wasm2blood_snapshot(uint8_t *m, size_t len, void *g, int32_t result, int64_t blocker, int64_t map, int64_t bits) {
     const char *path = getenv("LINUX_SAVE");
@@ -103,7 +130,7 @@ int32_t wasm2blood_snapshot(uint8_t *m, size_t len, void *g, int32_t result, int
     memcpy(&pages64, g, 4);
     uint64_t parts = (uint64_t)pages64 * 65536 / PART, at = HEAD, last = 0;
     memset(h, 0, sizeof *h);
-    memcpy(h->magic, "blood-linux 2", 14);
+    memcpy(h->magic, "blood-linux 3", 14);
     strncpy(h->id, KERNEL_ID, sizeof h->id - 1);
     h->length = len;
     h->clock = now() - wasm2blood_start;
@@ -132,6 +159,45 @@ int32_t wasm2blood_snapshot(uint8_t *m, size_t len, void *g, int32_t result, int
     put(f, file.bytes, HEAD, 0);
     if (close(f) || rename(next, path)) fail(path);
     fprintf(stderr, "snapshot: %.1f MB in %llu parts, %.1f MB of it translated code\n", (double)at / 1e6, (unsigned long long)h->runs, (double)code / 1e6);
+    try(path);
+}
+
+// Notes which pages of the memory `m` were written since they were mapped, in the snapshot that this machine came from.
+void wasm2blood_learn(const uint8_t *m) {
+#if defined(__linux__)
+    head *h = &file.h;
+    uint64_t size = (uint64_t)sysconf(_SC_PAGESIZE), n = h->length / size;
+    int pages = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    static uint64_t entry[4096];
+    static span all[1 << 17];
+    uint64_t found = 0;
+    for (uint64_t i = 0; pages >= 0 && i < n; i += 4096) {
+        ssize_t got = pread(pages, entry, sizeof entry, (off_t)(((uint64_t)m / size + i) * 8));
+        if (got <= 0) break;
+        for (uint64_t k = 0; k < (uint64_t)got / 8 && i + k < n; k++) {
+            if (!(entry[k] >> 62) || entry[k] >> 61 & 1) continue; // Not there, or still the file's.
+            uint32_t at = (uint32_t)((i + k) * (size / PAGE)), count = (uint32_t)(size / PAGE);
+            if (found && all[found - 1].page + all[found - 1].pages == at) all[found - 1].pages += count;
+            else if (found < sizeof all / sizeof *all) all[found++] = (span){at, count};
+        }
+    }
+    // If there are too many, those that lie nearest to each other become one.
+    for (uint32_t gap = 1; found > SPANS; gap++) {
+        uint64_t kept = 0;
+        for (uint64_t i = 1; i < found; i++) {
+            if (all[i].page - (all[kept].page + all[kept].pages) <= gap) all[kept].pages = all[i].page + all[i].pages - all[kept].page;
+            else all[++kept] = all[i];
+        }
+        found = kept + 1;
+    }
+    h->spans = found;
+    memcpy(h->span, all, found * sizeof *all);
+    int f = open(getenv("LINUX_SNAPSHOT"), O_WRONLY | O_CLOEXEC);
+    if (f < 0 || pwrite(f, file.bytes, HEAD, 0) != HEAD) fail("the pages that are written first");
+    uint64_t sum = 0;
+    for (uint64_t i = 0; i < found; i++) sum += all[i].pages;
+    fprintf(stderr, "snapshot: a start writes %.1f MB in %llu parts\n", (double)sum * PAGE / 1e6, (unsigned long long)found);
+#endif
     exit(0);
 }
 
@@ -141,7 +207,7 @@ void wasm2blood_restore(void) {
     head *h = &file.h;
     int f = open(path, O_RDONLY | O_CLOEXEC);
     if (f < 0) fail(path);
-    if (pread(f, file.bytes, HEAD, 0) != HEAD || strcmp(h->magic, "blood-linux 2") || h->runs > RUNS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
+    if (pread(f, file.bytes, HEAD, 0) != HEAD || strcmp(h->magic, "blood-linux 3") || h->runs > RUNS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
     if (strcmp(h->id, KERNEL_ID)) { fprintf(stderr, "snapshot: %s belongs to another kernel\n", path); exit(5); }
     struct stat s;
     if (fstat(f, &s)) fail(path);
@@ -158,6 +224,15 @@ void wasm2blood_restore(void) {
             done += (uint64_t)n;
         }
     }
+#if defined(MADV_POPULATE_WRITE)
+    // Where the system cannot do this, the pages come one by one.
+    const char *hot = getenv("LINUX_HOT");
+    if (h->spans <= SPANS && !(hot && *hot == '0'))
+        for (uint64_t i = 0; i < h->spans; i++) {
+            uint64_t at = (uint64_t)h->span[i].page * PAGE, size = (uint64_t)h->span[i].pages * PAGE;
+            if (at + size > h->length || madvise(m + at, size, MADV_POPULATE_WRITE)) break;
+        }
+#endif
     if (h->translated) wasm2blood_guest_load(f, h->translated);
     else close(f);
     wasm2blood_start = now() - h->clock;

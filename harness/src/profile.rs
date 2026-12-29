@@ -15,9 +15,16 @@ pub fn starts(tools: &Tools) -> Result<()> {
     fs::write(&input, "echo re''ady\npoweroff -f\n")?;
     let once = measure::machine(tools).env("LINUX_SNAPSHOT", &snapshot).env("LINUX_TIME", "1").stdin(fs::File::open(&input)?).output()?;
     println!("{}", String::from_utf8_lossy(&once.stderr));
-    for _ in 0..5 {
-        let usage = measure::start(tools, &snapshot)?;
-        println!("answer after {:.2} ms, end after {:.2} ms", usage.0, usage.1);
+    // With and without the pages that the snapshot knows a start will write, by turns.
+    let mut times = [Vec::new(), Vec::new()];
+    for i in 0..400 {
+        let mut machine = measure::machine(tools);
+        times[i % 2].push(measure::start_with(machine.env("LINUX_HOT", if i % 2 == 0 { "1" } else { "0" }), &snapshot)?);
+    }
+    for (name, times) in ["at once", "one by one"].iter().zip(&mut times) {
+        times.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let middle = times[times.len() / 2];
+        println!("pages {name}: answer after {:.2} ms, end after {:.2} ms; best answer {:.2} ms", middle.0, middle.1, times[0].0);
     }
     faults(tools, &snapshot, &input)?;
     let data = tools.build().join("starts.data");

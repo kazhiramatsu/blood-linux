@@ -23,7 +23,8 @@ uint64_t wasm2blood_start;
 #define start wasm2blood_start
 int wasm2blood_restoring(void), wasm2blood_ask_snapshot(uint8_t *m);
 void wasm2blood_stamp(const char *what), wasm2blood_stamps(void), wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const uint8_t *text, size_t size);
-int wasm2blood_timing(void);
+int wasm2blood_timing(void), wasm2blood_learning(void);
+void wasm2blood_learn(const uint8_t *m);
 uint64_t wasm2blood_now(void);
 
 static uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -225,6 +226,7 @@ int32_t wasm2blood_poll_oneoff(uint8_t *m, size_t len, uint32_t in, uint32_t out
         if (s[8] == 1 && get32(s + 16) == 0) input = 1;
     }
     uint32_t found = ready(m, in, out, n, deadlines, &wait);
+    if (!found && input_ended && wait > 1000000 && wasm2blood_learning()) wasm2blood_learn(m);
     if (!found && input_ended && wait > 20000000 && wasm2blood_ask_snapshot(m)) found = 0;
     else if (!found) {
         if (wait == UINT64_MAX && (!input || input_ended)) { fprintf(stderr, "the kernel waits for something that cannot come\n"); exit(3); }

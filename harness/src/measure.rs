@@ -143,7 +143,12 @@ pub fn snapshot(tools: &Tools) -> Result<std::path::PathBuf> {
 
 /// Starts a machine from the snapshot and lets it end. Returns when its shell answered and when it ended, in ms.
 pub fn start(tools: &Tools, snapshot: &Path) -> Result<(f64, f64)> {
-    let usage = process::measure(machine(tools).env("LINUX_SNAPSHOT", snapshot), format!("{ASK}{POWER_OFF}").as_bytes())?;
+    start_with(&mut machine(tools), snapshot)
+}
+
+/// The same with a machine that has other settings.
+pub fn start_with(machine: &mut Command, snapshot: &Path) -> Result<(f64, f64)> {
+    let usage = process::measure(machine.env("LINUX_SNAPSHOT", snapshot), format!("{ASK}{POWER_OFF}").as_bytes())?;
     let answer = usage.lines.iter().find(|l| l.1.ends_with("ready")).ok_or("no answer")?.0;
     Ok((answer, usage.wall_ms))
 }
