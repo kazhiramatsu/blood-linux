@@ -434,6 +434,21 @@ const char *__wrap__dl_get_origin(void) { return (const char *)-1; }
 void __wrap__dl_init_paths(const char *path, const char *source, const char *first, const char *mask) {}
 #endif
 
+// Clears a part of the kernel's memory. When it boots, whole large pages go back to the system instead, which has them ready as 0 if
+// they are ever needed.
+void wasm2blood_clear(uint8_t *m, size_t len, int64_t at, int64_t size) {
+    uint8_t *from = m + at, *to = from + size;
+#if defined(__linux__)
+    const uintptr_t large = 2 << 20;
+    uint8_t *a = (uint8_t *)(((uintptr_t)from + large - 1) & -large), *b = (uint8_t *)((uintptr_t)to & -large);
+    if (m == memory && a < b && !madvise(a, (size_t)(b - a), MADV_DONTNEED)) {
+        memset(from, 0, (size_t)(a - from));
+        from = b;
+    }
+#endif
+    memset(from, 0, (size_t)(to - from));
+}
+
 // The code that machines have translated which boot. `code_path`: where this one has to leave its own.
 typedef struct { char magic[16]; uint8_t build[24]; } code_head;
 static const char CODE[16] = "linux code 1";

@@ -16,7 +16,7 @@ pub struct Parts {
 
 /// The functions that `connect` changes or calls: those that run or concern the guest's code, where a machine from a snapshot
 /// begins, and what brings the tasks to rest for one.
-const KNOWN: [&str; 6] = ["kw_run", "kw_resume", "kw_set_pgd", "kw_flush_tlb_all", "kw_flush_tlb_range", "kw_parkd_fn"];
+const KNOWN: [&str; 8] = ["__wasm_init_memory", "kw_cpu_setup", "kw_run", "kw_resume", "kw_set_pgd", "kw_flush_tlb_all", "kw_flush_tlb_range", "kw_parkd_fn"];
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -294,6 +294,52 @@ fn freezes(source: &mut String, at: usize, index: u64) -> Result<()> {
     Ok(())
 }
 
+/// The memory of a machine that boots is 0, and yet the function at `at` clears all of the kernel's own data that has no other value,
+/// almost 10 MB. This leaves it to the host. The function is `__wasm_init_memory`, which runs before all others.
+fn clears_first(source: &mut String, at: usize) -> Result<()> {
+    let end = at + source[at..].find("\n}\n").ok_or("a function without an end")?;
+    let mut lines: Vec<String> = source[at..end].lines().map(String::from).collect();
+    let mut found = 0;
+    for line in &mut lines {
+        let Some((place, size)) = line.strip_prefix(" fill(mut m, ").and_then(|l| l.strip_suffix("i32)")).and_then(|l| l.split_once("i32, 0i32, ")) else {
+            continue;
+        };
+        if size.parse::<u64>()? >= 1 << 20 {
+            *line = format!(" Host.clear(mut m, {}i64, {size}i64)", place.parse::<u64>()?);
+            found += 1;
+        }
+    }
+    if found != 1 {
+        return fail("__wasm_init_memory is not the function that blood-linux knows");
+    }
+    source.replace_range(at..end, &lines.join("\n"));
+    Ok(())
+}
+
+/// Later in the boot, the kernel clears 9 MB of that again, for its emulator of the guest's processor. Most of it stays 0. This leaves
+/// it to the host as well, in the function at `at`, which is `kw_cpu_setup`.
+fn clears(source: &mut String, at: usize) -> Result<()> {
+    let end = at + source[at..].find("\n}\n").ok_or("a function without an end")?;
+    let body = &source[at..end];
+    let begin = body.find("\n while true {\n").ok_or("kw_cpu_setup clears nothing")? + 1;
+    let base: u64 = between(&body[begin..], " while true {\n  v1 = (v0 + ", "i64)\n")?.parse()?;
+    let size: u64 = between(&body[begin..], "\n  if v0 != ", "i64 { continue }\n")?.parse()?;
+    let place = |n: u64| match n {
+        0 => "v1".to_string(),
+        8 => "(v1 - (-64i64))".to_string(),
+        _ => format!("(v1 + {}i64)", n * 8),
+    };
+    let stores: String = (0..9).map(|n| format!("  st64(mut m, {}.to_i32(), 0u64, 0i64)\n", place(n))).collect();
+    let known = format!(" while true {{\n  v1 = (v0 + {base}i64)\n{stores}  v0 = (v0 + 72i64)\n  if v0 != {size}i64 {{ continue }}\n  break\n }}\n");
+    // Before the loop, `v0` is only declared, as 0.
+    if !body[begin..].starts_with(&known) || body[..begin].contains("\n v0 = ") || !body.contains("\n let v0: i64 = 0i64\n") || size % 72 != 0 {
+        return fail("kw_cpu_setup is not the function that blood-linux knows");
+    }
+    let new = format!(" Host.clear(mut m, {base}i64, {size}i64)\n v0 = {size}i64\n v1 = {}i64\n", base + size - 72);
+    source.replace_range(at + begin..at + begin + known.len(), &new);
+    Ok(())
+}
+
 /// Connects the translated kernel in `package` with `machine/`, which leads to the translator of the guest's code.
 fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     let calls = [
@@ -305,8 +351,8 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     ];
     let index = |name: &str| parts.functions.iter().find(|f| f.0 == name).map(|f| f.1).ok_or(format!("no {name}"));
     let resume = format!("priv fn x{}(", index("kw_resume")?);
-    let parkd = index("kw_parkd_fn")?;
-    let (mut reset, mut frozen) = (String::new(), 0);
+    let (parkd, setup, first) = (index("kw_parkd_fn")?, index("kw_cpu_setup")?, index("__wasm_init_memory")?);
+    let (mut reset, mut frozen, mut cleared) = (String::new(), 0, 0);
     let mut wrappers = vec![];
     for (name, call) in calls {
         let index = index(name)?;
@@ -334,10 +380,18 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
             freezes(&mut source, at, parkd)?;
             frozen += 1;
         }
+        if let Some(at) = source.find(&format!("priv fn x{setup}(")) {
+            clears(&mut source, at)?;
+            cleared += 1;
+        }
+        if let Some(at) = source.find(&format!("priv fn x{first}(")) {
+            clears_first(&mut source, at)?;
+            cleared += 1;
+        }
         fs::write(path, source)?;
     }
-    if frozen != 1 {
-        return fail("kw_parkd_fn is not there");
+    if frozen != 1 || cleared != 2 {
+        return fail("kw_parkd_fn, kw_cpu_setup or __wasm_init_memory is not there");
     }
     if let Some(w) = wrappers.iter().find(|w| w.2 != 1) {
         return fail(format!("{} is there {} times", w.0, w.2));
