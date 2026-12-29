@@ -110,7 +110,7 @@ pub fn start(theme: &Theme, results: &Results) -> Option<String> {
     for (i, (name, title, ms)) in rows.iter().enumerate() {
         let y = top + row * i as f64 + 3.0;
         svg.text(left - 10.0, y + 12.0, 12, theme.ink, "end", title.split(':').next().unwrap_or(title));
-        let ours = ["snapshot", "blood"].contains(name);
+        let ours = ["snapshot", "blood", "first"].contains(name);
         bar(&mut svg, (left, y), ms * scale, if ours { theme.series[0] } else { theme.quiet }, &format!("{title}: {ms:.2} ms"));
         svg.text(left + (ms * scale).max(4.0) + 8.0, y + 12.0, 12, theme.ink, "start", &if *ms < 100.0 { format!("{ms:.1}") } else { format!("{ms:.0}") });
     }

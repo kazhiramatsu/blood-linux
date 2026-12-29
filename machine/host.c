@@ -24,7 +24,7 @@ uint64_t wasm2blood_start;
 int wasm2blood_restoring(void), wasm2blood_ask_snapshot(uint8_t *m);
 void wasm2blood_stamp(const char *what), wasm2blood_stamps(void), wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const uint8_t *text, size_t size);
 int wasm2blood_timing(void), wasm2blood_learning(void);
-void wasm2blood_learn(void);
+void wasm2blood_learn(void), wasm2blood_leave_code(void);
 uint64_t wasm2blood_now(void);
 
 static uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -249,6 +249,7 @@ int32_t wasm2blood_poll_oneoff(uint8_t *m, size_t len, uint32_t in, uint32_t out
 
 void wasm2blood_proc_exit(int32_t code) {
     if (wasm2blood_learning()) wasm2blood_learn();
+    wasm2blood_leave_code();
     wasm2blood_stamps();
     exit(code);
 }

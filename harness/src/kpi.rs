@@ -65,7 +65,7 @@ fn covers_workloads(id: &str) -> bool {
     id.ends_with(".worst") || id.ends_with(".mean")
 }
 
-pub const KPIS: [Kpi; 20] = [
+pub const KPIS: [Kpi; 21] = [
     Kpi {
         id: "workloads",
         title: "Workloads",
@@ -99,7 +99,7 @@ pub const KPIS: [Kpi; 20] = [
         kind: Kind::Must,
         limit: Limit::AtMost(0.0),
         noise: 0.0,
-        how: "Of 40 boots, each with other random addresses, those that did not get to a shell and a clean end",
+        how: "Of 40 boots, each with other random addresses and every other one with code from an earlier boot, those that did not get to a shell and a clean end",
         value: |r| get(r, "boots.failed"),
     },
     Kpi {
@@ -234,8 +234,17 @@ pub const KPIS: [Kpi; 20] = [
         kind: Kind::Goal,
         limit: Limit::AtMost(20.0),
         noise: TIME,
-        how: "The same time for blood-linux alone",
+        how: "The same time for blood-linux alone. The code that the first machine has translated is kept for the others",
         value: |r| get(r, "start.blood.answer"),
+    },
+    Kpi {
+        id: "boot.first.ms",
+        title: "First boot (ms)",
+        kind: Kind::Record,
+        limit: Limit::AtMost(20.0),
+        noise: TIME,
+        how: "The same time for a machine that finds no code from an earlier one and translates all of it",
+        value: |r| get(r, "start.first.answer"),
     },
     Kpi {
         id: "snapshot.mb",

@@ -30,11 +30,12 @@ pub const ENGINES: [(&str, &str); 5] = [
 ];
 
 /// Machines and processes that are started again and again: an engine or a program, and what it does until it is ready.
-pub const STARTS: [(&str, &str); 6] = [
+pub const STARTS: [(&str, &str); 7] = [
     ("true", "A native process: /bin/true, start to end"),
     ("sh", "A native process: BusyBox sh answers"),
     ("snapshot", "blood-linux from a snapshot: its shell answers"),
     ("blood", "blood-linux boots: its shell answers"),
+    ("first", "blood-linux boots for the first time: its shell answers"),
     ("unkernel", "unkernel boots: its shell answers"),
     ("golinux", "go-linux boots: its shell answers"),
 ];
@@ -63,9 +64,11 @@ fn command(tools: &Tools, engine: &str, script: &Path) -> Command {
         }
         _ => {
             let mut c = machine(tools);
-            if engine == "blood0" {
-                c.env("LINUX_JIT", "0");
-            }
+            match engine {
+                "blood0" => c.env("LINUX_JIT", "0"),
+                "first" => c.env_remove("LINUX_CODE"),
+                _ => &mut c,
+            };
             c
         }
     }
@@ -74,7 +77,7 @@ fn command(tools: &Tools, engine: &str, script: &Path) -> Command {
 /// blood-linux, about to boot.
 pub fn machine(tools: &Tools) -> Command {
     let mut c = Command::new(tools.machine());
-    c.env("LINUX_INITRD", tools.initramfs());
+    c.env("LINUX_INITRD", tools.initramfs()).env("LINUX_CODE", tools.build().join("code"));
     c
 }
 
@@ -123,8 +126,9 @@ fn others(tools: &Tools) -> Vec<&'static str> {
 /// Boots again and again: the guest's addresses are random, and so is what goes wrong with them.
 pub fn boots(tools: &Tools, results: &mut Results) -> Result<()> {
     let mut failed = 0;
-    for _ in 0..BOOTS {
-        match session(tools, "blood", "uname -a\nls /\nls -l /bin | head -3\n") {
+    let _ = fs::remove_file(tools.build().join("code")); // The first of these leaves its own for the others.
+    for i in 0..BOOTS {
+        match session(tools, if i % 2 == 0 { "blood" } else { "first" }, "uname -a\nls /\nls -l /bin | head -3\n") {
             Ok(u) if u.lines.iter().any(|l| l.1.starts_with("Linux ")) => {}
             Ok(u) => {
                 eprintln!("a boot without an answer:\n{}", u.stdout);
@@ -192,7 +196,7 @@ fn starts(tools: &Tools, engines: &[&str], results: &mut Results) -> Result<()> 
             "true" => (200, String::new()),
             "sh" => (200, format!("{ASK}exit\n")),
             "snapshot" => (200, format!("{ASK}{POWER_OFF}")),
-            "blood" => (30, format!("\n{ASK}{POWER_OFF}")),
+            "blood" | "first" => (30, format!("\n{ASK}{POWER_OFF}")),
             _ if !engines.contains(&name) => continue,
             "golinux" => (5, String::new()),
             _ => (5, format!("\n{ASK}{POWER_OFF}")),

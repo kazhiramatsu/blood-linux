@@ -42,6 +42,7 @@ The machine is `target/machine/blood-linux`. `poweroff -f` ends it, and `echo o 
 |---|---|
 | `LINUX_INITRD` | the initramfs, `target/machine/initrd` |
 | `LINUX_JIT` | `0`: interpret the guest's code instead of translating it |
+| `LINUX_CODE` | file for the translated code of machines that boot: the first one writes it when it ends, later ones use it |
 | `LINUX_SAVE` | keep the machine in this file once its console input has ended and it has nothing left to do |
 | `LINUX_TRY` | console input for the first machines from a new snapshot, which find out what a start needs; `echo 'a' "b"` and `uname -a` if not set |
 | `LINUX_SNAPSHOT` | go on from this file instead of booting |
@@ -73,6 +74,7 @@ Guest and host are both arm64, so most instructions are copied as they are, with
 - **Memory**: a table of 4,096 entries says where the guest's pages are, with two places for each page, so that two pages in use never drive each other out. Each access remembers the entry that it needed last and only checks that it is still the right one, which takes five instructions. Several accesses with the same base register share one check. When the entry is missing, translated code walks the kernel's page tables itself.
 - **Control flow**: up to 12 blocks are translated in one go, and blocks jump to each other directly. Returns and indirect jumps go through a hash table.
 - **Changed code**: a page that holds translated code is compared with its copy before it runs again. If it never changes, the host write-protects it instead, and the first write ends that.
+- **Kept code**: machines that boot run the same programs each time, so the first one can leave its translated code in a file for the others (`LINUX_CODE`). A snapshot has its own. Pages from there are compared as well before they run, and a file only fits the build that made it.
 - **What it does not know** goes to unkernel's emulator, one instruction at a time.
 
 Mistakes here show up as random crashes in the guest, so `cpu/test` compares translated code with the processor itself: each instruction, random sequences, compiled C functions, and whole BusyBox programs whose pages move while they run.
@@ -106,4 +108,4 @@ cargo harness definitions   # how each KPI is measured
 
 blood-linux's own code is under the GNU General Public License, version 2 or later ([LICENSE](LICENSE)).
 
-**What you build is under GPL-2.0-only**, because it contains Linux and BusyBox: the translated kernel, the program and snapshots. Running them carries no obligations. If you pass them on, you have to offer the complete source as the GPL asks. This repository and its CI publish only source code and measurements. [THIRD-PARTY.md](THIRD-PARTY.md) has the details.
+**What you build is under GPL-2.0-only**, because it contains Linux and BusyBox: the translated kernel, the program, snapshots and files with translated code. Running them carries no obligations. If you pass them on, you have to offer the complete source as the GPL asks. This repository and its CI publish only source code and measurements. [THIRD-PARTY.md](THIRD-PARTY.md) has the details.

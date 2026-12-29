@@ -10,6 +10,10 @@
 //   needed.
 // - The second does only the first line, and notes which pages it has written: of its memory, of this program's data and of
 //   what the translator has. All later machines get these at once. To do the same for pages that are only read is no faster.
+//
+// LINUX_CODE names a file for the translated code of machines that boot. One that finds none there, or that of another build,
+// writes it when it ends. The others need not translate the same programs again. Each page of code is compared before it is
+// used, as in a machine that goes on.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -20,6 +24,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <elf.h>
+#endif
 #include "kernel_id.h" // KERNEL_ID, GLOBALS
 
 #ifndef MAP_NORESERVE
@@ -34,6 +41,7 @@ typedef struct { uint32_t page, pages; } span; // The page's number in its area,
 enum { AREA = 1 << 29 };
 typedef struct {
     char magic[16], id[72];
+    uint8_t build[24];
     uint64_t length, clock, runs, translated; // `translated`: where that code is, or 0
     uint64_t globals[32];
     run run[RUNS];
@@ -88,6 +96,27 @@ void wasm2blood_stamps(void) {
 }
 
 int wasm2blood_restoring(void) { return getenv("LINUX_SNAPSHOT") != NULL; }
+
+#if defined(__linux__)
+extern const Elf64_Ehdr __ehdr_start; // From the linker, as these.
+extern char __executable_start[], _end[];
+#endif
+
+// Tells the builds of this program apart. What a machine leaves in a file only fits the build that it ran.
+static const uint8_t *build(void) {
+    static uint8_t id[24];
+#if defined(__linux__)
+    const Elf64_Phdr *p = (const Elf64_Phdr *)((const uint8_t *)&__ehdr_start + __ehdr_start.e_phoff);
+    for (int i = 0; i < __ehdr_start.e_phnum && !id[0]; i++)
+        for (uint64_t at = p[i].p_vaddr, end = at + p[i].p_memsz; p[i].p_type == PT_NOTE && at + sizeof(Elf64_Nhdr) < end;) {
+            const Elf64_Nhdr *n = (const Elf64_Nhdr *)at;
+            const uint8_t *text = (const uint8_t *)(n + 1) + ((n->n_namesz + 3) & ~3u);
+            if (n->n_type == NT_GNU_BUILD_ID && n->n_descsz < sizeof id) { id[0] = (uint8_t)n->n_descsz; memcpy(id + 1, text, n->n_descsz); }
+            at = (uint64_t)text + ((n->n_descsz + 3) & ~3u);
+        }
+#endif
+    return id;
+}
 
 // The console has no more input and the kernel would wait: asks it, once, to bring its tasks to rest.
 int wasm2blood_ask_snapshot(uint8_t *m) {
@@ -156,6 +185,7 @@ int32_t wasm2blood_snapshot(uint8_t *m, size_t len, void *g, int32_t result, int
     memset(h, 0, sizeof *h);
     memcpy(h->magic, "blood-linux 4", 14);
     strncpy(h->id, KERNEL_ID, sizeof h->id - 1);
+    memcpy(h->build, build(), sizeof h->build);
     h->length = len;
     h->clock = now() - wasm2blood_start;
     memcpy(h->globals, g, GLOBALS);
@@ -300,23 +330,53 @@ void __wrap_free(void *p) {
 // Before main, the C library finds out where this program lies and where shared libraries would be. Nothing here loads any.
 const char *__wrap__dl_get_origin(void) { return (const char *)-1; }
 void __wrap__dl_init_paths(const char *path, const char *source, const char *first, const char *mask) {}
-
-extern char __executable_start[], _end[]; // From the linker.
 #endif
+
+// The code that machines have translated which boot. `code_path`: where this one has to leave its own.
+typedef struct { char magic[16]; uint8_t build[24]; } code_head;
+static const char CODE[16] = "linux code 1";
+static const char *code_path;
+static void take_code(void) {
+#if defined(__linux__)
+    const char *path = getenv("LINUX_CODE");
+    if (!path || !*path) return;
+    code_head h;
+    int f = open(path, O_RDONLY | O_CLOEXEC);
+    if (f >= 0 && pread(f, &h, sizeof h, 0) == sizeof h && !memcmp(h.magic, CODE, sizeof CODE) && !memcmp(h.build, build(), sizeof h.build)) {
+        wasm2blood_guest_load(f, PART);
+        return;
+    }
+    if (f >= 0) close(f);
+    code_path = path;
+#endif
+}
+
+void wasm2blood_leave_code(void) {
+    if (!code_path) return;
+    char next[4096];
+    snprintf(next, sizeof next, "%s.%d", code_path, (int)getpid());
+    int f = open(next, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    code_head h;
+    memcpy(h.magic, CODE, sizeof CODE);
+    memcpy(h.build, build(), sizeof h.build);
+    if (f < 0) { fprintf(stderr, "translated code: %s: %s\n", next, strerror(errno)); return; }
+    int done = wasm2blood_guest_save(f, PART) && pwrite(f, &h, sizeof h, 0) == sizeof h;
+    if (close(f) || !done || rename(next, code_path)) unlink(next); // Or nothing was translated.
+}
 
 void wasm2blood_restore(void) {
     const char *path = getenv("LINUX_SNAPSHOT");
 #if defined(__linux__)
     memory_is_next = !path;
 #endif
-    if (!path) return;
+    if (!path) { take_code(); return; }
     int f = open(path, O_RDONLY | O_CLOEXEC);
     struct stat s;
     if (f < 0 || fstat(f, &s)) fail(path);
     const head *h = s.st_size < HEAD ? NULL : mmap(NULL, HEAD, PROT_READ, MAP_PRIVATE, f, 0);
     if (h == MAP_FAILED) fail(path);
     if (!h || strcmp(h->magic, "blood-linux 4") || h->runs > RUNS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
-    if (strcmp(h->id, KERNEL_ID)) { fprintf(stderr, "snapshot: %s belongs to another kernel\n", path); exit(5); }
+    if (strcmp(h->id, KERNEL_ID) || memcmp(h->build, build(), sizeof h->build)) { fprintf(stderr, "snapshot: %s belongs to another build\n", path); exit(5); }
     uint8_t *m = mmap(NULL, h->length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (m == MAP_FAILED) fail("memory");
     int maps = sysconf(_SC_PAGESIZE) <= PART;
