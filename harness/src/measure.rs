@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, fs, path::Path, process::Command};
 pub type Results = BTreeMap<String, f64>;
 
 /// What the guest does: a name, and a shell command whose output has to be the same everywhere.
-const WORK: [(&str, &str); 6] = [
+pub const WORK: [(&str, &str); 6] = [
     ("loop", "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done; echo $i"),
     ("clock", "i=0; while [ $i -lt 20000 ]; do read -t 0 x < /proc/uptime; i=$((i+1)); done; echo $i"),
     ("spawn", "i=0; while [ $i -lt 300 ]; do /bin/true; i=$((i+1)); done; echo $i"),

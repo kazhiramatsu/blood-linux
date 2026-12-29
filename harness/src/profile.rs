@@ -4,7 +4,12 @@ use crate::{
     Result, build, check, measure, order,
     tools::{Tools, output, run},
 };
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::Path,
+    process::Command,
+};
 
 /// The parts of a start, as the machine itself sees them, and what the processor did in many of them.
 pub fn starts(tools: &Tools) -> Result<()> {
@@ -71,17 +76,41 @@ pub fn starts(tools: &Tools) -> Result<()> {
     Ok(())
 }
 
-/// Writes `machine/order.txt`: the functions that a start uses, and a program that is started by the shell.
+/// Writes `machine/order.txt`: the functions that a start uses with a program that is started by the shell, then what a boot uses
+/// besides, and then what the workloads do.
 pub fn order(tools: &Tools) -> Result<()> {
     build::all(tools)?;
     let snapshot = measure::snapshot(tools)?;
-    let input = tools.build().join("order.sh");
-    fs::write(&input, "echo re''ady\n/bin/true\npoweroff -f\n")?;
-    let mut machine = measure::machine(tools);
-    machine.env("LINUX_SNAPSHOT", &snapshot).stdin(fs::File::open(&input)?);
+    let first_line = "echo re''ady\n/bin/true\n";
+    let work: Vec<String> = measure::WORK.iter().map(|w| format!("{}\n", w.1)).collect();
+    let mut order: Vec<String> = vec![];
+    let mut known = HashSet::new();
+    for (i, input) in [first_line, first_line, first_line, &work.concat()].into_iter().enumerate() {
+        let path = tools.build().join("order.sh");
+        // A shell that boots asks for the console with an empty line.
+        fs::write(&path, format!("{}{input}{}", if i == 0 { "" } else { "\n" }, measure::POWER_OFF))?;
+        let mut machine = measure::machine(tools);
+        machine.stdin(fs::File::open(&path)?).stdout(std::process::Stdio::null());
+        match i {
+            0 => drop(machine.env("LINUX_SNAPSHOT", &snapshot)),
+            1 => {
+                // It leaves its code for the next one, which is what most boots have.
+                machine.status()?;
+                machine.stdin(fs::File::open(&path)?);
+            }
+            2 => drop(machine.env_remove("LINUX_CODE")),
+            _ => {}
+        }
+        for name in order::trace(&tools.machine(), &mut machine)? {
+            if known.insert(name.clone()) {
+                order.push(name);
+            }
+        }
+    }
+    println!("{} functions in all", order.len());
     let mut text = String::new();
     let mut width = 0;
-    for name in order::trace(&tools.machine(), &mut machine)? {
+    for name in order {
         width += name.len() + 1;
         text += if width > 120 {
             "\n"
