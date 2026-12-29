@@ -201,8 +201,29 @@ void wasm2blood_learn(const uint8_t *m) {
     exit(0);
 }
 
+#if defined(__linux__)
+// The memory of a machine that boots. Blood asks calloc for it, which puts 16 bytes of its own in front of what it returns.
+// Then a page of the guest lies on two of the host, and none can be guarded. So this one comes from mmap. It never grows.
+void *__real_calloc(size_t count, size_t size);
+void __real_free(void *p);
+static void *memory;
+static int memory_is_next;
+void *__wrap_calloc(size_t count, size_t size) {
+    if (!memory_is_next || count * size < 64 << 20) return __real_calloc(count, size);
+    memory_is_next = 0;
+    memory = mmap(NULL, count * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    return memory == MAP_FAILED ? NULL : memory;
+}
+void __wrap_free(void *p) {
+    if (!p || p != memory) __real_free(p);
+}
+#endif
+
 void wasm2blood_restore(void) {
     const char *path = getenv("LINUX_SNAPSHOT");
+#if defined(__linux__)
+    memory_is_next = !path;
+#endif
     if (!path) return;
     head *h = &file.h;
     int f = open(path, O_RDONLY | O_CLOEXEC);

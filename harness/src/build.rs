@@ -34,6 +34,7 @@ fn link(tools: &Tools) -> Result<()> {
         for file in ["crt1.o", "crti.o", "crtn.o"] {
             c.arg(output(Command::new("clang").arg(format!("-print-file-name={file}")))?.trim());
         }
+        c.arg("-Wl,--wrap=calloc,--wrap=free");
     }
     run(c.arg("-o").arg(tools.machine()))
 }

@@ -1,4 +1,5 @@
 // The guest's processor: memory for translated code, and the ways into it and back.
+#include <errno.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,7 +14,7 @@
 #include <sys/auxv.h>
 #endif
 
-enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 32768 + PAGES * 1024 + PAGES * 66 };
+enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 32768 + PAGES * 1024 + PAGES * 67 };
 enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, CODE_ADDRESS = 54, ITSELF = 61, COUNTS = 53248, NOWHERE = COUNTS + 8 };
 enum { STARTS_AT = 32768, CAREFUL_AT = 4227072, WANDERS_AT = 4358144, LINES_AT = 4489216 }; // Of the tables, as in block.blood.
 
@@ -132,12 +133,15 @@ void wasm2blood_guest_load(int f, uint64_t at) { close(f); }
 static void load(void) {}
 #endif
 
+static uint32_t last_guard, ended_guards, asked_guards; static int guard_error; static uint8_t *memory; // See below.
+
 static void counts(void) {
     fprintf(stderr, "\ncode at %p", (void *)code);
     fprintf(stderr, "\ncpu: entered %llu, interpreted %llu, translated %llu, filled %llu, flushed %llu; %llu words, %llu pages\n",
         (unsigned long long)state[COUNTS], (unsigned long long)state[COUNTS + 1], (unsigned long long)state[COUNTS + 2],
         (unsigned long long)state[COUNTS + 3], (unsigned long long)state[COUNTS + 4], (unsigned long long)state[NEXT_WORD],
         (unsigned long long)state[NEXT_PAGE]);
+    fprintf(stderr, "guards: %u, ended %u; asked %u times, last error %d, memory at %p\n", last_guard, ended_guards, asked_guards, guard_error, (void *)memory);
     const char *path = getenv("LINUX_DUMP");
     FILE *f = path ? fopen(path, "wb") : NULL;
     if (f) { fwrite(code, 4, state[NEXT_WORD], f); fclose(f); }
@@ -225,6 +229,59 @@ uint32_t wasm2blood_cpu_interpret(uint8_t *m, size_t mn, uint64_t cpu, uint64_t 
     return event;
 }
 
+// Pages that hold translated code have to be compared with their copies again and again, as the kernel may write to them
+// and does not tell. One that never changes gets a guard after a while: the host does not let anybody write there, and
+// the first one to try ends the guard. Pages are the host's here, which may hold several of the guest's.
+enum { GUARDED = 1 << 20 };
+static struct { uint32_t number, asked; } *guards;
+static uint8_t *broken; // How often
+static size_t memory_size;
+static uint64_t page_size;
+static struct sigaction others[2];
+
+static void on_write(int signal, siginfo_t *info, void *context) {
+    uint64_t at = (uint64_t)info->si_addr - (uint64_t)memory, page = at / page_size;
+    if (at < memory_size && page < GUARDED && guards[page].number) {
+        guards[page].number = 0;
+        guards[page].asked = 0;
+        ended_guards++;
+        if (broken[page] < 20) broken[page]++;
+        mprotect(memory + page * page_size, page_size, PROT_READ | PROT_WRITE);
+    } else {
+        sigaction(signal, &others[signal == SIGBUS], NULL); // The same happens again, and is not for us.
+    }
+}
+
+static int guarding(void) {
+    static int on = -1;
+    if (on >= 0) return on;
+    const char *wanted = getenv("LINUX_GUARD");
+    on = 0;
+    page_size = (uint64_t)sysconf(_SC_PAGESIZE);
+    if ((wanted && *wanted == '0') || (uint64_t)memory % page_size) return 0;
+    guards = map(GUARDED * sizeof *guards, PROT_READ | PROT_WRITE, 0);
+    broken = map(GUARDED, PROT_READ | PROT_WRITE, 0);
+    // The guest's stack pointer is the host's while its code runs, so a signal needs another stack.
+    stack_t stack;
+    if (sigaltstack(NULL, &stack) || stack.ss_flags & SS_DISABLE) {
+        stack = (stack_t){.ss_sp = map(65536, PROT_READ | PROT_WRITE, 0), .ss_size = 65536};
+        if (sigaltstack(&stack, NULL)) return 0;
+    }
+    struct sigaction ours = {.sa_sigaction = on_write, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+    return on = !sigaction(SIGSEGV, &ours, &others[0]) && !sigaction(SIGBUS, &ours, &others[1]);
+}
+
+uint32_t wasm2blood_cpu_guarded(uint64_t at) { return guards && at / page_size < GUARDED ? guards[at / page_size].number : 0; }
+
+uint32_t wasm2blood_cpu_guard(uint64_t at) {
+    asked_guards++;
+    if (!guarding()) return 0;
+    uint64_t page = at / page_size;
+    if (page >= GUARDED || ++guards[page].asked < 8u << broken[page]) return 0;
+    if (mprotect(memory + page * page_size, page_size, PROT_READ)) { guard_error = errno; return 0; }
+    return guards[page].number = ++last_guard;
+}
+
 static uint64_t digest(const uint8_t *r) {
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < 100; i++) { uint64_t v; memcpy(&v, r + i * 8, 8); if (i == 34) v &= 0xffffffff00000000; h = (h ^ v) * 1099511628211ull; h ^= h >> 29; }
@@ -233,7 +290,7 @@ static uint64_t digest(const uint8_t *r) {
 
 static uint32_t run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
     if (ready < 0) return wasm2blood_kw_run(m, mn, g, cpu, regs);
-    globals = g;
+    globals = g; memory = m; memory_size = mn;
     return wasm2blood_cpu_run(m, mn, state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS, copies, PAGES * 4096ul, cpu, regs);
 }
 

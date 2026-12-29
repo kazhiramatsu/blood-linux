@@ -86,7 +86,10 @@ pub fn work(tools: &Tools, name: &str) -> Result<()> {
         Ok::<_, Box<dyn std::error::Error>>(c)
     };
     let counted = machine(&["perf", "stat", "-e", events])?.output()?;
-    String::from_utf8_lossy(&counted.stderr).lines().filter(|l| l.contains(":u") || l.starts_with("cpu:")).for_each(|l| println!("{l}"));
+    String::from_utf8_lossy(&counted.stderr)
+        .lines()
+        .filter(|l| l.contains(":u") || l.starts_with("cpu:") || l.starts_with("guards:"))
+        .for_each(|l| println!("{l}"));
     let path = data.to_string_lossy().into_owned();
     let recorded = machine(&["perf", "record", "-q", "-e", "cycles:u", "-o", &path])?.env("LINUX_DUMP", &code).output()?;
     report(&data, "symbol", 40)?;

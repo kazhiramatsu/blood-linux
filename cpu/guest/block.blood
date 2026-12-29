@@ -16,6 +16,8 @@ const WANDERS_AT: u32 = 4358144
 /// For each page two words, a bit for each 64 bytes: the translation depends on them. Only they have to stay the same, and
 /// only they are in the copy of the page.
 const LINES_AT: u32 = 4489216
+/// For each page the number of the guard that it was found unchanged under, or 0.
+const GUARDS_AT: u32 = 4497408
 /// The longest run of accesses, in bytes.
 const LONGEST_RUN: i64 = 512
 

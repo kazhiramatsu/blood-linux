@@ -80,7 +80,9 @@ int32_t wasm2blood_clock_time_get(uint8_t *m, size_t len, int32_t id, uint32_t o
 int32_t wasm2blood_random_get(uint8_t *m, size_t len, uint32_t buf, uint32_t n) {
     while (n) {
         uint32_t part = n < 256 ? n : 256;
-        if (getentropy(m + buf, part)) abort();
+        uint8_t bytes[256];
+        if (getentropy(bytes, part)) abort();
+        memcpy(m + buf, bytes, part);
         buf += part;
         n -= part;
     }
@@ -124,7 +126,10 @@ int32_t wasm2blood_fd_read(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, ui
         uint32_t size = get32(m + iovs + 8 * i + 4), got = 0;
         if (fd == 0) {
             if (size && input_ready(0)) {
-                ssize_t r = read(0, to, size);
+                // Not directly: the system does not write to a page that has a guard (cpu.c).
+                uint8_t part[4096];
+                ssize_t r = read(0, part, size < sizeof part ? size : sizeof part);
+                if (r > 0) memcpy(to, part, (size_t)r);
                 if (wasm2blood_timing()) wasm2blood_event("read", wasm2blood_now(), 0, to, r > 0 ? (size_t)r : 0);
                 if (r <= 0) input_ended = 1; else got = (uint32_t)r;
             }

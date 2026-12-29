@@ -9,6 +9,11 @@ pub extern service Machine {
     /// Before the code is changed, and after that, with what was changed.
     fn open() = "wasm2blood_cpu_open"
     fn close(c: [u32], from: u64, to: u64) = "wasm2blood_cpu_close"
+    /// The number of the guard of the page at `at` in the memory: as long as it stays the same, nobody has written there.
+    /// 0 if there is none.
+    fn guarded(at: u64) -> u32 = "wasm2blood_cpu_guarded"
+    /// The page at `at` was found unchanged once more. Sets up a guard if that is worth it.
+    fn guard(at: u64) -> u32 = "wasm2blood_cpu_guard"
 }
 
 // The rest of the state, by word: ours, behind what translated code uses.
@@ -238,7 +243,7 @@ priv fn unchanged(p: [u32], k: [u8], now: [u8], number: u32) -> bool {
 /// The record of the page of code at `pc`, whose content is what it was when it was translated: its number, or 0 if the
 /// kernel has to see to it first. `where` is then the place of the page in the memory.
 @overflow(wrap)
-priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc: u64) -> u32 {
+priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc: u64) -> u32 needs { Machine } {
     let page = pc >> 12
     let bucket = page & 1023
     let round = s[ROUND].to_u32()
@@ -252,12 +257,17 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
     if entry & 0x58 != 0x58 { return 0 }
     let at = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
     let now = m[at..at + 4096]
+    let guard = Machine.guarded(at)
     of = p[bucket]
     while of != 0 {
         let record = PAGES_AT + (of - 1) * PAGE_WORDS
-        if p[record].to_u64() | p[record + 1].to_u64() << 32 == page && unchanged(p, k, now, of - 1) {
-            p[record + 3] = round
-            return of
+        if p[record].to_u64() | p[record + 1].to_u64() << 32 == page {
+            if guard != 0 && p[GUARDS_AT + of - 1] == guard || unchanged(p, k, now, of - 1) {
+                if guard == 0 { guard = Machine.guard(at) }
+                p[GUARDS_AT + of - 1] = guard
+                p[record + 3] = round
+                return of
+            }
         }
         of = p[record + 2]
     }
@@ -270,6 +280,7 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
     p[record + 2] = p[bucket]
     p[record + 3] = round
     p[bucket] = number + 1
+    p[GUARDS_AT + number] = 0
     p[LINES_AT + number * 2] = 0
     p[LINES_AT + number * 2 + 1] = 0
     let starts = (STARTS_AT + number * 1024).to_u64()
