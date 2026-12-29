@@ -1,0 +1,2 @@
+commit	date	workloads	correct	boots	time.worst	time.mean	golinux.time.worst	golinux.time.mean	emulator.time.worst	emulator.time.mean	memory.worst	memory.mean	instructions.mean	boot.ratio	boot.ms
+53ed2f6	2026-12-30	6.0000	0.0000	0.0000	5.6689	1.5766	13.3980	4.3490	0.6788	0.6459	0.3302	0.2076	1.7394	0.1551	49.0074
