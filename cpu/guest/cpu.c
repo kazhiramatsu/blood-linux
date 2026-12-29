@@ -29,20 +29,31 @@ static uint8_t *copies;
 static void *globals;
 static int ready; // 1: translated code runs, -1: it does not
 
+#if defined(MAP_POPULATE)
+#define POPULATE MAP_POPULATE
+#else
+#define POPULATE 0
+#endif
+
 static void *map(size_t size, int prot, int flags) {
-#if defined(__linux__)
-    // On large pages, which only a place that begins with one can have.
-    size_t large = 2ul << 20;
-    uint8_t *p = mmap(NULL, size + large, prot, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
+    void *p = mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
     if (p == MAP_FAILED) { perror("memory for translated code"); abort(); }
+    return p;
+}
+
+// The code, on large pages, which only a place that begins with one can have. The tables have small ones: a machine that
+// goes on from a snapshot touches little of them, and to clear a large page takes a while.
+static void *map_code(size_t size, int prot, int flags) {
+#if defined(__linux__)
+    size_t large = 2ul << 20;
+    uint8_t *p = map(size + large, prot, flags);
     p += -(uintptr_t)p & (large - 1);
     const char *small = getenv("LINUX_SMALL");
     if (!small || !*small) madvise(p, size, MADV_HUGEPAGE);
-#else
-    void *p = mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
-    if (p == MAP_FAILED) { perror("memory for translated code"); abort(); }
-#endif
     return p;
+#else
+    return map(size, prot, flags);
+#endif
 }
 
 #if defined(__linux__)
@@ -152,7 +163,9 @@ static FILE *trace;
 static uint64_t runs, trace_at, trace_step;
 typedef struct { uint64_t number, pc, before, event, after_pc, after, budget, left; } traced;
 
-static void begin(uint8_t *m) {
+/// Before the first program runs, in the memory `m`.
+void wasm2blood_guest_begin(uint8_t *m) {
+    if (ready) return;
     const char *wanted = getenv("LINUX_JIT"), *path = getenv("LINUX_TRACE");
     if (path) {
         trace = fopen(path, "wb");
@@ -162,14 +175,14 @@ static void begin(uint8_t *m) {
     ready = -1;
 #if defined(__aarch64__)
     if (wanted && *wanted == '0') return;
-    state = map(STATE_WORDS * 8, PROT_READ | PROT_WRITE, 0);
+    state = map(STATE_WORDS * 8, PROT_READ | PROT_WRITE, POPULATE); // All of it is written below.
     tables = map(TABLE_WORDS * 4ul, PROT_READ | PROT_WRITE, 0);
     copies = map(PAGES * 4096ul, PROT_READ | PROT_WRITE, 0);
 #if defined(__APPLE__)
-    code = map(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
+    code = map_code(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
     state[HOST] = 1 | 2 | 4 | 8 | 16;
 #else
-    code = map(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, 0);
+    code = map_code(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, 0);
     unsigned long has = getauxval(AT_HWCAP);
     state[HOST] = (has >> 7 & 1) | (has >> 8 & 1) << 1 | (has >> 3 & 1) << 2 | (has >> 6 & has >> 5 & 1) << 3 | (has >> 20 & 1) << 4;
 #endif
@@ -260,7 +273,7 @@ static uint32_t run_traced(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_
 
 /// The kernel runs a program.
 uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
-    if (!ready) begin(m);
+    if (!ready) wasm2blood_guest_begin(m);
     return trace ? run_traced(m, mn, g, cpu, regs) : run(m, mn, g, cpu, regs);
 }
 

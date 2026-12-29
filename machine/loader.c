@@ -12,19 +12,20 @@ static void (*flush)(uint64_t from, uint64_t to);
 static uint64_t (*save)(int f, uint64_t at);
 static int kept_file = -1; // Has translated code at kept_at.
 static uint64_t kept_at;
-static void load(void) {
-    static void *table[5];
+static void load(uint8_t *m) {
+    static void *table[6];
     table[0] = (void *)wasm2blood_kw_run;
     wasm2blood_plug_go((uint8_t *)table, sizeof table, 0, 0);
     run = (run_t *)table[1];
     flush = (void (*)(uint64_t, uint64_t))table[2];
     save = (uint64_t (*)(int, uint64_t))table[3];
     if (kept_file >= 0) ((void (*)(int, uint64_t))table[4])(kept_file, kept_at);
+    ((void (*)(uint8_t *))table[5])(m);
 }
 uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
     if (!run) {
         wasm2blood_stamp("guest");
-        load();
+        load(m);
         wasm2blood_irq_word = *(uint64_t *)(m + cpu + 16);
         wasm2blood_stamp("translator");
     }
