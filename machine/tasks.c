@@ -15,14 +15,17 @@
 #define STACK (192u << 10)
 #define GUARD 65536
 #define TASKS 4096
+// Stacks lie one after the other from here, in every machine, as they refer to each other's addresses. So they can be kept in a file.
+#define STACKS 0x2000000000u
+#define PLACE (STACK + GUARD)
 
 void wasm2blood_begin(uint8_t *m, size_t len, void *g, int64_t prev, int64_t next);
 
-typedef struct { int64_t task; void *sp; void *stack; } parked;
+typedef struct { int64_t task; void *sp; char *stack; int64_t bare; } parked; // `bare`: its stack has no guard yet
 
 static parked waiting[TASKS];
 static void *spare[TASKS];
-static int spares;
+static int spares, places; // How many places there are for stacks, and how many of them are free.
 static void *current_stack; // NULL: the stack that the program started on
 static int64_t from;
 static struct { uint8_t *m; size_t len; void *g; int64_t prev, next; } fresh;
@@ -109,28 +112,37 @@ static void guard(char *p) {
 
 static void *new_stack(void) {
     if (spares) return spare[--spares];
-    // A machine that goes on from a snapshot needs a new stack for each of its tasks at once.
+    // A machine that goes on from a snapshot may need a new stack for each of its tasks at once.
     static char *piece;
     static size_t left;
     if (!left) {
         left = 32;
-        piece = mmap(NULL, left * (STACK + GUARD), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        piece = mmap((char *)STACKS + (size_t)places * PLACE, left * PLACE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
         if (piece == MAP_FAILED) { perror("stack"); abort(); }
     }
     char *p = piece;
-    piece += STACK + GUARD;
+    piece += PLACE;
     left--;
+    places++;
     guard(p);
 #if defined(MADV_POPULATE_WRITE)
     // Every task uses this much, and few use more. Where the system cannot do this, the page comes when it is needed.
-    madvise(p + GUARD + STACK - 4096, 4096, MADV_POPULATE_WRITE);
+    madvise(p + PLACE - 4096, 4096, MADV_POPULATE_WRITE);
 #endif
     return p;
 }
 
 static void give_back(void *stack) {
     if (!stack) return;
-    if (spares < TASKS) spare[spares++] = stack; else munmap(stack, STACK + GUARD);
+    if (spares < TASKS) spare[spares++] = stack; else munmap(stack, PLACE);
+}
+
+// A stack on which `first` begins.
+static void *begin_with(char *stack, void (*first)(void)) {
+    void **top = (void **)(stack + PLACE) - FRAME;
+    for (int i = 0; i < FRAME; i++) top[i] = NULL;
+    top[RETURN] = (void *)first;
+    return top;
 }
 
 int64_t wasm2blood_switch_to(uint8_t *m, size_t len, void *g, int64_t prev, int64_t next, int32_t is_new, int32_t prev_dead) {
@@ -145,20 +157,18 @@ int64_t wasm2blood_switch_to(uint8_t *m, size_t len, void *g, int64_t prev, int6
         parked *old = find(next);
         if (old) { give_back(old->stack); leave(old); }
     }
-    if (!prev_dead) { parked *p = place(prev); p->stack = mine; save = &p->sp; }
+    if (!prev_dead) { parked *p = place(prev); p->stack = mine; p->bare = 0; save = &p->sp; }
     if (is_new) {
         char *stack = new_stack();
-        void **top = (void **)(stack + GUARD + STACK) - FRAME;
-        for (int i = 0; i < FRAME; i++) top[i] = NULL;
-        top[RETURN] = (void *)wasm2blood_first;
         fresh.m = m; fresh.len = len; fresh.g = g; fresh.prev = prev; fresh.next = next;
-        to = top;
+        to = begin_with(stack, wasm2blood_first);
         current_stack = stack;
     } else {
         parked *p = find(next);
         if (!p) { fprintf(stderr, "switch to an unknown task\n"); abort(); }
         to = p->sp;
         current_stack = p->stack;
+        if (p->bare) guard(p->stack);
         leave(p);
     }
     // Nothing takes a stack between here and the swap, so the one that is running may go back already.
@@ -166,4 +176,48 @@ int64_t wasm2blood_switch_to(uint8_t *m, size_t len, void *g, int64_t prev, int6
     from = prev;
     wasm2blood_swap(save, to);
     return from;
+}
+
+// For a snapshot that holds the stacks as well (snapshot.c).
+
+static void *running; // The stack pointer of the task that asked for one.
+
+// Runs `then`, which does not return, on another stack, and leaves this one as those are of tasks that do not run. It returns
+// in the machines that go on from the snapshot.
+void wasm2blood_aside(void (*then)(void)) { wasm2blood_swap(&running, begin_with(new_stack(), then)); }
+
+// On a stack of its own, not the one that the program started on, which is at another place in every machine.
+void wasm2blood_run(void (*first)(void)) {
+    static void *nowhere;
+    current_stack = new_stack();
+    wasm2blood_swap(&nowhere, begin_with(current_stack, first));
+}
+
+// Where the stacks are of the tasks that exist, the running one first. Returns how many, or 0 if one has another place, or if there
+// are more than `most`. `*size`: how much memory there is for stacks.
+int wasm2blood_stacks(int64_t at[][3], int most, uint64_t *size) {
+    int n = 1;
+    at[0][0] = 0; at[0][1] = (int64_t)running; at[0][2] = (int64_t)current_stack;
+    for (int i = 0; i < TASKS; i++) {
+        if (!waiting[i].task || waiting[i].task == -1) continue;
+        if (n == most) return 0;
+        at[n][0] = waiting[i].task; at[n][1] = (int64_t)waiting[i].sp; at[n++][2] = (int64_t)waiting[i].stack;
+    }
+    *size = (uint64_t)places * PLACE;
+    for (int i = 0; i < n; i++) if ((uint64_t)at[i][2] - STACKS >= *size) return 0;
+    return n;
+}
+
+void *wasm2blood_stacks_at(void) { return (void *)STACKS; }
+uint64_t wasm2blood_stack_end(int64_t stack) { return (uint64_t)stack + PLACE; }
+
+// Goes on with the first of these tasks. The stacks are in their places.
+_Noreturn void wasm2blood_stacks_go(int64_t (*at)[3], int n, uint64_t size) {
+    static void *nowhere;
+    for (int i = 1; i < n; i++) { parked *p = place(at[i][0]); p->sp = (void *)at[i][1]; p->stack = (char *)at[i][2]; p->bare = 1; }
+    places = (int)(size / PLACE); // New stacks come behind these.
+    current_stack = (void *)at[0][2];
+    guard(current_stack);
+    wasm2blood_swap(&nowhere, (void *)at[0][1]);
+    abort();
 }

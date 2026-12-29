@@ -60,7 +60,15 @@ printf 'uname -a; poweroff -f\n' | LINUX_SNAPSHOT=booted target/machine/blood-li
 
 The shell of this one waits in `read`. At its prompt BusyBox sleeps for 20 ms after each line, on any machine, which is ten times as long as the start itself.
 
-The file is mapped copy-on-write, so a machine only takes time and memory for the pages it touches, and machines share the rest. Each new snapshot is tried by two machines. The code that the first one translates for the guest is put into the file. The second does only the first line of its input and learns which pages are written until then, and later machines get these at once. `LINUX_TRY` makes the trials more like what the machines will do; other code is translated when a machine needs it. The kernel sets its clock and seeds its random numbers again. A snapshot only works with the build that made it.
+The file is mapped copy-on-write, so a machine only takes time and memory for the pages it touches, and machines share the rest. The kernel sets its clock and seeds its random numbers again. A snapshot only works with the build that made it.
+
+Three machines work on each new snapshot before it is ready:
+
+1. unkernel's kernel can bring all its tasks to rest so that everything about them is in its memory. A machine that goes on from there has to start more than thirty tasks again, most of which only go back to sleep. So the first machine does this once, waits until all of them sleep, and writes a snapshot that has their stacks as well.
+2. The code that the second one translates for the guest is put into the file.
+3. The third does only the first line of its input and learns which pages are written until then. Later machines get these at once.
+
+`LINUX_TRY` makes the last two more like what the machines will do; other code is translated when a machine needs it.
 
 ## How it works
 

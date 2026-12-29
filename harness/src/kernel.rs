@@ -10,12 +10,13 @@ pub struct Parts {
     pub wasm: Vec<u8>,
     /// The custom sections `unkernel.*`, by name. One of them is the initramfs.
     pub files: Vec<(String, Vec<u8>)>,
-    /// The functions of the guest's processor, by name.
+    /// The functions that are `KNOWN`, by name.
     functions: Vec<(String, u64)>,
 }
 
-/// These run or concern the guest's code. Calls to them go to the host instead.
-const PROCESSOR: [&str; 5] = ["kw_run", "kw_resume", "kw_set_pgd", "kw_flush_tlb_all", "kw_flush_tlb_range"];
+/// The functions that `connect` changes or calls: those that run or concern the guest's code, where a machine from a snapshot
+/// begins, and what brings the tasks to rest for one.
+const KNOWN: [&str; 6] = ["kw_run", "kw_resume", "kw_set_pgd", "kw_flush_tlb_all", "kw_flush_tlb_range", "kw_parkd_fn"];
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -99,7 +100,7 @@ pub fn prepare(module: &[u8], pages: u64) -> Result<Parts> {
             0 => {
                 let name = b.name()?;
                 if name == "name" {
-                    parts.functions = processor_functions(&mut b)?;
+                    parts.functions = known_functions(&mut b)?;
                 }
                 match name.strip_prefix("unkernel.") {
                     Some(name) => parts.files.push((name.to_string(), body[b.at..].to_vec())),
@@ -135,13 +136,13 @@ pub fn prepare(module: &[u8], pages: u64) -> Result<Parts> {
             _ => section(&mut parts.wasm, id, body),
         }
     }
-    if !placed || parts.functions.len() != PROCESSOR.len() {
-        return fail("this is not the kernel that blood-linux knows: no imported memory, or no functions of the guest's processor");
+    if !placed || parts.functions.len() != KNOWN.len() {
+        return fail("this is not the kernel that blood-linux knows: no imported memory, or not all functions");
     }
     Ok(parts)
 }
 
-fn processor_functions(names: &mut Reader) -> Result<Vec<(String, u64)>> {
+fn known_functions(names: &mut Reader) -> Result<Vec<(String, u64)>> {
     let mut found = vec![];
     while names.at < names.bytes.len() {
         let (kind, size) = (names.byte()?, names.number()?);
@@ -151,7 +152,7 @@ fn processor_functions(names: &mut Reader) -> Result<Vec<(String, u64)>> {
         }
         for _ in 0..b.number()? {
             let (index, name) = (b.number()?, b.name()?);
-            if PROCESSOR.contains(&name.as_str()) {
+            if KNOWN.contains(&name.as_str()) {
                 found.push((name, index));
             }
         }
@@ -269,6 +270,30 @@ fn without_reset(source: &mut String, at: usize) -> Result<String> {
     Ok(name)
 }
 
+/// The kernel's task that parks the others waits for a request in the loop of the function at `at`, which is `kw_parkd_fn`, the
+/// function with the number `index`. When it has taken one, it now asks the host whether that is all. In a machine that goes on
+/// from there it begins again, and does first what it has to do in a machine that goes on from a snapshot.
+fn freezes(source: &mut String, at: usize, index: u64) -> Result<()> {
+    let end = at + source[at..].find("\n}\n").ok_or("a function without an end")?;
+    let body = &source[at..end];
+    let restored = between(body, " if ld32(m, ", "i32, 0u64) != 0i32 {\n")?;
+    // While there is none: `if requested == done`. Then `current = requested`, `value = wanted`, `wanted = 0`, `snapshot = value`.
+    let requested = between(body, "\n  if ld32(m, ", "i32, 0u64) == ld32(m, ")?;
+    let mut takes = body.lines().filter(|l| l.starts_with("  st32(mut m, ") && l.ends_with(&format!("i32, 0u64, ld32(m, {requested}i32, 0u64))")));
+    let (Some(line), None) = (takes.next(), takes.next()) else { return fail("kw_parkd_fn takes no request, or several") };
+    let start = at + body.find(line).unwrap_or_default();
+    let four: Vec<&str> = source[start..end].lines().take(4).collect();
+    let wanted = between(four[1], "ld32(m, ", "i32")?;
+    if four[2] != format!("  st32(mut m, {wanted}i32, 0u64, 0i32)") || !four[3].starts_with("  st32(mut m, ") || !restored.bytes().all(|b| b.is_ascii_digit()) {
+        return fail("kw_parkd_fn is not the function that blood-linux knows");
+    }
+    let behind = start + four.iter().map(|l| l.len() + 1).sum::<usize>();
+    let new =
+        format!("  if Host.freeze(mut m, mut g) != 0i32 {{\n   st32(mut m, {restored}i32, 0u64, 1i32)\n   return x{index}(mut m[0..LEN], mut g, 0i64)\n  }}\n");
+    source.insert_str(behind, &new);
+    Ok(())
+}
+
 /// Connects the translated kernel in `package` with `machine/`, which leads to the translator of the guest's code.
 fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     let calls = [
@@ -280,7 +305,8 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     ];
     let index = |name: &str| parts.functions.iter().find(|f| f.0 == name).map(|f| f.1).ok_or(format!("no {name}"));
     let resume = format!("priv fn x{}(", index("kw_resume")?);
-    let mut reset = String::new();
+    let parkd = index("kw_parkd_fn")?;
+    let (mut reset, mut frozen) = (String::new(), 0);
     let mut wrappers = vec![];
     for (name, call) in calls {
         let index = index(name)?;
@@ -304,7 +330,14 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
         if let Some(at) = source.find(&resume) {
             reset = without_reset(&mut source, at)?;
         }
+        if let Some(at) = source.find(&format!("priv fn x{parkd}(")) {
+            freezes(&mut source, at, parkd)?;
+            frozen += 1;
+        }
         fs::write(path, source)?;
+    }
+    if frozen != 1 {
+        return fail("kw_parkd_fn is not there");
     }
     if let Some(w) = wrappers.iter().find(|w| w.2 != 1) {
         return fail(format!("{} is there {} times", w.0, w.2));

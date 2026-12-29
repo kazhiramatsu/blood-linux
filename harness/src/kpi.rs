@@ -65,7 +65,7 @@ fn covers_workloads(id: &str) -> bool {
     id.ends_with(".worst") || id.ends_with(".mean")
 }
 
-pub const KPIS: [Kpi; 21] = [
+pub const KPIS: [Kpi; 22] = [
     Kpi {
         id: "workloads",
         title: "Workloads",
@@ -254,6 +254,15 @@ pub const KPIS: [Kpi; 21] = [
         noise: MEMORY,
         how: "The file with a machine whose shell waits for its first command",
         value: |r| get(r, "snapshot.mb"),
+    },
+    Kpi {
+        id: "snapshot.disk.mb",
+        title: "Room for a snapshot on the disk (MB)",
+        kind: Kind::Record,
+        limit: Limit::AtMost(16.0),
+        noise: MEMORY,
+        how: "What that file takes there. Long parts of it that are 0 are not stored",
+        value: |r| get(r, "snapshot.disk.mb"),
     },
 ];
 

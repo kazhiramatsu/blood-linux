@@ -17,6 +17,7 @@ pub extern service Host {
     fn proc_exit(code: i32) = "wasm2blood_proc_exit"
     fn dump_stacktrace(mut m: [u8], buf: i64, max: i64) = "wasm2blood_dump_stacktrace"
     fn snapshot(mut m: [u8], mut g: G, result: i32, blocker: i64, free: i64, bits: i64) -> i32 = "wasm2blood_snapshot"
+    fn freeze(mut m: [u8], mut g: G) -> i32 = "wasm2blood_freeze"
     fn restore() = "wasm2blood_restore"
     fn data(mut m: [u8]) = "wasm2blood_data"
     fn guest_run(mut m: [u8], mut g: G, cpu: i64, regs: i64) -> i32 = "wasm2blood_guest_run"

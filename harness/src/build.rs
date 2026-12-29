@@ -25,7 +25,7 @@ fn library(tools: &Tools, name: &str, dir: &Path, package: &str) -> Result<()> {
 /// done before it runs.
 fn link(tools: &Tools) -> Result<()> {
     let mut c = Command::new("clang");
-    c.args(["-O2", "-Wall", "-I"]).arg(tools.build().join("kernel")).arg("-I").arg(tools.build());
+    c.args(["-O2", "-Wall", "-fno-stack-protector", "-I"]).arg(tools.build().join("kernel")).arg("-I").arg(tools.build());
     c.args(["main.c", "tasks.c", "host.c", "snapshot.c", "loader.c"].map(|file| tools.root.join("machine").join(file)));
     c.arg(tools.library("kernel")).arg(tools.library("guest"));
     if cfg!(target_os = "linux") {
@@ -35,7 +35,7 @@ fn link(tools: &Tools) -> Result<()> {
             c.arg(output(Command::new("clang").arg(format!("-print-file-name={file}")))?.trim());
         }
         c.args(["-ffunction-sections", "-Wl,--no-warn-symbol-ordering", "-Wl,--build-id=sha1"]);
-        c.arg("-Wl,--wrap=calloc,--wrap=free,--wrap=_dl_get_origin,--wrap=_dl_init_paths");
+        c.arg("-Wl,--wrap=calloc,--wrap=free,--wrap=_dl_early_allocate,--wrap=_dl_get_origin,--wrap=_dl_init_paths");
         c.arg(format!("-Wl,--symbol-ordering-file={}", order::for_linker(tools)?.display()));
     }
     run(c.arg("-o").arg(tools.machine()))

@@ -4,7 +4,7 @@ use crate::{
     Result, check, fail, process,
     tools::{Tools, run},
 };
-use std::{collections::BTreeMap, fs, path::Path, process::Command};
+use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::Path, process::Command};
 
 /// `group.engine.name.what` and its value.
 pub type Results = BTreeMap<String, f64>;
@@ -233,7 +233,10 @@ fn median(mut values: Vec<f64>) -> f64 {
 /// How long it takes from starting a program to its answer, and to its end.
 fn starts(tools: &Tools, engines: &[&str], results: &mut Results) -> Result<()> {
     let snapshot = snapshot(tools)?;
-    results.insert("snapshot.mb".into(), fs::metadata(&snapshot)?.len() as f64 / 1e6);
+    let file = fs::metadata(&snapshot)?;
+    results.insert("snapshot.mb".into(), file.len() as f64 / 1e6);
+    // Always in units of 512 bytes. Parts that are 0 take no room.
+    results.insert("snapshot.disk.mb".into(), file.blocks() as f64 * 512.0 / 1e6);
     let sh = check::busybox(tools)?;
     let script = tools.build().join("start.sh");
     fs::write(&script, ASK)?;
