@@ -18,7 +18,8 @@ The source of all of this, and the way it is built, is at <https://github.com/pi
 Translating the kernel to another language does not change its licence. These are works based on Linux, and so under GPL-2.0-only as a whole:
 
 - the generated Blood package `target/machine/kernel`,
-- the program `target/machine/blood-linux`.
+- the program `target/machine/blood-linux`,
+- snapshots, which hold a copy of the kernel's memory and of every program that was running.
 
 **You may build and run them without further obligations. If you give one to others, the GPL applies**: among other things you have to offer the complete corresponding source, which includes unkernel's sources, Linux with its patches, BusyBox, this repository and wasm2blood. This is a summary, not legal advice.
 

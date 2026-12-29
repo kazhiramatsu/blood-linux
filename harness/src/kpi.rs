@@ -62,7 +62,7 @@ fn covers_workloads(id: &str) -> bool {
     id.ends_with(".worst") || id.ends_with(".mean")
 }
 
-pub const KPIS: [Kpi; 15] = [
+pub const KPIS: [Kpi; 19] = [
     Kpi {
         id: "workloads",
         title: "Workloads",
@@ -181,6 +181,33 @@ pub const KPIS: [Kpi; 15] = [
         value: |r| mean(r, "run", UNKERNEL, &WORKLOADS, "minstr"),
     },
     Kpi {
+        id: "start.ratio",
+        title: "Start from a snapshot vs a native process",
+        kind: Kind::Goal,
+        limit: Limit::AtMost(1.5),
+        noise: TIME,
+        how: "Time from starting blood-linux until its shell has answered, divided by the same for BusyBox sh as a native process. Medians of 200",
+        value: |r| Some(get(r, "start.snapshot.answer")? / get(r, "start.sh.answer")?),
+    },
+    Kpi {
+        id: "start.ms",
+        title: "Start from a snapshot (ms)",
+        kind: Kind::Goal,
+        limit: Limit::AtMost(2.0),
+        noise: TIME,
+        how: "The same time for blood-linux alone",
+        value: |r| get(r, "start.snapshot.answer"),
+    },
+    Kpi {
+        id: "start.mb",
+        title: "Peak memory of a machine from a snapshot (MB)",
+        kind: Kind::Goal,
+        limit: Limit::AtMost(16.0),
+        noise: MEMORY,
+        how: "Maximum RSS of that process, which includes pages that machines share",
+        value: |r| get(r, "start.snapshot.peak_mb"),
+    },
+    Kpi {
         id: "boot.ratio",
         title: "Boot vs unkernel",
         kind: Kind::Must,
@@ -197,6 +224,15 @@ pub const KPIS: [Kpi; 15] = [
         noise: TIME,
         how: "The same time for blood-linux alone",
         value: |r| get(r, "start.blood.answer"),
+    },
+    Kpi {
+        id: "snapshot.mb",
+        title: "Size of a snapshot (MB)",
+        kind: Kind::Record,
+        limit: Limit::AtMost(16.0),
+        noise: MEMORY,
+        how: "The file with a machine whose shell waits for its first command",
+        value: |r| get(r, "snapshot.mb"),
     },
 ];
 

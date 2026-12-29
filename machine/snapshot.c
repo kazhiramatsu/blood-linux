@@ -1,0 +1,149 @@
+// A kernel that has booted, kept in a file, and started again from there.
+//
+// LINUX_SAVE names the file to write: the kernel boots, takes its console input to the end, and is written when it has
+// nothing left to do. LINUX_SNAPSHOT names one to go on from. Its pages are mapped, not read, so that a machine costs what
+// it touches.
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "kernel_id.h" // KERNEL_ID, GLOBALS
+
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
+
+enum { PAGE = 4096, PART = 16384, HEAD = 65536, RUNS = 2000, NEAR = 4 };
+enum { IRQ_SNAPSHOT = 8, IRQ_DROP_CACHES = 11 };
+
+typedef struct { uint64_t at, size, from; } run;
+typedef struct {
+    char magic[16], id[72];
+    uint64_t length, clock, runs;
+    uint8_t globals[256];
+    run run[RUNS];
+} head;
+_Static_assert(sizeof(head) <= HEAD, "the head of a snapshot");
+
+void wasm2blood_resume(uint8_t *m, size_t len, void *g);
+extern uint64_t wasm2blood_start, wasm2blood_irq_word;
+
+static union { head h; uint8_t bytes[HEAD]; } file __attribute__((aligned(16)));
+static int asked;
+
+// LINUX_TIME: when things happened, from the start of the program.
+static struct { const char *what; uint64_t at; } stamps[16];
+static int stamped;
+static uint64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
+void wasm2blood_stamp(const char *what) {
+    for (int i = 0; i < stamped; i++) if (stamps[i].what == what) return;
+    if (stamped < 16) { stamps[stamped].what = what; stamps[stamped++].at = now(); }
+}
+void wasm2blood_stamps(void) {
+    if (!getenv("LINUX_TIME")) return;
+    for (int i = 0; i < stamped; i++) fprintf(stderr, "%s%s %.3f ms", i ? ", " : "stamps: ", stamps[i].what, (double)(stamps[i].at - stamps[0].at) / 1e6);
+    fprintf(stderr, ", end %.3f ms\n", (double)(now() - stamps[0].at) / 1e6);
+}
+
+int wasm2blood_restoring(void) { return getenv("LINUX_SNAPSHOT") != NULL; }
+
+// The console has no more input and the kernel would wait: asks it, once, to bring its tasks to rest.
+int wasm2blood_ask_snapshot(uint8_t *m) {
+    if (asked || !wasm2blood_irq_word || !getenv("LINUX_SAVE")) return 0;
+    asked = 1;
+    __atomic_fetch_or((uint32_t *)(m + wasm2blood_irq_word), 1u << IRQ_SNAPSHOT | 1u << IRQ_DROP_CACHES, __ATOMIC_SEQ_CST);
+    return 1;
+}
+
+static void fail(const char *what) { fprintf(stderr, "snapshot: %s: %s\n", what, strerror(errno)); exit(5); }
+
+static void put(int f, const uint8_t *p, size_t n, uint64_t at) {
+    while (n) {
+        ssize_t w = pwrite(f, p, n, (off_t)at);
+        if (w < 0) { if (errno == EINTR) continue; fail("write"); }
+        p += w; n -= (size_t)w; at += (uint64_t)w;
+    }
+}
+
+static int held(const uint8_t *m, uint64_t page, const uint8_t *map, uint64_t bits) {
+    static const uint8_t zero[PAGE];
+    if (page < bits && map[page / 8] >> (page % 8) & 1) return 0;
+    return memcmp(m + page * PAGE, zero, PAGE) != 0;
+}
+
+// Every task is at rest: what is in memory is the whole machine.
+int32_t wasm2blood_snapshot(uint8_t *m, size_t len, void *g, int32_t result, int64_t blocker, int64_t map, int64_t bits) {
+    const char *path = getenv("LINUX_SAVE");
+    if (!path || !asked) return -16;
+    if (result) { fprintf(stderr, "snapshot: a task did not come to rest: %.64s (%d)\n", (const char *)m + blocker, result); exit(5); }
+    head *h = &file.h;
+    int32_t pages64;
+    memcpy(&pages64, g, 4);
+    uint64_t parts = (uint64_t)pages64 * 65536 / PART, at = HEAD, last = 0;
+    memset(h, 0, sizeof *h);
+    memcpy(h->magic, "blood-linux 1", 14);
+    strncpy(h->id, KERNEL_ID, sizeof h->id - 1);
+    h->length = len;
+    h->clock = now() - wasm2blood_start;
+    memcpy(h->globals, g, GLOBALS);
+    char next[4096];
+    snprintf(next, sizeof next, "%s.%d", path, (int)getpid());
+    int f = open(next, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (f < 0) fail(next);
+    static uint8_t part[PART];
+    for (uint64_t i = 0; i < parts; i++) {
+        int any = 0;
+        memset(part, 0, PART);
+        for (int k = 0; k < PART / PAGE; k++)
+            if (held(m, i * (PART / PAGE) + k, m + map, map ? (uint64_t)bits : 0)) { any = 1; memcpy(part + k * PAGE, m + i * PART + k * PAGE, PAGE); }
+        if (!any) continue;
+        run *r = h->runs ? &h->run[h->runs - 1] : NULL;
+        // A small hole is cheaper than another mapping.
+        if (r && (i - last <= NEAR || h->runs == RUNS)) { at += (i - last - 1) * PART; r->size = (i + 1) * PART - r->at; }
+        else { r = &h->run[h->runs++]; r->at = i * PART; r->size = PART; r->from = at; }
+        put(f, part, PART, at);
+        at += PART;
+        last = i;
+    }
+    put(f, file.bytes, HEAD, 0);
+    if (close(f) || rename(next, path)) fail(path);
+    fprintf(stderr, "snapshot: %.1f MB in %llu parts\n", (double)at / 1e6, (unsigned long long)h->runs);
+    exit(0);
+}
+
+void wasm2blood_restore(void) {
+    const char *path = getenv("LINUX_SNAPSHOT");
+    if (!path) return;
+    head *h = &file.h;
+    int f = open(path, O_RDONLY | O_CLOEXEC);
+    if (f < 0) fail(path);
+    if (pread(f, file.bytes, HEAD, 0) != HEAD || strcmp(h->magic, "blood-linux 1") || h->runs > RUNS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
+    if (strcmp(h->id, KERNEL_ID)) { fprintf(stderr, "snapshot: %s belongs to another kernel\n", path); exit(5); }
+    struct stat s;
+    if (fstat(f, &s)) fail(path);
+    uint8_t *m = mmap(NULL, h->length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (m == MAP_FAILED) fail("memory");
+    int maps = sysconf(_SC_PAGESIZE) <= PART;
+    for (uint64_t i = 0; i < h->runs; i++) {
+        run r = h->run[i];
+        if (r.at > h->length || r.size > h->length - r.at || r.from > (uint64_t)s.st_size || r.size > (uint64_t)s.st_size - r.from || r.at % PART || r.from % PART) { fprintf(stderr, "snapshot: %s is damaged\n", path); exit(5); }
+        if (maps) { if (mmap(m + r.at, r.size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, f, (off_t)r.from) == MAP_FAILED) fail("map"); }
+        else for (uint64_t done = 0; done < r.size;) {
+            ssize_t n = pread(f, m + r.at + done, r.size - done, (off_t)(r.from + done));
+            if (n <= 0) fail("read");
+            done += (uint64_t)n;
+        }
+    }
+    close(f);
+    wasm2blood_start = now() - h->clock;
+    wasm2blood_stamp("mapped");
+    wasm2blood_resume(m, h->length, h->globals);
+    fprintf(stderr, "the kernel returned\n");
+    abort();
+}

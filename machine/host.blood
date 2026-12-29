@@ -16,6 +16,8 @@ pub extern service Host {
     fn poll_oneoff(mut m: [u8], from: i32, to: i32, n: i32, nevents: i32) -> i32 = "wasm2blood_poll_oneoff"
     fn proc_exit(code: i32) = "wasm2blood_proc_exit"
     fn dump_stacktrace(mut m: [u8], buf: i64, max: i64) = "wasm2blood_dump_stacktrace"
+    fn snapshot(mut m: [u8], mut g: G, result: i32, blocker: i64, free: i64, bits: i64) -> i32 = "wasm2blood_snapshot"
+    fn restore() = "wasm2blood_restore"
     fn guest_run(mut m: [u8], mut g: G, cpu: i64, regs: i64) -> i32 = "wasm2blood_guest_run"
     fn guest_flush(from: i64, to: i64) = "wasm2blood_guest_flush"
 }
@@ -30,8 +32,14 @@ pub extern service Host {
     provide { Host } { RUN(mut m[0..LEN], mut g, cpu, regs) }
 }
 
-/// Boots the kernel.
+/// Where a kernel that was kept in a file goes on.
+@export("wasm2blood_resume") pub fn resume(mut m: [u8], mut g: G) {
+    provide { Host } { RESUME(mut m, mut g) }
+}
+
+/// Runs the kernel: the one of a snapshot, if the host has one, or from its first instruction.
 pub fn run() needs { Host } {
+    Host.restore()
     let i: Instance = new()
     _start(mut i)
 }

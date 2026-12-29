@@ -2,6 +2,7 @@
 //! and connects it to the host functions in `machine/`.
 
 use crate::{Result, fail, tools::Tools, tools::run};
+use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
 /// What the module holds besides its code.
@@ -204,7 +205,7 @@ fn import(name: &str, result: Option<&str>) -> Result<String> {
     Ok(match name {
         "unkernel_wasm_switch_to" => "Host.switch_to(mut m, mut g, p0, p1, p2, p3)".into(),
         "unkernel_wasm_dump_stacktrace" => "Host.dump_stacktrace(mut m, p0, p1)".into(),
-        "unkernel_wasm_snapshot_point" => "-16i32".into(),
+        "unkernel_wasm_snapshot_point" => "Host.snapshot(mut m, mut g, p0, p1, p2, p3)".into(),
         _ if name.ends_with("_init") || name.ends_with("block_info") => zero("-19"),
         _ if ["console_size", "block_reap", "kw_host_jit_caps"].iter().any(|n| name.ends_with(n)) => zero("0"),
         _ if result.is_some() => format!("assert false\n  {}", zero("0")),
@@ -228,6 +229,20 @@ fn imports(source: &str) -> Result<String> {
         lines.by_ref().find(|l| *l == "}");
     }
     Ok(out)
+}
+
+/// The size of the kernel's global variables, which are kept with a snapshot.
+fn globals_size(library: &str) -> Result<usize> {
+    let mut size = 0usize;
+    for field in between(library, "pub struct G {", "}")?.split(',') {
+        let bytes = match field.rsplit(' ').find(|w| !w.is_empty()) {
+            Some("i32" | "f32") => 4,
+            Some("i64" | "f64") => 8,
+            other => return fail(format!("a global variable of type {other:?}")),
+        };
+        size = size.next_multiple_of(bytes) + bytes;
+    }
+    Ok(size.next_multiple_of(8))
 }
 
 /// Connects the translated kernel in `package` with `machine/`, which finds the translator of the guest's code.
@@ -270,15 +285,17 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     };
     let host = fs::read_to_string(machine.join("host.blood"))?;
     let run = &parts.functions.iter().find(|f| f.0 == "kw_run").ok_or("no kw_run")?.1;
-    let host = host.replace("FORK", &entry("ret_from_fork")?).replace("RUN", &format!("x{run}"));
+    let host = host.replace("FORK", &entry("ret_from_fork")?).replace("RESUME", &entry("kw_resume")?).replace("RUN", &format!("x{run}"));
     fs::write(package.join("host.blood"), host)?;
+    let id: String = Sha256::digest(&parts.wasm).iter().map(|b| format!("{b:02x}")).collect();
+    fs::write(package.join("kernel_id.h"), format!("#define KERNEL_ID \"{id}\"\n#define GLOBALS {}\n", globals_size(&library)?))?;
     fs::write(package.join("lib.blood"), needs_host(&library).replace("pub struct G {", "@repr(C) @derive(Copy)\npub struct G {"))?;
     let source = fs::read_to_string(package.join("imports.blood"))?;
     fs::write(package.join("imports.blood"), imports(&source)?)?;
-    for file in ["tasks.c", "host.c"] {
+    for file in ["tasks.c", "host.c", "snapshot.c"] {
         fs::copy(machine.join(file), package.join(file))?;
     }
-    let ffi = "ffi: Ffi { symbols: [\"wasm2blood_*\"], common: Link { c_sources: [\"tasks.c\", \"host.c\"] } }";
+    let ffi = "ffi: Ffi { symbols: [\"wasm2blood_*\"], common: Link { c_sources: [\"tasks.c\", \"host.c\", \"snapshot.c\"] } }";
     fs::write(package.join("package.blood"), format!("Package {{\n    name: \"kernel\"\n    version: \"0.1.0\"\n    caps: []\n    {ffi}\n}}\n"))?;
     Ok(())
 }

@@ -42,11 +42,25 @@ The machine is `target/machine/blood-linux`. `poweroff -f` ends it. It takes its
 |---|---|
 | `LINUX_INITRD` | the initramfs, `target/machine/initrd` |
 | `LINUX_GUEST` | the translator of the guest's code, `target/machine/translator.so`; without it, the code is interpreted |
+| `LINUX_SAVE` | keep the machine in this file once its console input has ended and it has nothing left to do |
+| `LINUX_SNAPSHOT` | go on from this file instead of booting |
+
+### Starting from a snapshot
+
+A machine that has booted can be kept in a file. Later ones go on from there, each with a copy of its own:
+
+```sh
+export LINUX_INITRD=$PWD/target/machine/initrd LINUX_GUEST=$PWD/target/machine/translator.so
+printf '\n' | LINUX_SAVE=booted target/machine/blood-linux
+printf 'uname -a; poweroff -f\n' | LINUX_SNAPSHOT=booted target/machine/blood-linux
+```
+
+The file is mapped copy-on-write, so a machine only takes time and memory for the pages it touches, and machines share the rest. The kernel sets its clock and seeds its random numbers again. A snapshot only works with the build that made it.
 
 ## How it works
 
 1. **The kernel** (`harness/src/kernel.rs`): takes unkernel's Wasm module, gives it a memory of its own, translates it with wasm2blood and connects it to the host.
-2. **The host** (`machine/`): what the kernel asks of the outside. A console, clocks, random numbers, and a stack for each task.
+2. **The host** (`machine/`): what the kernel asks of the outside. A console, clocks, random numbers, a stack for each task, and snapshots.
 3. **The guest's processor** (`cpu/guest/`): programs in the machine are ordinary arm64 programs for Linux. unkernel has an emulator for them, which was the slowest part by far. blood-linux translates their code while it runs.
 
 ### The guest's processor
@@ -83,4 +97,4 @@ cargo harness definitions   # how each KPI is measured
 
 blood-linux's own code is under the GNU General Public License, version 2 or later ([LICENSE](LICENSE)).
 
-**What you build is under GPL-2.0-only**, because it contains Linux and BusyBox: the translated kernel and the program. Running them carries no obligations. If you pass them on, you have to offer the complete source as the GPL asks. This repository and its CI publish only source code and measurements. [THIRD-PARTY.md](THIRD-PARTY.md) has the details.
+**What you build is under GPL-2.0-only**, because it contains Linux and BusyBox: the translated kernel, the program and snapshots. Running them carries no obligations. If you pass them on, you have to offer the complete source as the GPL asks. This repository and its CI publish only source code and measurements. [THIRD-PARTY.md](THIRD-PARTY.md) has the details.

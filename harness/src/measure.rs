@@ -30,9 +30,10 @@ pub const ENGINES: [(&str, &str); 5] = [
 ];
 
 /// Machines and processes that are started again and again: an engine or a program, and what it does until it is ready.
-pub const STARTS: [(&str, &str); 5] = [
+pub const STARTS: [(&str, &str); 6] = [
     ("true", "A native process: /bin/true, start to end"),
     ("sh", "A native process: BusyBox sh answers"),
+    ("snapshot", "blood-linux from a snapshot: its shell answers"),
     ("blood", "blood-linux boots: its shell answers"),
     ("unkernel", "unkernel boots: its shell answers"),
     ("golinux", "go-linux boots: its shell answers"),
@@ -130,6 +131,29 @@ pub fn boots(tools: &Tools, results: &mut Results) -> Result<()> {
     Ok(())
 }
 
+/// Writes a snapshot of a machine whose shell waits for its first command.
+pub fn snapshot(tools: &Tools) -> Result<std::path::PathBuf> {
+    let path = tools.build().join("snapshot");
+    // The machine is written when its console input has ended, so that is a file here.
+    let input = tools.build().join("newline");
+    fs::write(&input, "\n")?;
+    run(machine(tools).env("LINUX_SAVE", &path).stdin(fs::File::open(input)?))?;
+    Ok(path)
+}
+
+/// Starts a machine from the snapshot and lets it end. Returns when its shell answered and when it ended, in ms.
+pub fn start(tools: &Tools, snapshot: &Path) -> Result<(f64, f64)> {
+    let usage = process::measure(machine(tools).env("LINUX_SNAPSHOT", snapshot), format!("{ASK}{POWER_OFF}").as_bytes())?;
+    let answer = usage.lines.iter().find(|l| l.1.ends_with("ready")).ok_or("no answer")?.0;
+    Ok((answer, usage.wall_ms))
+}
+
+/// The console input for a longer run of one workload.
+pub fn script(name: &str) -> Result<String> {
+    let body = WORK.iter().find(|w| w.0 == name).ok_or("there is no such workload")?.1;
+    Ok(format!("\nfor r in $(seq 5); do ({body}) > /dev/null; done\n{POWER_OFF}"))
+}
+
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
     values[values.len() / 2]
@@ -137,6 +161,8 @@ fn median(mut values: Vec<f64>) -> f64 {
 
 /// How long it takes from starting a program to its answer, and to its end.
 fn starts(tools: &Tools, engines: &[&str], results: &mut Results) -> Result<()> {
+    let snapshot = snapshot(tools)?;
+    results.insert("snapshot.mb".into(), fs::metadata(&snapshot)?.len() as f64 / 1e6);
     let sh = check::busybox(tools)?;
     let script = tools.build().join("start.sh");
     fs::write(&script, ASK)?;
@@ -144,6 +170,7 @@ fn starts(tools: &Tools, engines: &[&str], results: &mut Results) -> Result<()> 
         let (count, input) = match name {
             "true" => (200, String::new()),
             "sh" => (200, format!("{ASK}exit\n")),
+            "snapshot" => (200, format!("{ASK}{POWER_OFF}")),
             "blood" => (30, format!("\n{ASK}{POWER_OFF}")),
             _ if !engines.contains(&name) => continue,
             "golinux" => (5, String::new()),
@@ -156,6 +183,11 @@ fn starts(tools: &Tools, engines: &[&str], results: &mut Results) -> Result<()> 
                 "sh" => {
                     let mut c = Command::new(&sh);
                     c.arg("sh");
+                    c
+                }
+                "snapshot" => {
+                    let mut c = machine(tools);
+                    c.env("LINUX_SNAPSHOT", &snapshot);
                     c
                 }
                 _ => command(tools, name, &script),

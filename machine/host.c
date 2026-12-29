@@ -19,7 +19,10 @@ static uint8_t *initrd;
 static size_t initrd_size, initrd_at;
 static int initrd_open, input_ended;
 static const char *args[2] = {"vmlinux", "console=hvc0 rdinit=/init"};
-static uint64_t start;
+uint64_t wasm2blood_start;
+#define start wasm2blood_start
+int wasm2blood_restoring(void), wasm2blood_ask_snapshot(uint8_t *m);
+void wasm2blood_stamp(const char *what), wasm2blood_stamps(void);
 
 static uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
@@ -36,6 +39,8 @@ static uint64_t clock_ns(int32_t id) { return id == 0 ? now(CLOCK_REALTIME) : no
 
 __attribute__((constructor)) static void begin(void) {
     start = now(CLOCK_MONOTONIC);
+    wasm2blood_stamp("program");
+    if (wasm2blood_restoring()) return;
     if (getenv("LINUX_CMDLINE")) args[1] = getenv("LINUX_CMDLINE");
     const char *path = getenv("LINUX_INITRD");
     FILE *f = fopen(path ? path : "initrd", "rb");
@@ -81,6 +86,7 @@ int32_t wasm2blood_random_get(uint8_t *m, size_t len, uint32_t buf, uint32_t n) 
 
 int32_t wasm2blood_fd_write(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, uint32_t n, uint32_t written) {
     if (fd != 1 && fd != 2) return BADF;
+    wasm2blood_stamp("output");
     uint32_t total = 0;
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t *p = m + get32(m + iovs + 8 * i);
@@ -212,7 +218,8 @@ int32_t wasm2blood_poll_oneoff(uint8_t *m, size_t len, uint32_t in, uint32_t out
         if (s[8] == 1 && get32(s + 16) == 0) input = 1;
     }
     uint32_t found = ready(m, in, out, n, deadlines, &wait);
-    if (!found) {
+    if (!found && input_ended && wait > 20000000 && wasm2blood_ask_snapshot(m)) found = 0;
+    else if (!found) {
         if (wait == UINT64_MAX && (!input || input_ended)) { fprintf(stderr, "the kernel waits for something that cannot come\n"); exit(3); }
         // Whole milliseconds for poll, the rest with nanosleep, so that short timers stay short.
         if (wait >= 1000000) input_ready(wait == UINT64_MAX ? -1 : wait / 1000000 > 1000000 ? 1000000 : (int)(wait / 1000000));
@@ -224,7 +231,7 @@ int32_t wasm2blood_poll_oneoff(uint8_t *m, size_t len, uint32_t in, uint32_t out
 }
 
 void wasm2blood_proc_exit(int32_t code) {
-    if (getenv("LINUX_TIME")) fprintf(stderr, "kernel ran for %.1f ms\n", (double)clock_ns(1) / 1e6);
+    wasm2blood_stamps();
     exit(code);
 }
 

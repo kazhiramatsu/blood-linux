@@ -9,6 +9,7 @@ mod kernel;
 mod kpi;
 mod measure;
 mod process;
+mod profile;
 mod tools;
 
 use std::{
@@ -36,6 +37,7 @@ usage: cargo harness COMMAND
   record --results FILE --out DIR  add measured results to the history in DIR, draw the charts
   render --out DIR                 draw the charts again from the data in DIR
   definitions                      print what each KPI means
+  profile starts|WORKLOAD          where the time goes (Linux with `perf`)
 
 `build` takes several minutes and 11 GB of memory. The heavy commands are meant for GitHub Actions (.github/workflows/ci.yml).
 ";
@@ -74,6 +76,16 @@ fn dispatch(args: Vec<String>) -> Result<ExitCode> {
         Some("measure") => return measure(&tools, &out),
         Some("record") => _ = record(&tools, &out, &read_results(Path::new(option("--results").ok_or("record needs --results FILE")?))?)?,
         Some("render") => render(&out)?,
+        Some("profile") => match args.get(1).map(String::as_str) {
+            Some("starts") => profile::starts(&tools)?,
+            name => profile::work(&tools, name.ok_or("profile what?")?)?,
+        },
+        // A step of `profile`, which watches it from outside.
+        Some("repeat-starts") => {
+            for _ in 0..args.get(1).map_or(Ok(100), |n| n.parse())? {
+                measure::start(&tools, &tools.build().join("snapshot"))?;
+            }
+        }
         Some("definitions") => print!("{}", kpi::definitions()),
         _ => {
             print!("{USAGE}");

@@ -6,6 +6,8 @@
 #include <stdlib.h>
 typedef uint32_t run_t(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs);
 run_t wasm2blood_kw_run;
+uint64_t wasm2blood_irq_word; // Where the kernel looks for interrupts.
+void wasm2blood_stamp(const char *what);
 static run_t *run;
 static void (*flush)(uint64_t from, uint64_t to);
 static void load(void) {
@@ -22,7 +24,12 @@ static void load(void) {
     flush = (void (*)(uint64_t, uint64_t))table[2];
 }
 uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
-    if (!run) load();
+    if (!run) {
+        wasm2blood_stamp("guest");
+        load();
+        wasm2blood_irq_word = *(uint64_t *)(m + cpu + 16);
+        wasm2blood_stamp("translator");
+    }
     return run(m, mn, g, cpu, regs);
 }
 void wasm2blood_guest_flush(uint64_t from, uint64_t to) { if (flush) flush(from, to); }
