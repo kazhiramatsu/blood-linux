@@ -51,11 +51,13 @@ A machine that has booted can be kept in a file. Later ones go on from there, ea
 
 ```sh
 export LINUX_INITRD=$PWD/target/machine/initrd
-printf 'true\n' | LINUX_SAVE=booted target/machine/blood-linux
+printf 'while read -r line; do eval "$line"; done\n' | LINUX_SAVE=booted target/machine/blood-linux
 printf 'uname -a; poweroff -f\n' | LINUX_SNAPSHOT=booted target/machine/blood-linux
 ```
 
-The file is mapped copy-on-write, so a machine only takes time and memory for the pages it touches, and machines share the rest. The code that was translated for the guest is in the file too. The kernel sets its clock and seeds its random numbers again. A snapshot only works with the build that made it.
+The shell of this one waits in `read`. At its prompt BusyBox sleeps for 20 ms after each line, on any machine, which is ten times as long as the start itself.
+
+The file is mapped copy-on-write, so a machine only takes time and memory for the pages it touches, and machines share the rest. Each new snapshot is tried once to learn which pages a machine writes first, and later machines get these at once. The code that was translated for the guest is in the file too. The kernel sets its clock and seeds its random numbers again. A snapshot only works with the build that made it.
 
 ## How it works
 
@@ -67,9 +69,9 @@ The file is mapped copy-on-write, so a machine only takes time and memory for th
 
 Guest and host are both arm64, so most instructions are copied as they are, with some registers renumbered. What touches memory cannot be copied: the guest's addresses are its own, and every access has to go through the page tables that the guest's kernel keeps.
 
-- **Memory**: each access looks up its page in a table of 4,096 entries, which takes six or seven instructions. Several accesses with the same base register share one lookup. On a miss, translated code walks the kernel's page tables itself.
+- **Memory**: a table of 4,096 entries says where the guest's pages are, with two places for each page, so that two pages in use never drive each other out. Each access remembers the entry that it needed last and only checks that it is still the right one, which takes five instructions. Several accesses with the same base register share one check. When the entry is missing, translated code walks the kernel's page tables itself.
 - **Control flow**: up to 12 blocks are translated in one go, and blocks jump to each other directly. Returns and indirect jumps go through a hash table.
-- **Changed code**: a page that holds translated code is compared with its copy before it runs again.
+- **Changed code**: a page that holds translated code is compared with its copy before it runs again. If it never changes, the host write-protects it instead, and the first write ends that.
 - **What it does not know** goes to unkernel's emulator, one instruction at a time.
 
 Mistakes here show up as random crashes in the guest, so `cpu/test` compares translated code with the processor itself: each instruction, random sequences, compiled C functions, and whole BusyBox programs whose pages move while they run.
