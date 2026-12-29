@@ -36,7 +36,15 @@ pub fn processor(tools: &Tools, results: &mut Results) -> Result<()> {
     };
     let mut programs = Command::new("bash");
     programs.arg(tools.root.join("cpu/test/programs.sh")).arg(&test).arg(sh).current_dir(tools.build());
-    let parts = [("registers", one("r")), ("faults", one("n")), ("memory", one("m")), ("sequences", one("s")), ("functions", one("f")), ("programs", programs)];
+    let parts = [
+        ("registers", one("r")),
+        ("faults", one("n")),
+        ("moved code", one("c")),
+        ("memory", one("m")),
+        ("sequences", one("s")),
+        ("functions", one("f")),
+        ("programs", programs),
+    ];
     let outputs: Vec<_> = thread::scope(|s| {
         let running: Vec<_> = parts.into_iter().map(|(name, mut c)| s.spawn(move || (name, c.output()))).collect();
         running.into_iter().map(|r| r.join().unwrap()).collect()

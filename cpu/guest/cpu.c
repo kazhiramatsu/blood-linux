@@ -127,7 +127,7 @@ void wasm2blood_guest_load(int f, uint64_t at) { close(f); }
 static void load(void) {}
 #endif
 
-static uint32_t last_guard, ended_guards, asked_guards; static int guard_error; static uint8_t *memory; // See below.
+static uint32_t last_guard, ended_guards, asked_guards; static int guard_error; static uint8_t *memory; static uint64_t page_size; // See below.
 
 static void counts(void) {
     fprintf(stderr, "\ncode at %p", (void *)code);
@@ -135,7 +135,7 @@ static void counts(void) {
         (unsigned long long)state[COUNTS], (unsigned long long)state[COUNTS + 1], (unsigned long long)state[COUNTS + 2],
         (unsigned long long)state[COUNTS + 3], (unsigned long long)state[COUNTS + 4], (unsigned long long)state[NEXT_WORD],
         (unsigned long long)state[NEXT_PAGE]);
-    fprintf(stderr, "guards: %u, ended %u; asked %u times, last error %d, memory at %p\n", last_guard, ended_guards, asked_guards, guard_error, (void *)memory);
+    fprintf(stderr, "guards: %u, ended %u; asked %u times, last error %d, memory at %p\n", page_size ? last_guard / (uint32_t)(page_size / 4096) : 0, ended_guards, asked_guards, guard_error, (void *)memory);
     const char *path = getenv("LINUX_DUMP");
     FILE *f = path ? fopen(path, "wb") : NULL;
     if (f) { fwrite(code, 4, state[NEXT_WORD], f); fclose(f); }
@@ -230,7 +230,6 @@ enum { GUARDED = 1 << 20 };
 static struct { uint32_t number, asked; } *guards;
 static uint8_t *broken; // How often
 static size_t memory_size;
-static uint64_t page_size;
 static struct sigaction others[2];
 
 static void on_write(int signal, siginfo_t *info, void *context) {
@@ -265,7 +264,10 @@ static int guarding(void) {
     return on = !sigaction(SIGSEGV, &ours, &others[0]) && !sigaction(SIGBUS, &ours, &others[1]);
 }
 
-uint32_t wasm2blood_cpu_guarded(uint64_t at) { return guards && at / page_size < GUARDED ? guards[at / page_size].number : 0; }
+// One guard may cover several pages of the guest. Each has a number of its own: that of another page says nothing about it.
+static uint32_t part_of(uint32_t number, uint64_t at) { return number ? number + (uint32_t)(at % page_size / 4096) : 0; }
+
+uint32_t wasm2blood_cpu_guarded(uint64_t at) { return guards && at / page_size < GUARDED ? part_of(guards[at / page_size].number, at) : 0; }
 
 uint32_t wasm2blood_cpu_guard(uint64_t at) {
     asked_guards++;
@@ -273,7 +275,8 @@ uint32_t wasm2blood_cpu_guard(uint64_t at) {
     uint64_t page = at / page_size;
     if (page >= GUARDED || ++guards[page].asked < 8u << broken[page]) return 0;
     if (mprotect(memory + page * page_size, page_size, PROT_READ)) { guard_error = errno; return 0; }
-    return guards[page].number = ++last_guard;
+    last_guard += (uint32_t)(page_size / 4096);
+    return part_of(guards[page].number = last_guard, at);
 }
 
 static uint64_t digest(const uint8_t *r) {
