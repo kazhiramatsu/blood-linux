@@ -4,18 +4,18 @@
 <text x="16.0" y="45.0" font-size="12" fill="#666666" text-anchor="start">Median time from starting the program until its shell has answered, in milliseconds.</text>
 <line x1="330.0" y1="66.0" x2="330.0" y2="196.0" stroke="#e4e4e4" stroke-width="1"/>
 <text x="320.0" y="81.0" font-size="12" fill="#191919" text-anchor="end">A native process</text>
-<path d="M330.0 69.0h0.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h0.0z" fill="#666666"><title>A native process: BusyBox sh answers: 0.38 ms</title></path>
-<text x="342.0" y="81.0" font-size="12" fill="#191919" text-anchor="start">0.4</text>
+<path d="M330.0 69.0h0.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h0.0z" fill="#666666"><title>A native process: BusyBox sh answers: 0.16 ms</title></path>
+<text x="342.0" y="81.0" font-size="12" fill="#191919" text-anchor="start">0.2</text>
 <text x="320.0" y="107.0" font-size="12" fill="#191919" text-anchor="end">blood-linux from a snapshot</text>
-<path d="M330.0 95.0h0.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h0.0z" fill="#257de0"><title>blood-linux from a snapshot: its shell answers: 2.22 ms</title></path>
-<text x="342.0" y="107.0" font-size="12" fill="#191919" text-anchor="start">2.2</text>
+<path d="M330.0 95.0h0.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h0.0z" fill="#257de0"><title>blood-linux from a snapshot: its shell answers: 1.29 ms</title></path>
+<text x="342.0" y="107.0" font-size="12" fill="#191919" text-anchor="start">1.3</text>
 <text x="320.0" y="133.0" font-size="12" fill="#191919" text-anchor="end">blood-linux boots</text>
-<path d="M330.0 121.0h39.3a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-39.3z" fill="#257de0"><title>blood-linux boots: its shell answers: 39.61 ms</title></path>
-<text x="381.3" y="133.0" font-size="12" fill="#191919" text-anchor="start">39.6</text>
+<path d="M330.0 121.0h36.3a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-36.3z" fill="#257de0"><title>blood-linux boots: its shell answers: 23.81 ms</title></path>
+<text x="378.3" y="133.0" font-size="12" fill="#191919" text-anchor="start">23.8</text>
 <text x="320.0" y="159.0" font-size="12" fill="#191919" text-anchor="end">unkernel boots</text>
-<path d="M330.0 147.0h354.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-354.0z" fill="#666666"><title>unkernel boots: its shell answers: 327.78 ms</title></path>
-<text x="696.0" y="159.0" font-size="12" fill="#191919" text-anchor="start">328</text>
+<path d="M330.0 147.0h356.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-356.0z" fill="#666666"><title>unkernel boots: its shell answers: 212.80 ms</title></path>
+<text x="698.0" y="159.0" font-size="12" fill="#191919" text-anchor="start">213</text>
 <text x="320.0" y="185.0" font-size="12" fill="#191919" text-anchor="end">go-linux boots</text>
-<path d="M330.0 173.0h356.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-356.0z" fill="#666666"><title>go-linux boots: its shell answers: 329.60 ms</title></path>
-<text x="698.0" y="185.0" font-size="12" fill="#191919" text-anchor="start">330</text>
+<path d="M330.0 173.0h355.1a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-355.1z" fill="#666666"><title>go-linux boots: its shell answers: 212.26 ms</title></path>
+<text x="697.1" y="185.0" font-size="12" fill="#191919" text-anchor="start">212</text>
 </svg>
