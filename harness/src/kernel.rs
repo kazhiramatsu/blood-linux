@@ -292,10 +292,8 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     fs::write(package.join("lib.blood"), needs_host(&library).replace("pub struct G {", "@repr(C) @derive(Copy)\npub struct G {"))?;
     let source = fs::read_to_string(package.join("imports.blood"))?;
     fs::write(package.join("imports.blood"), imports(&source)?)?;
-    for file in ["tasks.c", "host.c", "snapshot.c", "loader.c"] {
-        fs::copy(machine.join(file), package.join(file))?;
-    }
-    let ffi = "ffi: Ffi { symbols: [\"wasm2blood_*\"], common: Link { c_sources: [\"tasks.c\", \"host.c\", \"snapshot.c\", \"loader.c\"] } }";
+    // The C functions join it when the program is linked, so that a change there does not mean to compile the kernel again.
+    let ffi = "ffi: Ffi { symbols: [\"wasm2blood_*\"] }";
     fs::write(package.join("package.blood"), format!("Package {{\n    name: \"kernel\"\n    version: \"0.1.0\"\n    caps: []\n    {ffi}\n}}\n"))?;
     Ok(())
 }

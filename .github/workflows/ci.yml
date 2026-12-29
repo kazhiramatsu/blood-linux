@@ -50,7 +50,7 @@ jobs:
           path: |
             target/machine/libkernel.a
             target/machine/kernel.stamp
-          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('machine/**', 'harness/src/kernel.rs', 'harness/src/tools.rs') }}
+          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('machine/host.blood', 'harness/src/kernel.rs', 'harness/src/tools.rs') }}
       - name: Allow reading the CPU's instruction counter
         run: sudo sysctl -w kernel.perf_event_paranoid=2
       - name: Build the machine

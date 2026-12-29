@@ -21,11 +21,13 @@ fn library(tools: &Tools, name: &str, dir: &Path, package: &str) -> Result<()> {
         .current_dir(dir))
 }
 
-/// The program, from its libraries. On Linux it depends on nothing and its addresses are fixed, so that nothing has to be
+/// The program, from its two libraries and the host in C. On Linux it depends on nothing and its addresses are fixed, so that nothing has to be
 /// done before it runs.
 fn link(tools: &Tools) -> Result<()> {
     let mut c = Command::new("clang");
-    c.arg("-O2").arg(tools.root.join("machine/main.c")).arg(tools.library("kernel")).arg(tools.library("guest"));
+    c.args(["-O2", "-Wall", "-I"]).arg(tools.build().join("kernel"));
+    c.args(["main.c", "tasks.c", "host.c", "snapshot.c", "loader.c"].map(|file| tools.root.join("machine").join(file)));
+    c.arg(tools.library("kernel")).arg(tools.library("guest"));
     if cfg!(target_os = "linux") {
         // Without the compiler's start files: they go through all tables for exceptions, which nothing here throws.
         c.args(["-static", "-no-pie", "-fuse-ld=lld", "-pthread", "-lm", "-nostartfiles"]);
