@@ -1,28 +1,29 @@
-# KPIs (e0033d7)
+# KPIs (8775f6a)
 
 | Kind | KPI | Limit | Before | Now | Verdict |
 |---|---|---|---|---|---|
 | record | Workloads | at least 6 | 6 | 6 | — |
-| record | Processor of the host | at least 0 | 3401 | 3401 | — |
+| record | Processor of the host | at least 0 | 3401 | 3460 | — |
 | **must** | Wrong results | at most 0 | 0 | 0 | ✅ |
 | **must** | Failed boots | at most 0 | 0 | 0 | ✅ |
 | **must** | Failed processor tests | at most 0 | 0 | 0 | ✅ |
-| **must** | Run time vs unkernel (worst) | below 1 | 0.35 | 0.34 | ✅ |
-| goal | Run time vs unkernel (mean) | at most 0.25 | 0.20 | 0.19 | ✅ |
-| **must** | Run time vs go-linux (worst) | below 1 | 0.71 | 0.69 | ✅ |
-| goal | Run time vs go-linux (mean) | at most 0.70 | 0.54 | 0.51 | ✅ |
-| **must** | Run time vs unkernel, both interpreting (worst) | below 1 | 0.68 | 0.68 | ✅ |
-| goal | Run time vs unkernel, both interpreting (mean) | at most 0.60 | 0.64 | 0.64 | ⚠️ not reached yet |
-| **must** | Peak memory vs unkernel (worst) | below 1 | 0.32 | 0.31 | ✅ |
-| goal | Peak memory vs unkernel (mean) | at most 0.50 | 0.21 | 0.21 | ✅ |
-| goal | Instructions vs unkernel (mean) | at most 0.40 | 0.19 | 0.18 | ✅ |
-| goal | Start from a snapshot vs a native process | at most 1.50 | 3.95 | 3.65 | ⚠️ not reached yet |
-| goal | Start from a snapshot (ms) | at most 2 | 1.27 | 1.38 | ✅ |
-| goal | Peak memory of a machine from a snapshot (MB) | at most 16 | 9.49 | 9.44 | ✅ |
-| **must** | Boot vs unkernel | below 1 | 0.07 | 0.07 | ✅ |
-| goal | Boot (ms) | at most 20 | 20.68 | 20.97 | ⚠️ not reached yet |
-| record | First boot (ms) | at most 20 | 24.70 | 25.76 | — |
-| record | Size of a snapshot (MB) | at most 16 | 16.47 | 16.74 | — |
+| **must** | Run time vs unkernel (worst) | below 1 | 0.35 | 0.33 | ✅ |
+| goal | Run time vs unkernel (mean) | at most 0.25 | 0.23 | 0.22 | ✅ |
+| **must** | Run time vs go-linux (worst) | below 1 | 0.71 | 0.71 | ✅ |
+| goal | Run time vs go-linux (mean) | at most 0.70 | 0.60 | 0.57 | ✅ |
+| **must** | Run time vs unkernel, both interpreting (worst) | below 1 | 0.75 | 0.74 | ✅ |
+| goal | Run time vs unkernel, both interpreting (mean) | at most 0.60 | 0.71 | 0.70 | ⚠️ not reached yet |
+| **must** | Peak memory vs unkernel (worst) | below 1 | 0.31 | 0.31 | ✅ |
+| goal | Peak memory vs unkernel (mean) | at most 0.50 | 0.21 | 0.22 | ✅ |
+| goal | Instructions vs unkernel (mean) | at most 0.40 | 0.18 | 0.18 | ✅ |
+| goal | Start from a snapshot vs a native process | at most 1.50 | 6.19 | 3.80 | ⚠️ not reached yet |
+| goal | Start from a snapshot (ms) | at most 2 | 1.06 | 0.63 | ✅ |
+| goal | Peak memory of a machine from a snapshot (MB) | at most 16 | 9.44 | 9.00 | ✅ |
+| **must** | Boot vs unkernel | below 1 | 0.11 | 0.06 | ✅ |
+| goal | Boot (ms) | at most 20 | 24.18 | 11.29 | ✅ |
+| record | First boot (ms) | at most 20 | — | 14.62 | — |
+| record | Size of a snapshot (MB) | at most 16 | 16.74 | 24.94 | — |
+| record | Room for a snapshot on the disk (MB) | at most 16 | — | 14.87 | — |
 
 ## Details
 
@@ -30,50 +31,50 @@
 
 | Compared with | loop | clock | spawn | file | sort | sha256 |
 |---|---:|---:|---:|---:|---:|---:|
-| unkernel | 0.12 | 0.13 | 0.25 | 0.34 | 0.14 | 0.24 |
-| go-linux | 0.69 | 0.62 | 0.26 | 0.45 | 0.65 | 0.58 |
+| unkernel | 0.15 | 0.18 | 0.24 | 0.33 | 0.17 | 0.31 |
+| go-linux | 0.67 | 0.64 | 0.34 | 0.48 | 0.68 | 0.71 |
 
 **Run time, ms**
 
 | Engine | loop | clock | spawn | file | sort | sha256 |
 |---|---:|---:|---:|---:|---:|---:|
-| blood-linux | 567.1 | 224.2 | 43.2 | 113.7 | 377.4 | 88.9 |
-| unkernel in Node.js, with its JIT | 4633.6 | 1766.3 | 173.0 | 338.0 | 2619.6 | 367.3 |
-| go-linux, with its JIT for basic blocks | 820.7 | 363.4 | 165.3 | 255.4 | 582.6 | 154.4 |
-| blood-linux without translation | 6187.2 | 1693.3 | 97.1 | 840.3 | 4090.5 | 2095.2 |
-| unkernel in Node.js, without its JIT | 9142.7 | 2689.7 | 185.7 | 1248.2 | 6223.0 | 3127.8 |
+| blood-linux | 371.0 | 153.3 | 17.8 | 107.6 | 250.8 | 73.4 |
+| unkernel in Node.js, with its JIT | 2547.6 | 863.0 | 73.0 | 324.0 | 1434.8 | 237.1 |
+| go-linux, with its JIT for basic blocks | 556.7 | 239.9 | 52.0 | 224.8 | 370.2 | 103.7 |
+| blood-linux without translation | 4866.6 | 1315.2 | 49.9 | 684.5 | 3224.8 | 1535.6 |
+| unkernel in Node.js, without its JIT | 6648.2 | 1823.3 | 85.6 | 927.7 | 4576.8 | 2111.9 |
 
 **Peak memory of the process, MB**
 
 | Engine | loop | clock | spawn | file | sort | sha256 |
 |---|---:|---:|---:|---:|---:|---:|
-| blood-linux | 40.1 | 37.7 | 37.6 | 73.2 | 42.4 | 37.6 |
-| unkernel in Node.js, with its JIT | 199.5 | 206.5 | 211.7 | 234.2 | 207.3 | 195.2 |
-| go-linux, with its JIT for basic blocks | 94.9 | 95.4 | 95.0 | 128.7 | 97.3 | 94.1 |
-| blood-linux without translation | 34.9 | 34.7 | 34.7 | 68.5 | 36.9 | 35.1 |
-| unkernel in Node.js, without its JIT | 158.9 | 160.8 | 163.6 | 193.0 | 166.7 | 161.4 |
+| blood-linux | 40.9 | 38.4 | 38.2 | 74.1 | 43.1 | 38.4 |
+| unkernel in Node.js, with its JIT | 196.6 | 197.4 | 196.0 | 237.7 | 199.6 | 195.7 |
+| go-linux, with its JIT for basic blocks | 95.6 | 95.4 | 97.4 | 129.3 | 97.5 | 94.4 |
+| blood-linux without translation | 34.8 | 35.0 | 34.7 | 68.6 | 37.0 | 35.0 |
+| unkernel in Node.js, without its JIT | 160.0 | 162.0 | 159.6 | 187.8 | 163.7 | 158.4 |
 
 **Million instructions, boot not included**
 
 | Engine | loop | clock | spawn | file | sort | sha256 |
 |---|---:|---:|---:|---:|---:|---:|
-| blood-linux | 6234.6 | 2244.2 | 248.2 | 1096.0 | 4769.1 | 1428.9 |
-| unkernel in Node.js, with its JIT | 48068.3 | 16708.4 | 1590.1 | 3078.0 | 34086.8 | 5338.4 |
-| go-linux, with its JIT for basic blocks | 8882.3 | 3307.1 | 514.7 | 2043.1 | 7360.4 | 2179.8 |
-| blood-linux without translation | 72912.5 | 19631.1 | 768.6 | 11207.4 | 54732.9 | 30903.2 |
-| unkernel in Node.js, without its JIT | 120127.5 | 32494.2 | 1605.4 | 17899.6 | 90283.5 | 48481.9 |
+| blood-linux | 6014.5 | 2240.3 | 247.3 | 1099.3 | 4725.7 | 1428.3 |
+| unkernel in Node.js, with its JIT | 47140.4 | 16491.8 | 1551.9 | 3088.5 | 32647.5 | 5313.0 |
+| go-linux, with its JIT for basic blocks | 8817.0 | 3275.2 | 514.3 | 2080.9 | 7355.1 | 2173.6 |
+| blood-linux without translation | 72911.8 | 19630.9 | 768.8 | 11207.4 | 54741.6 | 30902.7 |
+| unkernel in Node.js, without its JIT | 120101.6 | 32500.0 | 1606.0 | 17899.4 | 90213.6 | 48439.5 |
 
 **Starting**, medians
 
 | What | Answer, ms | End, ms | Peak, MB |
 |---|---:|---:|---:|
-| A native process: /bin/true, start to end | 0.59 | 0.59 | 3.12 |
-| A native process: BusyBox sh answers | 0.38 | 0.46 | 3.12 |
-| blood-linux from a snapshot: its shell answers | 1.38 | 3.04 | 9.44 |
-| blood-linux boots: its shell answers | 20.97 | 21.82 | 37.30 |
-| blood-linux boots for the first time: its shell answers | 25.76 | 26.85 | 37.02 |
-| unkernel boots: its shell answers | 314.64 | 381.00 | 195.96 |
-| go-linux boots: its shell answers | 315.38 | 321.56 | 93.61 |
+| A native process: /bin/true, start to end | 0.24 | 0.24 | 2.98 |
+| A native process: BusyBox sh answers | 0.17 | 0.20 | 2.98 |
+| blood-linux from a snapshot: its shell answers | 0.63 | 1.56 | 9.00 |
+| blood-linux boots: its shell answers | 11.29 | 11.66 | 36.99 |
+| blood-linux boots for the first time: its shell answers | 14.62 | 15.18 | 36.68 |
+| unkernel boots: its shell answers | 198.70 | 250.99 | 201.79 |
+| go-linux boots: its shell answers | 191.47 | 195.28 | 94.25 |
 
 ## How it is measured
 
@@ -100,3 +101,4 @@
 | `boot.ms` | Boot (ms) | The same time for blood-linux alone. The code that the first machine has translated is kept for the others |
 | `boot.first.ms` | First boot (ms) | The same time for a machine that finds no code from an earlier one and translates all of it |
 | `snapshot.mb` | Size of a snapshot (MB) | The file with a machine whose shell waits for its first command |
+| `snapshot.disk.mb` | Room for a snapshot on the disk (MB) | What that file takes there. Long parts of it that are 0 are not stored |
