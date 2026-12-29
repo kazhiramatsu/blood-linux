@@ -15,7 +15,7 @@
 #endif
 
 enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 32768 + PAGES * 1024 + PAGES * 67 };
-enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, CODE_ADDRESS = 54, ITSELF = 61, COUNTS = 53248, NOWHERE = COUNTS + 8 };
+enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, COUNTS = 53248, NOWHERE = COUNTS + 8 };
 enum { STARTS_AT = 32768, CAREFUL_AT = 4227072, WANDERS_AT = 4358144, LINES_AT = 4489216 }; // Of the tables, as in block.blood.
 
 void wasm2blood_cpu_begin(uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn);
@@ -212,6 +212,7 @@ void wasm2blood_guest_begin(uint8_t *m) {
     state[MEMORY] = (uint64_t)m;
     state[CODE_ADDRESS] = (uint64_t)code;
     state[ITSELF] = (uint64_t)state;
+    state[TABLES] = (uint64_t)tables;
     static uint8_t nobodys[4096] __attribute__((aligned(4096)));
     state[NOWHERE] = (uint64_t)nobodys - EMPTY;
     wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);

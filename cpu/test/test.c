@@ -314,6 +314,7 @@ enum { P_RD = 1, P_RD_SP = 2, P_RN = 4, P_RN_SP = 8, P_RM = 16, P_RA = 64 };
 u32 wasm2blood_test_plan(u32 w, u32 host);
 // In place of the kernel's emulator: branches here, everything else by the processor itself, an instruction at a time.
 static u32 one_step(regs_t *r) {
+    if (r->pc & 3) return 5;
     u64 at = place(r->pc), pc = r->pc;
     if (!at && moving) { *q(CPU + 24) += 1; *q(CPU + 40) = 2 | 2ull << 32; *q(CPU + 48) = pc; return 2; }
     if (!at) { printf("no code at %llx\n", (unsigned long long)pc); exit(1); }
@@ -568,7 +569,7 @@ static int nowhere(void) {
 // Functions on pages that go away, come back and hold other code each time. A call has to find what is there now, and one
 // to a page that is not there has to come back as a fault, after which nothing old may be found either.
 static int moved(void) {
-    enum { PLACES = 12, COPIES = 40, POOL = 0x2000000 }; static const u64 at = 0x5000000; int bad = 0, calls = 0, missing = 0, holds[PLACES], adds[COPIES];
+    enum { PLACES = 12, COPIES = 40, POOL = 0x2000000 }; static const u64 at = 0x5000000; int bad = 0, calls = 0, missing = 0, odd = 0, holds[PLACES], adds[COPIES];
     u32 *code = (u32 *)(m + CODE); for (int i = 0; i < 8; i++) code[i] = 0xd63f0000 | (i + 1) << 5; code[8] = 0xd4000001; wasm2blood_guest_flush(GUEST, GUEST + 4096);
     for (int i = 0; i < COPIES; i++) { u32 *f = (u32 *)(m + POOL + i * 4096); adds[i] = i + 1; for (int k = 0; k < 1024; k += 2) { f[k] = 0x91000000 | (i + 1) << 10; f[k + 1] = 0xd65f03c0; } } // add x0,x0,#i+1; ret
     for (int i = 0; i < PLACES; i++) holds[i] = -1;
@@ -586,12 +587,13 @@ static int moved(void) {
         regs_t r; memset(&r, 0, sizeof r); r.pc = GUEST; r.sp = STACK;
         u64 want = 0, pc = GUEST + 36; u32 event = 1;
         for (int i = 1; i < 9; i++) r.x[i] = at + (rnd() % PLACES) * 4096 + (rnd() % 4) * 8;
-        for (int i = 1; i < 9; i++) { int c = holds[(r.x[i] - at) >> 12]; if (c < 0) { event = 2; pc = r.x[i]; missing++; break; } want += adds[c]; calls++; }
+        if (rnd() % 8 == 0) r.x[1 + rnd() % 8] += 1 + rnd() % 3; // No instruction is there, whatever the page holds.
+        for (int i = 1; i < 9; i++) { int c = holds[(r.x[i] - at) >> 12]; if (r.x[i] & 3) { event = 5; pc = r.x[i]; odd++; break; } if (c < 0) { event = 2; pc = r.x[i]; missing++; break; } want += adds[c]; calls++; }
         u32 e = guest_run(&r, 1000);
         if (e != event || r.x[0] != want || r.pc != pc) { if (bad++ < 9) printf("moved: round %d: event %u, not %u; at %llx, not %llx; sum %llu, not %llu\n", round, e, event, (unsigned long long)r.pc, (unsigned long long)pc, (unsigned long long)r.x[0], (unsigned long long)want); }
     }
     program = moving = 0;
-    printf("moved code: %d calls, %d of them to pages that are not there, %d rounds went wrong\n", calls + missing, missing, bad);
+    printf("moved code: %d calls, %d of them to pages that are not there and %d to odd addresses, %d rounds went wrong\n", calls + missing + odd, missing, odd, bad);
     return bad;
 }
 int wasm2blood_test_all(void) {

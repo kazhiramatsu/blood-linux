@@ -46,6 +46,8 @@ const SPILLED: u32 = 464
 const WANDERED: u32 = 480
 /// The address of the state.
 const ITSELF: u32 = 488
+/// The address of the tables of `block.blood`.
+const TABLES: u32 = 496
 /// For each access in the code, as long as there are enough: the address of the TLB's pair that it needed last.
 const SLOTS: u32 = 512
 const SLOT_COUNT: u32 = 4000
@@ -202,6 +204,7 @@ fn common(mut c: [u32]) -> Common {
     sub(mut c, mut o, T1, T1, T0)
     put(mut c, mut o, 0xb5000000 | 2 << 5 | T1)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
+    find_code(mut c, mut o)
     number(mut c, mut o, T1, LOOKUP.to_u64())
     // T0: the guest's address, T1: why, T2: where to go on.
     made.leave = o.at
@@ -247,6 +250,84 @@ fn common(mut c: [u32]) -> Common {
     made.find_write = walk_tables(mut c, mut o, true)
     made.end = o.at
     made
+}
+
+/// Looks for the address in T0 among the code of the pages that are known to be what they were, puts it into a table of jumps,
+/// and goes there. What `code_page` and `note_jump` do, but it need not leave the translated code: after a change to another
+/// process both tables are empty, and hundreds of jumps come by here. Goes on behind this if there is no such code. T1 and T2
+/// are lost. The flags stay as they are.
+priv fn find_code(mut c: [u32], mut o: Out) {
+    let a: u32 = 9
+    let b: u32 = 10
+    put(mut c, mut o, 0xa9000000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
+    // No instruction is there: the kernel has to know.
+    low_bits(mut c, mut o, a, T0, 2)
+    let odd = o.at
+    put(mut c, mut o, 0xb5000000 | a)
+    load(mut c, mut o, T1, TABLES)
+    put(mut c, mut o, 0xd3400000 | 12 << 16 | 21 << 10 | T0 << 5 | b)
+    put(mut c, mut o, 0xb8607800 | b << 16 | T1 << 5 | T2) // ldr w(T2), [T1, b, lsl #2]
+    // The pages of the bucket. T2 is the number of the next one and 1.
+    let next = o.at
+    put(mut c, mut o, 0xb4000000 | T2)
+    add(mut c, mut o, b, T1, T2, 4)
+    let record = (PAGES_AT - PAGE_WORDS) * 4
+    put(mut c, mut o, 0xf9400000 | record / 8 << 10 | b << 5 | a)
+    put(mut c, mut o, 0xb9400000 | (record + 8) / 4 << 10 | b << 5 | T2)
+    put(mut c, mut o, 0xcb400000 | T0 << 16 | 12 << 10 | a << 5 | a) // sub a, a, T0, lsr #12
+    put(mut c, mut o, 0xb5000000 | a)
+    let _other = aim(mut c, o.at - 1, next)
+    put(mut c, mut o, 0xb9400000 | (record + 12) / 4 << 10 | b << 5 | a)
+    put(mut c, mut o, 0xb9400000 | ROUND * 2 << 10 | ST << 5 | T1)
+    sub(mut c, mut o, a, a, T1)
+    load(mut c, mut o, T1, TABLES)
+    put(mut c, mut o, 0xb5000000 | a)
+    let _older = aim(mut c, o.at - 1, next)
+    // Where the code for the instruction starts.
+    sub(mut c, mut o, b, b, T1)
+    add(mut c, mut o, T1, T1, b, 8)
+    put(mut c, mut o, 0x91400000 | (STARTS_AT * 4 / 4096 - 1) << 10 | T1 << 5 | T1)
+    put(mut c, mut o, 0xd3400000 | 2 << 16 | 11 << 10 | T0 << 5 | b)
+    put(mut c, mut o, 0xb8607800 | b << 16 | T1 << 5 | T2)
+    let absent = o.at
+    put(mut c, mut o, 0xb4000000 | T2)
+    load(mut c, mut o, b, CODE_ADDRESS * 8)
+    add(mut c, mut o, T2, b, T2, 2)
+    // Its entry, or the one in the second table if another address has that. An empty one holds an address of another entry.
+    put(mut c, mut o, 0xd3400000 | 2 << 16 | 14 << 10 | T0 << 5 | T1)
+    add(mut c, mut o, b, ST, T1, 4)
+    put(mut c, mut o, 0x91400000 | JUMPS / 4096 << 10 | b << 5 | b)
+    put(mut c, mut o, 0xf9400000 | b << 5 | a)
+    put(mut c, mut o, 0xd3400000 | 2 << 16 | 14 << 10 | a << 5 | a)
+    sub(mut c, mut o, a, a, T1)
+    let free = o.at
+    put(mut c, mut o, 0xb5000000 | a)
+    put(mut c, mut o, 0xca400000 | T0 << 16 | 13 << 10 | T0 << 5 | T1)
+    put(mut c, mut o, 0xd3400000 | 2 << 16 | 14 << 10 | T1 << 5 | T1)
+    add(mut c, mut o, b, ST, T1, 4)
+    put(mut c, mut o, 0x91400000 | SECOND_JUMPS / 4096 << 10 | b << 5 | b)
+    let _free = aim(mut c, free, o.at)
+    put(mut c, mut o, 0xa9000000 | T2 << 10 | b << 5 | T0)
+    // The first ones are listed.
+    sub(mut c, mut o, b, b, ST)
+    put(mut c, mut o, 0xd343fc00 | b << 5 | b)
+    let used = JUMPS_USED * 8
+    put(mut c, mut o, 0x91400000 | used / 4096 << 10 | ST << 5 | a)
+    put(mut c, mut o, 0xf9400000 | used % 4096 / 8 << 10 | a << 5 | T1)
+    add_number(mut c, mut o, T0, T1, 1)
+    put(mut c, mut o, 0xf9000000 | used % 4096 / 8 << 10 | a << 5 | T0)
+    put(mut c, mut o, 0xd3400000 | JUMPS_LISTED.trailing_zeros().to_u32() << 16 | 63 << 10 | T1 << 5 | T0)
+    let full = o.at
+    put(mut c, mut o, 0xb5000000 | T0)
+    let list = JUMPS_LIST.to_u32() * 8
+    add(mut c, mut o, T0, ST, T1, 3)
+    put(mut c, mut o, 0x91400000 | list / 4096 << 10 | T0 << 5 | T0)
+    put(mut c, mut o, 0xf9000000 | list % 4096 / 8 << 10 | T0 << 5 | b)
+    let _full = aim(mut c, full, o.at)
+    put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
+    put(mut c, mut o, 0xd61f0000 | T2 << 5)
+    for from in [odd, next, absent] { let _none = aim(mut c, from, o.at) }
+    put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
 }
 
 /// Puts the page of the address in ADDRESS into the TLB and goes to T2, or to T0 if the kernel has to see to the page.
