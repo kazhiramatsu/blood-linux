@@ -1,0 +1,7 @@
+Package {
+    name: "cputest"
+    version: "0.1.0"
+    entry: "cputest.main"
+    deps: [Dep { name: "guest", source: .Path { path: "../guest" }, caps: [], allow_ffi: true }]
+    ffi: Ffi { symbols: ["wasm2blood_*"], common: Link { c_sources: ["test.c"] } }
+}

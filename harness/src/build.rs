@@ -1,10 +1,30 @@
-//! Builds the machine from the translated kernel.
+//! Builds the machine: the translated kernel, the translator of the guest's code, and the test of the latter.
 
 use crate::{
     Result, fail, kernel,
     tools::{Tools, run},
 };
 use std::{fs, path::Path};
+
+/// The translator of the guest's code, a library that the machine loads. Takes seconds.
+pub fn translator(tools: &Tools) -> Result<()> {
+    workspace(tools)?;
+    run(tools
+        .blood()
+        .args(["build", "plug", "--release", "--symbols", "--emit", "cdylib", "-o"])
+        .arg(tools.translator())
+        .current_dir(tools.root.join("cpu/plug")))
+}
+
+/// The test of the guest's processor. It needs no kernel.
+pub fn cpu_test(tools: &Tools) -> Result<()> {
+    workspace(tools)?;
+    run(tools.blood().args(["build", "cputest.main", "--release", "-o"]).arg(tools.cpu_test()).current_dir(tools.root.join("cpu/test")))
+}
+
+fn workspace(tools: &Tools) -> Result<()> {
+    Ok(fs::create_dir_all(tools.build())?)
+}
 
 /// The kernel. Takes several minutes and 11 GB of memory, so it is kept until something that it is made from changes.
 pub fn kernel(tools: &Tools) -> Result<()> {
@@ -31,6 +51,7 @@ pub fn all(tools: &Tools) -> Result<()> {
     if !cfg!(unix) {
         return fail("blood-linux runs on Linux and macOS");
     }
+    translator(tools)?;
     kernel(tools)
 }
 

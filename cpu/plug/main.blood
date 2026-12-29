@@ -1,0 +1,13 @@
+/// The translator as a library that a kernel built before can load, so that trying a change does not take a build of the kernel.
+namespace plug
+
+extern service Kernel {
+    fn use_kernel(mut m: [u8], cpu: u64, regs: u64) -> u32 = "wasm2blood_plug_run"
+}
+
+@export("wasm2blood_plug_ready") pub fn ready() -> u8 { if guest.ready() { 1 } else { 0 } }
+
+/// The kernel runs a program. A number of 0 bytes of memory: `cpu` is the address of the kernel's own emulator.
+@export("wasm2blood_plug_go") pub fn go(mut m: [u8], cpu: u64, regs: u64) -> u32 {
+    provide { Kernel } { Kernel.use_kernel(mut m, cpu, regs) }
+}

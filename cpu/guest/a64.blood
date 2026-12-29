@@ -1,0 +1,368 @@
+/// Runs the guest's arm64 code on an arm64 processor: most instructions are copied with their registers renumbered.
+namespace guest
+
+// What `plan` answers: for each register field what it names, and some flags. 0 is an instruction that is not copied.
+/// A general register, where 31 is the zero register.
+const GPR: u32 = 1
+/// A general register, where 31 is the stack pointer.
+const GPR_SP: u32 = 2
+const RD: u32 = 1
+const RN: u32 = 4
+const RM: u32 = 16
+const RA: u32 = 64
+const RD_SP: u32 = 2
+const RN_SP: u32 = 8
+/// The instruction reads its destination as well.
+const READS_RD: u32 = 256
+/// The vector registers have to be loaded.
+const VECTOR: u32 = 512
+const COPIED: u32 = 1024
+
+// Optional features of the host, as bits of HOST.
+const HAS_CRC: u32 = 1
+const HAS_LSE: u32 = 2
+const HAS_AES: u32 = 4
+const HAS_SHA2: u32 = 8
+const HAS_DOT: u32 = 16
+
+@inline(always)
+fn bits(w: u32, low: u32, count: u32) -> u32 { (w >> low) & ((1u32 << count) - 1) }
+
+/// Whether an immediate of the logical instructions is one the processor accepts.
+priv fn logical_ok(w: u32) -> bool {
+    let n = bits(w, 22, 1)
+    if n == 1 && w >> 31 == 0 { return false }
+    let imms = bits(w, 10, 6)
+    if n == 1 { return imms != 63 }
+    // The highest zero of imms gives the size of the element.
+    let size: u32 = 32
+    while size >= 2 {
+        if imms & size == 0 { return imms & (size - 1) != size - 1 }
+        size = size / 2
+    }
+    false
+}
+
+/// How an instruction that touches nothing but registers is copied.
+pub fn plan(w: u32, host: u32) -> u32 {
+    let wide = w >> 31 == 1
+    match bits(w, 25, 4) {
+        8 | 9 => immediate(w, wide)
+        5 | 13 => register(w, wide, host)
+        7 | 15 => vector(w, wide, host)
+        _ => 0
+    }
+}
+
+priv fn immediate(w: u32, wide: bool) -> u32 {
+    let opc = bits(w, 29, 2)
+    match bits(w, 23, 3) {
+        2 => COPIED | RN_SP | (if opc & 1 == 1 { RD } else { RD_SP })
+        4 => {
+            if !logical_ok(w) { return 0 }
+            COPIED | RN | (if opc == 3 { RD } else { RD_SP })
+        }
+        5 => {
+            if opc == 1 || !wide && bits(w, 22, 1) == 1 { return 0 }
+            if opc == 3 { COPIED | RD | READS_RD } else { COPIED | RD }
+        }
+        6 => {
+            if opc == 3 || wide != (bits(w, 22, 1) == 1) || !wide && (bits(w, 21, 1) == 1 || bits(w, 15, 1) == 1) { return 0 }
+            if opc == 1 { COPIED | RD | RN | READS_RD } else { COPIED | RD | RN }
+        }
+        7 => {
+            if opc != 0 || bits(w, 21, 1) == 1 || wide != (bits(w, 22, 1) == 1) || !wide && bits(w, 15, 1) == 1 { return 0 }
+            COPIED | RD | RN | RM
+        }
+        _ => 0
+    }
+}
+
+priv fn register(w: u32, wide: bool, host: u32) -> u32 {
+    let three = COPIED | RD | RN | RM
+    if bits(w, 28, 1) == 0 {
+        if bits(w, 24, 1) == 0 { return if !wide && bits(w, 15, 1) == 1 { 0 } else { three } }
+        if bits(w, 21, 1) == 0 {
+            return if bits(w, 22, 2) == 3 || !wide && bits(w, 15, 1) == 1 { 0 } else { three }
+        }
+        if bits(w, 22, 2) != 0 || bits(w, 10, 3) > 4 { return 0 }
+        return COPIED | RN_SP | RM | (if bits(w, 29, 1) == 1 { RD } else { RD_SP })
+    }
+    let op = bits(w, 21, 4)
+    if op >= 8 {
+        if bits(w, 29, 2) != 0 { return 0 }
+        return match op {
+            8 => three | RA
+            9 | 13 => if wide { three | RA } else { 0 }
+            10 | 14 => if wide && bits(w, 15, 1) == 0 && bits(w, 10, 5) == 31 { three } else { 0 }
+            _ => 0
+        }
+    }
+    match op {
+        0 => if bits(w, 10, 6) == 0 { three } else { 0 }
+        2 => {
+            if bits(w, 29, 1) == 0 || bits(w, 10, 1) == 1 || bits(w, 4, 1) == 1 { return 0 }
+            if bits(w, 11, 1) == 1 { COPIED | RN } else { COPIED | RN | RM }
+        }
+        4 => if bits(w, 29, 1) == 1 || bits(w, 11, 1) == 1 { 0 } else { three }
+        6 => {
+            if bits(w, 29, 1) == 1 { return 0 }
+            let code = bits(w, 10, 6)
+            if bits(w, 30, 1) == 1 {
+                if bits(w, 16, 5) != 0 || code > 5 || code == 3 && !wide { return 0 }
+                return COPIED | RD | RN
+            }
+            if code == 2 || code == 3 || code >= 8 && code <= 11 { return three }
+            if code >= 16 && code <= 23 && host & HAS_CRC != 0 && wide == (code & 3 == 3) { return three }
+            0
+        }
+        _ => 0
+    }
+}
+
+priv fn vector(w: u32, wide: bool, host: u32) -> u32 {
+    let all = COPIED | VECTOR
+    let kind = bits(w, 22, 2)
+    if bits(w, 24, 5) == 30 && bits(w, 29, 2) == 0 { return scalar(w, wide, kind) }
+    if bits(w, 24, 8) == 31 { return if kind <= 1 { all } else { 0 } }
+    if wide { return 0 }
+    // Vectors: the forms of ARMv8.0, without the half-precision ones.
+    let quad = bits(w, 30, 1) == 1
+    let top = bits(w, 24, 5)
+    if top == 14 { return simd(w, quad, kind, host) }
+    if top == 15 { return simd_immediate(w, quad, kind) }
+    if quad && (top == 30 || top == 31) { return simd_scalar(w, top, kind, host) }
+    0
+}
+
+priv fn scalar(w: u32, wide: bool, kind: u32) -> u32 {
+    let all = COPIED | VECTOR
+    if bits(w, 21, 1) == 0 {
+        if kind > 1 || !wide && bits(w, 15, 1) == 0 { return 0 }
+        return match bits(w, 16, 5) {
+            2 | 3 => all | RN
+            24 | 25 => all | RD
+            _ => 0
+        }
+    }
+    if bits(w, 10, 6) == 0 {
+        let mode = bits(w, 16, 5)
+        if mode == 14 || mode == 15 {
+            return if kind == 2 && wide { all | (if mode == 14 { RD } else { RN }) } else { 0 }
+        }
+        if kind > 1 { return 0 }
+        if mode == 6 || mode == 7 {
+            return if wide == (kind == 1) { all | (if mode == 6 { RD } else { RN }) } else { 0 }
+        }
+        return match mode & 7 {
+            0 | 1 => all | RD
+            2 | 3 => if mode < 8 { all | RN } else { 0 }
+            4 | 5 => if mode < 8 { all | RD } else { 0 }
+            _ => 0
+        }
+    }
+    if wide { return 0 }
+    if bits(w, 10, 5) == 16 {
+        let code = bits(w, 15, 6)
+        if kind == 3 { return if code == 4 || code == 5 { all } else { 0 } }
+        if kind == 2 || code > 15 || code == 6 || code == 13 || code == 4 + kind { return 0 }
+        return all
+    }
+    if kind > 1 { return 0 }
+    if bits(w, 10, 4) == 8 { return if bits(w, 14, 2) == 0 && bits(w, 0, 3) == 0 { all } else { 0 } }
+    if bits(w, 10, 3) == 4 { return if bits(w, 5, 5) == 0 { all } else { 0 } }
+    if bits(w, 10, 2) == 2 { return if bits(w, 12, 4) <= 8 { all } else { 0 } }
+    if bits(w, 10, 2) == 0 { return 0 }
+    all
+}
+
+priv fn simd(w: u32, quad: bool, size: u32, host: u32) -> u32 {
+    let all = COPIED | VECTOR
+    let upper = bits(w, 29, 1)
+    if bits(w, 21, 1) == 1 {
+        if bits(w, 10, 1) == 1 { return if same_ok(bits(w, 11, 5), upper, size, quad) { all } else { 0 } }
+        if bits(w, 11, 1) == 0 { return if different_ok(bits(w, 12, 4), upper, size) { all } else { 0 } }
+        let code = bits(w, 12, 5)
+        return match bits(w, 17, 4) {
+            0 => if two_ok(code, upper, size, quad) { all } else { 0 }
+            8 => if across_ok(code, upper, size, quad) { all } else { 0 }
+            4 => if quad && upper == 0 && size == 0 && code >= 4 && code <= 7 && host & HAS_AES != 0 { all } else { 0 }
+            _ => 0
+        }
+    }
+    if bits(w, 15, 1) == 1 {
+        // Extra: only the dot products.
+        return if bits(w, 10, 6) == 37 && size == 2 && host & HAS_DOT != 0 { all } else { 0 }
+    }
+    if upper == 1 && bits(w, 10, 1) == 0 {
+        return if size == 0 && (quad || bits(w, 14, 1) == 0) { all } else { 0 }
+    }
+    if bits(w, 10, 1) == 0 {
+        if bits(w, 11, 1) == 0 { return if size == 0 { all } else { 0 } }
+        // ZIP, UZP and TRN.
+        let code = bits(w, 12, 3)
+        return if upper == 0 && code & 3 != 0 && (size != 3 || quad) { all } else { 0 }
+    }
+    if size != 0 { return 0 }
+    // Moves between vectors and general registers.
+    let lane = bits(w, 16, 5)
+    if lane & 15 == 0 { return 0 }
+    let double = lane & 7 == 0
+    if upper == 1 {
+        return if quad { all } else { 0 }
+    }
+    match bits(w, 11, 4) {
+        0 => if double && !quad { 0 } else { all }
+        1 => if double && !quad { 0 } else { all | RN }
+        3 => if quad { all | RN } else { 0 }
+        5 => if quad { if double { 0 } else { all | RD } } else { if lane & 3 == 0 { 0 } else { all | RD } }
+        7 => if double == quad { all | RD } else { 0 }
+        _ => 0
+    }
+}
+
+/// Three vectors of one shape.
+priv fn same_ok(code: u32, upper: u32, size: u32, quad: bool) -> bool {
+    if code < 24 {
+        return match code {
+            3 => true
+            0 | 2 | 4 | 12 | 13 | 14 | 15 | 18 | 20 | 21 => size != 3
+            19 => if upper == 1 { size == 0 } else { size != 3 }
+            22 => size == 1 || size == 2
+            23 => upper == 0 && (size != 3 || quad)
+            _ => size != 3 || quad
+        }
+    }
+    // Floating point: the low bit of the size tells doubles, the high one belongs to the operation.
+    if size & 1 == 1 && !quad { return false }
+    let second = size >= 2
+    match code {
+        24 | 26 | 30 => true
+        25 => upper == 0
+        27 => !second
+        28 => upper == 1 || !second
+        29 => upper == 1
+        _ => upper == 0 || !second
+    }
+}
+
+priv fn different_ok(code: u32, upper: u32, size: u32) -> bool {
+    if size == 3 { return false }
+    match code {
+        9 | 11 | 13 => upper == 0 && size != 0
+        14 => upper == 0 && size == 0
+        15 => false
+        _ => true
+    }
+}
+
+/// One vector in, one out.
+priv fn two_ok(code: u32, upper: u32, size: u32, quad: bool) -> bool {
+    let float = size & 1 == 0 || quad
+    match code {
+        0 => if upper == 0 { size != 3 } else { size <= 1 }
+        1 => upper == 0 && size == 0
+        2 | 4 | 6 => size != 3
+        5 => if upper == 0 { size == 0 } else { size <= 1 }
+        3 | 7 | 8 | 9 | 11 => size != 3 || quad
+        10 => upper == 0 && (size != 3 || quad)
+        18 | 20 => size != 3
+        19 => upper == 1 && size != 3
+        12 | 13 => size >= 2 && float
+        14 => upper == 0 && size >= 2 && float
+        15 => size >= 2 && float
+        22 => if upper == 0 { size <= 1 } else { size == 1 }
+        23 => upper == 0 && size <= 1
+        24 | 25 => float && (upper == 0 || size <= 1 || code == 25)
+        26 | 27 => float
+        28 => if size >= 2 { size == 2 } else { float }
+        29 => float
+        31 => upper == 1 && size >= 2 && float
+        _ => false
+    }
+}
+
+priv fn across_ok(code: u32, upper: u32, size: u32, quad: bool) -> bool {
+    let shape = size == 0 || size == 1 || size == 2 && quad
+    match code {
+        3 | 10 | 26 => shape
+        27 => upper == 0 && shape
+        12 | 15 => upper == 1 && quad && size & 1 == 0
+        _ => false
+    }
+}
+
+/// Vectors with an immediate: MOVI and its kin, shifts, and one operand as a lane.
+priv fn simd_immediate(w: u32, quad: bool, size: u32) -> u32 {
+    let all = COPIED | VECTOR
+    let upper = bits(w, 29, 1)
+    if bits(w, 10, 1) == 0 {
+        let code = bits(w, 12, 4)
+        let whole = size == 1 || size == 2
+        let float = size == 2 || size == 3 && quad && bits(w, 21, 1) == 0
+        let ok = match code {
+            0 | 4 => upper == 1 && whole
+            2 | 6 | 10 => whole
+            3 | 7 | 11 => upper == 0 && whole
+            8 => upper == 0 && whole
+            12 | 13 => upper == 0 && whole
+            1 | 5 => upper == 0 && float
+            9 => float
+            _ => false
+        }
+        return if ok { all } else { 0 }
+    }
+    if bits(w, 23, 1) == 1 { return 0 }
+    let shift = bits(w, 19, 4)
+    if shift == 0 {
+        if bits(w, 11, 1) == 1 { return 0 }
+        return if bits(w, 12, 4) == 15 && upper == 1 && !quad { 0 } else { all }
+    }
+    if shift >= 8 && !quad && bits(w, 11, 5) < 16 { return 0 }
+    let code = bits(w, 11, 5)
+    let ok = match code {
+        0 | 2 | 4 | 6 => true
+        8 | 12 => upper == 1
+        10 => true
+        14 => true
+        16 | 17 => shift < 8
+        18 | 19 => shift < 8
+        20 => shift < 8
+        28 | 31 => shift >= 4 && (shift < 8 || quad)
+        _ => false
+    }
+    if ok { all } else { 0 }
+}
+
+/// Scalars in vector registers: only the common forms.
+priv fn simd_scalar(w: u32, top: u32, size: u32, host: u32) -> u32 {
+    let all = COPIED | VECTOR
+    let upper = bits(w, 29, 1)
+    if top == 31 { return 0 }
+    let low = bits(w, 10, 2)
+    if bits(w, 21, 1) == 0 {
+        if upper == 1 || size != 0 || bits(w, 15, 1) == 1 { return 0 }
+        // DUP of a lane, and SHA-1 and SHA-256 with three registers.
+        if low == 1 { return if bits(w, 11, 4) == 0 && bits(w, 16, 4) != 0 { all } else { 0 } }
+        return if low == 0 && bits(w, 12, 3) != 7 && host & HAS_SHA2 != 0 { all } else { 0 }
+    }
+    let code = bits(w, 12, 5)
+    if low & 1 == 1 {
+        return match bits(w, 11, 5) {
+            6 | 7 | 8 | 10 | 16 | 17 => if size == 3 { all } else { 0 }
+            _ => 0
+        }
+    }
+    if low == 0 { return 0 }
+    match bits(w, 17, 4) {
+        0 => match code {
+            8 | 9 | 11 => if size == 3 { all } else { 0 }
+            29 => if size <= 1 { all } else { 0 }
+            27 => if size >= 2 { all } else { 0 }
+            _ => 0
+        }
+        4 => if upper == 0 && size == 0 && code <= 2 && host & HAS_SHA2 != 0 { all } else { 0 }
+        8 => if upper == 0 && size == 3 && code == 27 { all } else { 0 }
+        _ => 0
+    }
+}

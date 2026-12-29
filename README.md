@@ -25,7 +25,7 @@ The idea comes from goccy's [go-linux](https://github.com/goccy/go-linux), which
 
 GitHub Actions measures all of this again on every push to `main`, on Linux on ARM. The numbers are in [KPI.md](../kpi/KPI.md) and the data behind the charts is in [history.tsv](../kpi/history.tsv), both on the `kpi` branch.
 
-unkernel runs in Node.js here, with its JIT, and go-linux with its JIT for basic blocks. blood-linux interprets the guest's code. All three run the same BusyBox on a kernel with one processor.
+unkernel runs in Node.js here, with its JIT, and go-linux with its JIT for basic blocks. All three run the same BusyBox on a kernel with one processor.
 
 ## Usage
 
@@ -41,25 +41,38 @@ The machine is `target/machine/blood-linux`. `poweroff -f` ends it. It takes its
 | Variable | Meaning |
 |---|---|
 | `LINUX_INITRD` | the initramfs, `target/machine/initrd` |
+| `LINUX_GUEST` | the translator of the guest's code, `target/machine/translator.so`; without it, the code is interpreted |
 
 ## How it works
 
 1. **The kernel** (`harness/src/kernel.rs`): takes unkernel's Wasm module, gives it a memory of its own, translates it with wasm2blood and connects it to the host.
 2. **The host** (`machine/`): what the kernel asks of the outside. A console, clocks, random numbers, and a stack for each task.
-3. **The guest's processor**: programs in the machine are ordinary arm64 programs for Linux. unkernel's emulator runs them, which is the slowest part by far.
+3. **The guest's processor** (`cpu/guest/`): programs in the machine are ordinary arm64 programs for Linux. unkernel has an emulator for them, which was the slowest part by far. blood-linux translates their code while it runs.
+
+### The guest's processor
+
+Guest and host are both arm64, so most instructions are copied as they are, with some registers renumbered. What touches memory cannot be copied: the guest's addresses are its own, and every access has to go through the page tables that the guest's kernel keeps.
+
+- **Memory**: each access looks up its page in a table of 4,096 entries, which takes six or seven instructions. Several accesses with the same base register share one lookup. On a miss, translated code walks the kernel's page tables itself.
+- **Control flow**: up to 12 blocks are translated in one go, and blocks jump to each other directly. Returns and indirect jumps go through a hash table.
+- **Changed code**: a page that holds translated code is compared with its copy before it runs again.
+- **What it does not know** goes to unkernel's emulator, one instruction at a time.
+
+Mistakes here show up as random crashes in the guest, so `cpu/test` compares translated code with the processor itself: each instruction, random sequences, compiled C functions, and whole BusyBox programs whose pages move while they run.
 
 ## What works
 
-- **Hosts**: Linux on ARM.
+- **Hosts**: Linux on ARM. The translator of the guest's code also passes its tests on macOS on ARM, but the whole machine has not been tried there. On x86-64 there is no translator yet, so the guest's code is interpreted.
 - **The guest**: one processor, a console, and an initramfs with BusyBox, and 256 MB of memory.
 - **Missing**: disks, network, more than one processor, x86-64 programs. unkernel and go-linux have all of these.
 
 ## Development
 
-The yardstick is unkernel: blood-linux **must be faster** than unkernel in Node.js when both interpret the guest's code, **and need less memory** in every workload, and all outputs must be the same. Beyond that, the goals are to beat unkernel with its JIT, to beat go-linux and to start a machine as fast as a process. CI fails if a condition is missed or a value gets worse than in the previous commit.
+The yardstick is unkernel: blood-linux **must be faster and need less memory** than unkernel in Node.js in every workload, and all outputs must be the same. Beyond that, the goals are to beat go-linux and to start a machine as fast as a process. CI fails if a condition is missed or a value gets worse than in the previous commit.
 
 ```sh
-cargo harness check         # formatting, lints
+cargo harness check         # formatting, lints, and the guest's processor against the host's
+cargo harness translator    # build only the translator of the guest's code (seconds)
 cargo harness measure       # measure and judge the KPIs, draw the charts
 cargo harness definitions   # how each KPI is measured
 ```

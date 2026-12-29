@@ -1,0 +1,324 @@
+namespace guest
+
+// Registers of the host. The guest's others keep their numbers; those whose place is taken live in the state.
+const T0: u32 = 16
+const T1: u32 = 17
+const T2: u32 = 27
+/// While a run of accesses lasts: the address of the host for the base register as it was at the start of the run.
+const RUN: u32 = 25
+/// Points at the state.
+const ST: u32 = 28
+/// Instructions that may still run.
+const LEFT: u32 = 26
+/// Holds the guest's stack pointer.
+const HOST_SP: u32 = 15
+priv const AWAY: u32 = 0x1e078000
+
+// The state: an array of 64-bit words, here as byte offsets. The registers x0 to x30 and sp come first.
+const PC: u32 = 256
+const FLAGS: u32 = 264
+const BUDGET: u32 = 272
+const INFO: u32 = 280
+const RESUME: u32 = 288
+const ADDRESS: u32 = 296
+/// Whether the vector registers are the guest's.
+const LIVE: u32 = 304
+/// Where the guest's vector registers are kept, as an address of the host.
+const VECTORS: u32 = 312
+const THREAD: u32 = 320
+const MONITOR: u32 = 328
+const MONITORED: u32 = 336
+const FPCR: u32 = 344
+const FPSR: u32 = 352
+const RUN_KEPT: u32 = 360
+/// How many entries of the TLB were filled since it was emptied; the first of them are listed.
+const TLB_USED: u32 = 416
+const TLB_LIST: u32 = 393856
+const TLB_LISTED: u64 = 512
+// For the walk through the kernel's page tables: how many pages there are, where the first table and the first page are,
+// where to go if the kernel has to see to the page, and two registers.
+const LIMIT: u32 = 424
+const ROOT: u32 = 440
+const PHYSICAL: u32 = 448
+const FAILED: u32 = 456
+const SPILLED: u32 = 464
+/// Pairs for reading and pairs for writing: the page, and what to add to get an address of the host.
+const TLB: u32 = 480
+const TLB_ENTRIES: u64 = 4096
+/// Pairs: an address of the guest, and the code of the host for it.
+const JUMPS: u32 = 131552
+const JUMP_ENTRIES: u64 = 8192
+/// Another table of as many entries, for addresses whose entry in the first one is taken.
+const SECOND_JUMPS: u32 = 262624
+
+// Why translated code came back.
+const LOOKUP: u32 = 1
+const MISS_READ: u32 = 2
+const MISS_WRITE: u32 = 3
+const INTERPRET: u32 = 4
+const SPENT: u32 = 5
+
+/// The code being made: where the next word goes.
+@derive(Copy)
+struct Out { at: u64 }
+
+@inline
+fn put(mut c: [u32], mut o: Out, w: u32) {
+    c[o.at] = w
+    o.at += 1
+}
+
+/// Whether the guest's register has one of the host's for itself.
+@inline
+fn held(r: u32) -> bool { (AWAY >> r) & 1 == 0 }
+
+fn load(mut c: [u32], mut o: Out, rt: u32, offset: u32) { put(mut c, mut o, 0xf9400000 | offset / 8 << 10 | ST << 5 | rt) }
+fn store(mut c: [u32], mut o: Out, rt: u32, offset: u32) { put(mut c, mut o, 0xf9000000 | offset / 8 << 10 | ST << 5 | rt) }
+fn copy_to(mut c: [u32], mut o: Out, rd: u32, rm: u32) { put(mut c, mut o, 0xaa0003e0 | rm << 16 | rd) }
+/// rd = rn + (rm << shift)
+fn add(mut c: [u32], mut o: Out, rd: u32, rn: u32, rm: u32, shift: u32) { put(mut c, mut o, 0x8b000000 | rm << 16 | shift << 10 | rn << 5 | rd) }
+fn sub(mut c: [u32], mut o: Out, rd: u32, rn: u32, rm: u32) { put(mut c, mut o, 0xcb000000 | rm << 16 | rn << 5 | rd) }
+/// rd = rn & (2^count - 1)
+fn low_bits(mut c: [u32], mut o: Out, rd: u32, rn: u32, count: u32) { put(mut c, mut o, 0x92400000 | (count - 1) << 10 | rn << 5 | rd) }
+
+/// rd = rn + n
+fn add_number(mut c: [u32], mut o: Out, rd: u32, rn: u32, n: i64) {
+    let from = rn
+    let size = if n < 0 { (0 - n).to_u32() } else { n.to_u32() }
+    let op: u32 = if n < 0 { 0xd1000000 } else { 0x91000000 }
+    if size >> 12 != 0 {
+        put(mut c, mut o, op | 1 << 22 | size >> 12 << 10 | from << 5 | rd)
+        from = rd
+    }
+    if size & 4095 != 0 || size == 0 { put(mut c, mut o, op | (size & 4095) << 10 | from << 5 | rd) }
+}
+
+fn number(mut c: [u32], mut o: Out, rd: u32, n: u64) {
+    let started = false
+    for half in 0u32..4u32 {
+        let part = (n >> (half * 16).to_u64()).to_u32() & 0xffff
+        if part != 0 {
+            put(mut c, mut o, (if started { 0xf2800000u32 } else { 0xd2800000u32 }) | half << 21 | part << 5 | rd)
+            started = true
+        }
+    }
+    if !started { put(mut c, mut o, 0xd2800000 | rd) }
+}
+
+/// Makes the branch at `at` go to `to`; false if it cannot reach that far.
+@overflow(wrap)
+fn aim(mut c: [u32], at: u64, to: u64) -> bool {
+    let w = c[at]
+    let far = to.to_i64() - at.to_i64()
+    let distance = far.to_u32()
+    if w >> 26 & 31 == 5 {
+        c[at] = w & 0xfc000000 | distance & 0x3ffffff
+        return true
+    }
+    if w >> 25 & 63 == 27 {
+        if far >= 8192 || far < -8192 { return false }
+        c[at] = w & 0xfff8001f | (distance & 0x3fff) << 5
+        return true
+    }
+    if far >= 262144 || far < -262144 { return false }
+    c[at] = w & 0xff00001f | (distance & 0x7ffff) << 5
+    true
+}
+
+/// Where the branch at `at` goes.
+@overflow(wrap)
+fn aimed(c: [u32], at: u64) -> u64 {
+    let w = c[at]
+    let distance = if w >> 26 & 31 == 5 { (w << 6).to_i32() >> 6 } else if w >> 25 & 63 == 27 { (w << 13).to_i32() >> 18 } else { (w << 8).to_i32() >> 13 }
+    (at.to_i64() + distance.to_i64()).to_u64()
+}
+
+fn jump(mut c: [u32], mut o: Out, to: u64) {
+    put(mut c, mut o, 0x14000000)
+    let _ok = aim(mut c, o.at - 1, to)
+}
+
+/// The host's register with the value of the guest's general register `r`, which may take `spare` for it.
+fn value(mut c: [u32], mut o: Out, r: u32, spare: u32) -> u32 {
+    if r == 31 || held(r) { return r }
+    load(mut c, mut o, spare, r * 8)
+    spare
+}
+
+/// The same where 31 is the stack pointer.
+fn base(mut c: [u32], mut o: Out, r: u32, spare: u32) -> u32 { if r == 31 { HOST_SP } else { value(mut c, mut o, r, spare) } }
+
+/// Where an instruction may leave the guest's register `r`; `keep` has to follow.
+fn target(r: u32, spare: u32) -> u32 { if r == 31 || held(r) { r } else { spare } }
+
+fn keep(mut c: [u32], mut o: Out, r: u32, spare: u32) { if r != 31 && !held(r) { store(mut c, mut o, spare, r * 8) } }
+
+/// Where the pieces every block uses are.
+@derive(Copy)
+struct Common { enter: u64 = 0, second: u64 = 0, walk_read: u64 = 0, walk_write: u64 = 0, leave: u64 = 0, vectors: u64 = 0, end: u64 = 0 }
+
+/// Places of the registers in pairs that can be moved at once.
+priv const PAIRS: [u32; 11] = [0, 2, 4, 6, 8, 10, 12, 19, 21, 23, 29]
+
+/// The code to get in and out. It is the same for all blocks.
+fn common(mut c: [u32]) -> Common {
+    let o = Out { at: 0 }
+    let made = Common { enter: 0 }
+    // enter(state, where to go, what T2 is there)
+    put(mut c, mut o, 0xa9b57bfd) // stp x29, x30, [sp, #-176]!
+    for i in 0u32..5u32 { put(mut c, mut o, 0xa9000000 | (2 + i * 2) << 15 | (20 + i * 2) << 10 | 31 << 5 | (19 + i * 2)) }
+    for i in 0u32..4u32 { put(mut c, mut o, 0x6d000000 | (12 + i * 2) << 15 | (9 + i * 2) << 10 | 31 << 5 | (8 + i * 2)) }
+    copy_to(mut c, mut o, ST, 0)
+    copy_to(mut c, mut o, T0, 1)
+    copy_to(mut c, mut o, T2, 2)
+    load(mut c, mut o, T1, FLAGS)
+    put(mut c, mut o, 0xd51b4200 | T1)
+    load(mut c, mut o, LEFT, BUDGET)
+    for r in PAIRS { put(mut c, mut o, 0xa9400000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
+    load(mut c, mut o, 14, 14 * 8)
+    load(mut c, mut o, RUN, RUN_KEPT)
+    load(mut c, mut o, HOST_SP, 31 * 8)
+    put(mut c, mut o, 0xd61f0000 | T0 << 5)
+    // Looks for the address in T0 in the second table of jumps, and goes there.
+    made.second = o.at
+    put(mut c, mut o, 0xca400000 | T0 << 16 | 13 << 10 | T0 << 5 | T1)
+    put(mut c, mut o, 0xd3400000 | 2 << 16 | 14 << 10 | T1 << 5 | T1)
+    add(mut c, mut o, T1, ST, T1, 4)
+    put(mut c, mut o, 0x91400000 | SECOND_JUMPS / 4096 << 10 | T1 << 5 | T1)
+    put(mut c, mut o, 0xa9400000 | SECOND_JUMPS % 4096 / 8 << 15 | T2 << 10 | T1 << 5 | T1)
+    sub(mut c, mut o, T1, T1, T0)
+    put(mut c, mut o, 0xb5000000 | 2 << 5 | T1)
+    put(mut c, mut o, 0xd61f0000 | T2 << 5)
+    number(mut c, mut o, T1, LOOKUP.to_u64())
+    // T0: the guest's address, T1: why, T2: where to go on.
+    made.leave = o.at
+    store(mut c, mut o, T0, PC)
+    store(mut c, mut o, T1, INFO)
+    store(mut c, mut o, T2, RESUME)
+    store(mut c, mut o, LEFT, BUDGET)
+    put(mut c, mut o, 0xd53b4200 | T1)
+    store(mut c, mut o, T1, FLAGS)
+    for r in PAIRS { put(mut c, mut o, 0xa9000000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
+    store(mut c, mut o, 14, 14 * 8)
+    store(mut c, mut o, RUN, RUN_KEPT)
+    store(mut c, mut o, HOST_SP, 31 * 8)
+    load(mut c, mut o, T1, LIVE)
+    let skip = o.at
+    put(mut c, mut o, 0xb4000000 | T1)
+    load(mut c, mut o, T1, VECTORS)
+    for i in 0u32..16u32 { put(mut c, mut o, 0xad000000 | i * 2 << 15 | (i * 2 + 1) << 10 | T1 << 5 | i * 2) }
+    put(mut c, mut o, 0xd53b4400 | T1)
+    store(mut c, mut o, T1, FPCR)
+    put(mut c, mut o, 0xd53b4420 | T1)
+    store(mut c, mut o, T1, FPSR)
+    put(mut c, mut o, 0xd51b4400 | 31)
+    let _near = aim(mut c, skip, o.at)
+    for i in 0u32..5u32 { put(mut c, mut o, 0xa9400000 | (2 + i * 2) << 15 | (20 + i * 2) << 10 | 31 << 5 | (19 + i * 2)) }
+    for i in 0u32..4u32 { put(mut c, mut o, 0x6d400000 | (12 + i * 2) << 15 | (9 + i * 2) << 10 | 31 << 5 | (8 + i * 2)) }
+    put(mut c, mut o, 0xa8cb7bfd) // ldp x29, x30, [sp], #176
+    put(mut c, mut o, 0xd65f03c0)
+    // Loads the vector registers, then goes to T2.
+    made.vectors = o.at
+    load(mut c, mut o, T1, VECTORS)
+    for i in 0u32..16u32 { put(mut c, mut o, 0xad400000 | i * 2 << 15 | (i * 2 + 1) << 10 | T1 << 5 | i * 2) }
+    load(mut c, mut o, T0, FPCR)
+    put(mut c, mut o, 0xd51b4400 | T0)
+    load(mut c, mut o, T0, FPSR)
+    put(mut c, mut o, 0xd51b4420 | T0)
+    number(mut c, mut o, T0, 1)
+    store(mut c, mut o, T0, LIVE)
+    put(mut c, mut o, 0xd61f0000 | T2 << 5)
+    made.walk_read = o.at
+    walk_tables(mut c, mut o, false)
+    made.walk_write = o.at
+    walk_tables(mut c, mut o, true)
+    made.end = o.at
+    made
+}
+
+/// Puts the page of the address in ADDRESS into the TLB and goes to T2, or to T0 if the kernel has to see to the page.
+/// T0 to T2 are lost. The flags stay as they are.
+fn walk_tables(mut c: [u32], mut o: Out, writes: bool) {
+    let a: u32 = 9
+    let b: u32 = 10
+    let outs: [u64; 16] = [0; 16]
+    let n: u64 = 0
+    store(mut c, mut o, T0, FAILED)
+    store(mut c, mut o, T2, RESUME)
+    put(mut c, mut o, 0xa9000000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
+    load(mut c, mut o, a, ADDRESS)
+    put(mut c, mut o, 0xd370fc00 | a << 5 | b) // lsr b, a, #48
+    outs[n] = o.at
+    n += 1
+    put(mut c, mut o, 0xb5000000 | b)
+    // The entry. If the page is there already, the access goes on into the next page.
+    put(mut c, mut o, 0xd3400000 | 12 << 16 | 23 << 10 | a << 5 | b)
+    add(mut c, mut o, T0, ST, b, 5)
+    let mine = TLB / 8 + (if writes { 2u32 } else { 0u32 })
+    let other = TLB / 8 + (if writes { 0u32 } else { 2u32 })
+    put(mut c, mut o, 0xf9400000 | mine << 10 | T0 << 5 | T1)
+    put(mut c, mut o, 0xd34cfc00 | a << 5 | b)
+    put(mut c, mut o, 0xcb400000 | T1 << 16 | 12 << 10 | b << 5 | b)
+    outs[n] = o.at
+    n += 1
+    put(mut c, mut o, 0xb4000000 | b)
+    load(mut c, mut o, T1, ROOT)
+    for level in 0u32..4u32 {
+        let shift = 39 - level * 9
+        put(mut c, mut o, 0xd3400000 | shift << 16 | (shift + 8) << 10 | a << 5 | b)
+        put(mut c, mut o, 0xf8607800 | b << 16 | T1 << 5 | T1) // ldr T1, [T1, b, lsl #3]
+        outs[n] = o.at
+        n += 1
+        put(mut c, mut o, 0x36000000 | T1) // tbz T1, #0
+        if level == 3 {
+            // For the user, accessed before, and with the right to do this.
+            number(mut c, mut o, b, if writes { 0xd4 } else { 0x52 })
+        } else {
+            put(mut c, mut o, 0x927f0800 | T1 << 5 | b) // and b, T1, #14
+            outs[n] = o.at
+            n += 1
+            put(mut c, mut o, 0xb5000000 | b)
+        }
+        if level == 3 {
+            put(mut c, mut o, 0x8a200000 | T1 << 16 | b << 5 | b) // bic b, b, T1
+            outs[n] = o.at
+            n += 1
+            put(mut c, mut o, 0xb5000000 | b)
+            number(mut c, mut o, T2, if writes { 0x02 } else { 0x84 })
+            put(mut c, mut o, 0x8a200000 | T1 << 16 | T2 << 5 | T2)
+        }
+        // The page it names has to be in the memory.
+        put(mut c, mut o, 0xd3400000 | 10 << 16 | 53 << 10 | T1 << 5 | T1)
+        load(mut c, mut o, b, LIMIT)
+        sub(mut c, mut o, b, T1, b)
+        outs[n] = o.at
+        n += 1
+        put(mut c, mut o, 0xb6f80000 | b) // tbz b, #63
+        load(mut c, mut o, b, PHYSICAL)
+        add(mut c, mut o, T1, b, T1, 12)
+    }
+    put(mut c, mut o, 0x9274cc00 | a << 5 | a) // and a, a, #~4095
+    sub(mut c, mut o, T1, T1, a)
+    put(mut c, mut o, 0xa9000000 | mine << 15 | T1 << 10 | T0 << 5 | a)
+    put(mut c, mut o, 0xb5000000 | 2 << 5 | T2)
+    put(mut c, mut o, 0xa9000000 | other << 15 | T1 << 10 | T0 << 5 | a)
+    load(mut c, mut o, T1, TLB_USED)
+    add_number(mut c, mut o, b, T1, 1)
+    store(mut c, mut o, b, TLB_USED)
+    put(mut c, mut o, 0xd349fc00 | T1 << 5 | b) // lsr b, T1, #9
+    put(mut c, mut o, 0xb5000000 | 5 << 5 | b)
+    put(mut c, mut o, 0xd3400000 | 12 << 16 | 23 << 10 | a << 5 | a)
+    put(mut c, mut o, 0x91400000 | TLB_LIST / 4096 << 10 | ST << 5 | T0)
+    add(mut c, mut o, T0, T0, T1, 3)
+    put(mut c, mut o, 0xf9000000 | TLB_LIST % 4096 / 8 << 10 | T0 << 5 | a)
+    load(mut c, mut o, T2, RESUME)
+    put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
+    put(mut c, mut o, 0xd61f0000 | T2 << 5)
+    for i in 0u64..n {
+        let _ok = aim(mut c, outs[i], o.at)
+    }
+    load(mut c, mut o, T0, FAILED)
+    load(mut c, mut o, T2, RESUME)
+    put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
+    put(mut c, mut o, 0xd61f0000 | T0 << 5)
+}

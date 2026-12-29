@@ -20,11 +20,12 @@ const WORK: [(&str, &str); 6] = [
 ];
 pub const WORKLOADS: [&str; 6] = ["loop", "clock", "spawn", "file", "sort", "sha256"];
 
-/// All with the same kernel, the same BusyBox and one processor. blood-linux and the last one interpret the guest's code.
-pub const ENGINES: [(&str, &str); 4] = [
+/// All with the same kernel, the same BusyBox and one processor. The last two interpret the guest's code.
+pub const ENGINES: [(&str, &str); 5] = [
     ("blood", "blood-linux"),
     ("unkernel", "unkernel in Node.js, with its JIT"),
     ("golinux", "go-linux, with its JIT for basic blocks"),
+    ("blood0", "blood-linux without translation"),
     ("unkernel0", "unkernel in Node.js, without its JIT"),
 ];
 
@@ -57,14 +58,20 @@ fn command(tools: &Tools, engine: &str, script: &Path) -> Command {
             }
             c
         }
-        _ => machine(tools),
+        _ => {
+            let mut c = machine(tools);
+            if engine == "blood0" {
+                c.env("LINUX_JIT", "0");
+            }
+            c
+        }
     }
 }
 
 /// blood-linux, about to boot.
 pub fn machine(tools: &Tools) -> Command {
     let mut c = Command::new(tools.machine());
-    c.env("LINUX_INITRD", tools.initramfs());
+    c.env("LINUX_GUEST", tools.translator()).env("LINUX_INITRD", tools.initramfs());
     c
 }
 
@@ -80,6 +87,7 @@ pub fn all(tools: &Tools) -> Result<Results> {
     let mut results = Results::new();
     // In a process of its own: the peak memory of a child is at least that of the process that starts it.
     run(Command::new(std::env::current_exe()?).arg("build"))?;
+    check::processor(tools, &mut results)?;
     boots(tools, &mut results)?;
     let others = others(tools);
     starts(tools, &others, &mut results)?;
@@ -89,7 +97,7 @@ pub fn all(tools: &Tools) -> Result<Results> {
 
 /// The engines to compare with, as far as they can be had here.
 fn others(tools: &Tools) -> Vec<&'static str> {
-    let mut found = vec!["blood"];
+    let mut found = vec!["blood", "blood0"];
     if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
         found.extend(["unkernel", "unkernel0"]);
     }

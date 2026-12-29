@@ -42,7 +42,7 @@ pub fn ratio(results: &Results, group: &str, (tool, base): (&str, &str), name: &
 
 const UNKERNEL: (&str, &str) = ("blood", "unkernel");
 const GOLINUX: (&str, &str) = ("blood", "golinux");
-const INTERPRETED: (&str, &str) = ("blood", "unkernel0");
+const INTERPRETED: (&str, &str) = ("blood0", "unkernel0");
 
 fn worst(results: &Results, group: &str, pair: (&str, &str), names: &[&str], what: &str) -> Option<f64> {
     names.iter().map(|n| ratio(results, group, pair, n, what)).try_fold(0f64, |a, b| Some(a.max(b?)))
@@ -62,7 +62,7 @@ fn covers_workloads(id: &str) -> bool {
     id.ends_with(".worst") || id.ends_with(".mean")
 }
 
-pub const KPIS: [Kpi; 14] = [
+pub const KPIS: [Kpi; 15] = [
     Kpi {
         id: "workloads",
         title: "Workloads",
@@ -91,12 +91,21 @@ pub const KPIS: [Kpi; 14] = [
         value: |r| get(r, "boots.failed"),
     },
     Kpi {
+        id: "cpu",
+        title: "Failed processor tests",
+        kind: Kind::Must,
+        limit: Limit::AtMost(0.0),
+        noise: 0.0,
+        how: "Of 5 tests that compare translated code with the processor itself: every instruction on registers, every load and store, random sequences, compiled functions, and whole programs whose pages move while they run",
+        value: |r| get(r, "cpu.failed"),
+    },
+    Kpi {
         id: "time.worst",
         title: "Run time vs unkernel (worst)",
-        kind: Kind::Goal,
+        kind: Kind::Must,
         limit: Limit::Below(1.0),
         noise: TIME,
-        how: "Worst time ratio among the workloads. unkernel translates the guest's code at run time, blood-linux does not",
+        how: "Worst time ratio among the workloads. Both sides translate the guest's code at run time",
         value: |r| worst(r, "run", UNKERNEL, &WORKLOADS, "ms"),
     },
     Kpi {

@@ -36,6 +36,14 @@ impl Tools {
         self.build().join("blood-linux")
     }
 
+    pub fn translator(&self) -> PathBuf {
+        self.build().join("translator.so")
+    }
+
+    pub fn cpu_test(&self) -> PathBuf {
+        self.build().join("cputest")
+    }
+
     pub fn initramfs(&self) -> PathBuf {
         self.build().join("initrd")
     }

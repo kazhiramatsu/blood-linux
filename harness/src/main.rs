@@ -29,8 +29,9 @@ usage: cargo harness COMMAND
 
   setup                            download the pinned Blood, wasm2blood and unkernel into .tools
   build                            translate the kernel and build the machine into target/machine
+  translator                       build only the translator of the guest's code
   run                              boot to a shell on this terminal
-  check                            formatting and lints
+  check                            formatting, lints, and the guest's processor against the host's
   measure [--out DIR]              measure the KPIs, judge them, add this commit to the history, draw the charts
   record --results FILE --out DIR  add measured results to the history in DIR, draw the charts
   render --out DIR                 draw the charts again from the data in DIR
@@ -62,6 +63,7 @@ fn dispatch(args: Vec<String>) -> Result<ExitCode> {
             println!("ready: {}", tools.machine().display());
         }
         Some("translate") => kernel::translate(&tools)?,
+        Some("translator") => build::translator(&tools)?,
         Some("run") => {
             tools.require()?;
             build::all(&tools)?;
@@ -89,6 +91,14 @@ fn check(tools: &Tools) -> Result<ExitCode> {
         println!("== cargo {}", step.join(" "));
         if !Command::new("cargo").args(step).current_dir(&tools.root).status()?.success() {
             failed.push(step[0]);
+        }
+    }
+    if cfg!(target_arch = "aarch64") {
+        kernel::translate(tools)?;
+        let mut results = measure::Results::new();
+        check::processor(tools, &mut results)?;
+        if results.values().any(|failures| *failures > 0.0) {
+            failed.push("processor");
         }
     }
     if failed.is_empty() { Ok(ExitCode::SUCCESS) } else { fail(format!("failed: {}", failed.join(", "))) }

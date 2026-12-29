@@ -1,0 +1,530 @@
+#define _GNU_SOURCE
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#if defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#include <pthread.h>
+#else
+#include <link.h>
+#endif
+typedef uint64_t u64; typedef uint32_t u32; typedef uint8_t u8;
+typedef struct { u64 x[31], sp, pc; u32 nzcv, fpcr, fpsr, pad; u64 tpidr; u64 v[32][2]; } regs_t;
+enum { SIZE = 64 << 20, CPU = 4096, REGS = 8192, PGD = 0x10000, CODE = 0x200000, DATA = 0x400000, STACK = 0x800000, IMAGE = 0x1000000 };
+u32 wasm2blood_guest_run(u8 *m, size_t mn, void *g, u64 cpu, u64 regs);
+void wasm2blood_guest_flush(u64 from, u64 to);
+u32 wasm2blood_test_plan(u32 w, u32 host);
+static u8 *m; static u64 tables_at = PGD + 4096; static u64 handed;
+static int program; // a whole program runs
+static u32 one_instruction(u64 cpu, regs_t *r);
+u32 wasm2blood_kw_run(u8 *mm, size_t mn, void *g, u64 cpu, u64 regs) { handed++; return program ? one_instruction(cpu, (regs_t *)(mm + regs)) : 1; }
+static u64 *q(u64 at) { return (u64 *)(m + at); }
+static void map_page(u64 va, u64 pa, u64 flags) {
+    u64 t = PGD;
+    for (int s = 39; s > 12; s -= 9) {
+        u64 *e = q(t + (va >> s & 511) * 8);
+        if (!*e) { *e = tables_at >> 12 << 10 | 1; tables_at += 4096; }
+        t = *e >> 10 << 12;
+    }
+    *q(t + (va >> 12 & 511) * 8) = pa >> 12 << 10 | flags;
+}
+static int free_register(u32 w); static int field(u32 w, int at);
+static u64 seed = 88172645463325252ull;
+static u64 rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed * 0x2545F4914F6CDD1Dull; }
+static u32 *nat;
+static void jit(int w) {
+#if defined(__APPLE__)
+    pthread_jit_write_protect_np(!w);
+#endif
+}
+static sigjmp_buf back; static volatile sig_atomic_t caught;
+static void on_signal(int s, siginfo_t *i, void *c) { caught = s; siglongjmp(back, 1); }
+// Runs one instruction with all registers from r. The stack pointer holds r meanwhile.
+static int native_all(regs_t *r, const u32 *w, int count) {
+    static regs_t box __attribute__((aligned(4096))); static u64 saved[2];
+    box = *r;
+    jit(1);
+    u32 *p = nat;
+    *p++ = 0xa9b67bfd; // stp x29,x30,[sp,#-160]!
+    for (int i = 0; i < 5; i++) *p++ = 0xa9000000 | (2 + i * 2) << 15 | (20 + i * 2) << 10 | 31 << 5 | (19 + i * 2);
+    for (int i = 0; i < 4; i++) *p++ = 0x6d000000 | (12 + i * 2) << 15 | (9 + i * 2) << 10 | 31 << 5 | (8 + i * 2);
+    *p++ = 0x910003e9; *p++ = 0xf9000029; // mov x9,sp; str x9,[x1]
+    *p++ = 0x9100001f; // mov sp,x0
+    *p++ = 0xd53b4409 ^ 0; // mrs x9,fpcr (ignored)
+    *p++ = 0xb9400000 | 268 / 4 << 10 | 31 << 5 | 9; *p++ = 0xd51b4400 | 9;
+    *p++ = 0xb9400000 | 272 / 4 << 10 | 31 << 5 | 9; *p++ = 0xd51b4420 | 9;
+    *p++ = 0xb9400000 | 264 / 4 << 10 | 31 << 5 | 9; *p++ = 0xd51b4200 | 9;
+    for (int i = 0; i < 32; i++) *p++ = 0x3dc00000 | (288 / 16 + i) << 10 | 31 << 5 | i;
+    *p++ = 0xd5033f5f; // clrex
+    for (int i = 0; i < 31; i++) if (i != 18) *p++ = 0xf9400000 | i << 10 | 31 << 5 | i;
+    for (int i = 0; i < count; i++) *p++ = w[i];
+    for (int i = 0; i < 31; i++) if (i != 18) *p++ = 0xf9000000 | i << 10 | 31 << 5 | i;
+    for (int i = 0; i < 32; i++) *p++ = 0x3d800000 | (288 / 16 + i) << 10 | 31 << 5 | i;
+    *p++ = 0xd53b4200 | 9; *p++ = 0xb9000000 | 264 / 4 << 10 | 31 << 5 | 9;
+    *p++ = 0xd53b4420 | 9; *p++ = 0xb9000000 | 272 / 4 << 10 | 31 << 5 | 9;
+    *p++ = 0xd51b4400 | 31;
+    *p++ = 0xf9400000 | 256 / 8 << 10 | 31 << 5 | 9; // ldr x9,[sp,#256] : &saved
+    *p++ = 0xf9400000 | 9 << 5 | 9; *p++ = 0x9100013f; // ldr x9,[x9]; mov sp,x9
+    for (int i = 0; i < 5; i++) *p++ = 0xa9400000 | (2 + i * 2) << 15 | (20 + i * 2) << 10 | 31 << 5 | (19 + i * 2);
+    for (int i = 0; i < 4; i++) *p++ = 0x6d400000 | (12 + i * 2) << 15 | (9 + i * 2) << 10 | 31 << 5 | (8 + i * 2);
+    *p++ = 0xa8ca7bfd; *p++ = 0xd65f03c0;
+    jit(0);
+#if defined(__APPLE__)
+    sys_icache_invalidate(nat, (char *)p - (char *)nat);
+#else
+    __builtin___clear_cache((char *)nat, (char *)p);
+#endif
+    u64 pc = box.pc; box.pc = (u64)saved; caught = 0;
+    if (sigsetjmp(back, 1)) return caught;
+    ((void (*)(regs_t *, u64 *))nat)(&box, saved);
+    box.pc = pc; box.x[18] = r->x[18]; *r = box;
+    return 0;
+}
+static int native(regs_t *r, u32 w) { return native_all(r, &w, 1); }
+static u32 guest_run(regs_t *r, u64 budget) {
+    memcpy(m + REGS, r, sizeof *r);
+    *q(CPU) = 0; *q(CPU + 8) = PGD; *q(CPU + 16) = 0; *q(CPU + 24) = budget;
+    unsigned long long before = handed;
+    u32 e = wasm2blood_guest_run(m, SIZE, NULL, CPU, REGS);
+    memcpy(r, m + REGS, sizeof *r);
+    if (!program && e == 1 && handed == before) r->pc -= 4; // The SVC at the end of what is tested.
+    return e;
+}
+static u64 value(void) {
+    switch (rnd() % 6) { case 0: return rnd() % 64; case 1: return -(rnd() % 64); case 2: return (u32)rnd(); case 3: return 1ull << (rnd() % 64); case 4: return (u64)(int32_t)rnd(); default: return rnd(); }
+}
+static void randomise(regs_t *r) {
+    for (int i = 0; i < 31; i++) r->x[i] = value();
+    r->sp = value() & ~15ull;
+    r->nzcv = (u32)rnd() & 0xf0000000; r->fpcr = 0; r->fpsr = 0; r->tpidr = rnd();
+    for (int i = 0; i < 32; i++) for (int j = 0; j < 2; j++) {
+        u64 a = rnd() % 5; double d = (double)(int64_t)(rnd() % 2000) / 8 - 100; float f[2] = {(float)d, (float)(rnd() % 99)};
+        if (a == 0) memcpy(&r->v[i][j], &d, 8); else if (a == 1) memcpy(&r->v[i][j], f, 8); else r->v[i][j] = value();
+    }
+}
+static int differ(regs_t *a, regs_t *b, const char *what, u32 w) {
+    if (!memcmp(a, b, sizeof *a)) return 0;
+    printf("%s %08x differs:", what, w);
+    for (int i = 0; i < 32; i++) if (a->x[i] != b->x[i]) printf(" x%d %llx/%llx", i, (unsigned long long)a->x[i], (unsigned long long)b->x[i]);
+    if (a->pc != b->pc) printf(" pc %llx/%llx", (unsigned long long)a->pc, (unsigned long long)b->pc);
+    if (a->nzcv != b->nzcv) printf(" nzcv %x/%x", a->nzcv, b->nzcv);
+    if (a->fpsr != b->fpsr || a->fpcr != b->fpcr) printf(" fpsr %x/%x fpcr %x/%x", a->fpsr, b->fpsr, a->fpcr, b->fpcr);
+    for (int i = 0; i < 32; i++) if (memcmp(a->v[i], b->v[i], 16)) printf(" v%d", i);
+    printf("\n");
+    return 1;
+}
+static const u64 GUEST = 0x400000;
+static int field(u32 w, int at) { return w >> at & 31; }
+static int free_register(u32 w) { for (int r = 2; ; r++) if (r != 18 && r != field(w, 0) && r != field(w, 5) && r != field(w, 10) && r != field(w, 16)) return r; }
+
+// Instructions on registers. Two per slot: the instruction and SVC.
+static int registers(int pages, u32 host) {
+    static const int classes[] = {8, 9, 5, 13, 7, 15, 7, 15}; int bad = 0; long done = 0, undefined = 0;
+    for (int page = 0; page < pages; page++) {
+        u32 *code = (u32 *)(m + CODE), words[512]; u32 how[512]; int n = 0;
+        while (n < 512) {
+            u32 w = (u32)rnd(); w = (w & ~(15u << 25)) | (u32)classes[rnd() % 8] << 25;
+            if (rnd() % 8 == 0) w |= 31; if (rnd() % 8 == 0) w |= 31 << 5;
+            u32 h = wasm2blood_test_plan(w, host);
+            if (!h) continue;
+            int uses18 = ((h & 3) && field(w, 0) == 18) || ((h & 12) && field(w, 5) == 18) || ((h & 16) && field(w, 16) == 18) || ((h & 64) && field(w, 10) == 18);
+            if (uses18) continue;
+            words[n] = w; how[n] = h; code[n * 2] = w; code[n * 2 + 1] = 0xd4000001; n++;
+        }
+        wasm2blood_guest_flush(GUEST, GUEST + 4096);
+        for (int i = 0; i < 512; i++) {
+            u32 w = words[i], h = how[i], nw = w; regs_t a, b; randomise(&a); a.pc = GUEST + i * 8; a.x[18] = 0;
+            int r = free_register(w); int sd = (h & 2) && field(w, 0) == 31, sn = (h & 8) && field(w, 5) == 31;
+            if (sd) nw = (nw & ~31u) | r;
+            if (sn) nw = (nw & ~(31u << 5)) | r << 5;
+            b = a; if (sn) b.x[r] = a.sp;
+            int s = native(&b, nw);
+            if (s) { if (undefined++ < 40) printf("plan accepts %08x, the processor does not (signal %d)\n", w, s); bad++; continue; }
+            if (sd) { u64 v = b.x[r]; b.sp = v; }
+            if (sd || sn) b.x[r] = a.x[r];
+            b.pc += 4;
+            regs_t c = a; guest_run(&c, 1000);
+            if (differ(&c, &b, "registers", w)) bad++;
+            done++;
+            if (bad > 60) return bad;
+        }
+    }
+    printf("instructions on registers: %ld agree with the processor, %ld undefined\n", done, undefined);
+    return bad;
+}
+
+// Instructions on registers that the processor knows and the plan does not.
+static int unplanned(int count, u32 host) {
+    static const int classes[] = {8, 9, 5, 13, 7, 15, 7, 15};
+    for (int i = 0; i < count; i++) {
+        u32 w = (u32)rnd(); w = (w & ~(15u << 25)) | (u32)classes[rnd() % 8] << 25;
+        if (field(w, 0) == 18 || field(w, 5) == 18 || field(w, 16) == 18 || wasm2blood_test_plan(w, host) || (w & 0x1f000000) == 0x10000000) continue;
+        regs_t a; randomise(&a);
+        if (!native(&a, w)) printf("unplanned %08x\n", w);
+    }
+    return 0;
+}
+
+static int memory(int pages, u32 host) {
+    int bad = 0; long done = 0, left = 0, faults = 0; static u8 keep[4 * 4096], mine[4 * 4096];
+    u8 *data = m + DATA; u64 va = (u64)data;
+    for (int page = 0; page < pages; page++) {
+        u32 *code = (u32 *)(m + CODE), words[512];
+        for (int n = 0; n < 512; n++) {
+            u32 w = ((u32)rnd() & ~(5u << 25)) | 4u << 25; // x1x0
+            switch (rnd() % 8) {
+            case 0: w = (w & 0xc7ffffff) | 0x28000000; break; // pairs
+            case 1: w = (w & 0xc0ffffff) | 0x08000000; w |= 31 << 10; if (rnd() & 1) w &= ~(1u << 21); break; // exclusive
+            case 2: w = (w & 0xfffffc00) | 0x38200000 | (w & 0xc0000000); w &= 0xf8fffc00 | 0x3ff; break; // atomic
+            case 3: w = (w & 0x40ffffff) | 0x0c000000 | ((u32)(rnd() & 1) << 24); if (rnd() & 1) w &= ~((31u << 16) | (1u << 23)); break; // structures
+            default: w = (w & 0xc7ffffff) | 0x38000000; if (rnd() & 1) w = w & ~(0x3000000u) | 0x01000000; break;
+            }
+            words[n] = w; code[n * 2] = w; code[n * 2 + 1] = 0xd4000001;
+        }
+        wasm2blood_guest_flush(GUEST, GUEST + 4096);
+        if (page % 7 == 0) wasm2blood_guest_flush(0, ~0ull);
+        for (int i = 0; i < 512; i++) {
+            u32 w = words[i], nw = w; int fp = w >> 26 & 1, kind = w >> 27 & 7;
+            int rt = field(w, 0), rn = field(w, 5), rt2 = field(w, 10), rm = field(w, 16);
+            if ((!fp && (rt == 18 || (kind == 5 && rt2 == 18))) || rn == 18 || rm == 18) continue;
+            if (rm == rn) continue;
+            if (!fp && (rt == rn || (kind == 5 && (rt == rt2 || rt2 == rn)))) continue;
+            if (fp && kind == 5 && rt == rt2) continue;
+            if (kind == 1 && !fp && (rm == rt || rm == rn)) continue;
+            regs_t a, b; randomise(&a); a.pc = GUEST + i * 8; a.x[18] = 0;
+            u64 at = va + 4096 + rnd() % 8192; if (rnd() % 4) at &= ~15ull;
+            if (w >> 24 & 1 && kind == 7) at = va + (rnd() % 8192 & ~15ull);
+            if (rn == 31) { at &= ~15ull; a.sp = at; } else a.x[rn] = at;
+            if (rm != 31 && rm != rt) a.x[rm] = rnd() % 200 - 100;
+            for (int j = 0; j < 4 * 512; j++) ((u64 *)data)[j] = value();
+            memcpy(keep, data, sizeof keep);
+            regs_t c = a; guest_run(&c, 1000);
+            if (c.pc == a.pc) {
+                left++;
+                if (getenv("LEFT")) { // Does the processor know it, and is it not only because of the address?
+                    int r = free_register(w); b = a; if (rn == 31) { nw = (nw & ~(31u << 5)) | r << 5; b.x[r] = a.sp; }
+                    if (!native(&b, nw)) printf("left %08x page %llu\n", w, (unsigned long long)((at & 4095)));
+                    memcpy(data, keep, sizeof keep);
+                }
+                continue;
+            }
+            memcpy(mine, data, sizeof mine); memcpy(data, keep, sizeof keep);
+            int r = free_register(w); b = a;
+            if (rn == 31) { nw = (nw & ~(31u << 5)) | r << 5; b.x[r] = a.sp; }
+            int s = native(&b, nw);
+            if (s) { if (faults++ < 40) printf("memory: %08x runs translated, the processor says %d\n", w, s); bad++; if (bad > 60) return bad; continue; }
+            if (rn == 31) { b.sp = b.x[r]; b.x[r] = a.x[r]; }
+            b.pc += 4;
+            if (memcmp(mine, data, sizeof mine)) { printf("memory %08x stores something else\n", w); bad++; }
+            if (differ(&c, &b, "memory", w)) bad++;
+            done++;
+            if (bad > 60) return bad;
+        }
+    }
+    printf("loads and stores: %ld agree with the processor, %ld were left to the emulator, %ld faults\n", done, left, faults);
+    return bad;
+}
+
+// Several accesses with one base register, among additions to it and other work.
+static int sequences(int pages) {
+    enum { LONG = 12, SLOTS = 1024 / (LONG + 1) }; int bad = 0; long done = 0, left = 0; static u8 keep[4 * 4096], mine[4 * 4096];
+    u8 *data = m + DATA; u64 va = (u64)data;
+    for (int page = 0; page < pages; page++) {
+        u32 *code = (u32 *)(m + CODE); static u32 words[SLOTS][LONG], plain[SLOTS][LONG]; int bases[SLOTS];
+        for (int i = 0; i < SLOTS; i++) {
+            int rn = bases[i] = rnd() % 3 ? 31 : (int)(rnd() % 28), spare = 28; if (rn == 18) rn = bases[i] = 19;
+            for (int j = 0; j < LONG; j++) {
+                u32 w; int a, c; do a = rnd() % 28; while (a == 18 || a == rn); do c = rnd() % 28; while (c == 18 || c == rn || c == a);
+                u32 loads = rnd() & 1; int n = (int)(rnd() % 24) - 8, way = 1 + rnd() % 3;
+                switch (rnd() % 8) {
+                case 0: w = (rnd() & 1 ? 0x91000000 : 0xd1000000) | (u32)(rnd() % 4) * 16 << 10 | rn << 5 | rn; break;
+                case 1: w = 0x8b000000 | c << 16 | a << 5 | a; break;
+                case 2: w = 0xa8000000 | way << 23 | loads << 22 | ((way == 2 ? n : n & ~1) & 127) << 15 | c << 10 | rn << 5 | a; break;
+                case 3: w = 0xac000000 | way << 23 | loads << 22 | (n & 127) << 15 | c << 10 | rn << 5 | a; break;
+                case 4: w = 0x38000000 | (u32)(rnd() & 3) << 30 | loads << 22 | (n * 16 & 511) << 12 | (rnd() & 1 ? 1 : 3) << 10 | rn << 5 | a; break;
+                case 5: w = 0x3d800000 | loads << 22 | (u32)(rnd() % 12) << 10 | rn << 5 | a; break;
+                case 6: w = 0x38000000 | (u32)(rnd() & 3) << 30 | loads << 22 | ((int)(rnd() % 100 - 50) & 511) << 12 | rn << 5 | a; break;
+                default: w = 0x39000000 | (u32)(rnd() & 3) << 30 | loads << 22 | (u32)(rnd() % 40) << 10 | rn << 5 | a; break;
+                }
+                words[i][j] = w; if (rn == 31 && (w >> 24) != 0x8b) { u32 v = (w & ~(31u << 5)) | spare << 5; if ((w & 31) == 31 && (w >> 24 & 0x1f) == 0x11) v = (v & ~31u) | spare; w = v; }
+                plain[i][j] = w; code[i * (LONG + 1) + j] = words[i][j];
+            }
+            code[i * (LONG + 1) + LONG] = 0xd4000001;
+        }
+        wasm2blood_guest_flush(GUEST, GUEST + 4096); if (page % 5 == 0) wasm2blood_guest_flush(0, ~0ull);
+        for (int i = 0; i < SLOTS * 3; i++) {
+            int k = i % SLOTS, rn = bases[k]; regs_t a, b; randomise(&a); a.pc = GUEST + k * (LONG + 1) * 4; a.x[18] = 0;
+            u64 at = va + 2048 + rnd() % 12288 / 16 * 16; if (rn == 31) a.sp = at; else a.x[rn] = at;
+            for (int j = 0; j < 4 * 512; j++) ((u64 *)data)[j] = rnd();
+            memcpy(keep, data, sizeof keep);
+            regs_t c = a; guest_run(&c, 1000);
+            if (c.pc != a.pc + LONG * 4) { left++; continue; }
+            memcpy(mine, data, sizeof mine); memcpy(data, keep, sizeof keep);
+            b = a; if (rn == 31) b.x[28] = a.sp;
+            int s = native_all(&b, plain[k], LONG);
+            if (s) { printf("sequence: signal %d\n", s); bad++; continue; }
+            if (rn == 31) { b.sp = b.x[28]; b.x[28] = a.x[28]; }
+            b.pc += LONG * 4;
+            int wrong = memcmp(mine, data, sizeof mine) != 0;
+            if (wrong) printf("a sequence stores something else\n");
+            if (differ(&c, &b, "sequence", words[k][0]) || wrong) { bad++; for (int j = 0; j < LONG; j++) printf(" %08x", words[k][j]); printf(" base %d at %llx\n", rn, (unsigned long long)(at & 4095)); }
+            done++; if (bad > 10) return bad;
+        }
+    }
+    printf("sequences: %ld agree with the processor, %ld were left to the emulator\n", done, left);
+    return bad;
+}
+
+// Compiled functions, run by the processor and as a guest.
+#define G __attribute__((noinline))
+G u64 t_fib(u64 n) { return n < 2 ? n : t_fib(n - 1) + t_fib(n - 2); }
+G u64 t_sum(u64 n) { u64 s = 0; for (u64 i = 0; i < n; i++) { s = s * 31 + (i ^ s >> 7); __asm__("" : "+r"(s)); } return s; }
+G u64 t_sieve(u64 n, u8 *a) { u64 c = 0; for (u64 i = 0; i < n; i++) { a[i] = 1; __asm__("" : : : "memory"); } for (u64 i = 2; i < n; i++) if (a[i]) { c++; for (u64 j = i * i; j < n; j += i) a[j] = 0; } return c; }
+G u64 t_float(u64 n) { double x = 0.5, y = 0; for (u64 i = 1; i < n; i++) { x = x * 3.7 * (1 - x); y += x / (double)i; } return (u64)(y * 1e9); }
+G u64 t_sort(u64 n, u64 *a) { u64 x = 1; for (u64 i = 0; i < n; i++) { x = x * 6364136223846793005ull + 1442695040888963407ull; a[i] = x >> 40; }
+    for (u64 g = n / 2; g; g /= 2) for (u64 i = g; i < n; i++) { u64 t = a[i], j = i; for (; j >= g && a[j - g] > t; j -= g) a[j] = a[j - g]; a[j] = t; } u64 h = 0; for (u64 i = 0; i < n; i++) h = h * 31 + a[i]; return h; }
+G u64 t_switch(u64 n) { u64 s = 0; for (u64 i = 0; i < n; i++) { switch (i * 7 % 11) { case 0: s += 1; break; case 1: s ^= 3; break; case 2: s *= 5; break; case 3: s -= i; break; case 4: s += s >> 3; break; case 5: s ^= i << 2; break; case 6: s = ~s; break; case 7: s += 77; break; default: s++; } __asm__("" : "+r"(s)); } return s; }
+G u64 t_atomic(u64 n, u32 *a) { a[0] = 0; for (u64 i = 0; i < n; i++) { u32 v, f; __asm__("1: ldaxr %w0,[%2]\n add %w0,%w0,#3\n stlxr %w1,%w0,[%2]\n cbnz %w1,1b" : "=&r"(v), "=&r"(f) : "r"(a) : "memory"); } return a[0]; }
+static const u32 K[64] = {0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+#define R(x, n) ((x) >> (n) | (x) << (32 - (n)))
+G u64 t_sha(u64 n, u32 *w) { u32 h[8] = {1, 2, 3, 4, 5, 6, 7, 8}; for (u64 b = 0; b < n; b++) { for (int i = 0; i < 16; i++) w[i] = (u32)(b * 77 + i); for (int i = 16; i < 64; i++) w[i] = w[i - 16] + (R(w[i - 15], 7) ^ R(w[i - 15], 18) ^ w[i - 15] >> 3) + w[i - 7] + (R(w[i - 2], 17) ^ R(w[i - 2], 19) ^ w[i - 2] >> 10);
+    u32 a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], k = h[7]; for (int i = 0; i < 64; i++) { u32 t = k + (R(e, 6) ^ R(e, 11) ^ R(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i], u = (R(a, 2) ^ R(a, 13) ^ R(a, 22)) + ((a & bb) ^ (a & c) ^ (bb & c)); k = g; g = f; f = e; e = d + t; d = c; c = bb; bb = a; a = t + u; }
+    h[0] += a; h[1] += bb; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k; } return (u64)h[0] << 32 | h[7]; }
+static u64 place(u64 va) {
+    u64 t = PGD;
+    for (int s = 39; s >= 12; s -= 9) { u64 e = *q(t + (va >> s & 511) * 8); if (!(e & 1)) return 0; t = e >> 10 << 12; }
+    return t + (va & 4095);
+}
+// In place of the kernel's emulator: SVC, and what the processor itself can do.
+static u64 *general(regs_t *r, int n, int sp) { static u64 zero; if (n == 31 && !sp) { zero = 0; return &zero; } return n == 31 ? &r->sp : &r->x[n]; }
+static int holds(u32 f, int cond) {
+    int n = f >> 31 & 1, z = f >> 30 & 1, c = f >> 29 & 1, v = f >> 28 & 1, y;
+    switch (cond >> 1) { case 0: y = z; break; case 1: y = c; break; case 2: y = n; break; case 3: y = v; break; case 4: y = c && !z; break; case 5: y = n == v; break; case 6: y = n == v && !z; break; default: return 1; }
+    return y ^ (cond & 1);
+}
+enum { P_RD = 1, P_RD_SP = 2, P_RN = 4, P_RN_SP = 8, P_RM = 16, P_RA = 64 };
+u32 wasm2blood_test_plan(u32 w, u32 host);
+// In place of the kernel's emulator: branches here, everything else by the processor itself, an instruction at a time.
+static u32 one_step(regs_t *r) {
+    u64 at = place(r->pc), pc = r->pc;
+    if (!at) { printf("no code at %llx\n", (unsigned long long)pc); exit(1); }
+    { u64 t = PGD; for (int s = 39; s > 12; s -= 9) t = *q(t + (pc >> s & 511) * 8) >> 10 << 12;
+      if (!(*q(t + (pc >> 12 & 511) * 8) & 0x40)) { *q(CPU + 24) += 1; *q(CPU + 40) = 2 | 2ull << 32; *q(CPU + 48) = pc; return 2; } }
+    u32 w = *(u32 *)(m + at); static u32 seen[64]; static int kinds;
+    int rd = field(w, 0), rn = field(w, 5);
+    if (w == 0xd4000001) { r->pc += 4; return 1; }
+    if ((w & 0x7c000000) == 0x14000000) { if (w >> 31) r->x[30] = pc + 4; r->pc = pc + ((int64_t)((u64)w << 38) >> 36); return 0; }
+    if ((w & 0xff000010) == 0x54000000) { r->pc = holds(r->nzcv, w & 15) ? pc + ((int64_t)((u64)(w >> 5) << 45) >> 43) : pc + 4; return 0; }
+    if ((w & 0x7e000000) == 0x34000000) { u64 v = *general(r, rd, 0); if (!(w >> 31)) v = (u32)v; r->pc = (v != 0) == (w >> 24 & 1) ? pc + ((int64_t)((u64)(w >> 5) << 45) >> 43) : pc + 4; return 0; }
+    if ((w & 0x7e000000) == 0x36000000) { u64 v = *general(r, rd, 0) >> ((w >> 31) << 5 | (w >> 19 & 31)) & 1; r->pc = v == (w >> 24 & 1) ? pc + ((int64_t)((u64)(w >> 5) << 50) >> 48) : pc + 4; return 0; }
+    if ((w & 0xff9ffc1f) == 0xd61f0000) { u64 to = *general(r, rn, 0); if ((w >> 21 & 3) == 1) r->x[30] = pc + 4; r->pc = to; return 0; }
+    if ((w & 0x1f000000) == 0x10000000) { int64_t n = (int64_t)((u64)(w >> 5) << 45) >> 43 | (w >> 29 & 3); if (rd != 31) r->x[rd] = w >> 31 ? (pc & ~4095ull) + (n << 12) : pc + n; r->pc += 4; return 0; }
+    if ((w & 0xffffff00) == 0xd50b7500 || (w & 0xffffff00) == 0xd50b7b00) { r->pc += 4; return 0; }
+    if ((w & 0xffffffe0) == 0xd53b00e0) { if (rd != 31) r->x[rd] = 4; r->pc += 4; return 0; } // DCZID_EL0
+    if ((w & 0xffffffe0) == 0xd50b7420) { memset(m + place(*general(r, rd, 0) & ~63ull), 0, 64); r->pc += 4; return 0; }
+    if ((w & 0xffffffe0) == 0xd53bd040) { if (rd != 31) r->x[rd] = r->tpidr; r->pc += 4; return 0; }
+    if ((w & 0xffffffe0) == 0xd51bd040) { r->tpidr = *general(r, rd, 0); r->pc += 4; return 0; }
+    regs_t c = *r; u32 v = w; int status = -1;
+    // There is one thread: an exclusive store always succeeds, and becomes a plain one.
+    if ((w & 0x3fe00000) == 0x08000000) { status = field(w, 16); v = w = w | 0x009ffc00; }
+    if ((w >> 25 & 5) == 4) { // Loads and stores. Pages next to each other are next to each other in our memory.
+        if ((w & 0x3b000000) == 0x18000000) { printf("a literal at %llx\n", (unsigned long long)pc); exit(1); }
+        int fp = w >> 26 & 1, base = 2, two = 2; u64 from = *general(r, rn, 1);
+        while (base == 18 || base == rd || base == field(w, 10) || base == field(w, 16)) base++;
+        two = base + 1; while (two == 18 || two == rd || two == field(w, 10) || two == field(w, 16)) two++;
+        int three = two + 1; while (three == 18 || three == rd || three == field(w, 10) || three == field(w, 16)) three++;
+        u64 off = 0; int by_register = (w & 0x3b200c00) == 0x38200800;
+        if (by_register) { u64 i = *general(r, field(w, 16), 0); int o = w >> 13 & 7, size = fp && w >> 23 & 1 ? 4 : (int)(w >> 30); if (o == 2) i = (u32)i; if (o == 6) i = (u64)(int64_t)(int32_t)i; off = i << (w >> 12 & 1 ? size : 0); v = (w & 0xc4c00000) | 0x39000000 | rd; }
+        // Where it really goes decides which of our pages it is.
+        if ((w & 0x3b000000) == 0x39000000) { int size = fp && w >> 23 & 1 ? 4 : (int)(w >> 30); off = (u64)(w >> 10 & 0xfff) << size; }
+        else if ((w & 0x3b200000) == 0x38000000) { off = (w >> 10 & 3) == 1 ? 0 : (u64)((int64_t)((u64)(w >> 12) << 55) >> 55); }
+        else if ((w & 0x3a000000) == 0x28000000) { int scale = fp ? 2 + (int)(w >> 30) : 2 + (int)(w >> 31); off = (w >> 23 & 3) == 1 ? 0 : (u64)((int64_t)((u64)(w >> 15) << 57) >> 57 << scale); }
+        if (!place(from + off)) { printf("%08x at %llx: nothing at %llx\n", w, (unsigned long long)pc, (unsigned long long)(from + off)); exit(1); }
+        u64 by = (u64)m + place(from + off) - (from + off), start = from + off; static u8 both[256] __attribute__((aligned(16)));
+        int across = (start & 4095) > 4096 - 64; // Its bytes may lie in two pages, wherever they are.
+        if (across) { for (int i = 0; i < 64; i++) { u64 a = place(start + i); both[64 + (start & 15) + i] = a ? m[a] : 0; } by = (u64)both + 64 + (start & 15) - start; }
+        c.x[base] = by_register ? from + off + by : from + by;
+        v = (v & ~(31u << 5)) | base << 5;
+        int pair = (w & 0x3a000000) == 0x28000000, r18 = !fp && rd == 18, s18 = !fp && pair && field(w, 10) == 18;
+        if (r18) { c.x[two] = r->x[18]; v = (v & ~31u) | two; }
+        if (s18) { c.x[three] = r->x[18]; v = (v & ~(31u << 10)) | three << 10; }
+        if ((w & 0x3f000000) == 0x08000000 && field(w, 16) == 18) { printf("%08x at %llx: x18\n", w, (unsigned long long)pc); exit(1); }
+        if (native(&c, v)) { printf("%08x at %llx: a fault\n", w, (unsigned long long)pc); exit(1); }
+        if (across && ((w & 0x3f000000) == 0x08000000 || (w & 0x3a000000) == 0x28000000 ? !(w >> 22 & 1) : (w & 0xbf000000) == 0x0c000000 || (w & 0xbf000000) == 0x0d000000 ? !(w >> 22 & 1) : (w >> 22 & 3) == 0 || (fp && (w >> 22 & 3) == 2)))
+            for (int i = 0; i < 64; i++) { u64 a = place(start + i); if (a) m[a] = both[64 + (start & 15) + i]; }
+        u64 to = by_register ? from : c.x[base] - by, got = c.x[two], got2 = c.x[three];
+        c.x[base] = r->x[base]; c.x[two] = r->x[two]; c.x[three] = r->x[three];
+        if (r18) c.x[18] = got;
+        if (s18) c.x[18] = got2;
+        if (to != from) *general(&c, rn, 1) = to;
+        if (status >= 0 && status != 31) c.x[status] = 0;
+        c.pc = pc + 4; *r = c; return 0;
+    }
+    u32 h = wasm2blood_test_plan(w, 31);
+    if (h) {
+        int spare[4], k = 0; for (int i = 2; k < 4; i++) if (i != 18 && i != rd && i != rn && i != field(w, 16) && i != field(w, 10)) spare[k++] = i;
+        int d = h & (P_RD | P_RD_SP), dsp = (h & P_RD_SP) && rd == 31, nsp = (h & P_RN_SP) && rn == 31;
+        int md = d && (rd == 18 || dsp), mn = (h & (P_RN | P_RN_SP)) && (rn == 18 || nsp), mm = (h & P_RM) && field(w, 16) == 18, ma = (h & P_RA) && field(w, 10) == 18;
+        if (md) { c.x[spare[0]] = dsp ? r->sp : r->x[18]; v = (v & ~31u) | spare[0]; }
+        if (mn) { c.x[spare[1]] = nsp ? r->sp : r->x[18]; v = (v & ~(31u << 5)) | spare[1] << 5; }
+        if (mm) { c.x[spare[2]] = r->x[18]; v = (v & ~(31u << 16)) | spare[2] << 16; }
+        if (ma) { c.x[spare[3]] = r->x[18]; v = (v & ~(31u << 10)) | spare[3] << 10; }
+        if (native(&c, v)) { printf("illegal %08x at %llx\n", w, (unsigned long long)pc); exit(1); }
+        u64 got = c.x[spare[0]]; for (int i = 0; i < 4; i++) c.x[spare[i]] = r->x[spare[i]];
+        if (md) { if (dsp) c.sp = got; else c.x[18] = got; }
+        c.pc = pc + 4; *r = c; return 0;
+    }
+    int known = 0; for (int i = 0; i < kinds; i++) known |= seen[i] == w;
+    if (!known && kinds < 64) { seen[kinds++] = w; fprintf(stderr, "[not known to the translator: %08x]\n", w); }
+    if (native(&c, w)) { printf("illegal %08x at %llx\n", w, (unsigned long long)pc); exit(1); }
+    c.pc = pc + 4; *r = c; return 0;
+}
+static u32 one_instruction(u64 cpu, regs_t *r) {
+    if (getenv("HANDED") && !getenv("REF")) { u64 a = place(r->pc); u32 w = a ? *(u32 *)(m + a) : 0; fprintf(stderr, "handed %08x at %llx, %llu left\n", w, (unsigned long long)r->pc, (unsigned long long)*q(cpu + 24)); }
+    while (*q(cpu + 24)) { --*q(cpu + 24); u32 e = one_step(r); if (e) return e; }
+    return 0;
+}
+static u8 *user(u64 va) { u64 a = place(va); if (!a) { printf("a system call with a bad address %llx\n", (unsigned long long)va); exit(1); } return m + a; }
+static u64 pages_at = IMAGE, spare_pages[1 << 16]; static int spares;
+static void unmap(u64 va, u64 size) {
+    for (u64 a = va; a < va + size; a += 4096) if (place(a)) { spare_pages[spares++] = place(a); map_page(a, 0, 0); }
+    wasm2blood_guest_flush(va, va + size);
+}
+static u64 mapped[1 << 16]; static int mappeds;
+// What a kernel does when it copies a page on the first write to it: the same address, another place. The old place is spoilt.
+static void move_page(void) {
+    if (!mappeds) return;
+    u64 va = mapped[rnd() % 3 ? mappeds - 1 - rnd() % (mappeds < 8 ? mappeds : 8) : rnd() % mappeds], from = place(va), t = PGD; if (!from) return;
+    for (int s = 39; s > 12; s -= 9) t = *q(t + (va >> s & 511) * 8) >> 10 << 12;
+    u64 *e = q(t + (va >> 12 & 511) * 8), to = spares ? spare_pages[0] : pages_at; if (to == pages_at) pages_at += 4096;
+    memcpy(m + to, m + from, 4096); memset(m + from, 0xee, 4096); *e = to >> 12 << 10 | (*e & 1023);
+    if (spares) { memmove(spare_pages, spare_pages + 1, (size_t)(spares - 1) * 8); spare_pages[spares - 1] = from; } else spare_pages[spares++] = from;
+    if (rnd() % 4) wasm2blood_guest_flush(va, va + 4096); else wasm2blood_guest_flush(0, ~0ull);
+}
+static void map_new(u64 va, u64 size) { for (u64 a = va & ~4095ull; a < va + size; a += 4096) if (!place(a)) { u64 to = spares ? spare_pages[--spares] : pages_at; if (to == pages_at) pages_at += 4096; mapped[mappeds++ & 65535] = a; map_page(a, to, getenv("REF") ? 0xdf : 0x1f); memset(m + to, 0, 4096); if (pages_at > SIZE) { printf("memory is used up\n"); exit(1); } } }
+// Runs a static program with a few system calls.
+static int run_program(char **argv) {
+    FILE *f = fopen(argv[0], "rb"); if (!f) return 1; static u8 file[4 << 20]; size_t size = fread(file, 1, sizeof file, f); fclose(f); (void)size;
+    u64 shift = getenv("SHIFT") ? strtoull(getenv("SHIFT"), NULL, 0) : 0, high = getenv("HIGH") ? strtoull(getenv("HIGH"), NULL, 0) : 0;
+    u64 base = getenv("TOP") ? 0xffff80000000ull + (high * 7919 % 100000 << 12) : 0x5555550000ull + (high << 12), top = 0, entry = *(u64 *)(file + 24) + base, ph = *(u64 *)(file + 32); int n = *(uint16_t *)(file + 56);
+    program = 1;
+    for (int i = 0; i < n; i++) { u8 *h = file + ph + i * 56; if (*(u32 *)h != 1) continue; u64 off = *(u64 *)(h + 8), va = *(u64 *)(h + 16) + base, fs = *(u64 *)(h + 32), ms = *(u64 *)(h + 40);
+        map_new(va, ms); for (u64 k = 0; k < fs; k++) *user(va + k) = file[off + k]; if (va + ms > top) top = va + ms; }
+    u64 faults = 0;
+    u64 brk0 = ((top + 4095) & ~4095ull) + (getenv("TOP") ? high * 31 % 8192 << 12 : 0), brk = brk0, maps = getenv("TOP") ? base - (high * 13 % 512 << 12) : 0x7f0000000000ull + (high * 77 % 4096 << 12), stack = (high ? 0xffff00000000ull : 0x7fff00000000ull) + 0xff00000 + (high * 131 % 65536 << 12);
+    map_new(stack - 0x40000, 0x40000);
+    u64 sp = stack - 4096, args[32]; int argc = 0; for (; argv[argc]; argc++) { args[argc] = sp; for (char *c = argv[argc];; c++) { *user(sp++) = (u8)*c; if (!*c) break; } }
+    sp = stack - 8192 - shift * 16; u64 words[80]; int k = 0; words[k++] = argc; for (int i = 0; i < argc; i++) words[k++] = args[i]; words[k++] = 0; words[k++] = 0;
+    u64 aux[] = {3, base + ph, 4, 56, 5, n, 6, 4096, 9, entry, 16, 0xff, 25, stack - 4096, 11, 0, 12, 0, 13, 0, 14, 0, 23, 0, 0, 0}; for (unsigned i = 0; i < sizeof aux / 8; i++) words[k++] = aux[i];
+    for (int i = 0; i < k; i++) *(u64 *)user(sp + i * 8) = words[i];
+    regs_t r; memset(&r, 0, sizeof r); r.pc = entry; r.sp = sp; wasm2blood_guest_flush(0, ~0ull);
+    u64 slice = getenv("SLICE") ? strtoull(getenv("SLICE"), NULL, 0) : 1 << 20;
+    FILE *states = getenv("STATES") ? fopen(getenv("STATES"), "wb") : NULL; u64 turn = 0, stop = getenv("STOP") ? strtoull(getenv("STOP"), NULL, 0) : 0;
+    for (;;) {
+        u32 e;
+        if (getenv("FLUSH")) for (int i = 0; i < 6; i++) move_page();
+        if (getenv("REF")) { *q(CPU + 24) = slice; e = one_instruction(CPU, &r); } else e = guest_run(&r, slice);
+        if (e == 2) { // As the kernel does: the first access and the first write to a page are noted in its entry.
+            u64 va = *q(CPU + 48), t = PGD; faults++;
+            for (int s = 39; s > 12; s -= 9) { u64 x = *q(t + (va >> s & 511) * 8); if (!(x & 1)) { printf("a fault at %llx, pc %llx\n", (unsigned long long)va, (unsigned long long)r.pc); exit(1); } t = x >> 10 << 12; }
+            u64 *x = q(t + (va >> 12 & 511) * 8), was = *x; *x |= *q(CPU + 40) >> 32 == 1 ? 0xc0 : 0x40;
+            if (*x == was) { printf("a fault at %llx for nothing, pc %llx\n", (unsigned long long)va, (unsigned long long)r.pc); exit(1); }
+            wasm2blood_guest_flush(va & ~4095ull, (va & ~4095ull) + 4096); continue;
+        }
+        if (states) { u64 h = 1469598103934665603ull; for (unsigned i = 0; i < sizeof r / 8; i++) h = (h ^ ((u64 *)&r)[i]) * 1099511628211ull; u64 line[4] = {turn, r.pc, h, e}; fwrite(line, 32, 1, states); if (++turn == stop) { for (int i = 0; i < 32; i++) fprintf(stderr, "x%d=%llx\n", i, (unsigned long long)((u64 *)&r)[i]); fprintf(stderr, "pc=%llx\nflags=%x fpsr=%x\n", (unsigned long long)r.pc, r.nzcv, r.fpsr); for (int i = 0; i < 64; i++) fprintf(stderr, "v%d.%d=%llx\n", i / 2, i % 2, (unsigned long long)((u64 *)((u8 *)&r + 288))[i]); fclose(states); exit(3); } }
+        if (e != 1) continue;
+        if (getenv("CALLS")) fprintf(stderr, "[call %llu %llx %llx %llx]\n", (unsigned long long)r.x[8], (unsigned long long)r.x[0], (unsigned long long)r.x[1], (unsigned long long)r.x[2]);
+        u64 *x = r.x, a = x[0]; int64_t v = -38;
+        switch (x[8]) {
+        case 93: case 94: fflush(stdout); fprintf(stderr, "%llu page faults\n", (unsigned long long)faults); return (int)a;
+        case 64: { for (u64 i = 0; i < x[2]; i++) fputc(*user(x[1] + i), a == 2 ? stderr : stdout); v = x[2]; break; }
+        case 66: { v = 0; for (u64 i = 0; i < x[2]; i++) { u64 p = *(u64 *)user(x[1] + i * 16), l = *(u64 *)user(x[1] + i * 16 + 8); for (u64 j = 0; j < l; j++) fputc(*user(p + j), a == 2 ? stderr : stdout); v += l; } break; }
+        case 63: { v = 0; while ((u64)v < x[2]) { int c = fgetc(stdin); if (c == EOF) break; *user(x[1] + v++) = (u8)c; } break; }
+        case 214: if (a >= brk0 && a < brk0 + (32 << 20)) { map_new(brk, a > brk ? a - brk : 0); brk = a; } v = brk; break;
+        case 222: if (a) { map_new(a, x[1]); v = a; } else { maps -= (x[1] + 4095) & ~4095ull; map_new(maps, x[1]); v = maps; } break;
+        case 113: { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); *(u64 *)user(x[1]) = t.tv_sec; *(u64 *)user(x[1] + 8) = t.tv_nsec; v = 0; break; }
+        case 96: case 172: case 173: case 178: v = 100; break;
+        case 134: case 135: case 174: case 175: case 176: case 177: case 226: case 57: case 25: v = 0; break;
+        case 215: unmap(a, x[1]); v = 0; break;
+        case 62: v = -29; break;
+        case 216: { u64 old = (x[1] + 4095) & ~4095ull, want = (x[2] + 4095) & ~4095ull; if (want <= old) { unmap(a + want, old - want); v = a; } else {
+            maps -= want + 65536; map_new(maps, want); for (u64 o = 0; o < old; o += 4096) memcpy(user(maps + o), user(a + o), 4096); unmap(a, old); v = maps; } break; }
+        case 29: v = -25; break;
+        case 56: case 79: v = -2; break;
+        default: if (getenv("CALLS")) fprintf(stderr, "[system call %llu]\n", (unsigned long long)x[8]);
+        }
+        x[0] = (u64)v;
+    }
+}
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+// The guest runs functions of this program at their own addresses, so it gets a copy of what they read: code and constants.
+static u64 image_used;
+static void map_part(u64 at, u64 size) {
+    u64 from = at & ~4095ull, to = (at + size + 4095) & ~4095ull;
+    if (IMAGE + image_used + (to - from) > SIZE) { printf("the image is too big\n"); exit(1); }
+    for (; from < to; from += 4096, image_used += 4096) { memcpy(m + IMAGE + image_used, (void *)from, 4096); map_page(from, IMAGE + image_used, 0x5b); }
+}
+#if defined(__APPLE__)
+static void map_image(void) {
+    unsigned long size; u8 *text = getsegmentdata((const struct mach_header_64 *)_dyld_get_image_header(0), "__TEXT", &size);
+    map_part((u64)text, size);
+}
+#else
+static int map_segments(struct dl_phdr_info *i, size_t n, void *done) {
+    for (int k = 0; k < i->dlpi_phnum; k++) {
+        const ElfW(Phdr) *p = &i->dlpi_phdr[k];
+        if (p->p_type == PT_LOAD && !(p->p_flags & PF_W)) map_part(i->dlpi_addr + p->p_vaddr, p->p_memsz);
+    }
+    return 1; // The first one is the program itself.
+}
+static void map_image(void) { dl_iterate_phdr(map_segments, NULL); }
+#endif
+static int functions(void) {
+    static const struct { const char *name; u64 (*f)(u64, void *); u64 n; } list[] = {
+        {"fib", (void *)t_fib, 30}, {"sum", (void *)t_sum, 30000000}, {"sieve", (void *)t_sieve, 1000000}, {"float", (void *)t_float, 3000000},
+        {"sort", (void *)t_sort, 100000}, {"switch", (void *)t_switch, 5000000}, {"atomic", (void *)t_atomic, 1000000}, {"sha", (void *)t_sha, 50000}};
+    int bad = 0;
+    map_image();
+    *(u32 *)(m + CODE) = 0xd4000001; wasm2blood_guest_flush(0, ~0ull);
+    for (unsigned i = 0; i < sizeof list / sizeof *list; i++) {
+        if (getenv("NAME") && strcmp(getenv("NAME"), list[i].name)) continue;
+        u8 *work = m + STACK + 0x100000; double t0 = now(); u64 want = list[i].f(list[i].n, work), t1 = 0; double t = now();
+        regs_t r; memset(&r, 0, sizeof r); r.x[0] = list[i].n; r.x[1] = (u64)work; r.x[30] = GUEST; r.sp = (u64)(m + STACK + 0x80000); r.pc = (u64)list[i].f;
+        u32 e; u64 before = handed; *q(CPU + 32) = 0;
+        do e = guest_run(&r, 1ull << 40); while (e == 0);
+        double u = now(); u64 ran = (1ull << 40) - *q(CPU + 24); (void)t1;
+        printf("%-7s %8.2f ms, the processor %8.2f ms: %.2f times as long; %llu million instructions; ended at %llx after %llu hand-overs%s\n", list[i].name, u - t, t - t0, (u - t) / (t - t0),
+            (unsigned long long)(ran / 1000000), (unsigned long long)r.pc, (unsigned long long)(handed - before), r.x[0] == want && r.pc == GUEST ? "" : "  WRONG");
+        if (r.x[0] != want || r.pc != GUEST) bad++;
+    }
+    return bad;
+}
+int wasm2blood_test_all(void) {
+    m = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+#if defined(__APPLE__)
+    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0); u32 host = 31;
+#else
+    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0); u32 host = 31;
+#endif
+    stack_t alt = {.ss_sp = malloc(65536), .ss_size = 65536}; sigaltstack(&alt, NULL);
+    struct sigaction a = {.sa_sigaction = on_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK}; sigaction(SIGILL, &a, NULL); sigaction(SIGBUS, &a, NULL); sigaction(SIGSEGV, &a, NULL);
+    map_page(GUEST, CODE, 0x5b);
+    for (int i = 0; i < 4; i++) map_page((u64)m + DATA + i * 4096, DATA + i * 4096, 0xd7);
+    for (int i = 0; i < 1024; i++) map_page((u64)m + STACK + i * 4096, STACK + i * 4096, 0xd7);
+    int pages = getenv("PAGES") ? atoi(getenv("PAGES")) : 40, bad = 0; const char *only = getenv("ONLY");
+    if (only && *only == 'p') { char *argv[20], *t = strdup(getenv("RUN")); int n = 0; for (char *a = strtok(t, "|"); a; a = strtok(NULL, "|")) argv[n++] = a; argv[n] = NULL; double t0 = now(); int e = run_program(argv); fprintf(stderr, "exit %d after %.1f ms, %llu left to the emulator, %.1f million instructions\n", e, now() - t0, (unsigned long long)handed, (double)*q(CPU + 32) / 1e6); return e; }
+    if (!only || *only == 'r') bad += registers(pages, host);
+    if (only && *only == 'u') bad += unplanned(pages * 512, host);
+    if (!only || *only == 'm') bad += memory(pages, host);
+    if (!only || *only == 's') bad += sequences(pages);
+    if (!only || *only == 'f') bad += functions();
+    fflush(stdout);
+    return bad ? 1 : 0;
+}

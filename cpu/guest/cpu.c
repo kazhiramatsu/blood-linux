@@ -1,0 +1,188 @@
+// The guest's processor: memory for translated code, and the ways into it and back.
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#elif defined(__aarch64__)
+#include <sys/auxv.h>
+#endif
+
+enum { STATE_WORDS = 53248, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 32768 + PAGES * 1024 + PAGES * 32 };
+enum { MEMORY = 46, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, CODE_ADDRESS = 54, COUNTS = 49216 };
+
+void wasm2blood_cpu_begin(uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn);
+uint32_t wasm2blood_cpu_run(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn, uint8_t *k, size_t kn, uint64_t cpu, uint64_t regs);
+void wasm2blood_cpu_flush(uint64_t *s, size_t sn, uint32_t *p, size_t pn, uint64_t from, uint64_t to);
+uint32_t wasm2blood_kw_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs);
+
+static uint64_t *state;
+static uint32_t *code, *tables;
+static uint8_t *copies;
+static void *globals;
+static int ready; // 1: translated code runs, -1: it does not
+
+static void *map(size_t size, int prot, int flags) {
+#if defined(__linux__)
+    // On large pages, which only a place that begins with one can have.
+    size_t large = 2ul << 20;
+    uint8_t *p = mmap(NULL, size + large, prot, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
+    if (p == MAP_FAILED) { perror("memory for translated code"); abort(); }
+    p += -(uintptr_t)p & (large - 1);
+    const char *small = getenv("LINUX_SMALL");
+    if (!small || !*small) madvise(p, size, MADV_HUGEPAGE);
+#else
+    void *p = mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
+    if (p == MAP_FAILED) { perror("memory for translated code"); abort(); }
+#endif
+    return p;
+}
+
+static void counts(void) {
+    fprintf(stderr, "\ncode at %p", (void *)code);
+    fprintf(stderr, "\ncpu: entered %llu, interpreted %llu, translated %llu, filled %llu, flushed %llu; %llu words, %llu pages\n",
+        (unsigned long long)state[COUNTS], (unsigned long long)state[COUNTS + 1], (unsigned long long)state[COUNTS + 2],
+        (unsigned long long)state[COUNTS + 3], (unsigned long long)state[COUNTS + 4], (unsigned long long)state[NEXT_WORD],
+        (unsigned long long)state[NEXT_PAGE]);
+    const char *path = getenv("LINUX_DUMP");
+    FILE *f = path ? fopen(path, "wb") : NULL;
+    if (f) { fwrite(code, 4, state[NEXT_WORD], f); fclose(f); }
+}
+
+// The last things that happened: why translated code came back, or what the kernel's emulator said, and where.
+static struct { uint64_t kind, pc, at; } last[64];
+static unsigned long long lasts;
+static void note(uint64_t kind, uint64_t pc, uint64_t at) { last[lasts % 64].kind = kind; last[lasts % 64].pc = pc; last[lasts++ % 64].at = at; }
+
+static void on_end(int signal) {
+    counts();
+    for (int i = 0; i < 32; i++) fprintf(stderr, "x%d %llx%s", i, (unsigned long long)state[i], i % 8 == 7 ? "\n" : ", ");
+    for (unsigned long long i = lasts > 64 ? lasts - 64 : 0; i < lasts; i++)
+        fprintf(stderr, "%s%llx pc %llx (%llx)%s", last[i % 64].kind >> 63 ? "event " : "why ", (unsigned long long)last[i % 64].kind << 1 >> 1, (unsigned long long)last[i % 64].pc, (unsigned long long)last[i % 64].at, i % 3 == 2 ? "\n" : "; ");
+    fprintf(stderr, "\n");
+    _exit(1);
+}
+
+// LINUX_TRACE names a file for what every run of the guest began and ended with, to compare two boots that should be the
+// same. The run with the number LINUX_TRACE_AT is done in steps of LINUX_TRACE_STEP instructions, each one written.
+static FILE *trace;
+static uint64_t runs, trace_at, trace_step;
+typedef struct { uint64_t number, pc, before, event, after_pc, after, budget, left; } traced;
+
+static void begin(uint8_t *m) {
+    const char *wanted = getenv("LINUX_JIT"), *path = getenv("LINUX_TRACE");
+    if (path) {
+        trace = fopen(path, "wb");
+        trace_at = getenv("LINUX_TRACE_AT") ? strtoull(getenv("LINUX_TRACE_AT"), NULL, 0) : 0;
+        trace_step = getenv("LINUX_TRACE_STEP") ? strtoull(getenv("LINUX_TRACE_STEP"), NULL, 0) : 0;
+    }
+    ready = -1;
+#if defined(__aarch64__)
+    if (wanted && *wanted == '0') return;
+    state = map(STATE_WORDS * 8, PROT_READ | PROT_WRITE, 0);
+    tables = map(TABLE_WORDS * 4ul, PROT_READ | PROT_WRITE, 0);
+    copies = map(PAGES * 4096ul, PROT_READ | PROT_WRITE, 0);
+#if defined(__APPLE__)
+    code = map(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
+    state[HOST] = 1 | 2 | 4 | 8 | 16;
+#else
+    code = map(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, 0);
+    unsigned long has = getauxval(AT_HWCAP);
+    state[HOST] = (has >> 7 & 1) | (has >> 8 & 1) << 1 | (has >> 3 & 1) << 2 | (has >> 6 & has >> 5 & 1) << 3 | (has >> 20 & 1) << 4;
+#endif
+    state[MEMORY] = (uint64_t)m;
+    state[CODE_ADDRESS] = (uint64_t)code;
+    wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);
+    ready = 1;
+    if (getenv("LINUX_COUNTS")) { atexit(counts); signal(SIGTERM, on_end); }
+#endif
+}
+
+void wasm2blood_cpu_open(void) {
+#if defined(__APPLE__)
+    pthread_jit_write_protect_np(0);
+#endif
+}
+
+void wasm2blood_cpu_close(uint32_t *c, size_t cn, uint64_t from, uint64_t to) {
+#if defined(__APPLE__)
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(c + from, (to - from) * 4);
+#else
+    __builtin___clear_cache((char *)(c + from), (char *)(c + to));
+#endif
+}
+
+void wasm2blood_cpu_enter(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint64_t at, uint64_t then) {
+    ((void (*)(uint64_t *, uint32_t *, uint32_t *))c)(s, c + at, c + then);
+    note(s[35], s[32], at);
+}
+
+uint32_t wasm2blood_cpu_interpret(uint8_t *m, size_t mn, uint64_t cpu, uint64_t regs) {
+    uint64_t pc = *(uint64_t *)(m + regs + 256);
+    uint32_t event = wasm2blood_kw_run(m, mn, globals, cpu, regs);
+    note(1ull << 63 | event, pc, *(uint64_t *)(m + regs + 256));
+    return event;
+}
+
+static uint64_t digest(const uint8_t *r) {
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < 100; i++) { uint64_t v; memcpy(&v, r + i * 8, 8); if (i == 34) v &= 0xffffffff00000000; h = (h ^ v) * 1099511628211ull; h ^= h >> 29; }
+    return h;
+}
+
+static uint32_t run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
+    if (ready < 0) return wasm2blood_kw_run(m, mn, g, cpu, regs);
+    globals = g;
+    return wasm2blood_cpu_run(m, mn, state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS, copies, PAGES * 4096ul, cpu, regs);
+}
+
+static void show_code(const uint8_t *m, uint64_t cpu, uint64_t pc) {
+    uint64_t physical, table, e = 0;
+    memcpy(&physical, m + cpu, 8); memcpy(&table, m + cpu + 8, 8);
+    for (int shift = 39; shift >= 12; shift -= 9) { memcpy(&e, m + physical + table + (pc >> shift & 511) * 8, 8); if (!(e & 1)) return; table = (e >> 10 & 0xfffffffffff) << 12; }
+    fprintf(stderr, "code");
+    for (uint64_t at = pc & 4095, n = 0; n < 24 && at < 4096; n++, at += 4) { uint32_t w; memcpy(&w, m + physical + table + at, 4); fprintf(stderr, " %08x", w); }
+    fprintf(stderr, "\n");
+}
+
+static uint32_t run_traced(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
+    uint64_t *budget = (uint64_t *)(m + cpu + 24), rest = *budget;
+    uint8_t *r = m + regs;
+    uint32_t event;
+    runs++;
+    do {
+        uint64_t step = trace_at == runs && trace_step && rest > trace_step ? trace_step : rest;
+        traced t = {runs, *(uint64_t *)(r + 256), digest(r), 0, 0, 0, step, 0};
+        if (trace_at == runs) show_code(m, cpu, t.pc);
+        *budget = step;
+        event = run(m, mn, g, cpu, regs);
+        rest = rest - step + *budget;
+        t.event = event; t.after_pc = *(uint64_t *)(r + 256); t.after = digest(r); t.left = *budget;
+        fwrite(&t, sizeof t, 1, trace);
+        if (trace_at == runs) {
+            for (int i = 0; i < 36; i++) fprintf(stderr, "%s%d=%llx%s", i < 32 ? "x" : "s", i, (unsigned long long)((uint64_t *)r)[i], i % 9 == 8 ? "\n" : " ");
+            for (int i = 36; i < 100; i++) fprintf(stderr, "v%d.%d=%llx%s", (i - 36) / 2, i % 2, (unsigned long long)((uint64_t *)r)[i], i % 8 == 3 ? "\n" : " ");
+            fprintf(stderr, "(%llu instructions, event %u, pc %llx)\n", (unsigned long long)(step - *budget), event, (unsigned long long)t.after_pc);
+        }
+    } while (event == 0 && rest);
+    *budget = rest;
+    fflush(trace);
+    return event;
+}
+
+/// The kernel runs a program.
+uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
+    if (!ready) begin(m);
+    return trace ? run_traced(m, mn, g, cpu, regs) : run(m, mn, g, cpu, regs);
+}
+
+/// The kernel changed what is mapped from `from` to `to`.
+void wasm2blood_guest_flush(uint64_t from, uint64_t to) {
+    if (ready > 0) wasm2blood_cpu_flush(state, STATE_WORDS, tables, TABLE_WORDS, from, to);
+}

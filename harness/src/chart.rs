@@ -67,7 +67,7 @@ pub fn speed(theme: &Theme, results: &Results) -> Option<String> {
     value("blood", WORKLOADS[0], "ms")?;
     let (top, row, left) = (84.0, 26.0, 76.0);
     let end = top + row * WORKLOADS.len() as f64;
-    let subtitle = "Same kernel, same programs, one processor. Only unkernel translates the guest's code. Vertical marks: go-linux.";
+    let subtitle = "Same kernel, same programs, one processor, guest code translated by both. Vertical marks: go-linux.";
     let mut svg = Svg::new(theme, end + 20.0, "blood-linux compared with unkernel (unkernel = 1.00, shorter is better)", subtitle);
     let width = (WIDTH - left - 16.0) / panels.len() as f64;
     let most = panels.iter().flat_map(|p| WORKLOADS.iter().flat_map(|w| [value("blood", w, p.1), value("golinux", w, p.1)])).flatten().fold(1.0, f64::max);

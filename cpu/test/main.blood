@@ -1,0 +1,8 @@
+/// Compares translated code with the processor itself.
+namespace cputest
+
+extern service Test { fn all() -> i32 = "wasm2blood_test_all" }
+
+@export("wasm2blood_test_plan") pub fn plan(w: u32, host: u32) -> u32 { guest.plan(w, host) }
+
+pub fn main() -> u8 { provide { Test } { Test.all().to_u8() } }

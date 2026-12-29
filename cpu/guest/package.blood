@@ -1,0 +1,6 @@
+Package {
+    name: "guest"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: ["wasm2blood_*"], common: Link { c_sources: ["cpu.c"] } }
+}
