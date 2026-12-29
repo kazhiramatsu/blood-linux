@@ -505,11 +505,11 @@ priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u
     add_number(mut c, mut o, T0, T0, 32)
     let next = o.at
     put(mut c, mut o, 0xb4000000 | T0)
-    add(mut c, mut o, T1, ST, T1, 0)
+    put(mut c, mut o, 0x8b400000 | T1 << 16 | 2 << 10 | ST << 5 | T1) // add T1, ST, T1, lsr #2
     put(mut c, mut o, 0x91400000 | WRONG / 4096 << 10 | T1 << 5 | T1)
-    put(mut c, mut o, 0xf9400000 | T1 << 5 | T0)
+    put(mut c, mut o, 0x79400000 | T1 << 5 | T0)
     add_number(mut c, mut o, T0, T0, 1)
-    put(mut c, mut o, 0xf9000000 | T1 << 5 | T0)
+    put(mut c, mut o, 0x79000000 | T1 << 5 | T0)
     put(mut c, mut o, 0xd340fc00 | WRONG_BITS << 16 | T0 << 5 | T0)
     let limit = o.at
     put(mut c, mut o, 0xb5000000 | T0)
@@ -518,7 +518,7 @@ priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
     let _limit = aim(mut c, limit, o.at)
-    put(mut c, mut o, 0xf9000000 | T1 << 5 | 31)
+    put(mut c, mut o, 0x79000000 | T1 << 5 | 31)
     let _right = aim(mut c, right, o.at)
     store(mut c, mut o, T1, WANDERED)
     jump(mut c, mut o, failed)

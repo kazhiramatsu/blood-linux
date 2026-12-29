@@ -21,9 +21,13 @@
 
 void wasm2blood_begin(uint8_t *m, size_t len, void *g, int64_t prev, int64_t next);
 
-typedef struct { int64_t task; void *sp; char *stack; int64_t bare; } parked; // `bare`: its stack has no guard yet
+// `bare`: its stack has no guard yet. `next`: the number of the next one in the same list, or 0.
+typedef struct { int64_t task; void *sp; char *stack; uint32_t bare, next; } parked;
 
-static parked waiting[TASKS];
+// The tasks that do not run, those with a number in the first `used` places. `lists`: where the search for a task begins. `left`: the
+// list of places that were left. All that a machine with few tasks needs of this is on one page.
+enum { LISTS = 256 };
+static struct { uint16_t lists[LISTS]; uint32_t used, left; parked at[TASKS]; } waiting __attribute__((aligned(4096)));
 static void *spare[TASKS];
 static int spares, places; // How many places there are for stacks, and how many of them are free.
 static void *current_stack; // NULL: the stack that the program started on
@@ -76,28 +80,40 @@ void wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const u
 int wasm2blood_timing(void);
 uint64_t wasm2blood_now(void);
 
-// Tasks lie next to each other in the kernel's memory, 2 KB or more apart. So their places do as well, on few pages.
-static unsigned first_place(int64_t task) { return (unsigned)((uint64_t)task >> 11) % TASKS; }
+// Tasks lie 2 KB or more apart in the kernel's memory.
+static uint16_t *list_of(int64_t task) { return &waiting.lists[((uint64_t)task >> 11 ^ (uint64_t)task >> 19) % LISTS]; }
 
-// An empty place has the task 0, where a search ends, and one that was left before others has -1, where it goes on.
 static parked *find(int64_t task) {
-    for (unsigned i = first_place(task), n = 0; n < TASKS && waiting[i].task; n++, i = (i + 1) % TASKS)
-        if (waiting[i].task == task) return &waiting[i];
+    for (uint32_t i = *list_of(task); i; i = waiting.at[i - 1].next)
+        if (waiting.at[i - 1].task == task) return &waiting.at[i - 1];
     return NULL;
 }
 
 static parked *place(int64_t task) {
-    for (unsigned i = first_place(task), n = 0; n < TASKS; n++, i = (i + 1) % TASKS)
-        if (waiting[i].task == 0 || waiting[i].task == -1) { waiting[i].task = task; return &waiting[i]; }
-    fprintf(stderr, "too many tasks\n");
-    abort();
+    uint32_t i = waiting.left;
+    if (i) waiting.left = waiting.at[i - 1].next;
+    else if (waiting.used < TASKS) i = ++waiting.used;
+    else { fprintf(stderr, "too many tasks\n"); abort(); }
+    uint16_t *list = list_of(task);
+    parked *p = &waiting.at[i - 1];
+    p->task = task;
+    p->next = *list;
+    *list = (uint16_t)i;
+    return p;
 }
 
 static void leave(parked *p) {
-    unsigned i = (unsigned)(p - waiting);
-    p->task = -1;
-    if (waiting[(i + 1) % TASKS].task) return;
-    for (; waiting[i].task == -1; i = (i + TASKS - 1) % TASKS) waiting[i].task = 0; // No search has to go on from here.
+    uint32_t i = (uint32_t)(p - waiting.at) + 1;
+    uint16_t *list = list_of(p->task);
+    if (*list == i) *list = (uint16_t)p->next;
+    else {
+        parked *before = &waiting.at[*list - 1];
+        while (before->next != i) before = &waiting.at[before->next - 1];
+        before->next = p->next;
+    }
+    p->task = 0;
+    p->next = waiting.left;
+    waiting.left = i;
 }
 
 // Makes the pages at the end of a stack fail. To do this without splitting the mapping is much faster, where the system can.
@@ -198,10 +214,11 @@ void wasm2blood_run(void (*first)(void)) {
 int wasm2blood_stacks(int64_t at[][3], int most, uint64_t *size) {
     int n = 1;
     at[0][0] = 0; at[0][1] = (int64_t)running; at[0][2] = (int64_t)current_stack;
-    for (int i = 0; i < TASKS; i++) {
-        if (!waiting[i].task || waiting[i].task == -1) continue;
+    for (uint32_t i = 0; i < waiting.used; i++) {
+        const parked *p = &waiting.at[i];
+        if (!p->task) continue;
         if (n == most) return 0;
-        at[n][0] = waiting[i].task; at[n][1] = (int64_t)waiting[i].sp; at[n++][2] = (int64_t)waiting[i].stack;
+        at[n][0] = p->task; at[n][1] = (int64_t)p->sp; at[n++][2] = (int64_t)p->stack;
     }
     *size = (uint64_t)places * PLACE;
     for (int i = 0; i < n; i++) if ((uint64_t)at[i][2] - STACKS >= *size) return 0;

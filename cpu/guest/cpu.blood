@@ -34,6 +34,8 @@ const FINDS: u32 = 53255
 const NOWHERE: u32 = 53256
 /// The next slot to give to an access.
 const NEXT_SLOT: u32 = 53257
+/// How many slots lead to an entry of the TLB. The others are 0, and no access has them.
+const SLOTS_READY: u32 = 53259
 /// The address of the first word of code.
 const CODE_ADDRESS: u32 = 54
 // Counters, behind the tables.
@@ -133,6 +135,27 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
     empty_jumps(mut s)
 }
 
+/// Makes the first `count` slots lead somewhere.
+priv fn ready_slots(mut s: [u64], count: u64) {
+    for i in s[SLOTS_READY]..count { s[(SLOTS / 8).to_u64() + i] = s[ITSELF / 8] + TLB.to_u64() + (i & 1) * 16 }
+    if count > s[SLOTS_READY] { s[SLOTS_READY] = count }
+}
+
+/// The same for code from a file.
+@export("wasm2blood_cpu_slots") pub fn slots(mut s: [u64], count: u64) { ready_slots(mut s, count) }
+
+/// The TLB and the table of jumps are 0 here, and entries for the address 0 are only right in the place that belongs to it. So
+/// these are the only ones to empty.
+@export("wasm2blood_cpu_empty") pub fn empty(mut s: [u64]) {
+    for page in [0u64, TLB_SECOND] {
+        empty_pair(mut s, tlb_entry(page))
+        empty_pair(mut s, tlb_entry(page) + 2)
+    }
+    s[jump_entry(0)] = 4
+    s[jump_entry(0) + 2] = 4
+}
+
+/// Without code from a file.
 @export("wasm2blood_cpu_begin") pub fn begin(mut s: [u64], mut c: [u32], mut p: [u32]) {
     provide { Machine } {
         Machine.open()
@@ -141,15 +164,6 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
         s[CODE] = made.leave | made.vectors << 16 | made.end << 32 | made.second << 48
         s[WALKS] = made.walk_read | made.walk_write << 16
         s[FINDS] = made.find_read | made.find_write << 16
-        for i in 0u32..SLOT_COUNT { s[SLOTS / 8 + i] = s[ITSELF / 8] + (TLB + (i & 1) * 16).to_u64() }
-        // All of the state is 0 here, and entries for the address 0 are only right in the place that belongs to it. So these
-        // are the only ones to empty.
-        for page in [0u64, TLB_SECOND] {
-            empty_pair(mut s, tlb_entry(page))
-            empty_pair(mut s, tlb_entry(page) + 2)
-        }
-        s[jump_entry(0)] = 4
-        s[jump_entry(0) + 2] = 4
         forget(mut s, mut p, made.end)
     }
 }
@@ -460,7 +474,9 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                         for i in 0u64..8u64 { std.bytes.store_u64_le_slice(mut k, copy + i * 8, word(m, from + line + i * 8)) }
                     }
                     s[NEXT_WORD] = b.o.at
-                    s[NEXT_SLOT] = b.slot.to_u64()
+                    let last = b.slot.to_u64()
+                    ready_slots(mut s, if last < s[NEXT_SLOT] { SLOT_COUNT.to_u64() } else { last })
+                    s[NEXT_SLOT] = last
                     s[COUNT_TRANSLATED] += 1
                 }
                 if link != 0 {

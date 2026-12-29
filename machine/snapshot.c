@@ -81,16 +81,17 @@ void wasm2blood_aside(void (*then)(void)), wasm2blood_run(void (*first)(void));
 
 // LINUX_TIME: when things happened, from the start of the program. First the stages, then what the kernel wrote, read and
 // waited for.
+int wasm2blood_timing(void) { static int on = -1; if (on < 0) on = getenv("LINUX_TIME") != NULL; return on; }
 static struct { const char *what; uint64_t at; } stamps[16];
 static struct { const char *what; uint64_t at, took, wanted; char text[41]; } events[4000];
 static int stamped, happened;
 static uint64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
 void wasm2blood_stamp(const char *what) {
+    if (!wasm2blood_timing()) return;
     for (int i = 0; i < stamped; i++) if (stamps[i].what == what) return;
     if (stamped < 16) { stamps[stamped].what = what; stamps[stamped++].at = now(); }
 }
 int wasm2blood_restoring(void);
-int wasm2blood_timing(void) { static int on = -1; if (on < 0) on = getenv("LINUX_TIME") != NULL; return on; }
 uint64_t wasm2blood_now(void) { return now(); }
 void wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const uint8_t *text, size_t size) {
     if (happened == 4000) return;
@@ -351,14 +352,14 @@ static int note(head *h, uint64_t entry[4096], uint32_t gap) {
     return 1;
 }
 
-// Gets the pages at once that are known to be needed in the areas from `a` up to `b`. Where the system cannot do this, they
+// Gets the pages at once that are known to be needed. Where the system cannot do this, they
 // come one by one.
-static void populate(const head *h, uint32_t a, uint32_t b) {
+static void populate(const head *h) {
     if (sysconf(_SC_PAGESIZE) != PAGE) return;
     for (uint64_t i = 0; i < h->spans; i++) {
         uint32_t in = h->span[i].page / AREA;
         uint64_t at = (uint64_t)(h->span[i].page % AREA) * PAGE, size = (uint64_t)h->span[i].pages * PAGE;
-        if (in >= a && in < b && at + size <= area[in].size && madvise(area[in].at + at, size, MADV_POPULATE_WRITE)) return;
+        if (at + size <= area[in].size && madvise(area[in].at + at, size, MADV_POPULATE_WRITE)) return;
     }
 }
 #endif
@@ -518,13 +519,13 @@ void wasm2blood_restore(void) {
         wasm2blood_guest_memory(at, size);
         for (int i = 0; i < 4; i++) { area[2 + i].at = at[i]; area[2 + i].size = at[i] ? size[i] : 0; }
     }
-    if (known) { populate(h, 6, 7); populate(h, 0, 3); } // The rest of what the translator has is not in its place yet.
 #endif
-    if (translated) { wasm2blood_guest_load(f, h->translated); wasm2blood_guest_begin(m); }
+    if (translated) wasm2blood_guest_load(f, h->translated);
     else close(f);
 #if defined(__linux__)
-    if (known) populate(h, 3, 6);
+    if (known) populate(h);
 #endif
+    if (translated) wasm2blood_guest_begin(m);
     wasm2blood_start = now() - h->clock;
     wasm2blood_stamp("mapped");
     memcpy(globals, h->globals, sizeof globals);

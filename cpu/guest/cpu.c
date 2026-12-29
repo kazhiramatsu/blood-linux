@@ -14,10 +14,12 @@
 #include <sys/auxv.h>
 #endif
 
-enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 32768 + PAGES * 1024 + PAGES * 67 };
-enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, COUNTS = 53248, NOWHERE = COUNTS + 8 };
-enum { STARTS_AT = 32768, CAREFUL_AT = 4227072, WANDERS_AT = 4358144, LINES_AT = 4489216 }; // Of the tables, as in block.blood.
+enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 327680 + PAGES * 1024 };
+enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, COUNTS = 53248, NOWHERE = COUNTS + 8, NEXT_SLOT = COUNTS + 9, SLOTS_READY = COUNTS + 11 };
+enum { STARTS_AT = 327680 }; // Of the tables, as in block.blood. All that is before it has the same size however many pages there are.
 
+void wasm2blood_cpu_slots(uint64_t *s, size_t sn, uint64_t count);
+void wasm2blood_cpu_empty(uint64_t *s, size_t sn);
 void wasm2blood_cpu_begin(uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn);
 uint32_t wasm2blood_cpu_run(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn, uint8_t *k, size_t kn, uint64_t cpu, uint64_t regs);
 uint32_t wasm2blood_kw_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs);
@@ -35,88 +37,101 @@ static void *map(size_t size, int prot, int flags) {
     return p;
 }
 
-// The same at a multiple of `by`.
-static void *map_at(size_t by, size_t size, int prot) {
+enum { WINDOW = 65536 };
+
+// The same at a multiple of `by`: at `place` if that is free, so that what one machine keeps there fits another one.
+static void *map_at(uint64_t place, size_t by, size_t size, int prot) {
+#if defined(__linux__)
+    void *there = mmap((void *)place, size, prot, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (there == (void *)place) return there;
+    if (there != MAP_FAILED) munmap(there, size);
+#endif
     uint8_t *p = map(size + by, prot, 0);
     return p + (-(uintptr_t)p & (by - 1));
 }
 
 #if defined(__linux__)
-// Translated code kept in a file, each part at a multiple of PART: this head with the code that all blocks share, then all
-// the code, the pages and where their code starts, the marks behind them, and the copies of the pages.
-enum { PART = 16384, SHARED = 2048 };
+// Translated code kept in a file, each part at a multiple of PART: this head, then all the code, the tables up to where the code of
+// the last page starts, the copies of the pages, and the slots with what lies before them. Each is one mapping. The file has to be
+// from this build, which whoever names it sees to: then the code that all blocks share is what this one would make.
+enum { PART = 16384, SLOTS_SIZE = 32768, BEFORE_SLOTS = 512 };
 typedef struct {
     char magic[16];
-    uint64_t host, next_word, next_page, round, shared;
-    uint32_t code[SHARED];
+    uint64_t host, next_word, next_page, round, next_slot, slots, common, walks, finds;
+    uint64_t state; // Where the state was. The slots lead there.
 } kept;
 _Static_assert(sizeof(kept) <= PART, "the head of kept code");
-static union { kept h; uint8_t bytes[PART]; } head;
-static int kept_file = -1;
-static uint64_t kept_at;
+static kept head;
 static int loaded;
 
 static uint64_t up(uint64_t n) { return (n + PART - 1) & ~(uint64_t)(PART - 1); }
 
 typedef struct { void *to; uint64_t size; } piece;
-enum { PIECES = 6 };
+enum { PIECES = 4 };
 static void pieces(piece p[PIECES]) {
-    p[0] = (piece){code, up(head.h.next_word * 4)};
-    p[1] = (piece){tables, up((STARTS_AT + head.h.next_page * 1024) * 4)};
-    p[2] = (piece){tables + CAREFUL_AT, up(head.h.next_page * 32 * 4)};
-    p[3] = (piece){copies, up(head.h.next_page * 4096)};
-    p[4] = (piece){tables + WANDERS_AT, up(head.h.next_page * 32 * 4)};
-    p[5] = (piece){tables + LINES_AT, up(head.h.next_page * 2 * 4)};
+    p[0] = (piece){code, up(head.next_word * 4)};
+    p[1] = (piece){tables, up((STARTS_AT + head.next_page * 1024) * 4)};
+    p[2] = (piece){copies, up(head.next_page * 4096)};
+    p[3] = (piece){state, SLOTS_SIZE};
 }
-
 
 /// Writes the translated code to the file `f` at `at`. Returns how many bytes that takes, or 0 if there is nothing to keep.
 uint64_t wasm2blood_guest_save(int f, uint64_t at) {
-    if (ready <= 0 || (state[CODE] >> 32 & 0xffff) > SHARED) return 0;
+    if (ready <= 0) return 0;
     memset(&head, 0, sizeof head);
-    kept *h = &head.h;
-    memcpy(h->magic, "translated 1", 13);
-    h->host = state[HOST]; h->next_word = state[NEXT_WORD]; h->next_page = state[NEXT_PAGE]; h->round = state[ROUND];
-    h->shared = state[CODE] >> 32 & 0xffff;
-    memcpy(h->code, code, h->shared * 4);
+    head = (kept){"translated 3", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
     piece p[PIECES];
     pieces(p);
     uint64_t to = at + PART;
     for (int i = 0; i < PIECES; i++)
-        for (uint64_t done = 0; done < p[i].size;) {
-            ssize_t n = pwrite(f, (uint8_t *)p[i].to + done, p[i].size - done, (off_t)to);
-            if (n <= 0) return 0;
-            done += (uint64_t)n; to += (uint64_t)n;
+        for (uint64_t done = 0; done < p[i].size; done += PART, to += PART) {
+            static const uint8_t zero[PART];
+            static uint8_t first[PART];
+            const uint8_t *part = (uint8_t *)p[i].to + done;
+            if (i == 3 && !done) { // Only the slots matter: a machine begins without registers and the like.
+                memcpy(first + BEFORE_SLOTS, part + BEFORE_SLOTS, PART - BEFORE_SLOTS);
+                part = first;
+            }
+            if (done + PART < p[i].size && !memcmp(part, zero, PART)) continue; // A hole in the file, but not at its end.
+            if (pwrite(f, part, PART, (off_t)to) != PART) return 0;
         }
-    return pwrite(f, &head, PART, (off_t)at) == PART ? to - at : 0;
+    return pwrite(f, &head, sizeof head, (off_t)at) == sizeof head ? to - at : 0;
 }
 
-/// There is translated code in the file `f` at `at`. It is used if this translator would make the same.
-void wasm2blood_guest_load(int f, uint64_t at) { kept_file = f; kept_at = at; }
+static uint64_t features(void);
+void wasm2blood_guest_memory(void *at[4], uint64_t size[4]);
 
-static void load(void) {
-    if (kept_file < 0 || sysconf(_SC_PAGESIZE) > PART) return;
-    kept *h = &head.h;
-    uint64_t shared = state[CODE] >> 32 & 0xffff;
-    if (pread(kept_file, &head, PART, (off_t)kept_at) != PART || strcmp(h->magic, "translated 1") || h->host != state[HOST] || h->shared != shared
-        || shared > SHARED || memcmp(h->code, code, shared * 4) || h->next_word >= CODE_WORDS || h->next_page > PAGES) { close(kept_file); return; }
+/// Takes the translated code in the file `f` at `at`, if it is for a processor like this one. Before `begin`.
+void wasm2blood_guest_load(int f, uint64_t at) {
+    const char *wanted = getenv("LINUX_JIT");
+    if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
+        || strcmp(head.magic, "translated 3") || head.host != features() || head.next_word >= CODE_WORDS || head.next_page > PAGES) { close(f); return; }
+    void *memory[4];
+    uint64_t size[4], from = at + PART;
+    wasm2blood_guest_memory(memory, size);
+    if (!state) { close(f); return; }
     piece p[PIECES];
     pieces(p);
-    uint64_t from = kept_at + PART;
     for (int i = 0; i < PIECES; i++) {
-        if (!p[i].size) continue;
-        if (mmap(p[i].to, p[i].size, PROT_READ | PROT_WRITE | (i ? 0 : PROT_EXEC), MAP_PRIVATE | MAP_FIXED, kept_file, (off_t)from) == MAP_FAILED) { perror("translated code"); abort(); }
+        if (p[i].size && (i < 3 || head.state == (uint64_t)state)
+            && mmap(p[i].to, p[i].size, PROT_READ | PROT_WRITE | (i ? 0 : PROT_EXEC), MAP_PRIVATE | MAP_FIXED, f, (off_t)from) == MAP_FAILED) { perror("translated code"); abort(); }
         from += p[i].size;
     }
-    close(kept_file);
-    state[NEXT_WORD] = h->next_word; state[NEXT_PAGE] = h->next_page;
+    close(f);
     loaded = 1;
-    state[ROUND] = h->round + 1; // Every page is compared with its copy before its code runs.
+}
+
+static void take_loaded(void) {
+    state[NEXT_WORD] = head.next_word; state[NEXT_PAGE] = head.next_page; state[NEXT_SLOT] = head.next_slot;
+    state[CODE] = head.common; state[WALKS] = head.walks; state[FINDS] = head.finds;
+    if (head.state == (uint64_t)state) state[SLOTS_READY] = head.slots; else wasm2blood_cpu_slots(state, STATE_WORDS, head.slots);
+    state[ROUND] = head.round + 1; // Every page is compared with its copy before its code runs.
 }
 #else // Memory for code cannot be a file's here.
 uint64_t wasm2blood_guest_save(int f, uint64_t at) { return 0; }
 void wasm2blood_guest_load(int f, uint64_t at) { close(f); }
-static void load(void) {}
+static int loaded;
+static void take_loaded(void) {}
 #endif
 
 // Asks for large pages for the code. Not before the code of a snapshot is in its place: the first words that are written
@@ -124,7 +139,7 @@ static void load(void) {}
 static void large_code(void) {
 #if defined(__linux__)
     const char *small = getenv("LINUX_SMALL");
-    size_t files = loaded ? up(head.h.next_word * 4) : 0; // This much is the file's.
+    size_t files = loaded ? up(head.next_word * 4) : 0; // This much is the file's.
     if (!small || !*small) madvise((uint8_t *)code + files, CODE_WORDS * 4ul - files, MADV_HUGEPAGE);
 #endif
 }
@@ -171,21 +186,38 @@ typedef struct { uint64_t number, pc, before, event, after_pc, after, budget, le
 void wasm2blood_guest_memory(void *at[4], uint64_t size[4]) {
 #if defined(__aarch64__)
     if (!state) {
-        state = map(STATE_WORDS * 8, PROT_READ | PROT_WRITE, 0);
-        // Parts of a file at the same places of the windows in which the system maps files. The tables never have large pages: a
-        // machine that goes on from a snapshot touches little of them, and to clear a large page takes a while.
-        tables = map_at(65536, TABLE_WORDS * 4ul, PROT_READ | PROT_WRITE);
-        copies = map_at(65536, PAGES * 4096ul, PROT_READ | PROT_WRITE);
+        // Parts of a file at the same places of the windows in which the system maps files. These never have large pages: a machine
+        // that goes on from a snapshot touches little of them, and to clear a large page takes a while.
+        enum { STATE_PART = 8 * WINDOW, TABLES_PART = TABLE_WORDS * 4 };
+        _Static_assert(STATE_WORDS * 8 <= STATE_PART && TABLES_PART % WINDOW == 0, "the parts of the translator's memory");
+        uint8_t *all = map_at(0x2800000000u, WINDOW, STATE_PART + TABLES_PART + PAGES * 4096ul, PROT_READ | PROT_WRITE);
+        state = (uint64_t *)all;
+        tables = (uint32_t *)(all + STATE_PART);
+        copies = all + STATE_PART + TABLES_PART;
 #if defined(__APPLE__)
         code = map(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
 #else
-        code = map_at(2ul << 20, CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC); // Where a large page can begin.
+        code = map_at(0x2900000000u, 2ul << 20, CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC); // Where a large page can begin.
 #endif
     }
 #endif
     at[0] = state; at[1] = tables; at[2] = copies; at[3] = code;
     size[0] = STATE_WORDS * 8; size[1] = TABLE_WORDS * 4ul; size[2] = PAGES * 4096ul; size[3] = CODE_WORDS * 4ul;
 }
+
+#if defined(__aarch64__)
+// What the processor can do, as `HOST`.
+static uint64_t features(void) {
+#if defined(__APPLE__)
+    return 1 | 2 | 4 | 8 | 16;
+#else
+    unsigned long has = getauxval(AT_HWCAP);
+    return (has >> 7 & 1) | (has >> 8 & 1) << 1 | (has >> 3 & 1) << 2 | (has >> 6 & has >> 5 & 1) << 3 | (has >> 20 & 1) << 4;
+#endif
+}
+#elif defined(__linux__)
+static uint64_t features(void) { return 0; }
+#endif
 
 /// Before the first program runs, in the memory `m`.
 void wasm2blood_guest_begin(uint8_t *m) {
@@ -202,20 +234,15 @@ void wasm2blood_guest_begin(uint8_t *m) {
     void *at[4];
     uint64_t size[4];
     wasm2blood_guest_memory(at, size);
-#if defined(__APPLE__)
-    state[HOST] = 1 | 2 | 4 | 8 | 16;
-#else
-    unsigned long has = getauxval(AT_HWCAP);
-    state[HOST] = (has >> 7 & 1) | (has >> 8 & 1) << 1 | (has >> 3 & 1) << 2 | (has >> 6 & has >> 5 & 1) << 3 | (has >> 20 & 1) << 4;
-#endif
+    state[HOST] = features();
     state[MEMORY] = (uint64_t)m;
     state[CODE_ADDRESS] = (uint64_t)code;
     state[ITSELF] = (uint64_t)state;
     state[TABLES] = (uint64_t)tables;
     static uint8_t nobodys[4096] __attribute__((aligned(4096)));
     state[NOWHERE] = (uint64_t)nobodys - EMPTY;
-    wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);
-    load();
+    wasm2blood_cpu_empty(state, STATE_WORDS);
+    if (loaded) take_loaded(); else wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);
     large_code();
     ready = 1;
     if (getenv("LINUX_COUNTS")) { counting = 1; atexit(counts); signal(SIGTERM, on_end); }
@@ -269,8 +296,7 @@ uint32_t wasm2blood_cpu_interpret(uint8_t *m, size_t mn, uint64_t cpu, uint64_t 
 // and does not tell. One that never changes gets a guard after a while: the host does not let anybody write there, and
 // the first one to try ends the guard. Pages are the host's here, which may hold several of the guest's.
 enum { GUARDED = 1 << 20 };
-static struct { uint32_t number, asked; } *guards;
-static uint8_t *broken; // How often
+static struct { uint32_t number, asked : 24, broken : 8; } guards[GUARDED]; // `broken`: how often
 static size_t memory_size;
 static struct sigaction others[2];
 
@@ -280,7 +306,7 @@ static void on_write(int signal, siginfo_t *info, void *context) {
         guards[page].number = 0;
         guards[page].asked = 0;
         ended_guards++;
-        if (broken[page] < 20) broken[page]++;
+        if (guards[page].broken < 20) guards[page].broken++;
         mprotect(memory + page * page_size, page_size, PROT_READ | PROT_WRITE);
     } else {
         sigaction(signal, &others[signal == SIGBUS], NULL); // The same happens again, and is not for us.
@@ -291,11 +317,15 @@ static int guarding(void) {
     static int on = -1;
     if (on >= 0) return on;
     const char *wanted = getenv("LINUX_GUARD");
-    on = 0;
     page_size = (uint64_t)sysconf(_SC_PAGESIZE);
-    if ((wanted && *wanted == '0') || (uint64_t)memory % page_size) return 0;
-    guards = map(GUARDED * sizeof *guards, PROT_READ | PROT_WRITE, 0);
-    broken = map(GUARDED, PROT_READ | PROT_WRITE, 0);
+    return on = !(wanted && *wanted == '0') && (uint64_t)memory % page_size == 0;
+}
+
+// Before the first guard. Most machines end before they need one.
+static int watch(void) {
+    static int on = -1;
+    if (on >= 0) return on;
+    on = 0;
     // The guest's stack pointer is the host's while its code runs, so a signal needs another stack.
     stack_t stack;
     if (sigaltstack(NULL, &stack) || stack.ss_flags & SS_DISABLE) {
@@ -309,13 +339,14 @@ static int guarding(void) {
 // One guard may cover several pages of the guest. Each has a number of its own: that of another page says nothing about it.
 static uint32_t part_of(uint32_t number, uint64_t at) { return number ? number + (uint32_t)(at % page_size / 4096) : 0; }
 
-uint32_t wasm2blood_cpu_guarded(uint64_t at) { return guards && at / page_size < GUARDED ? part_of(guards[at / page_size].number, at) : 0; }
+uint32_t wasm2blood_cpu_guarded(uint64_t at) { return last_guard && at / page_size < GUARDED ? part_of(guards[at / page_size].number, at) : 0; }
 
 uint32_t wasm2blood_cpu_guard(uint64_t at) {
     asked_guards++;
     if (!guarding()) return 0;
     uint64_t page = at / page_size;
-    if (page >= GUARDED || ++guards[page].asked < 8u << broken[page]) return 0;
+    if (page >= GUARDED || ++guards[page].asked < 8u << guards[page].broken) return 0;
+    if (!watch()) return 0;
     if (mprotect(memory + page * page_size, page_size, PROT_READ)) { guard_error = errno; return 0; }
     last_guard += (uint32_t)(page_size / 4096);
     return part_of(guards[page].number = last_guard, at);

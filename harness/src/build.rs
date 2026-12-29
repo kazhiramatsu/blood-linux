@@ -34,7 +34,7 @@ fn link(tools: &Tools) -> Result<()> {
         for file in ["crt1.o", "crti.o", "crtn.o"] {
             c.arg(output(Command::new("clang").arg(format!("-print-file-name={file}")))?.trim());
         }
-        c.args(["-ffunction-sections", "-Wl,--no-warn-symbol-ordering", "-Wl,--build-id=sha1"]);
+        c.args(["-ffunction-sections", "-fdata-sections", "-Wl,--no-warn-symbol-ordering", "-Wl,--build-id=sha1"]);
         c.arg("-Wl,--wrap=calloc,--wrap=free,--wrap=_dl_early_allocate,--wrap=_dl_get_origin,--wrap=_dl_init_paths");
         c.arg(format!("-Wl,--symbol-ordering-file={}", order::for_linker(tools)?.display()));
     }

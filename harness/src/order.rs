@@ -25,7 +25,9 @@ pub fn for_linker(tools: &Tools) -> Result<PathBuf> {
         }
     }
     let list = fs::read_to_string(tools.root.join("machine/order.txt")).unwrap_or_default();
-    let names: Vec<&str> = list.split_ascii_whitespace().map(|name| symbols.get(name).map_or(name, String::as_str)).collect();
+    // Large arrays first. So what is small lies next to each other behind them.
+    let large = ["guards", "events", "spare", "file", "part", "first"];
+    let names: Vec<&str> = large.into_iter().chain(list.split_ascii_whitespace()).map(|name| symbols.get(name).map_or(name, String::as_str)).collect();
     let path = tools.build().join("order.txt");
     fs::write(&path, names.join("\n") + "\n")?;
     Ok(path)

@@ -8,16 +8,17 @@ const BUCKETS: u32 = 1024
 const PAGE_WORDS: u32 = 4
 const PAGES_AT: u32 = 1024
 const PARTS_AT: u32 = 17408
-const STARTS_AT: u32 = 32768
-/// Behind the starts, a bit for each instruction of a page: no run of accesses begins there.
-const CAREFUL_AT: u32 = 4227072
+/// A bit for each instruction of a page: no run of accesses begins there.
+const CAREFUL_AT: u32 = 32768
 /// And another bit: the access there goes to many pages, so it has no slot.
-const WANDERS_AT: u32 = 4358144
+const WANDERS_AT: u32 = 163840
 /// For each page two words, a bit for each 64 bytes: the translation depends on them. Only they have to stay the same, and
 /// only they are in the copy of the page.
-const LINES_AT: u32 = 4489216
+const LINES_AT: u32 = 294912
 /// For each page the number of the guard that it was found unchanged under, or 0.
-const GUARDS_AT: u32 = 4497408
+const GUARDS_AT: u32 = 303104
+/// For each page and each of its instructions, where its code starts. The last part, as only as much of it is used as there are pages.
+const STARTS_AT: u32 = 327680
 /// The longest run of accesses, in bytes.
 const LONGEST_RUN: i64 = 512
 
