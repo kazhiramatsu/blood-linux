@@ -38,16 +38,31 @@ extern uint64_t wasm2blood_start, wasm2blood_irq_word;
 static union { head h; uint8_t bytes[HEAD]; } file __attribute__((aligned(16)));
 static int asked;
 
-// LINUX_TIME: when things happened, from the start of the program.
+// LINUX_TIME: when things happened, from the start of the program. First the stages, then what the kernel wrote, read and
+// waited for.
 static struct { const char *what; uint64_t at; } stamps[16];
-static int stamped;
+static struct { const char *what; uint64_t at, took, wanted; char text[41]; } events[4000];
+static int stamped, happened;
 static uint64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
 void wasm2blood_stamp(const char *what) {
     for (int i = 0; i < stamped; i++) if (stamps[i].what == what) return;
     if (stamped < 16) { stamps[stamped].what = what; stamps[stamped++].at = now(); }
 }
+int wasm2blood_timing(void) { static int on = -1; if (on < 0) on = getenv("LINUX_TIME") != NULL; return on; }
+uint64_t wasm2blood_now(void) { return now(); }
+void wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const uint8_t *text, size_t size) {
+    if (happened == 4000) return;
+    events[happened].what = what; events[happened].at = since; events[happened].took = now() - since; events[happened].wanted = wanted;
+    for (size_t i = 0; i < size && i < 40; i++) events[happened].text[i] = text[i] < 32 || text[i] > 126 ? '.' : (char)text[i];
+    happened++;
+}
 void wasm2blood_stamps(void) {
-    if (!getenv("LINUX_TIME")) return;
+    if (!wasm2blood_timing()) return;
+    for (int i = 0; i < happened; i++) {
+        fprintf(stderr, "%9.3f ms %-5s %8.3f ms", (double)(events[i].at - stamps[0].at) / 1e6, events[i].what, (double)events[i].took / 1e6);
+        if (events[i].wanted) fprintf(stderr, " of %.3f", events[i].wanted == UINT64_MAX ? -1 : (double)events[i].wanted / 1e6);
+        fprintf(stderr, " %s\n", events[i].text);
+    }
     for (int i = 0; i < stamped; i++) fprintf(stderr, "%s%s %.3f ms", i ? ", " : "stamps: ", stamps[i].what, (double)(stamps[i].at - stamps[0].at) / 1e6);
     fprintf(stderr, ", end %.3f ms\n", (double)(now() - stamps[0].at) / 1e6);
 }
@@ -147,6 +162,7 @@ void wasm2blood_restore(void) {
     else close(f);
     wasm2blood_start = now() - h->clock;
     wasm2blood_stamp("mapped");
+    if (wasm2blood_timing()) fprintf(stderr, "map %p memory, %llu parts\n", (void *)m, (unsigned long long)h->runs);
     wasm2blood_resume(m, h->length, h->globals);
     fprintf(stderr, "the kernel returned\n");
     abort();

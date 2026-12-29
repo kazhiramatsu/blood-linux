@@ -2,7 +2,7 @@
 
 use crate::{
     Result, fail, kernel,
-    tools::{Tools, run},
+    tools::{Tools, output, run},
 };
 use std::{fs, path::Path, process::Command};
 
@@ -27,7 +27,11 @@ fn link(tools: &Tools) -> Result<()> {
     let mut c = Command::new("clang");
     c.arg("-O2").arg(tools.root.join("machine/main.c")).arg(tools.library("kernel")).arg(tools.library("guest"));
     if cfg!(target_os = "linux") {
-        c.args(["-static", "-no-pie", "-fuse-ld=lld", "-pthread", "-lm"]);
+        // Without the compiler's start files: they go through all tables for exceptions, which nothing here throws.
+        c.args(["-static", "-no-pie", "-fuse-ld=lld", "-pthread", "-lm", "-nostartfiles"]);
+        for file in ["crt1.o", "crti.o", "crtn.o"] {
+            c.arg(output(Command::new("clang").arg(format!("-print-file-name={file}")))?.trim());
+        }
     }
     run(c.arg("-o").arg(tools.machine()))
 }

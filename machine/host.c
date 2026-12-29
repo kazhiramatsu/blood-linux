@@ -22,7 +22,9 @@ static const char *args[2] = {"vmlinux", "console=hvc0 rdinit=/init"};
 uint64_t wasm2blood_start;
 #define start wasm2blood_start
 int wasm2blood_restoring(void), wasm2blood_ask_snapshot(uint8_t *m);
-void wasm2blood_stamp(const char *what), wasm2blood_stamps(void);
+void wasm2blood_stamp(const char *what), wasm2blood_stamps(void), wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const uint8_t *text, size_t size);
+int wasm2blood_timing(void);
+uint64_t wasm2blood_now(void);
 
 static uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
@@ -92,12 +94,16 @@ int32_t wasm2blood_fd_write(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, u
         const uint8_t *p = m + get32(m + iovs + 8 * i);
         uint32_t left = get32(m + iovs + 8 * i + 4);
         total += left;
+        uint64_t since = wasm2blood_timing() ? wasm2blood_now() : 0;
+        const uint8_t *text = p;
+        uint32_t size = left;
         while (left) {
             ssize_t w = write(fd, p, left);
             if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; break; }
             p += w;
             left -= (uint32_t)w;
         }
+        if (since) wasm2blood_event("write", since, 0, text, size);
     }
     put32(m + written, total);
     return OK;
@@ -118,6 +124,7 @@ int32_t wasm2blood_fd_read(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, ui
         if (fd == 0) {
             if (size && input_ready(0)) {
                 ssize_t r = read(0, to, size);
+                if (wasm2blood_timing()) wasm2blood_event("read", wasm2blood_now(), 0, to, r > 0 ? (size_t)r : 0);
                 if (r <= 0) input_ended = 1; else got = (uint32_t)r;
             }
         } else {
@@ -221,9 +228,12 @@ int32_t wasm2blood_poll_oneoff(uint8_t *m, size_t len, uint32_t in, uint32_t out
     if (!found && input_ended && wait > 20000000 && wasm2blood_ask_snapshot(m)) found = 0;
     else if (!found) {
         if (wait == UINT64_MAX && (!input || input_ended)) { fprintf(stderr, "the kernel waits for something that cannot come\n"); exit(3); }
-        // Whole milliseconds for poll, the rest with nanosleep, so that short timers stay short.
-        if (wait >= 1000000) input_ready(wait == UINT64_MAX ? -1 : wait / 1000000 > 1000000 ? 1000000 : (int)(wait / 1000000));
-        else { struct timespec t = {0, (long)wait}; nanosleep(&t, NULL); }
+        // Whole milliseconds for poll, the rest with nanosleep, so that short timers stay short. Input that the kernel
+        // does not wait for may be there already, and must not end this.
+        uint64_t since = wasm2blood_timing() ? wasm2blood_now() : 0;
+        if (wait >= 1000000 && input) input_ready(wait == UINT64_MAX ? -1 : wait / 1000000 > 1000000 ? 1000000 : (int)(wait / 1000000));
+        else { struct timespec t = {(time_t)(wait / 1000000000), (long)(wait % 1000000000)}; nanosleep(&t, NULL); }
+        if (since) wasm2blood_event(input ? "input" : "wait", since, wait, NULL, 0);
         found = ready(m, in, out, n, deadlines, &wait);
     }
     put32(m + nevents, found);

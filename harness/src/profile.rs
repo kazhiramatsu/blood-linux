@@ -10,10 +10,16 @@ use std::{fs, path::Path, process::Command};
 pub fn starts(tools: &Tools) -> Result<()> {
     build::all(tools)?;
     let snapshot = measure::snapshot(tools)?;
+    // What the kernel wrote, read and waited for, once.
+    let input = tools.build().join("once.sh");
+    fs::write(&input, "echo re''ady\npoweroff -f\n")?;
+    let once = measure::machine(tools).env("LINUX_SNAPSHOT", &snapshot).env("LINUX_TIME", "1").stdin(fs::File::open(&input)?).output()?;
+    println!("{}", String::from_utf8_lossy(&once.stderr));
     for _ in 0..5 {
         let usage = measure::start(tools, &snapshot)?;
         println!("answer after {:.2} ms, end after {:.2} ms", usage.0, usage.1);
     }
+    faults(tools, &snapshot, &input)?;
     let data = tools.build().join("starts.data");
     let itself = std::env::current_exe()?;
     println!(
@@ -30,6 +36,23 @@ pub fn starts(tools: &Tools) -> Result<()> {
     for keys in ["comm,dso", "comm,dso,symbol"] {
         report(&data, keys, 70)?;
     }
+    Ok(())
+}
+
+/// Which parts of the address space one start touches, by its page faults.
+fn faults(tools: &Tools, snapshot: &Path, input: &Path) -> Result<()> {
+    let data = tools.build().join("faults.data");
+    let mut c = Command::new("perf");
+    c.args(["record", "-q", "-e", "page-faults", "-c", "1", "-d", "-o"]).arg(&data).arg(tools.machine());
+    c.env("LINUX_SNAPSHOT", snapshot).env("LINUX_TIME", "maps").stdin(fs::File::open(input)?);
+    let said = c.output()?;
+    println!("{}", String::from_utf8_lossy(&said.stderr).lines().filter(|l| l.starts_with("map ")).collect::<Vec<_>>().join("\n"));
+    let mut parts: std::collections::BTreeMap<u64, usize> = Default::default();
+    for line in output(Command::new("perf").args(["script", "-F", "addr", "-i"]).arg(&data))?.lines() {
+        *parts.entry(u64::from_str_radix(line.trim(), 16).unwrap_or(0) >> 20).or_default() += 1;
+    }
+    println!("{} page faults", parts.values().sum::<usize>());
+    parts.iter().filter(|p| *p.1 > 4).for_each(|(at, n)| println!("{:#x}00000: {n}", at));
     Ok(())
 }
 

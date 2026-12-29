@@ -61,6 +61,10 @@ void wasm2blood_first(void) {
     abort();
 }
 
+void wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const uint8_t *text, size_t size);
+int wasm2blood_timing(void);
+uint64_t wasm2blood_now(void);
+
 static parked *find(int64_t task) {
     for (unsigned i = (unsigned)((uint64_t)task >> 6) * 2654435761u % TASKS, n = 0; n < TASKS; n++, i = (i + 1) % TASKS)
         if (waiting[i].task == task) return &waiting[i];
@@ -89,6 +93,11 @@ static void give_back(void *stack) {
 }
 
 int64_t wasm2blood_switch_to(uint8_t *m, size_t len, void *g, int64_t prev, int64_t next, int32_t is_new, int32_t prev_dead) {
+    if (wasm2blood_timing()) {
+        char text[41];
+        int size = snprintf(text, sizeof text, "%llx to %llx%s", (unsigned long long)prev, (unsigned long long)next, is_new ? ", new" : "");
+        wasm2blood_event("task", wasm2blood_now(), 0, (uint8_t *)text, (size_t)size);
+    }
     static void *nowhere;
     void **save = &nowhere, *mine = current_stack, *to;
     if (is_new) { // A task that starts again leaves its old stack behind.
