@@ -42,6 +42,8 @@ const COUNT_INTERPRETED: u32 = 53249
 const COUNT_TRANSLATED: u32 = 53250
 const COUNT_FILLED: u32 = 53251
 const COUNT_FLUSHED: u32 = 53252
+/// The instruction that goes to the emulator, or 0 if its page is not there.
+const HANDED: u32 = 53258
 const JUMPS_LIST: u64 = 53776
 const JUMPS_LISTED: u64 = 512
 
@@ -200,6 +202,21 @@ priv fn walk(m: [u8], cpu: u64, va: u64) -> u64 {
         shift -= 9
     }
     0
+}
+
+/// 0 if the instruction `w` only reads memory, 1 if it only writes there, 2 for all others.
+priv fn direction(w: u32) -> u64 {
+    if w & 0x3a000000 == 0x28000000 { return if w & 0x400000 != 0 { 0 } else { 1 } }
+    if w & 0x3a000000 != 0x38000000 || w & 0x3b200c00 == 0x38200000 { return 2 }
+    let what = w >> 22 & 3
+    if w & 0x4000000 != 0 { return if what & 1 != 0 { 0 } else { 1 } }
+    if what == 0 { 1 } else if what == 2 && w >> 30 == 3 { 2 } else { 0 }
+}
+
+/// Whether the guest may read the page of `va`, or write to it, without the kernel having to see to it first.
+priv fn allowed(m: [u8], cpu: u64, va: u64, writes: bool) -> bool {
+    let entry = walk(m, cpu, va)
+    entry & 0x50 == 0x50 && (if writes { entry & 0x84 == 0x84 } else { entry & 2 != 0 })
 }
 
 /// Lets translated code reach the page of `va`. False if the kernel has to see to it first.
@@ -397,6 +414,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
         let then: u64 = 0
         let left = s[BUDGET / 8]
         let alone = s[31] & 15 != 0 || left == 0 || pc & 3 != 0
+        let missed = false
         if !alone {
             let page = code_page(m, mut s, mut p, mut k, cpu, pc)
             if page == 0 && s[NEXT_PAGE] >= PAGES_MAX.to_u64() {
@@ -488,6 +506,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     return event(mut m, cpu, FAULT_EVENT, if why == MISS_WRITE { 1 } else { 0 }, va, rest, counted - rest)
                 }
                 alone = true
+                missed = size >= 4096 && va >> 48 == 0
             } else if why == LOOKUP { link = info >> 32 } else { alone = true }
             s[LIVE / 8] = 0
             at = 0
@@ -499,14 +518,26 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
             if rest == 0 { one = 0 }
             // IC IVAU: the guest has written code.
             let entry = walk(m, cpu, s[PC / 8])
+            s[HANDED] = 0
+            if entry & 0x58 != 0x58 && one != 0 && s[PC / 8] & 3 == 0 && s[PC / 8] >> 48 == 0 {
+                // The kernel has to see to the page of the code first.
+                put_registers(mut m, s, regs)
+                return event(mut m, cpu, FAULT_EVENT, 2, s[PC / 8], rest, counted - rest)
+            }
             if entry & 0x58 == 0x58 {
                 let place = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12) + (s[PC / 8] & 4092)
                 let w = std.bytes.load_u32_le(m, place)
+                s[HANDED] = w.to_u64()
                 if w & 0xffe0001f == 0xd4000001 && one != 0 && s[PC / 8] & 3 == 0 {
                     // SVC.
                     s[PC / 8] += 4
                     put_registers(mut m, s, regs)
                     return event(mut m, cpu, SYSCALL_EVENT, 0, 0, rest - 1, counted - rest + 1)
+                }
+                if missed && one != 0 && direction(w) != 2 && !allowed(m, cpu, s[ADDRESS / 8], direction(w) == 1) {
+                    // The first of a run of accesses to one page.
+                    put_registers(mut m, s, regs)
+                    return event(mut m, cpu, FAULT_EVENT, direction(w), s[ADDRESS / 8], rest, counted - rest)
                 }
                 if w & 0xffffffe0 == 0xd50b7520 {
                     s[ROUND] += 1

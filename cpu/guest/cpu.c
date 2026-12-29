@@ -129,7 +129,10 @@ static void load(void) {}
 
 static uint32_t last_guard, ended_guards, asked_guards; static int guard_error; static uint8_t *memory; static uint64_t page_size; // See below.
 
+static int counting;
+static void say_handed(void);
 static void counts(void) {
+    say_handed();
     fprintf(stderr, "\ncode at %p", (void *)code);
     fprintf(stderr, "\ncpu: entered %llu, interpreted %llu, translated %llu, filled %llu, flushed %llu; %llu words, %llu pages\n",
         (unsigned long long)state[COUNTS], (unsigned long long)state[COUNTS + 1], (unsigned long long)state[COUNTS + 2],
@@ -192,7 +195,7 @@ void wasm2blood_guest_begin(uint8_t *m) {
     wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);
     load();
     ready = 1;
-    if (getenv("LINUX_COUNTS")) { atexit(counts); signal(SIGTERM, on_end); }
+    if (getenv("LINUX_COUNTS")) { counting = 1; atexit(counts); signal(SIGTERM, on_end); }
 #endif
 }
 
@@ -216,9 +219,25 @@ void wasm2blood_cpu_enter(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_
     note(s[35], s[32], at);
 }
 
+// What the emulator was needed for: instructions, by the bits that say which one it is, and what happened then.
+static struct { uint32_t word, event, one; unsigned long long times; } handed[256];
+static void count_handed(uint32_t w, uint64_t budget, uint32_t event) {
+    uint32_t kind = (w & 0xffc00000) == 0xd5000000 ? w & ~31u : w & 0xffe0fc00; // System instructions with their register.
+    for (int i = 0; i < 256; i++) {
+        if (!handed[i].times) { handed[i].word = kind; handed[i].event = event; handed[i].one = budget == 1; }
+        if (handed[i].word == kind && handed[i].event == event && handed[i].one == (budget == 1)) { handed[i].times++; return; }
+    }
+}
+static void say_handed(void) {
+    for (int i = 0; i < 256 && handed[i].times; i++)
+        fprintf(stderr, "handed over: %08x %llu times%s, event %u\n", handed[i].word, handed[i].times, handed[i].one ? "" : " with more", handed[i].event);
+}
+
 uint32_t wasm2blood_cpu_interpret(uint8_t *m, size_t mn, uint64_t cpu, uint64_t regs) {
     uint64_t pc = *(uint64_t *)(m + regs + 256);
+    uint64_t budget = *(uint64_t *)(m + cpu + 24);
     uint32_t event = wasm2blood_kw_run(m, mn, globals, cpu, regs);
+    if (counting) count_handed((uint32_t)state[COUNTS + 10], budget, event);
     note(1ull << 63 | event, pc, *(uint64_t *)(m + regs + 256));
     return event;
 }

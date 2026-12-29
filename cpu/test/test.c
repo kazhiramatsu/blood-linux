@@ -545,6 +545,13 @@ static int nowhere(void) {
             u32 e = guest_run(&r, 10), want = va == fixed && !writes ? 1 : 2; done++;
             if (e != want || (e == 2 && (*q(CPU + 48) != va || r.pc != GUEST))) { if (bad++ < 9) printf("nowhere: round %d, %08x at %llx: event %u\n", round, code[0], (unsigned long long)va, e); }
         }
+        // Code on pages that are not there, or hold only data.
+        static const u64 nocode[] = {0, 8, 4092, 0x5000000, 0x3003000, 0x7ffffffff000};
+        for (unsigned i = 0; i < sizeof nocode / 8; i++) {
+            regs_t r; memset(&r, 0, sizeof r); r.pc = nocode[i]; r.sp = STACK; r.x[7] = 5; done++;
+            u32 e = guest_run(&r, 10);
+            if (e != 2 || *q(CPU + 48) >> 12 != nocode[i] >> 12 || *q(CPU + 40) != (2 | 2ull << 32) || r.pc != nocode[i] || r.x[7] != 5 || *q(CPU + 24) != 10) { if (bad++ < 9) printf("nowhere: round %d, code at %llx: event %u, access %llu\n", round, (unsigned long long)nocode[i], e, (unsigned long long)*q(CPU + 40) >> 32); }
+        }
         // Pages whose first place, or second, is that of the address 0.
         if (!round) for (int i = 0; i < 3; i++) map_page(same[i], DATA + i * 4096, 0xd7);
         for (int n = 0; n < (int)(rnd() % 6); n++) {
