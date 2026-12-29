@@ -1,0 +1,37 @@
+/// The host functions of the kernel, in C, and its tasks.
+namespace kernel
+
+pub extern service Host {
+    fn switch_to(mut m: [u8], mut g: G, prev: i64, next: i64, is_new: i32, prev_dead: i32) -> i64 = "wasm2blood_switch_to"
+    fn args_sizes_get(mut m: [u8], count: i32, size: i32) -> i32 = "wasm2blood_args_sizes_get"
+    fn args_get(mut m: [u8], argv: i32, buf: i32) -> i32 = "wasm2blood_args_get"
+    fn clock_time_get(mut m: [u8], id: i32, out: i32) -> i32 = "wasm2blood_clock_time_get"
+    fn random_get(mut m: [u8], buf: i32, n: i32) -> i32 = "wasm2blood_random_get"
+    fn fd_write(mut m: [u8], fd: i32, iovs: i32, n: i32, written: i32) -> i32 = "wasm2blood_fd_write"
+    fn fd_read(mut m: [u8], fd: i32, iovs: i32, n: i32, nread: i32) -> i32 = "wasm2blood_fd_read"
+    fn fd_close(fd: i32) -> i32 = "wasm2blood_fd_close"
+    fn fd_filestat_get(mut m: [u8], fd: i32, buf: i32) -> i32 = "wasm2blood_fd_filestat_get"
+    fn fd_prestat_get(mut m: [u8], fd: i32, buf: i32) -> i32 = "wasm2blood_fd_prestat_get"
+    fn path_open(mut m: [u8], dir: i32, path: i32, size: i32, flags: i32, opened: i32) -> i32 = "wasm2blood_path_open"
+    fn poll_oneoff(mut m: [u8], from: i32, to: i32, n: i32, nevents: i32) -> i32 = "wasm2blood_poll_oneoff"
+    fn proc_exit(code: i32) = "wasm2blood_proc_exit"
+    fn dump_stacktrace(mut m: [u8], buf: i64, max: i64) = "wasm2blood_dump_stacktrace"
+    fn guest_run(mut m: [u8], mut g: G, cpu: i64, regs: i64) -> i32 = "wasm2blood_guest_run"
+    fn guest_flush(from: i64, to: i64) = "wasm2blood_guest_flush"
+}
+
+/// Where C starts a new task, on a stack of its own.
+@export("wasm2blood_begin") pub fn enter(mut m: [u8], mut g: G, prev: i64, next: i64) {
+    provide { Host } { FORK(mut m, mut g, prev, next) }
+}
+
+/// The kernel's own emulator of the guest's processor.
+@export("wasm2blood_kw_run") pub fn interpret(mut m: [u8], mut g: G, cpu: i64, regs: i64) -> i32 {
+    provide { Host } { RUN(mut m[0..LEN], mut g, cpu, regs) }
+}
+
+/// Boots the kernel.
+pub fn run() needs { Host } {
+    let i: Instance = new()
+    _start(mut i)
+}

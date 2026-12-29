@@ -1,0 +1,233 @@
+// What the kernel asks of its host: a console, clocks, random numbers, its initramfs, and waiting.
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/random.h>
+#endif
+
+enum { OK = 0, AGAIN = 6, BADF = 8, INVAL = 28, NOENT = 44, NOTDIR = 54, ROFS = 69 };
+enum { PREOPEN = 3, INITRD = 4 };
+
+static uint8_t *initrd;
+static size_t initrd_size, initrd_at;
+static int initrd_open, input_ended;
+static const char *args[2] = {"vmlinux", "console=hvc0 rdinit=/init"};
+static uint64_t start;
+
+static uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+
+static uint64_t now(clockid_t id) {
+    struct timespec t;
+    clock_gettime(id, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+static uint64_t clock_ns(int32_t id) { return id == 0 ? now(CLOCK_REALTIME) : now(CLOCK_MONOTONIC) - start; }
+
+__attribute__((constructor)) static void begin(void) {
+    start = now(CLOCK_MONOTONIC);
+    if (getenv("LINUX_CMDLINE")) args[1] = getenv("LINUX_CMDLINE");
+    const char *path = getenv("LINUX_INITRD");
+    FILE *f = fopen(path ? path : "initrd", "rb");
+    if (!f) return;
+    fseek(f, 0, SEEK_END);
+    initrd_size = (size_t)ftell(f);
+    rewind(f);
+    initrd = malloc(initrd_size);
+    if (fread(initrd, 1, initrd_size, f) != initrd_size) abort();
+    fclose(f);
+}
+
+int32_t wasm2blood_args_sizes_get(uint8_t *m, size_t len, uint32_t count, uint32_t size) {
+    put32(m + count, 2);
+    put32(m + size, (uint32_t)(strlen(args[0]) + strlen(args[1]) + 2));
+    return OK;
+}
+
+int32_t wasm2blood_args_get(uint8_t *m, size_t len, uint32_t argv, uint32_t buf) {
+    for (int i = 0; i < 2; i++) {
+        put32(m + argv + 4 * i, buf);
+        strcpy((char *)m + buf, args[i]);
+        buf += (uint32_t)strlen(args[i]) + 1;
+    }
+    return OK;
+}
+
+int32_t wasm2blood_clock_time_get(uint8_t *m, size_t len, int32_t id, uint32_t out) {
+    if (id < 0 || id > 3) return INVAL;
+    put64(m + out, clock_ns(id));
+    return OK;
+}
+
+int32_t wasm2blood_random_get(uint8_t *m, size_t len, uint32_t buf, uint32_t n) {
+    while (n) {
+        uint32_t part = n < 256 ? n : 256;
+        if (getentropy(m + buf, part)) abort();
+        buf += part;
+        n -= part;
+    }
+    return OK;
+}
+
+int32_t wasm2blood_fd_write(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, uint32_t n, uint32_t written) {
+    if (fd != 1 && fd != 2) return BADF;
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *p = m + get32(m + iovs + 8 * i);
+        uint32_t left = get32(m + iovs + 8 * i + 4);
+        total += left;
+        while (left) {
+            ssize_t w = write(fd, p, left);
+            if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; break; }
+            p += w;
+            left -= (uint32_t)w;
+        }
+    }
+    put32(m + written, total);
+    return OK;
+}
+
+static int input_ready(int ms) {
+    struct pollfd p = {0, POLLIN, 0};
+    if (input_ended) p.fd = -1;
+    return poll(&p, 1, ms) > 0 && !input_ended;
+}
+
+int32_t wasm2blood_fd_read(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, uint32_t n, uint32_t nread) {
+    uint32_t total = 0;
+    if (fd != 0 && !(fd == INITRD && initrd_open)) return BADF;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t *to = m + get32(m + iovs + 8 * i);
+        uint32_t size = get32(m + iovs + 8 * i + 4), got = 0;
+        if (fd == 0) {
+            if (size && input_ready(0)) {
+                ssize_t r = read(0, to, size);
+                if (r <= 0) input_ended = 1; else got = (uint32_t)r;
+            }
+        } else {
+            got = initrd_size - initrd_at < size ? (uint32_t)(initrd_size - initrd_at) : size;
+            memcpy(to, initrd + initrd_at, got);
+            initrd_at += got;
+        }
+        total += got;
+        if (got < size) break;
+    }
+    if (fd == 0 && total == 0 && n) return AGAIN;
+    put32(m + nread, total);
+    return OK;
+}
+
+int32_t wasm2blood_fd_close(int32_t fd) {
+    if (fd != INITRD || !initrd_open) return BADF;
+    initrd_open = 0;
+    return OK;
+}
+
+int32_t wasm2blood_fd_filestat_get(uint8_t *m, size_t len, int32_t fd, uint32_t buf) {
+    if (fd < 0 || fd > INITRD || (fd == INITRD && !initrd_open)) return BADF;
+    memset(m + buf, 0, 64);
+    m[buf + 16] = fd < PREOPEN ? 2 : fd == PREOPEN ? 3 : 4;
+    put64(m + buf + 24, 1);
+    put64(m + buf + 32, fd == INITRD ? initrd_size : 0);
+    return OK;
+}
+
+int32_t wasm2blood_fd_prestat_get(uint8_t *m, size_t len, int32_t fd, uint32_t buf) {
+    if (fd != PREOPEN) return BADF;
+    put32(m + buf, 0);
+    put32(m + buf + 4, 1);
+    return OK;
+}
+
+int32_t wasm2blood_path_open(uint8_t *m, size_t len, int32_t dir, uint32_t path, uint32_t size, int32_t flags, uint32_t opened) {
+    if (dir != PREOPEN) return dir >= 0 && dir <= INITRD ? NOTDIR : BADF;
+    if (flags & (1 | 8)) return ROFS;
+    const char *p = (const char *)m + path;
+    while (size) {
+        if (*p == '/') { p++; size--; } else if (size >= 2 && p[0] == '.' && p[1] == '/') { p += 2; size -= 2; } else break;
+    }
+    if (!initrd || size != 6 || memcmp(p, "initrd", 6)) return NOENT;
+    if (flags & 2) return NOTDIR;
+    initrd_open = 1;
+    initrd_at = 0;
+    put32(m + opened, INITRD);
+    return OK;
+}
+
+// The events of the `n` subscriptions that are ready. `wait` becomes the time to the next one, in ns.
+static uint32_t ready(uint8_t *m, uint32_t in, uint32_t out, uint32_t n, uint64_t *deadlines, uint64_t *wait) {
+    uint32_t found = 0;
+    *wait = UINT64_MAX;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t *s = m + in + 48 * i;
+        uint64_t user = get64(s), bytes = 0;
+        uint8_t kind = s[8];
+        uint16_t error = 0;
+        if (kind == 0) {
+            uint64_t t = clock_ns((int32_t)get32(s + 16));
+            if (t < deadlines[i]) {
+                if (deadlines[i] - t < *wait) *wait = deadlines[i] - t;
+                continue;
+            }
+        } else {
+            uint32_t fd = get32(s + 16);
+            if (kind == 1 && fd == 0) {
+                if (!input_ready(0)) continue;
+                bytes = 1;
+            } else if (kind == 1 && fd == INITRD && initrd_open) {
+                bytes = initrd_size - initrd_at;
+            } else if (!(kind == 2 && (fd == 1 || fd == 2))) {
+                error = BADF;
+            }
+        }
+        uint8_t *e = m + out + 32 * found++;
+        memset(e, 0, 32);
+        put64(e, user);
+        memcpy(e + 8, &error, 2);
+        e[10] = kind;
+        put64(e + 16, bytes);
+    }
+    return found;
+}
+
+int32_t wasm2blood_poll_oneoff(uint8_t *m, size_t len, uint32_t in, uint32_t out, uint32_t n, uint32_t nevents) {
+    uint64_t deadlines[64], wait;
+    if (n == 0 || n > 64) return INVAL;
+    int input = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t *s = m + in + 48 * i;
+        uint16_t flags;
+        memcpy(&flags, s + 40, 2);
+        deadlines[i] = s[8] ? 0 : get64(s + 24) + (flags & 1 ? 0 : clock_ns((int32_t)get32(s + 16)));
+        if (s[8] == 1 && get32(s + 16) == 0) input = 1;
+    }
+    uint32_t found = ready(m, in, out, n, deadlines, &wait);
+    if (!found) {
+        if (wait == UINT64_MAX && (!input || input_ended)) { fprintf(stderr, "the kernel waits for something that cannot come\n"); exit(3); }
+        // Whole milliseconds for poll, the rest with nanosleep, so that short timers stay short.
+        if (wait >= 1000000) input_ready(wait == UINT64_MAX ? -1 : wait / 1000000 > 1000000 ? 1000000 : (int)(wait / 1000000));
+        else { struct timespec t = {0, (long)wait}; nanosleep(&t, NULL); }
+        found = ready(m, in, out, n, deadlines, &wait);
+    }
+    put32(m + nevents, found);
+    return OK;
+}
+
+void wasm2blood_proc_exit(int32_t code) {
+    if (getenv("LINUX_TIME")) fprintf(stderr, "kernel ran for %.1f ms\n", (double)clock_ns(1) / 1e6);
+    exit(code);
+}
+
+void wasm2blood_dump_stacktrace(uint8_t *m, size_t len, uint64_t buf, uint64_t max) {
+    if (max) m[buf] = 0;
+}

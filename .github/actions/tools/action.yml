@@ -1,0 +1,30 @@
+name: Tools
+description: Rust, Go, Node.js, a linker for Blood, and the pinned downloads of `cargo harness setup`
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v7
+      with:
+        go-version: "1.26"
+        cache: false
+    - uses: actions/setup-node@v6
+      with:
+        node-version: 26
+    - uses: actions/cache@v6
+      with:
+        path: |
+          .tools/blood
+          .tools/bin
+          .tools/unkernel
+          ~/.cargo/registry
+        key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/src/tools.rs', 'Cargo.lock') }}
+    - name: Linker
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends clang lld cpio
+    - name: Pinned tools
+      shell: bash
+      run: |
+        rustup component add clippy rustfmt
+        cargo harness setup

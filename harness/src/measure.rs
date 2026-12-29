@@ -1,0 +1,208 @@
+//! Runs the same work in blood-linux, unkernel and go-linux, and starts machines again and again.
+
+use crate::{
+    Result, check, fail, process,
+    tools::{Tools, run},
+};
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
+
+/// `group.engine.name.what` and its value.
+pub type Results = BTreeMap<String, f64>;
+
+/// What the guest does: a name, and a shell command whose output has to be the same everywhere.
+const WORK: [(&str, &str); 6] = [
+    ("loop", "i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done; echo $i"),
+    ("clock", "i=0; while [ $i -lt 20000 ]; do read -t 0 x < /proc/uptime; i=$((i+1)); done; echo $i"),
+    ("spawn", "i=0; while [ $i -lt 300 ]; do /bin/true; i=$((i+1)); done; echo $i"),
+    ("file", "dd if=/dev/zero of=/tmp/f bs=64k count=512 2>/dev/null; cat /tmp/f | cksum; rm /tmp/f"),
+    ("sort", "seq 100000 | sort -r"),
+    ("sha256", "dd if=/dev/zero bs=64k count=256 2>/dev/null | sha256sum"),
+];
+pub const WORKLOADS: [&str; 6] = ["loop", "clock", "spawn", "file", "sort", "sha256"];
+
+/// All with the same kernel, the same BusyBox and one processor. blood-linux and the last one interpret the guest's code.
+pub const ENGINES: [(&str, &str); 4] = [
+    ("blood", "blood-linux"),
+    ("unkernel", "unkernel in Node.js, with its JIT"),
+    ("golinux", "go-linux, with its JIT for basic blocks"),
+    ("unkernel0", "unkernel in Node.js, without its JIT"),
+];
+
+/// Machines and processes that are started again and again: an engine or a program, and what it does until it is ready.
+pub const STARTS: [(&str, &str); 5] = [
+    ("true", "A native process: /bin/true, start to end"),
+    ("sh", "A native process: BusyBox sh answers"),
+    ("blood", "blood-linux boots: its shell answers"),
+    ("unkernel", "unkernel boots: its shell answers"),
+    ("golinux", "go-linux boots: its shell answers"),
+];
+
+pub const BOOTS: u32 = 40;
+const POWER_OFF: &str = "poweroff -f\n";
+/// The console echoes what is typed; only the answer is the word "ready".
+const ASK: &str = "echo re''ady\n";
+
+fn command(tools: &Tools, engine: &str, script: &Path) -> Command {
+    match engine {
+        "golinux" => {
+            let mut c = Command::new(tools.build().join("golinux"));
+            c.arg(script);
+            c
+        }
+        "unkernel" | "unkernel0" => {
+            let mut c = Command::new("node");
+            c.arg(tools.unkernel().join("dist/cli.mjs")).args(["--distro", "none", "--mem", "256"]);
+            if engine == "unkernel0" {
+                c.arg("--no-jit");
+            }
+            c
+        }
+        _ => machine(tools),
+    }
+}
+
+/// blood-linux, about to boot.
+pub fn machine(tools: &Tools) -> Command {
+    let mut c = Command::new(tools.machine());
+    c.env("LINUX_INITRD", tools.initramfs());
+    c
+}
+
+/// Runs shell commands in a new machine and lets it end.
+fn session(tools: &Tools, engine: &str, commands: &str) -> Result<process::Usage> {
+    let script = tools.build().join("script.sh");
+    fs::write(&script, commands)?;
+    let input = if engine == "golinux" { String::new() } else { format!("\n{commands}{POWER_OFF}") };
+    process::measure(&mut command(tools, engine, &script), input.as_bytes())
+}
+
+pub fn all(tools: &Tools) -> Result<Results> {
+    let mut results = Results::new();
+    // In a process of its own: the peak memory of a child is at least that of the process that starts it.
+    run(Command::new(std::env::current_exe()?).arg("build"))?;
+    boots(tools, &mut results)?;
+    let others = others(tools);
+    starts(tools, &others, &mut results)?;
+    work(tools, &others, &mut results)?;
+    Ok(results)
+}
+
+/// The engines to compare with, as far as they can be had here.
+fn others(tools: &Tools) -> Vec<&'static str> {
+    let mut found = vec!["blood"];
+    if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        found.extend(["unkernel", "unkernel0"]);
+    }
+    let source = tools.root.join("harness/programs/golinux");
+    match run(tools.go().args(["build", "-o"]).arg(tools.build().join("golinux")).arg(".").current_dir(source)) {
+        Ok(()) => found.push("golinux"),
+        Err(e) => eprintln!("go-linux is missing from the comparison: {e}"),
+    }
+    found
+}
+
+/// Boots again and again: the guest's addresses are random, and so is what goes wrong with them.
+pub fn boots(tools: &Tools, results: &mut Results) -> Result<()> {
+    let mut failed = 0;
+    for _ in 0..BOOTS {
+        match session(tools, "blood", "uname -a\nls /\nls -l /bin | head -3\n") {
+            Ok(u) if u.lines.iter().any(|l| l.1.starts_with("Linux ")) => {}
+            Ok(u) => {
+                eprintln!("a boot without an answer:\n{}", u.stdout);
+                failed += 1;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                failed += 1;
+            }
+        }
+    }
+    println!("boots: {failed} of {BOOTS} failed");
+    results.insert("boots.failed".into(), f64::from(failed));
+    Ok(())
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort_by(f64::total_cmp);
+    values[values.len() / 2]
+}
+
+/// How long it takes from starting a program to its answer, and to its end.
+fn starts(tools: &Tools, engines: &[&str], results: &mut Results) -> Result<()> {
+    let sh = check::busybox(tools)?;
+    let script = tools.build().join("start.sh");
+    fs::write(&script, ASK)?;
+    for (name, _) in STARTS {
+        let (count, input) = match name {
+            "true" => (200, String::new()),
+            "sh" => (200, format!("{ASK}exit\n")),
+            "blood" => (30, format!("\n{ASK}{POWER_OFF}")),
+            _ if !engines.contains(&name) => continue,
+            "golinux" => (5, String::new()),
+            _ => (5, format!("\n{ASK}{POWER_OFF}")),
+        };
+        let (mut answers, mut ends, mut peaks) = (vec![], vec![], vec![]);
+        for _ in 0..count {
+            let mut c = match name {
+                "true" => Command::new("/bin/true"),
+                "sh" => {
+                    let mut c = Command::new(&sh);
+                    c.arg("sh");
+                    c
+                }
+                _ => command(tools, name, &script),
+            };
+            let usage = process::measure(&mut c, input.as_bytes())?;
+            let answer = usage.lines.iter().find(|l| l.1.ends_with("ready")).map(|l| l.0);
+            if name != "true" && answer.is_none() {
+                return fail(format!("{name} started but did not answer:\n{}", usage.stdout));
+            }
+            answers.push(answer.unwrap_or(usage.wall_ms));
+            ends.push(usage.wall_ms);
+            peaks.push(usage.peak_bytes / 1e6);
+        }
+        let numbers = [("answer", median(answers)), ("end", median(ends)), ("peak_mb", median(peaks))];
+        println!("start {name}: answers after {:.2} ms, ends after {:.2} ms, {:.1} MB", numbers[0].1, numbers[1].1, numbers[2].1);
+        results.extend(numbers.map(|(what, v)| (format!("start.{name}.{what}"), v)));
+    }
+    Ok(())
+}
+
+/// Every workload in a machine of its own, for its memory and instructions; the time is taken between two marks in the output.
+fn work(tools: &Tools, engines: &[&str], results: &mut Results) -> Result<()> {
+    let mut mismatches = 0;
+    let mut sums: BTreeMap<&str, String> = BTreeMap::new();
+    for (engine, _) in ENGINES.iter().filter(|e| engines.contains(&e.0)) {
+        let rounds = if engine.ends_with('0') { 1 } else { 3 };
+        let empty = session(tools, engine, "true\n")?.instructions;
+        for (name, body) in WORK {
+            let work = format!("for r in $(seq {rounds}); do echo \"@BEGIN\"; ({body}) > /tmp/out; echo \"@END $(cksum < /tmp/out)\"; done\n");
+            let usage = session(tools, engine, &work)?;
+            let (mut begin, mut times) = (None, vec![]);
+            for (at, line) in &usage.lines {
+                if line == "@BEGIN" {
+                    begin = Some(*at);
+                } else if let Some(sum) = line.strip_prefix("@END ").filter(|s| s.starts_with(|c: char| c.is_ascii_digit())) {
+                    times.extend(begin.take().map(|b| at - b));
+                    if sums.entry(name).or_insert_with(|| sum.to_string()) != sum {
+                        eprintln!("{engine} {name}: another result, {sum}");
+                        mismatches += 1;
+                    }
+                }
+            }
+            if times.len() != rounds {
+                return fail(format!("{engine} {name}: {} of {rounds} rounds\n{}", times.len(), usage.stdout));
+            }
+            let best = times.iter().copied().fold(f64::INFINITY, f64::min);
+            println!("{engine} {name}: {best:.1} ms, {:.1} MB", usage.peak_bytes / 1e6);
+            let mut put = |what: &str, v: f64| results.insert(format!("run.{engine}.{name}.{what}"), v);
+            put("ms", best);
+            put("peak_mb", usage.peak_bytes / 1e6);
+            if let Some((all, empty)) = usage.instructions.zip(empty) {
+                put("minstr", (all - empty) / rounds as f64 / 1e6);
+            }
+        }
+    }
+    results.insert("mismatches".into(), f64::from(mismatches));
+    Ok(())
+}

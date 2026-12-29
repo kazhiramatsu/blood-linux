@@ -1,0 +1,7 @@
+Package {
+    name: "app"
+    version: "0.1.0"
+    entry: "app.main"
+    ffi: Ffi { symbols: ["wasm2blood_*"], common: Link { c_sources: ["loader.c"] } }
+    deps: [Dep { name: "kernel", source: .Path { path: "../kernel" }, caps: [], allow_ffi: true }]
+}

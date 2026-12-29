@@ -1,0 +1,6 @@
+# What is built from the kernel is under the kernel's licence and never belongs in this repository.
+/target
+/.tools
+*.wasm
+*.bin
+*.so

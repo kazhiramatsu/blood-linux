@@ -1,0 +1,301 @@
+//! Turns unkernel's WebAssembly module into a Blood package: gives it a memory of its own, translates it with wasm2blood,
+//! and connects it to the host functions in `machine/`.
+
+use crate::{Result, fail, tools::Tools, tools::run};
+use std::{fs, path::Path};
+
+/// What the module holds besides its code.
+pub struct Parts {
+    pub wasm: Vec<u8>,
+    /// The custom sections `unkernel.*`, by name. One of them is the initramfs.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// The functions of the guest's processor, by name.
+    functions: Vec<(String, u64)>,
+}
+
+/// These run or concern the guest's code. Calls to them go to the host instead.
+const PROCESSOR: [&str; 4] = ["kw_run", "kw_set_pgd", "kw_flush_tlb_all", "kw_flush_tlb_range"];
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn byte(&mut self) -> Result<u8> {
+        let b = *self.bytes.get(self.at).ok_or("the module ends too early")?;
+        self.at += 1;
+        Ok(b)
+    }
+
+    fn number(&mut self) -> Result<u64> {
+        let (mut value, mut shift) = (0u64, 0);
+        loop {
+            let b = self.byte()?;
+            if shift > 63 {
+                return fail("a number in the module is too long");
+            }
+            value |= u64::from(b & 127) << shift;
+            shift += 7;
+            if b < 128 {
+                return Ok(value);
+            }
+        }
+    }
+
+    fn take(&mut self, n: u64) -> Result<&'a [u8]> {
+        let end = self.at.checked_add(usize::try_from(n)?).filter(|e| *e <= self.bytes.len()).ok_or("the module ends too early")?;
+        let part = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(part)
+    }
+
+    fn name(&mut self) -> Result<String> {
+        let n = self.number()?;
+        Ok(String::from_utf8(self.take(n)?.to_vec())?)
+    }
+}
+
+fn number(mut n: u64) -> Vec<u8> {
+    let mut out = vec![];
+    loop {
+        let b = (n & 127) as u8;
+        n >>= 7;
+        out.push(if n == 0 { b } else { b | 128 });
+        if n == 0 {
+            return out;
+        }
+    }
+}
+
+fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+    out.push(id);
+    out.extend(number(body.len() as u64));
+    out.extend(body);
+}
+
+/// Replaces the imported memory by one of the module's own, `pages` of 64 KiB, and takes the custom sections out.
+pub fn prepare(module: &[u8], pages: u64) -> Result<Parts> {
+    let mut r = Reader { bytes: module, at: 0 };
+    if r.take(8)? != b"\0asm\x01\0\0\0" {
+        return fail("not a WebAssembly module");
+    }
+    let mut parts = Parts { wasm: module[..8].to_vec(), files: vec![], functions: vec![] };
+    let (mut memory, mut placed) = (false, false);
+    while r.at < module.len() {
+        let id = r.byte()?;
+        let size = r.number()?;
+        let body = r.take(size)?;
+        let mut b = Reader { bytes: body, at: 0 };
+        if (6..=12).contains(&id) && !placed && memory {
+            let mut own = vec![1, 1];
+            own.extend(number(pages));
+            own.extend(number(65536));
+            section(&mut parts.wasm, 5, &own);
+            placed = true;
+        }
+        match id {
+            0 => {
+                let name = b.name()?;
+                if name == "name" {
+                    parts.functions = processor_functions(&mut b)?;
+                }
+                match name.strip_prefix("unkernel.") {
+                    Some(name) => parts.files.push((name.to_string(), body[b.at..].to_vec())),
+                    None => section(&mut parts.wasm, id, body),
+                }
+            }
+            2 => {
+                let mut kept = vec![];
+                for _ in 0..b.number()? {
+                    let start = b.at;
+                    b.name()?;
+                    b.name()?;
+                    match b.byte()? {
+                        0 => {
+                            b.number()?;
+                            kept.push(&body[start..b.at]);
+                        }
+                        2 => {
+                            let flags = b.byte()?;
+                            b.number()?;
+                            if flags & 1 != 0 {
+                                b.number()?;
+                            }
+                            memory = true;
+                        }
+                        kind => return fail(format!("the kernel imports something of kind {kind}")),
+                    }
+                }
+                let mut imports = number(kept.len() as u64);
+                kept.iter().for_each(|k| imports.extend(*k));
+                section(&mut parts.wasm, id, &imports);
+            }
+            _ => section(&mut parts.wasm, id, body),
+        }
+    }
+    if !placed || parts.functions.len() != PROCESSOR.len() {
+        return fail("this is not the kernel that blood-linux knows: no imported memory, or no functions of the guest's processor");
+    }
+    Ok(parts)
+}
+
+fn processor_functions(names: &mut Reader) -> Result<Vec<(String, u64)>> {
+    let mut found = vec![];
+    while names.at < names.bytes.len() {
+        let (kind, size) = (names.byte()?, names.number()?);
+        let mut b = Reader { bytes: names.take(size)?, at: 0 };
+        if kind != 1 {
+            continue;
+        }
+        for _ in 0..b.number()? {
+            let (index, name) = (b.number()?, b.name()?);
+            if PROCESSOR.contains(&name.as_str()) {
+                found.push((name, index));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Where the text between `from` and `to` is, searching from `at`.
+fn between<'a>(text: &'a str, from: &str, to: &str) -> Result<&'a str> {
+    let start = text.find(from).ok_or_else(|| format!("wasm2blood wrote no {from:?}"))? + from.len();
+    let end = text[start..].find(to).ok_or_else(|| format!("no {to:?} behind {from:?}"))? + start;
+    Ok(&text[start..end])
+}
+
+/// Declares on every function that it reaches the host, except on the few that only touch memory.
+fn needs_host(source: &str) -> String {
+    const PLAIN: [&str; 4] = ["fn write_bytes(", "fn bytes(", "fn read_bytes(", "fn memory_pages("];
+    let mut out = String::with_capacity(source.len() + source.len() / 50);
+    for line in source.split_inclusive('\n') {
+        let is_function = ["priv fn ", "pub fn ", "@inline"].iter().any(|p| line.starts_with(p)) && line.contains(" fn ");
+        match line.find(" {").filter(|_| is_function && !PLAIN.iter().any(|p| line.contains(p))) {
+            Some(at) => {
+                out += &line[..at];
+                out += " needs { Host }";
+                out += &line[at..];
+            }
+            None => out += line,
+        }
+    }
+    out
+}
+
+/// What an import of the kernel does. Devices that the host does not have answer -19, "no such device".
+fn import(name: &str, result: Option<&str>) -> Result<String> {
+    let zero = |value: &str| format!("{value}{}", result.unwrap_or(""));
+    if let Some(call) = name.strip_prefix("wasi_snapshot_preview1_") {
+        // The parameters that the function in C takes; it gets the memory first.
+        let parameters = match call {
+            "proc_exit" => return Ok("Host.proc_exit(p0)".into()),
+            "fd_close" => return Ok("Host.fd_close(p0)".into()),
+            "sched_yield" => return Ok("0i32".into()),
+            "args_sizes_get" | "args_get" | "random_get" | "fd_filestat_get" | "fd_prestat_get" => "01",
+            "clock_time_get" => "02",
+            "fd_write" | "fd_read" | "poll_oneoff" => "0123",
+            "path_open" => "02348",
+            _ => return fail(format!("the kernel imports {name}, which the host does not have")),
+        };
+        let list: Vec<String> = parameters.chars().map(|p| format!("p{p}")).collect();
+        return Ok(format!("Host.{call}(mut m, {})", list.join(", ")));
+    }
+    Ok(match name {
+        "unkernel_wasm_switch_to" => "Host.switch_to(mut m, mut g, p0, p1, p2, p3)".into(),
+        "unkernel_wasm_dump_stacktrace" => "Host.dump_stacktrace(mut m, p0, p1)".into(),
+        "unkernel_wasm_snapshot_point" => "-16i32".into(),
+        _ if name.ends_with("_init") || name.ends_with("block_info") => zero("-19"),
+        _ if ["console_size", "block_reap", "kw_host_jit_caps"].iter().any(|n| name.ends_with(n)) => zero("0"),
+        _ if result.is_some() => format!("assert false\n  {}", zero("0")),
+        _ => "assert false".into(),
+    })
+}
+
+fn imports(source: &str) -> Result<String> {
+    let mut out = String::new();
+    let mut lines = source.lines();
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.strip_prefix("priv fn import_").filter(|_| line.ends_with(" {")) else {
+            out += line;
+            out.push('\n');
+            continue;
+        };
+        let name = &rest[..rest.find('(').ok_or("an import without parameters")?];
+        let head = &line[..line.len() - 2];
+        let result = head.rsplit_once(") -> ").map(|r| r.1);
+        out += &format!("{head} needs {{ Host }} {{\n  {}\n}}\n", import(name, result)?);
+        lines.by_ref().find(|l| *l == "}");
+    }
+    Ok(out)
+}
+
+/// Connects the translated kernel in `package` with `machine/`, which finds the translator of the guest's code.
+fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
+    let calls = [
+        ("kw_run", "Host.guest_run(mut m, mut g, p0, p1)"),
+        ("kw_flush_tlb_range", "x#(mut m[0..LEN], mut g, p0, p1, p2)\n  Host.guest_flush(p1, p2)"),
+        ("kw_flush_tlb_all", "x#(mut m[0..LEN], mut g)\n  Host.guest_flush(0i64, -1i64)"),
+        ("kw_set_pgd", "x#(mut m[0..LEN], mut g, p0)\n  Host.guest_flush(0i64, -1i64)"),
+    ];
+    let mut wrappers = vec![];
+    for (name, call) in calls {
+        let index = parts.functions.iter().find(|f| f.0 == name).ok_or("a function of the processor is missing")?.1;
+        wrappers.push((format!("@inline(always) priv fn f{index}("), call.replace('#', &index.to_string()), 0));
+    }
+    for entry in fs::read_dir(package)? {
+        let path = entry?.path();
+        if !path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("code_")) {
+            continue;
+        }
+        let mut source = needs_host(&fs::read_to_string(&path)?);
+        for (head, call, found) in &mut wrappers {
+            let Some(start) = source.find(head.as_str()) else { continue };
+            let end = start + source[start..].find('\n').unwrap_or(source.len() - start);
+            let open = start + source[start..end].find(" { ").filter(|_| source[start..end].contains("needs { Host }")).ok_or("a wrapper of another shape")?;
+            // Behind the braces of `needs { Host }`.
+            let body = open + source[open..end].find("} {").ok_or("a wrapper of another shape")? + 3;
+            source.replace_range(body..end, &format!("\n  {call}\n}}"));
+            *found += 1;
+        }
+        fs::write(path, source)?;
+    }
+    if let Some(w) = wrappers.iter().find(|w| w.2 != 1) {
+        return fail(format!("{} is there {} times", w.0, w.2));
+    }
+    let library = fs::read_to_string(package.join("lib.blood"))?;
+    let entry = |name: &str| -> Result<String> {
+        let line = between(&library, &format!("pub fn {name}("), "\n")?;
+        Ok(between(line, "{ ", "(")?.to_string())
+    };
+    let host = fs::read_to_string(machine.join("host.blood"))?;
+    let run = &parts.functions.iter().find(|f| f.0 == "kw_run").ok_or("no kw_run")?.1;
+    let host = host.replace("FORK", &entry("ret_from_fork")?).replace("RUN", &format!("x{run}"));
+    fs::write(package.join("host.blood"), host)?;
+    fs::write(package.join("lib.blood"), needs_host(&library).replace("pub struct G {", "@repr(C) @derive(Copy)\npub struct G {"))?;
+    let source = fs::read_to_string(package.join("imports.blood"))?;
+    fs::write(package.join("imports.blood"), imports(&source)?)?;
+    for file in ["tasks.c", "host.c"] {
+        fs::copy(machine.join(file), package.join(file))?;
+    }
+    let ffi = "ffi: Ffi { symbols: [\"wasm2blood_*\"], common: Link { c_sources: [\"tasks.c\", \"host.c\"] } }";
+    fs::write(package.join("package.blood"), format!("Package {{\n    name: \"kernel\"\n    version: \"0.1.0\"\n    caps: []\n    {ffi}\n}}\n"))?;
+    Ok(())
+}
+
+/// Writes the package of the kernel, and its initramfs next to the machine.
+pub fn translate(tools: &Tools) -> Result<()> {
+    let parts = prepare(&fs::read(tools.unkernel().join("dist/unkernel.wasm"))?, 4096)?;
+    let work = tools.build();
+    let package = work.join("kernel");
+    // The package holds nothing but what this function writes, and old files would be compiled too.
+    if package.exists() {
+        fs::remove_dir_all(&package)?;
+    }
+    fs::create_dir_all(&work)?;
+    fs::write(work.join("kernel.wasm"), &parts.wasm)?;
+    let initramfs = parts.files.iter().find(|f| f.0 == "initrd").ok_or("the kernel carries no initramfs")?;
+    fs::write(work.join("initrd"), &initramfs.1)?;
+    run(std::process::Command::new(tools.wasm2blood()).arg(work.join("kernel.wasm")).arg("-o").arg(&package).args(["--name", "kernel"]))?;
+    connect(&package, &tools.root.join("machine"), &parts)
+}
