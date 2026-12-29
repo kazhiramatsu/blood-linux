@@ -20,7 +20,8 @@ pub extern service Host {
     fn restore() = "wasm2blood_restore"
     fn data(mut m: [u8]) = "wasm2blood_data"
     fn guest_run(mut m: [u8], mut g: G, cpu: i64, regs: i64) -> i32 = "wasm2blood_guest_run"
-    fn guest_flush(from: i64, to: i64) = "wasm2blood_guest_flush"
+    fn guest_flush(from: i64, to: i64) -> i32 = "wasm2blood_guest_flush"
+    fn guest_tables(mut m: [u8], pgd: i64) -> i32 = "wasm2blood_guest_tables"
 }
 
 /// Where C starts a new task, on a stack of its own.
@@ -33,7 +34,12 @@ pub extern service Host {
     provide { Host } { RUN(mut m[0..LEN], mut g, cpu, regs) }
 }
 
-/// Makes that emulator forget all it knows of the guest's code, for a snapshot.
+/// Makes it forget all that it has found in page tables, and use those at `pgd`.
+@export("wasm2blood_kw_flush") pub fn flush(mut m: [u8], mut g: G, pgd: i64) {
+    provide { Host } { TABLES(mut m[0..LEN], mut g, pgd) }
+}
+
+/// Makes it forget all it knows of the guest's code, for a snapshot.
 @export("wasm2blood_reset") pub fn reset(mut m: [u8], mut g: G, cpu: i64) {
     provide { Host } { RESET(mut m[0..LEN], mut g, cpu) }
 }

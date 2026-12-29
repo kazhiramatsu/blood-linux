@@ -46,6 +46,11 @@ const COUNT_FLUSHED: u32 = 53252
 const HANDED: u32 = 53258
 const JUMPS_LIST: u64 = 53776
 const JUMPS_LISTED: u64 = 512
+/// How many ranges of addresses the kernel has mapped in another way since the guest last ran, and from where to where. More
+/// than there is room for: all of them.
+const CHANGED: u32 = 53260
+const CHANGES: u64 = 54288
+const CHANGES_MOST: u64 = 64
 
 const BUDGET_EVENT: u32 = 0
 const SYSCALL_EVENT: u32 = 1
@@ -154,7 +159,8 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
 }
 
 /// The pages from `from` to `to` are mapped in another way, or hold other code.
-@export("wasm2blood_cpu_flush") @overflow(wrap) pub fn flush(mut s: [u64], mut p: [u32], from: u64, to: u64) {
+@overflow(wrap)
+priv fn flush(mut s: [u64], mut p: [u32], from: u64, to: u64) {
     s[COUNT_FLUSHED] += 1
     let first = from >> 12
     let pages = (to + 4095 >> 12) - first
@@ -179,6 +185,18 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
             of = p[record + 2]
         }
     }
+}
+
+/// Does that for all changes since the last time.
+priv fn see_changes(mut s: [u64], mut p: [u32]) {
+    let count = s[CHANGED]
+    if count == 0 { return }
+    s[CHANGED] = 0
+    if count > CHANGES_MOST {
+        flush(mut s, mut p, 0, ~0u64)
+        return
+    }
+    for i in 0u64..count { flush(mut s, mut p, s[CHANGES + i * 2], s[CHANGES + i * 2 + 1]) }
 }
 
 @inline
@@ -392,6 +410,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
     let physical = word(m, cpu)
     let root = physical + word(m, cpu + 8)
     if root > m.len() - 4096 { return Machine.interpret(mut m, cpu, regs) }
+    see_changes(mut s, mut p)
     s[ROOT / 8] = s[MEMORY] + root
     s[PHYSICAL / 8] = s[MEMORY] + physical
     s[LIMIT / 8] = m.len() - physical >> 12

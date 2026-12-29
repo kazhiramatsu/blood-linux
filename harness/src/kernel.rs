@@ -273,9 +273,10 @@ fn without_reset(source: &mut String, at: usize) -> Result<String> {
 fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     let calls = [
         ("kw_run", "Host.guest_run(mut m, mut g, p0, p1)"),
-        ("kw_flush_tlb_range", "x#(mut m[0..LEN], mut g, p0, p1, p2)\n  Host.guest_flush(p1, p2)"),
-        ("kw_flush_tlb_all", "x#(mut m[0..LEN], mut g)\n  Host.guest_flush(0i64, -1i64)"),
-        ("kw_set_pgd", "x#(mut m[0..LEN], mut g, p0)\n  Host.guest_flush(0i64, -1i64)"),
+        // The emulator behind them need not know if translated code runs.
+        ("kw_flush_tlb_range", "if Host.guest_flush(p1, p2) == 0i32 { x#(mut m[0..LEN], mut g, p0, p1, p2) }"),
+        ("kw_flush_tlb_all", "if Host.guest_flush(0i64, -1i64) == 0i32 { x#(mut m[0..LEN], mut g) }"),
+        ("kw_set_pgd", "if Host.guest_tables(mut m, p0) == 0i32 { x#(mut m[0..LEN], mut g, p0) }"),
     ];
     let index = |name: &str| parts.functions.iter().find(|f| f.0 == name).map(|f| f.1).ok_or(format!("no {name}"));
     let resume = format!("priv fn x{}(", index("kw_resume")?);
@@ -315,7 +316,7 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     };
     let host = fs::read_to_string(machine.join("host.blood"))?;
     let host = host.replace("FORK", &entry("ret_from_fork")?).replace("RESUME", &entry("kw_resume")?);
-    let host = host.replace("RUN", &format!("x{}", index("kw_run")?)).replace("RESET", &reset);
+    let host = host.replace("RUN", &format!("x{}", index("kw_run")?)).replace("RESET", &reset).replace("TABLES", &format!("x{}", index("kw_set_pgd")?));
     fs::write(package.join("host.blood"), host)?;
     let id: String = Sha256::digest(&parts.wasm).iter().map(|b| format!("{b:02x}")).collect();
     fs::write(package.join("kernel_id.h"), format!("#define KERNEL_ID \"{id}\"\n#define GLOBALS {}\n", globals_size(&library)?))?;

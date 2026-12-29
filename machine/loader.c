@@ -5,6 +5,7 @@
 #include <stdio.h>
 typedef uint32_t run_t(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs);
 run_t wasm2blood_kw_run;
+void wasm2blood_kw_flush(uint8_t *m, size_t mn, void *g, uint64_t pgd);
 uint32_t wasm2blood_plug_go(uint8_t *table, size_t size, uint64_t cpu, uint64_t regs);
 uint64_t wasm2blood_irq_word; // Where the kernel looks for interrupts.
 uint64_t wasm2blood_processor; // Where it has its part of the guest's processor.
@@ -13,17 +14,24 @@ int wasm2blood_timing(void);
 uint64_t wasm2blood_now(void);
 void wasm2blood_guest_begin(uint8_t *m);
 static run_t *run;
-static void (*flush)(uint64_t from, uint64_t to);
+static int (*flush)(uint64_t from, uint64_t to);
 static uint64_t (*save)(int f, uint64_t at);
 static void (*load)(int f, uint64_t at), (*begin)(uint8_t *m), (*memory)(void *at[4], uint64_t size[4]);
 static int began;
+// The kernel's emulator keeps what it finds in the page tables, but it runs seldom. So it is told of changes when it next does,
+// and in any case the first time: what it knows may be from the machine that this one goes on from.
+static int stale = 1;
+static uint32_t emulate(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
+    if (stale) { stale = 0; wasm2blood_kw_flush(m, mn, g, *(uint64_t *)(m + cpu + 8)); }
+    return wasm2blood_kw_run(m, mn, g, cpu, regs);
+}
 static void plug(void) {
     static void *table[7];
     if (run) return;
-    table[0] = (void *)wasm2blood_kw_run;
+    table[0] = (void *)emulate;
     wasm2blood_plug_go((uint8_t *)table, sizeof table, 0, 0);
     run = (run_t *)table[1];
-    flush = (void (*)(uint64_t, uint64_t))table[2];
+    flush = (int (*)(uint64_t, uint64_t))table[2];
     save = (uint64_t (*)(int, uint64_t))table[3];
     load = (void (*)(int, uint64_t))table[4];
     begin = (void (*)(uint8_t *))table[5];
@@ -47,7 +55,15 @@ uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint
     wasm2blood_event("guest", since, 0, (uint8_t *)text, (size_t)size);
     return why;
 }
-void wasm2blood_guest_flush(uint64_t from, uint64_t to) { if (flush) flush(from, to); }
+// The kernel maps the pages from `from` to `to` in another way, or goes on with other page tables. 0: its emulator has to know at
+// once, as it does all the work. For the tables that is so as well until a program has run, as nobody knows before where they are
+// noted. A machine from a snapshot may begin with another process than the one that ran last.
+int32_t wasm2blood_guest_flush(uint64_t from, uint64_t to) { return flush && flush(from, to) ? stale = 1 : 0; }
+int32_t wasm2blood_guest_tables(uint8_t *m, size_t mn, uint64_t pgd) {
+    if (!wasm2blood_guest_flush(0, UINT64_MAX) || !wasm2blood_processor) return 0;
+    *(uint64_t *)(m + wasm2blood_processor + 8) = pgd;
+    return 1;
+}
 uint64_t wasm2blood_guest_save(int f, uint64_t at) { return save ? save(f, at) : 0; }
 void wasm2blood_guest_load(int f, uint64_t at) { plug(); load(f, at); }
 void wasm2blood_guest_begin(uint8_t *m) { plug(); begin(m); }

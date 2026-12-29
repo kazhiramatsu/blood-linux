@@ -20,7 +20,6 @@ enum { STARTS_AT = 32768, CAREFUL_AT = 4227072, WANDERS_AT = 4358144, LINES_AT =
 
 void wasm2blood_cpu_begin(uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn);
 uint32_t wasm2blood_cpu_run(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn, uint8_t *k, size_t kn, uint64_t cpu, uint64_t regs);
-void wasm2blood_cpu_flush(uint64_t *s, size_t sn, uint32_t *p, size_t pn, uint64_t from, uint64_t to);
 uint32_t wasm2blood_kw_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs);
 
 static const uint64_t EMPTY = 0xa55a0000000000; // As in cpu.blood.
@@ -374,7 +373,16 @@ uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint
     return trace ? run_traced(m, mn, g, cpu, regs) : run(m, mn, g, cpu, regs);
 }
 
-/// The kernel changed what is mapped from `from` to `to`.
-void wasm2blood_guest_flush(uint64_t from, uint64_t to) {
-    if (ready > 0) wasm2blood_cpu_flush(state, STATE_WORDS, tables, TABLE_WORDS, from, to);
+/// The kernel changed what is mapped from `from` to `to`. It often says so for hundreds of pages between two runs of the guest,
+/// and all that matters is that the translator knows before the next one. Returns 0 if it does not run at all.
+int wasm2blood_guest_flush(uint64_t from, uint64_t to) {
+    enum { CHANGED = COUNTS + 12, CHANGES = 54288, MOST = 64 }; // As in cpu.blood.
+    if (ready <= 0) return 0;
+    uint64_t n = state[CHANGED], *change = state + CHANGES + 2 * n;
+    if (n > MOST) return 1;
+    if (to >> 48) state[CHANGED] = MOST + 1;
+    else if (n && change[-1] == from) change[-1] = to;
+    else if (n == MOST) state[CHANGED] = MOST + 1;
+    else { change[0] = from; change[1] = to; state[CHANGED] = n + 1; }
+    return 1;
 }

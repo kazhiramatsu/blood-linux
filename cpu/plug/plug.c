@@ -2,7 +2,8 @@
 #include <stdint.h>
 typedef uint32_t run_t(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs);
 run_t wasm2blood_guest_run;
-void wasm2blood_guest_flush(uint64_t from, uint64_t to), wasm2blood_guest_load(int f, uint64_t at), wasm2blood_guest_begin(uint8_t *m), wasm2blood_guest_memory(void *at[4], uint64_t size[4]);
+int wasm2blood_guest_flush(uint64_t from, uint64_t to);
+void wasm2blood_guest_load(int f, uint64_t at), wasm2blood_guest_begin(uint8_t *m), wasm2blood_guest_memory(void *at[4], uint64_t size[4]);
 uint64_t wasm2blood_guest_save(int f, uint64_t at);
 static run_t *kernel;
 uint32_t wasm2blood_kw_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) { return kernel(m, mn, g, cpu, regs); }

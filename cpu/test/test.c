@@ -19,7 +19,7 @@ typedef uint64_t u64; typedef uint32_t u32; typedef uint8_t u8;
 typedef struct { u64 x[31], sp, pc; u32 nzcv, fpcr, fpsr, pad; u64 tpidr; u64 v[32][2]; } regs_t;
 enum { SIZE = 64 << 20, CPU = 4096, REGS = 8192, PGD = 0x10000, CODE = 0x200000, DATA = 0x400000, STACK = 0x800000, IMAGE = 0x1000000 };
 u32 wasm2blood_guest_run(u8 *m, size_t mn, void *g, u64 cpu, u64 regs);
-void wasm2blood_guest_flush(u64 from, u64 to);
+int wasm2blood_guest_flush(u64 from, u64 to);
 u32 wasm2blood_test_plan(u32 w, u32 host);
 static u8 *m; static u64 tables_at = PGD + 4096; static u64 handed;
 static int program; // a whole program runs
