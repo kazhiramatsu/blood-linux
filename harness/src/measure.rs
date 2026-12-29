@@ -72,7 +72,7 @@ fn command(tools: &Tools, engine: &str, script: &Path) -> Command {
 /// blood-linux, about to boot.
 pub fn machine(tools: &Tools) -> Command {
     let mut c = Command::new(tools.machine());
-    c.env("LINUX_GUEST", tools.translator()).env("LINUX_INITRD", tools.initramfs());
+    c.env("LINUX_INITRD", tools.initramfs());
     c
 }
 

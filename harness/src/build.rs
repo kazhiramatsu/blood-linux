@@ -4,16 +4,32 @@ use crate::{
     Result, fail, kernel,
     tools::{Tools, run},
 };
-use std::{fs, path::Path};
+use std::{fs, path::Path, process::Command};
 
-/// The translator of the guest's code, a library that the machine loads. Takes seconds.
+/// The translator of the guest's code. Takes seconds.
 pub fn translator(tools: &Tools) -> Result<()> {
     workspace(tools)?;
+    library(tools, "guest", &tools.root.join("cpu/plug"), "plug")
+}
+
+/// Compiles a package to a library whose runtime has names of its own, so that several fit into one program.
+fn library(tools: &Tools, name: &str, dir: &Path, package: &str) -> Result<()> {
     run(tools
         .blood()
-        .args(["build", "plug", "--release", "--symbols", "--emit", "cdylib", "-o"])
-        .arg(tools.translator())
-        .current_dir(tools.root.join("cpu/plug")))
+        .args(["build", package, "--release", "--symbols", "--emit", "staticlib", "--rt-prefix", name, "-o"])
+        .arg(tools.library(name))
+        .current_dir(dir))
+}
+
+/// The program, from its libraries. On Linux it depends on nothing and its addresses are fixed, so that nothing has to be
+/// done before it runs.
+fn link(tools: &Tools) -> Result<()> {
+    let mut c = Command::new("clang");
+    c.arg("-O2").arg(tools.root.join("machine/main.c")).arg(tools.library("kernel")).arg(tools.library("guest"));
+    if cfg!(target_os = "linux") {
+        c.args(["-static", "-no-pie", "-fuse-ld=lld", "-pthread", "-lm"]);
+    }
+    run(c.arg("-o").arg(tools.machine()))
 }
 
 /// The test of the guest's processor. It needs no kernel.
@@ -31,19 +47,13 @@ pub fn kernel(tools: &Tools) -> Result<()> {
     let build = tools.build();
     kernel::translate(tools)?;
     let stamp = build.join("kernel.stamp");
-    let now = fingerprint(&build.join("kernel"))? + &fingerprint(&tools.root.join("machine/app"))?;
-    if tools.machine().exists() && fs::read_to_string(&stamp).is_ok_and(|old| old == now) {
+    let now = fingerprint(&build.join("kernel"))?;
+    if tools.library("kernel").exists() && fs::read_to_string(&stamp).is_ok_and(|old| old == now) {
         return Ok(());
     }
     println!("building the kernel, which takes several minutes");
-    let app = build.join("app");
-    fs::create_dir_all(&app)?;
-    fs::write(build.join("workspace.blood"), "Workspace {\n    members: [\"app\", \"kernel\"]\n}\n")?;
-    for entry in fs::read_dir(tools.root.join("machine/app"))? {
-        let path = entry?.path();
-        fs::copy(&path, app.join(path.file_name().ok_or("a file without a name")?))?;
-    }
-    run(tools.blood().args(["build", "app.main", "--release", "--symbols", "-o"]).arg(tools.machine()).current_dir(&app))?;
+    fs::write(build.join("workspace.blood"), "Workspace {\n    members: [\"kernel\"]\n}\n")?;
+    library(tools, "kernel", &build.join("kernel"), "kernel")?;
     Ok(fs::write(stamp, now)?)
 }
 
@@ -52,7 +62,8 @@ pub fn all(tools: &Tools) -> Result<()> {
         return fail("blood-linux runs on Linux and macOS");
     }
     translator(tools)?;
-    kernel(tools)
+    kernel(tools)?;
+    link(tools)
 }
 
 /// Changes when any file below `dir` does.

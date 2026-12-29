@@ -48,7 +48,7 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: |
-            target/machine/blood-linux
+            target/machine/libkernel.a
             target/machine/kernel.stamp
           key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('machine/**', 'harness/src/kernel.rs', 'harness/src/tools.rs') }}
       - name: Allow reading the CPU's instruction counter

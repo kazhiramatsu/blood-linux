@@ -51,7 +51,7 @@ pub fn work(tools: &Tools, name: &str) -> Result<()> {
     let events = "cycles:u,instructions:u,branch-misses:u,L1-icache-load-misses:u,iTLB-load-misses:u,dTLB-load-misses:u,L1-dcache-load-misses:u";
     let machine = |wrapper: &[&str]| {
         let mut c = Command::new(wrapper[0]);
-        c.args(&wrapper[1..]).arg(tools.machine()).env("LINUX_GUEST", tools.translator()).env("LINUX_INITRD", tools.initramfs()).env("LINUX_COUNTS", "1");
+        c.args(&wrapper[1..]).arg(tools.machine()).env("LINUX_INITRD", tools.initramfs()).env("LINUX_COUNTS", "1");
         c.stdin(fs::File::open(&script)?);
         Ok::<_, Box<dyn std::error::Error>>(c)
     };

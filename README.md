@@ -41,7 +41,7 @@ The machine is `target/machine/blood-linux`. `poweroff -f` ends it. It takes its
 | Variable | Meaning |
 |---|---|
 | `LINUX_INITRD` | the initramfs, `target/machine/initrd` |
-| `LINUX_GUEST` | the translator of the guest's code, `target/machine/translator.so`; without it, the code is interpreted |
+| `LINUX_JIT` | `0`: interpret the guest's code instead of translating it |
 | `LINUX_SAVE` | keep the machine in this file once its console input has ended and it has nothing left to do |
 | `LINUX_SNAPSHOT` | go on from this file instead of booting |
 
@@ -50,12 +50,12 @@ The machine is `target/machine/blood-linux`. `poweroff -f` ends it. It takes its
 A machine that has booted can be kept in a file. Later ones go on from there, each with a copy of its own:
 
 ```sh
-export LINUX_INITRD=$PWD/target/machine/initrd LINUX_GUEST=$PWD/target/machine/translator.so
+export LINUX_INITRD=$PWD/target/machine/initrd
 printf '\n' | LINUX_SAVE=booted target/machine/blood-linux
 printf 'uname -a; poweroff -f\n' | LINUX_SNAPSHOT=booted target/machine/blood-linux
 ```
 
-The file is mapped copy-on-write, so a machine only takes time and memory for the pages it touches, and machines share the rest. The kernel sets its clock and seeds its random numbers again. A snapshot only works with the build that made it.
+The file is mapped copy-on-write, so a machine only takes time and memory for the pages it touches, and machines share the rest. The code that was translated for the guest is in the file too. The kernel sets its clock and seeds its random numbers again. A snapshot only works with the build that made it.
 
 ## How it works
 

@@ -38,8 +38,10 @@ pub extern service Host {
 }
 
 /// Runs the kernel: the one of a snapshot, if the host has one, or from its first instruction.
-pub fn run() needs { Host } {
-    Host.restore()
-    let i: Instance = new()
-    _start(mut i)
+@export("wasm2blood_main") pub fn run() {
+    provide { Host } {
+        Host.restore()
+        let i: Instance = new()
+        _start(mut i)
+    }
 }

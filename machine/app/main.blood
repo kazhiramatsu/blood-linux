@@ -1,5 +1,0 @@
-namespace app
-
-pub fn main() {
-    provide { kernel.Host } { kernel.run() }
-}

@@ -245,7 +245,7 @@ fn globals_size(library: &str) -> Result<usize> {
     Ok(size.next_multiple_of(8))
 }
 
-/// Connects the translated kernel in `package` with `machine/`, which finds the translator of the guest's code.
+/// Connects the translated kernel in `package` with `machine/`, which leads to the translator of the guest's code.
 fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     let calls = [
         ("kw_run", "Host.guest_run(mut m, mut g, p0, p1)"),
@@ -292,10 +292,10 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     fs::write(package.join("lib.blood"), needs_host(&library).replace("pub struct G {", "@repr(C) @derive(Copy)\npub struct G {"))?;
     let source = fs::read_to_string(package.join("imports.blood"))?;
     fs::write(package.join("imports.blood"), imports(&source)?)?;
-    for file in ["tasks.c", "host.c", "snapshot.c"] {
+    for file in ["tasks.c", "host.c", "snapshot.c", "loader.c"] {
         fs::copy(machine.join(file), package.join(file))?;
     }
-    let ffi = "ffi: Ffi { symbols: [\"wasm2blood_*\"], common: Link { c_sources: [\"tasks.c\", \"host.c\", \"snapshot.c\"] } }";
+    let ffi = "ffi: Ffi { symbols: [\"wasm2blood_*\"], common: Link { c_sources: [\"tasks.c\", \"host.c\", \"snapshot.c\", \"loader.c\"] } }";
     fs::write(package.join("package.blood"), format!("Package {{\n    name: \"kernel\"\n    version: \"0.1.0\"\n    caps: []\n    {ffi}\n}}\n"))?;
     Ok(())
 }

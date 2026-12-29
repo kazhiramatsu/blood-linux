@@ -36,8 +36,9 @@ impl Tools {
         self.build().join("blood-linux")
     }
 
-    pub fn translator(&self) -> PathBuf {
-        self.build().join("translator.so")
+    /// The two libraries that the machine is linked from: "kernel" and "guest".
+    pub fn library(&self, name: &str) -> PathBuf {
+        self.build().join(format!("lib{name}.a"))
     }
 
     pub fn cpu_test(&self) -> PathBuf {
