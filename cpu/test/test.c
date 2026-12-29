@@ -511,6 +511,34 @@ static int functions(void) {
     }
     return bad;
 }
+// Accesses to pages that are not there, or only for reading, have to come back as faults, also when the places of these
+// pages in the TLB are empty, were emptied, or hold others. The first round is the first that the translator ever does.
+static int nowhere(void) {
+    static const u32 loads[] = {0xf9400020, 0x39400020, 0xa9400820, 0x3dc00020, 0xf8626820}, stores[] = {0xf9000020, 0x39000020, 0xa9000820, 0x3d800020, 0xf8226820};
+    static const u64 none[] = {0, 8, 4080, 0x800000 + 4096, 0x4004000, 0xfffffffff000, 0x800000000000}, same[] = {0x1001000, 0x2002000, 0x800000}, fixed = 0x3003000;
+    static int bad, done;
+    if (sigsetjmp(back, 1)) { printf("faults: after %d accesses, one to a page that is not there reached the host's memory\n", done); return 1; }
+    for (int round = 0; round < 40; round++) {
+        for (unsigned i = 0; i < 5 * (sizeof none / 8 + 1) * 2; i++) {
+            int writes = i & 1; u64 va = i / 10 < sizeof none / 8 ? none[i / 10] : fixed; u32 *code = (u32 *)(m + CODE);
+            code[0] = (writes ? stores : loads)[i / 2 % 5]; code[1] = 0xd4000001; wasm2blood_guest_flush(GUEST, GUEST + 4096);
+            regs_t r; memset(&r, 0, sizeof r); r.x[1] = va; r.pc = GUEST; r.sp = STACK;
+            u32 e = guest_run(&r, 10), want = va == fixed && !writes ? 1 : 2; done++;
+            if (e != want || (e == 2 && (*q(CPU + 48) != va || r.pc != GUEST))) { if (bad++ < 9) printf("nowhere: round %d, %08x at %llx: event %u\n", round, code[0], (unsigned long long)va, e); }
+        }
+        // Pages whose first place, or second, is that of the address 0.
+        if (!round) for (int i = 0; i < 3; i++) map_page(same[i], DATA + i * 4096, 0xd7);
+        for (int n = 0; n < (int)(rnd() % 6); n++) {
+            u32 *code = (u32 *)(m + CODE); code[0] = 0xf9400020; code[1] = 0xd4000001; wasm2blood_guest_flush(GUEST, GUEST + 4096);
+            int i = rnd() % 3; regs_t r; memset(&r, 0, sizeof r); r.x[1] = same[i] + 8; r.pc = GUEST; *q(DATA + i * 4096 + 8) = 77 + i;
+            if (guest_run(&r, 10) != 1 || r.x[0] != 77u + i) { if (bad++ < 9) printf("nowhere: another page than %llx\n", (unsigned long long)same[i]); }
+            if (rnd() % 3 == 0) wasm2blood_guest_flush(same[i], same[i] + 4096);
+        }
+        if (rnd() % 4 == 0) wasm2blood_guest_flush(0, ~0ull);
+    }
+    printf("faults: %d of %d accesses to pages that are not there went wrong\n", bad, done);
+    return bad;
+}
 int wasm2blood_test_all(void) {
     m = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 #if defined(__APPLE__)
@@ -523,10 +551,12 @@ int wasm2blood_test_all(void) {
     map_page(GUEST, CODE, 0x5b);
     for (int i = 0; i < 4; i++) map_page((u64)m + DATA + i * 4096, DATA + i * 4096, 0xd7);
     for (int i = 0; i < 1024; i++) map_page((u64)m + STACK + i * 4096, STACK + i * 4096, 0xd7);
+    map_page(0x3003000, DATA, 0x53);
     int pages = getenv("PAGES") ? atoi(getenv("PAGES")) : 40, bad = 0; const char *only = getenv("ONLY");
     if (only && *only == 'p') { char *argv[20], *t = strdup(getenv("RUN")); int n = 0; for (char *a = strtok(t, "|"); a; a = strtok(NULL, "|")) argv[n++] = a; argv[n] = NULL; double t0 = now(); int e = run_program(argv); fprintf(stderr, "exit %d after %.1f ms, %llu left to the emulator, %.1f million instructions\n", e, now() - t0, (unsigned long long)handed, (double)*q(CPU + 32) / 1e6); return e; }
     if (!only || *only == 'r') bad += registers(pages, host);
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
+    if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'm') bad += memory(pages, host);
     if (!only || *only == 's') bad += sequences(pages);
     if (!only || *only == 'f') bad += functions();

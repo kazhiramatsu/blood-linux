@@ -30,12 +30,6 @@ static uint8_t *copies;
 static void *globals;
 static int ready; // 1: translated code runs, -1: it does not
 
-#if defined(MAP_POPULATE)
-#define POPULATE MAP_POPULATE
-#else
-#define POPULATE 0
-#endif
-
 static void *map(size_t size, int prot, int flags) {
     void *p = mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
     if (p == MAP_FAILED) { perror("memory for translated code"); abort(); }
@@ -179,7 +173,7 @@ void wasm2blood_guest_begin(uint8_t *m) {
     ready = -1;
 #if defined(__aarch64__)
     if (wanted && *wanted == '0') return;
-    state = map(STATE_WORDS * 8, PROT_READ | PROT_WRITE, POPULATE); // All of it is written below.
+    state = map(STATE_WORDS * 8, PROT_READ | PROT_WRITE, 0);
     tables = map(TABLE_WORDS * 4ul, PROT_READ | PROT_WRITE, 0);
     copies = map(PAGES * 4096ul, PROT_READ | PROT_WRITE, 0);
 #if defined(__APPLE__)

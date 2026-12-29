@@ -7,6 +7,7 @@ typedef uint32_t run_t(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t re
 run_t wasm2blood_kw_run;
 uint32_t wasm2blood_plug_go(uint8_t *table, size_t size, uint64_t cpu, uint64_t regs);
 uint64_t wasm2blood_irq_word; // Where the kernel looks for interrupts.
+uint64_t wasm2blood_processor; // Where it has its part of the guest's processor.
 void wasm2blood_stamp(const char *what), wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const uint8_t *text, size_t size);
 int wasm2blood_timing(void);
 uint64_t wasm2blood_now(void);
@@ -30,6 +31,7 @@ uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint
         wasm2blood_stamp("guest");
         load(m);
         wasm2blood_irq_word = *(uint64_t *)(m + cpu + 16);
+        wasm2blood_processor = cpu;
         wasm2blood_stamp("translator");
     }
     if (!wasm2blood_timing()) return run(m, mn, g, cpu, regs);

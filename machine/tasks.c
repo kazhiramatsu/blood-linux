@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
 #define STACK (4u << 20)
 #define TASKS 4096
 
@@ -81,8 +84,17 @@ static parked *place(int64_t task) {
 
 static void *new_stack(void) {
     if (spares) return spare[--spares];
-    char *p = mmap(NULL, STACK + 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (p == MAP_FAILED) { perror("stack"); abort(); }
+    // A machine that goes on from a snapshot needs a new stack for each of its tasks at once.
+    static char *piece;
+    static size_t left;
+    if (!left) {
+        left = 32;
+        piece = mmap(NULL, left * (STACK + 65536), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (piece == MAP_FAILED) { perror("stack"); abort(); }
+    }
+    char *p = piece;
+    piece += STACK + 65536;
+    left--;
     mprotect(p, 65536, PROT_NONE);
     return p;
 }

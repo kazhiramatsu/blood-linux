@@ -15,7 +15,7 @@ pub struct Parts {
 }
 
 /// These run or concern the guest's code. Calls to them go to the host instead.
-const PROCESSOR: [&str; 4] = ["kw_run", "kw_set_pgd", "kw_flush_tlb_all", "kw_flush_tlb_range"];
+const PROCESSOR: [&str; 5] = ["kw_run", "kw_resume", "kw_set_pgd", "kw_flush_tlb_all", "kw_flush_tlb_range"];
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -245,6 +245,30 @@ fn globals_size(library: &str) -> Result<usize> {
     Ok(size.next_multiple_of(8))
 }
 
+/// A kernel that goes on from a snapshot first resets its emulator of the guest's processor, which writes to all of a table of
+/// 1.8 MB. That would be most of what a machine writes at its start. So it is done before the snapshot is written, and this
+/// takes it out of the function at `at`. Returns the name of the function that does it.
+fn without_reset(source: &mut String, at: usize) -> Result<String> {
+    let end = at + source[at..].find("\n}\n").ok_or("a function without an end")?;
+    let body = &source[at..end];
+    // Two loops make it forget what the host's JIT made, which there is none of here. Then it asks the host for a JIT.
+    let loops = body.find(" v3 = 9294304i64\n while true {\n").ok_or("kw_resume begins in another way")?;
+    let ask = body.find(" v7 = f").ok_or("kw_resume does not ask for a JIT")?;
+    let stores = body[loops..ask].lines().filter(|l| l.contains("st16(") || l.contains("st32(")).count();
+    let zeros = body[loops..ask].lines().filter(|l| l.ends_with(", 0u64, 0i32)")).count();
+    if ask < loops || stores != 25 || zeros != stores || body[loops..ask].matches("while true").count() != 2 {
+        return fail("kw_resume is not the function that blood-linux knows");
+    }
+    // The first call behind that, with the emulator's part of the memory, drops all code that it has decoded.
+    let call = ask + 1 + body[ask + 1..].find("\n f").ok_or("kw_resume does not drop the emulator's code")? + 1;
+    let line = body[call..].lines().next().unwrap_or_default();
+    let name = line.trim().strip_suffix("(mut m, mut g, v2)").and_then(|n| n.strip_prefix('f')).ok_or("kw_resume drops the emulator's code in another way")?;
+    let name = format!("x{name}");
+    let new = format!("{}{}{}", &body[..loops], &body[ask..call], &body[call + line.len() + 1..]);
+    source.replace_range(at..end, &new);
+    Ok(name)
+}
+
 /// Connects the translated kernel in `package` with `machine/`, which leads to the translator of the guest's code.
 fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     let calls = [
@@ -253,9 +277,12 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
         ("kw_flush_tlb_all", "x#(mut m[0..LEN], mut g)\n  Host.guest_flush(0i64, -1i64)"),
         ("kw_set_pgd", "x#(mut m[0..LEN], mut g, p0)\n  Host.guest_flush(0i64, -1i64)"),
     ];
+    let index = |name: &str| parts.functions.iter().find(|f| f.0 == name).map(|f| f.1).ok_or(format!("no {name}"));
+    let resume = format!("priv fn x{}(", index("kw_resume")?);
+    let mut reset = String::new();
     let mut wrappers = vec![];
     for (name, call) in calls {
-        let index = parts.functions.iter().find(|f| f.0 == name).ok_or("a function of the processor is missing")?.1;
+        let index = index(name)?;
         wrappers.push((format!("@inline(always) priv fn f{index}("), call.replace('#', &index.to_string()), 0));
     }
     for entry in fs::read_dir(package)? {
@@ -273,6 +300,9 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
             source.replace_range(body..end, &format!("\n  {call}\n}}"));
             *found += 1;
         }
+        if let Some(at) = source.find(&resume) {
+            reset = without_reset(&mut source, at)?;
+        }
         fs::write(path, source)?;
     }
     if let Some(w) = wrappers.iter().find(|w| w.2 != 1) {
@@ -284,8 +314,8 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
         Ok(between(line, "{ ", "(")?.to_string())
     };
     let host = fs::read_to_string(machine.join("host.blood"))?;
-    let run = &parts.functions.iter().find(|f| f.0 == "kw_run").ok_or("no kw_run")?.1;
-    let host = host.replace("FORK", &entry("ret_from_fork")?).replace("RESUME", &entry("kw_resume")?).replace("RUN", &format!("x{run}"));
+    let host = host.replace("FORK", &entry("ret_from_fork")?).replace("RESUME", &entry("kw_resume")?);
+    let host = host.replace("RUN", &format!("x{}", index("kw_run")?)).replace("RESET", &reset);
     fs::write(package.join("host.blood"), host)?;
     let id: String = Sha256::digest(&parts.wasm).iter().map(|b| format!("{b:02x}")).collect();
     fs::write(package.join("kernel_id.h"), format!("#define KERNEL_ID \"{id}\"\n#define GLOBALS {}\n", globals_size(&library)?))?;

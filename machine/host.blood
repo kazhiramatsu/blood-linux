@@ -32,6 +32,11 @@ pub extern service Host {
     provide { Host } { RUN(mut m[0..LEN], mut g, cpu, regs) }
 }
 
+/// Makes that emulator forget all it knows of the guest's code, for a snapshot.
+@export("wasm2blood_reset") pub fn reset(mut m: [u8], mut g: G, cpu: i64) {
+    provide { Host } { RESET(mut m[0..LEN], mut g, cpu) }
+}
+
 /// Where a kernel that was kept in a file goes on.
 @export("wasm2blood_resume") pub fn resume(mut m: [u8], mut g: G) {
     provide { Host } { RESUME(mut m, mut g) }

@@ -31,7 +31,7 @@ typedef struct { uint32_t page, pages; } span;
 typedef struct {
     char magic[16], id[72];
     uint64_t length, clock, runs, translated; // `translated`: where that code is, or 0
-    uint8_t globals[256];
+    uint64_t globals[32];
     run run[RUNS];
     uint64_t spans;
     span span[SPANS]; // The pages that a machine writes first.
@@ -40,9 +40,11 @@ _Static_assert(sizeof(head) <= HEAD, "the head of a snapshot");
 
 uint64_t wasm2blood_guest_save(int f, uint64_t at);
 void wasm2blood_guest_load(int f, uint64_t at), wasm2blood_resume(uint8_t *m, size_t len, void *g);
-extern uint64_t wasm2blood_start, wasm2blood_irq_word;
+void wasm2blood_reset(uint8_t *m, size_t len, void *g, uint64_t cpu);
+extern uint64_t wasm2blood_start, wasm2blood_irq_word, wasm2blood_processor;
 
 static union { head h; uint8_t bytes[HEAD]; } file __attribute__((aligned(16)));
+static uint64_t globals[32]; // Of the kernel that goes on.
 static int asked;
 
 // LINUX_TIME: when things happened, from the start of the program. First the stages, then what the kernel wrote, read and
@@ -55,6 +57,7 @@ void wasm2blood_stamp(const char *what) {
     for (int i = 0; i < stamped; i++) if (stamps[i].what == what) return;
     if (stamped < 16) { stamps[stamped].what = what; stamps[stamped++].at = now(); }
 }
+int wasm2blood_restoring(void);
 int wasm2blood_timing(void) { static int on = -1; if (on < 0) on = getenv("LINUX_TIME") != NULL; return on; }
 uint64_t wasm2blood_now(void) { return now(); }
 void wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const uint8_t *text, size_t size) {
@@ -125,6 +128,7 @@ int32_t wasm2blood_snapshot(uint8_t *m, size_t len, void *g, int32_t result, int
     const char *path = getenv("LINUX_SAVE");
     if (!path || !asked) return -16;
     if (result) { fprintf(stderr, "snapshot: a task did not come to rest: %.64s (%d)\n", (const char *)m + blocker, result); exit(5); }
+    wasm2blood_reset(m, len, g, wasm2blood_processor); // Instead of in every machine that goes on from here.
     head *h = &file.h;
     int32_t pages64;
     memcpy(&pages64, g, 4);
@@ -166,6 +170,8 @@ int32_t wasm2blood_snapshot(uint8_t *m, size_t len, void *g, int32_t result, int
 void wasm2blood_learn(const uint8_t *m) {
 #if defined(__linux__)
     head *h = &file.h;
+    int f = open(getenv("LINUX_SNAPSHOT"), O_RDWR | O_CLOEXEC);
+    if (f < 0 || pread(f, file.bytes, HEAD, 0) != HEAD) fail("the new snapshot");
     uint64_t size = (uint64_t)sysconf(_SC_PAGESIZE), n = h->length / size;
     int pages = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     static uint64_t entry[4096];
@@ -192,8 +198,7 @@ void wasm2blood_learn(const uint8_t *m) {
     }
     h->spans = found;
     memcpy(h->span, all, found * sizeof *all);
-    int f = open(getenv("LINUX_SNAPSHOT"), O_WRONLY | O_CLOEXEC);
-    if (f < 0 || pwrite(f, file.bytes, HEAD, 0) != HEAD) fail("the pages that are written first");
+    if (pwrite(f, file.bytes, HEAD, 0) != HEAD) fail("the pages that are written first");
     uint64_t sum = 0;
     for (uint64_t i = 0; i < found; i++) sum += all[i].pages;
     fprintf(stderr, "snapshot: a start writes %.1f MB in %llu parts\n", (double)sum * PAGE / 1e6, (unsigned long long)found);
@@ -225,13 +230,13 @@ void wasm2blood_restore(void) {
     memory_is_next = !path;
 #endif
     if (!path) return;
-    head *h = &file.h;
     int f = open(path, O_RDONLY | O_CLOEXEC);
-    if (f < 0) fail(path);
-    if (pread(f, file.bytes, HEAD, 0) != HEAD || strcmp(h->magic, "blood-linux 3") || h->runs > RUNS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
-    if (strcmp(h->id, KERNEL_ID)) { fprintf(stderr, "snapshot: %s belongs to another kernel\n", path); exit(5); }
     struct stat s;
-    if (fstat(f, &s)) fail(path);
+    if (f < 0 || fstat(f, &s)) fail(path);
+    const head *h = s.st_size < HEAD ? NULL : mmap(NULL, HEAD, PROT_READ, MAP_PRIVATE, f, 0);
+    if (h == MAP_FAILED) fail(path);
+    if (!h || strcmp(h->magic, "blood-linux 3") || h->runs > RUNS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
+    if (strcmp(h->id, KERNEL_ID)) { fprintf(stderr, "snapshot: %s belongs to another kernel\n", path); exit(5); }
     uint8_t *m = mmap(NULL, h->length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (m == MAP_FAILED) fail("memory");
     int maps = sysconf(_SC_PAGESIZE) <= PART;
@@ -259,7 +264,8 @@ void wasm2blood_restore(void) {
     wasm2blood_start = now() - h->clock;
     wasm2blood_stamp("mapped");
     if (wasm2blood_timing()) fprintf(stderr, "map %p memory, %llu parts\n", (void *)m, (unsigned long long)h->runs);
-    wasm2blood_resume(m, h->length, h->globals);
+    memcpy(globals, h->globals, sizeof globals);
+    wasm2blood_resume(m, h->length, globals);
     fprintf(stderr, "the kernel returned\n");
     abort();
 }

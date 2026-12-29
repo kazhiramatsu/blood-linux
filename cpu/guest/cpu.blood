@@ -139,9 +139,14 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
         s[WALKS] = made.walk_read | made.walk_write << 16
         s[FINDS] = made.find_read | made.find_write << 16
         for i in 0u32..SLOT_COUNT { s[SLOTS / 8 + i] = s[ITSELF / 8] + (TLB + (i & 1) * 16).to_u64() }
-        s[TLB_USED / 8] = TLB_ENTRIES
-        s[JUMPS_USED] = JUMP_ENTRIES
-        empty_tlb(mut s)
+        // All of the state is 0 here, and entries for the address 0 are only right in the place that belongs to it. So these
+        // are the only ones to empty.
+        for page in [0u64, TLB_SECOND] {
+            empty_pair(mut s, tlb_entry(page))
+            empty_pair(mut s, tlb_entry(page) + 2)
+        }
+        s[jump_entry(0)] = 4
+        s[second_entry(0)] = 4
         forget(mut s, mut p, made.end)
     }
 }

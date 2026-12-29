@@ -51,7 +51,7 @@ A machine that has booted can be kept in a file. Later ones go on from there, ea
 
 ```sh
 export LINUX_INITRD=$PWD/target/machine/initrd
-printf '\n' | LINUX_SAVE=booted target/machine/blood-linux
+printf 'true\n' | LINUX_SAVE=booted target/machine/blood-linux
 printf 'uname -a; poweroff -f\n' | LINUX_SNAPSHOT=booted target/machine/blood-linux
 ```
 
