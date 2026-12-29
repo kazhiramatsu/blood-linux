@@ -13,9 +13,9 @@
 #include <sys/auxv.h>
 #endif
 
-enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 32768 + PAGES * 1024 + PAGES * 64 };
+enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 32768 + PAGES * 1024 + PAGES * 66 };
 enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, CODE_ADDRESS = 54, ITSELF = 61, COUNTS = 53248, NOWHERE = COUNTS + 8 };
-enum { STARTS_AT = 32768, CAREFUL_AT = 4227072, WANDERS_AT = 4358144 }; // Of the tables, as in block.blood.
+enum { STARTS_AT = 32768, CAREFUL_AT = 4227072, WANDERS_AT = 4358144, LINES_AT = 4489216 }; // Of the tables, as in block.blood.
 
 void wasm2blood_cpu_begin(uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn);
 uint32_t wasm2blood_cpu_run(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn, uint8_t *k, size_t kn, uint64_t cpu, uint64_t regs);
@@ -62,13 +62,14 @@ static uint64_t kept_at;
 static uint64_t up(uint64_t n) { return (n + PART - 1) & ~(uint64_t)(PART - 1); }
 
 typedef struct { void *to; uint64_t size; } piece;
-enum { PIECES = 5 };
+enum { PIECES = 6 };
 static void pieces(piece p[PIECES]) {
     p[0] = (piece){code, up(head.h.next_word * 4)};
     p[1] = (piece){tables, up((STARTS_AT + head.h.next_page * 1024) * 4)};
     p[2] = (piece){tables + CAREFUL_AT, up(head.h.next_page * 32 * 4)};
     p[3] = (piece){copies, up(head.h.next_page * 4096)};
     p[4] = (piece){tables + WANDERS_AT, up(head.h.next_page * 32 * 4)};
+    p[5] = (piece){tables + LINES_AT, up(head.h.next_page * 2 * 4)};
 }
 
 

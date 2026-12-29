@@ -13,6 +13,9 @@ const STARTS_AT: u32 = 32768
 const CAREFUL_AT: u32 = 4227072
 /// And another bit: the access there goes to many pages, so it has no slot.
 const WANDERS_AT: u32 = 4358144
+/// For each page two words, a bit for each 64 bytes: the translation depends on them. Only they have to stay the same, and
+/// only they are in the copy of the page.
+const LINES_AT: u32 = 4489216
 /// The longest run of accesses, in bytes.
 const LONGEST_RUN: i64 = 512
 
@@ -76,6 +79,15 @@ fn part(mut p: [u32], mut b: Block, why: u32, pc: u64, done: u32, register: u32,
     p[at + PART_REGISTER] = register
     p[at + PART_SIZE] = size
     b.parts += 1
+}
+
+/// The instruction at `pc`, on which the translation depends from now on.
+@inline
+fn read(m: [u8], page: u64, mut p: [u32], b: Block, pc: u64) -> u32 {
+    let line = (pc & 4095).to_u32() / 64
+    let at = LINES_AT + b.page * 2 + line / 32
+    p[at] = p[at] | 1 << (line & 31)
+    std.bytes.load_u32_le(m, page + (pc & 4095))
 }
 
 fn start_of(p: [u32], b: Block, pc: u64) -> u32 {
@@ -171,7 +183,7 @@ fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u3
     let pc = b.pc
     let left = MOST_IN_BLOCK - b.done
     while left > 0 {
-        let v = std.bytes.load_u32_le(m, page + (pc & 4095))
+        let v = read(m, page, mut p, b, pc)
         let one = access_of(v)
         if one.ok && bits(v, 5, 5) == rn {
             let from = moved + one.offset()
@@ -822,7 +834,7 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         let how = ON
         while how == ON {
             b.at = b.o.at
-            let w = std.bytes.load_u32_le(m, page + (b.pc & 4095))
+            let w = read(m, page, mut p, b, b.pc)
             how = step(m, page, mut c, mut p, mut b, w)
             if how == ON {
                 if b.pc < b.run_last { b.run_moved += effect(w, b.host, b.run_base).by }

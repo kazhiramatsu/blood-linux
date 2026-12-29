@@ -213,6 +213,24 @@ priv fn fill(m: [u8], mut s: [u64], cpu: u64, va: u64, writes: bool) -> bool {
     true
 }
 
+/// Which 64 bytes of a page the translation depends on.
+priv fn lines_of(p: [u32], number: u32) -> u64 { p[LINES_AT + number * 2].to_u64() | p[LINES_AT + number * 2 + 1].to_u64() << 32 }
+
+/// Whether those of the page number `number` are what they were.
+@overflow(wrap)
+priv fn unchanged(p: [u32], k: [u8], now: [u8], number: u32) -> bool {
+    let lines = lines_of(p, number)
+    let copy = number.to_u64() * 4096
+    while lines != 0 {
+        let at = lines.trailing_zeros() * 64
+        lines = lines & (lines - 1)
+        let differs: u64 = 0
+        for i in 0u64..8u64 { differs = differs | (word(k, copy + at + i * 8) ^ word(now, at + i * 8)) }
+        if differs != 0 { return false }
+    }
+    true
+}
+
 /// The record of the page of code at `pc`, whose content is what it was when it was translated: its number, or 0 if the
 /// kernel has to see to it first. `where` is then the place of the page in the memory.
 @overflow(wrap)
@@ -233,8 +251,7 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
     of = p[bucket]
     while of != 0 {
         let record = PAGES_AT + (of - 1) * PAGE_WORDS
-        let copy = (of - 1).to_u64() * 4096
-        if p[record].to_u64() | p[record + 1].to_u64() << 32 == page && std.bytes.eq(k[copy..copy + 4096], now) {
+        if p[record].to_u64() | p[record + 1].to_u64() << 32 == page && unchanged(p, k, now, of - 1) {
             p[record + 3] = round
             return of
         }
@@ -249,8 +266,8 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
     p[record + 2] = p[bucket]
     p[record + 3] = round
     p[bucket] = number + 1
-    let copy = number.to_u64() * 4096
-    for i in 0u64..512u64 { std.bytes.store_u64_le_slice(mut k, copy + i * 8, word(now, i * 8)) }
+    p[LINES_AT + number * 2] = 0
+    p[LINES_AT + number * 2 + 1] = 0
     let starts = (STARTS_AT + number * 1024).to_u64()
     for i in starts..starts + 1024 { p[i] = 0 }
     let careful = (CAREFUL_AT + number * 32).to_u64()
@@ -378,9 +395,17 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     let entry = walk(m, cpu, pc)
                     let from = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
                     let b = Block { o: Out { at: s[NEXT_WORD] }, common: made, host, page: page - 1, pc, slot: s[NEXT_SLOT].to_u32() }
+                    let known = lines_of(p, page - 1)
                     Machine.open()
                     at = translate(m, from, mut c, mut p, mut b)
                     Machine.close(c, at, b.o.at)
+                    let fresh = lines_of(p, page - 1) & ~known
+                    while fresh != 0 {
+                        let line = fresh.trailing_zeros() * 64
+                        fresh = fresh & (fresh - 1)
+                        let copy = (page - 1).to_u64() * 4096 + line
+                        for i in 0u64..8u64 { std.bytes.store_u64_le_slice(mut k, copy + i * 8, word(m, from + line + i * 8)) }
+                    }
                     s[NEXT_WORD] = b.o.at
                     s[NEXT_SLOT] = b.slot.to_u64()
                     s[COUNT_TRANSLATED] += 1
