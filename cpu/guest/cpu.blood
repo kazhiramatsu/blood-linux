@@ -507,7 +507,13 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                 }
                 alone = true
                 missed = size >= 4096 && va >> 48 == 0
-            } else if why == LOOKUP { link = info >> 32 } else { alone = true }
+            } else if why == LOOKUP { link = info >> 32 } else if why == SYSCALL && s[BUDGET / 8] != 0 {
+                let rest = s[BUDGET / 8]
+                s[LIVE / 8] = 0
+                s[PC / 8] += 4
+                put_registers(mut m, s, regs)
+                return event(mut m, cpu, SYSCALL_EVENT, 0, 0, rest - 1, counted - rest + 1)
+            } else { alone = true }
             s[LIVE / 8] = 0
             at = 0
         }

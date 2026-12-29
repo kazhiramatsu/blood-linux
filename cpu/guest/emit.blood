@@ -72,6 +72,7 @@ const MISS_READ: u32 = 2
 const MISS_WRITE: u32 = 3
 const INTERPRET: u32 = 4
 const SPENT: u32 = 5
+const SYSCALL: u32 = 6
 
 /// The code being made: where the next word goes.
 @derive(Copy)
