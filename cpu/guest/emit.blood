@@ -59,7 +59,8 @@ const TLB_ENTRIES: u64 = 4096
 const TLB_SECOND: u64 = 2048
 /// Pairs: an address of the guest, and the code of the host for it. Each address has two places, next to each other.
 const JUMPS: u32 = 163840
-const JUMP_ENTRIES: u64 = 8192
+const JUMP_BITS: u32 = 11
+const JUMP_ENTRIES: u64 = 1 << JUMP_BITS.to_u64()
 /// How often each slot was wrong. At the limit the access is translated so that it does without.
 const WRONG: u32 = 438272
 priv const WRONG_BITS: u32 = 12
@@ -195,7 +196,7 @@ fn common(mut c: [u32]) -> Common {
     put(mut c, mut o, 0xd61f0000 | T0 << 5)
     // Looks for the address in T0 in its second place in the table of jumps, and goes there.
     made.second = o.at
-    put(mut c, mut o, 0xd3400000 | 2 << 16 | 14 << 10 | T0 << 5 | T1)
+    put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | T0 << 5 | T1)
     add(mut c, mut o, T1, ST, T1, 5)
     put(mut c, mut o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
     put(mut c, mut o, 0xa9400000 | 2 << 15 | T2 << 10 | T1 << 5 | T1)
@@ -292,11 +293,11 @@ priv fn find_code(mut c: [u32], mut o: Out) {
     load(mut c, mut o, b, CODE_ADDRESS * 8)
     add(mut c, mut o, T2, b, T2, 2)
     // Its first place, or the second one if another address is there. An empty one holds an address of another entry.
-    put(mut c, mut o, 0xd3400000 | 2 << 16 | 14 << 10 | T0 << 5 | T1)
+    put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | T0 << 5 | T1)
     add(mut c, mut o, b, ST, T1, 5)
     put(mut c, mut o, 0x91400000 | JUMPS / 4096 << 10 | b << 5 | b)
     put(mut c, mut o, 0xf9400000 | b << 5 | a)
-    put(mut c, mut o, 0xd3400000 | 2 << 16 | 14 << 10 | a << 5 | a)
+    put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | a << 5 | a)
     sub(mut c, mut o, a, a, T1)
     let free = o.at
     put(mut c, mut o, 0xb5000000 | a)

@@ -349,7 +349,7 @@ fn in_run(mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> u32 {
 
 /// Goes to the address of the guest in the register `to`, which may be anywhere.
 fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
-    put(mut c, mut b.o, 0xd3400000 | 2 << 16 | 14 << 10 | to << 5 | T1)
+    put(mut c, mut b.o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | to << 5 | T1)
     add(mut c, mut b.o, T1, ST, T1, 5)
     put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
     put(mut c, mut b.o, 0xa9400000 | JUMPS % 4096 / 8 << 15 | T2 << 10 | T1 << 5 | T1)
