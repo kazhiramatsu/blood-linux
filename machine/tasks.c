@@ -11,7 +11,8 @@
 #if defined(__linux__) && !defined(MADV_GUARD_INSTALL)
 #define MADV_GUARD_INSTALL 102 // Since Linux 6.13.
 #endif
-#define STACK (4u << 20)
+// The deepest stack ever seen has 12 KB. Those that lie close together share the pages of the page table.
+#define STACK (192u << 10)
 #define GUARD 65536
 #define TASKS 4096
 
@@ -121,8 +122,8 @@ static void *new_stack(void) {
     left--;
     guard(p);
 #if defined(MADV_POPULATE_WRITE)
-    // Every task uses this much. Where the system cannot do this, the pages come one by one.
-    madvise(p + GUARD + STACK - 8192, 8192, MADV_POPULATE_WRITE);
+    // Every task uses this much, and few use more. Where the system cannot do this, the page comes when it is needed.
+    madvise(p + GUARD + STACK - 4096, 4096, MADV_POPULATE_WRITE);
 #endif
     return p;
 }
