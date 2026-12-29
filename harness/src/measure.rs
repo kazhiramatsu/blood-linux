@@ -243,6 +243,18 @@ fn work(tools: &Tools, engines: &[&str], results: &mut Results) -> Result<()> {
             }
         }
     }
+    // Machines from a snapshot, with the translated code that is kept in it, have to come to the same results.
+    let snapshot = tools.build().join("snapshot");
+    for (name, body) in WORK {
+        // Without the space, the shell would take it for arithmetic.
+        let input = format!("echo \"@END $( ({body}) | cksum)\"\n{POWER_OFF}");
+        let usage = process::measure(machine(tools).env("LINUX_SNAPSHOT", &snapshot), input.as_bytes())?;
+        let sum = usage.lines.iter().find_map(|l| l.1.strip_prefix("@END ").filter(|s| s.starts_with(|c: char| c.is_ascii_digit())));
+        if sum != sums.get(name).map(String::as_str) {
+            eprintln!("from a snapshot, {name}: another result, {sum:?}\n{}", usage.stdout);
+            mismatches += 1;
+        }
+    }
     results.insert("mismatches".into(), f64::from(mismatches));
     Ok(())
 }

@@ -14,7 +14,8 @@
 #endif
 
 enum { STATE_WORDS = 53248, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 32768 + PAGES * 1024 + PAGES * 32 };
-enum { MEMORY = 46, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, CODE_ADDRESS = 54, COUNTS = 49216 };
+enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, CODE_ADDRESS = 54, COUNTS = 49216 };
+enum { STARTS_AT = 32768, CAREFUL_AT = 4227072 }; // Of the tables, as in block.blood.
 
 void wasm2blood_cpu_begin(uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn);
 uint32_t wasm2blood_cpu_run(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn, uint8_t *k, size_t kn, uint64_t cpu, uint64_t regs);
@@ -42,6 +43,79 @@ static void *map(size_t size, int prot, int flags) {
 #endif
     return p;
 }
+
+#if defined(__linux__)
+// Translated code kept in a file, each part at a multiple of PART: this head with the code that all blocks share, then all
+// the code, the pages and where their code starts, the marks behind them, and the copies of the pages.
+enum { PART = 16384, SHARED = 2048 };
+typedef struct {
+    char magic[16];
+    uint64_t host, next_word, next_page, round, shared;
+    uint32_t code[SHARED];
+} kept;
+_Static_assert(sizeof(kept) <= PART, "the head of kept code");
+static union { kept h; uint8_t bytes[PART]; } head;
+static int kept_file = -1;
+static uint64_t kept_at;
+
+static uint64_t up(uint64_t n) { return (n + PART - 1) & ~(uint64_t)(PART - 1); }
+
+typedef struct { void *to; uint64_t size; } piece;
+static void pieces(piece p[4]) {
+    p[0] = (piece){code, up(head.h.next_word * 4)};
+    p[1] = (piece){tables, up((STARTS_AT + head.h.next_page * 1024) * 4)};
+    p[2] = (piece){tables + CAREFUL_AT, up(head.h.next_page * 32 * 4)};
+    p[3] = (piece){copies, up(head.h.next_page * 4096)};
+}
+
+
+/// Writes the translated code to the file `f` at `at`. Returns how many bytes that takes, or 0 if there is nothing to keep.
+uint64_t wasm2blood_guest_save(int f, uint64_t at) {
+    if (ready <= 0 || (state[CODE] >> 32 & 0xffff) > SHARED) return 0;
+    memset(&head, 0, sizeof head);
+    kept *h = &head.h;
+    memcpy(h->magic, "translated 1", 13);
+    h->host = state[HOST]; h->next_word = state[NEXT_WORD]; h->next_page = state[NEXT_PAGE]; h->round = state[ROUND];
+    h->shared = state[CODE] >> 32 & 0xffff;
+    memcpy(h->code, code, h->shared * 4);
+    piece p[4] = {{0}};
+    pieces(p);
+    uint64_t to = at + PART;
+    for (int i = 0; i < 4; i++)
+        for (uint64_t done = 0; done < p[i].size;) {
+            ssize_t n = pwrite(f, (uint8_t *)p[i].to + done, p[i].size - done, (off_t)to);
+            if (n <= 0) return 0;
+            done += (uint64_t)n; to += (uint64_t)n;
+        }
+    return pwrite(f, &head, PART, (off_t)at) == PART ? to - at : 0;
+}
+
+/// There is translated code in the file `f` at `at`. It is used if this translator would make the same.
+void wasm2blood_guest_load(int f, uint64_t at) { kept_file = f; kept_at = at; }
+
+static void load(void) {
+    if (kept_file < 0 || sysconf(_SC_PAGESIZE) > PART) return;
+    kept *h = &head.h;
+    uint64_t shared = state[CODE] >> 32 & 0xffff;
+    if (pread(kept_file, &head, PART, (off_t)kept_at) != PART || strcmp(h->magic, "translated 1") || h->host != state[HOST] || h->shared != shared
+        || shared > SHARED || memcmp(h->code, code, shared * 4) || h->next_word >= CODE_WORDS || h->next_page > PAGES) { close(kept_file); return; }
+    piece p[4];
+    pieces(p);
+    uint64_t from = kept_at + PART;
+    for (int i = 0; i < 4; i++) {
+        if (!p[i].size) continue;
+        if (mmap(p[i].to, p[i].size, PROT_READ | PROT_WRITE | (i ? 0 : PROT_EXEC), MAP_PRIVATE | MAP_FIXED, kept_file, (off_t)from) == MAP_FAILED) { perror("translated code"); abort(); }
+        from += p[i].size;
+    }
+    close(kept_file);
+    state[NEXT_WORD] = h->next_word; state[NEXT_PAGE] = h->next_page;
+    state[ROUND] = h->round + 1; // Every page is compared with its copy before its code runs.
+}
+#else // Memory for code cannot be a file's here.
+uint64_t wasm2blood_guest_save(int f, uint64_t at) { return 0; }
+void wasm2blood_guest_load(int f, uint64_t at) { close(f); }
+static void load(void) {}
+#endif
 
 static void counts(void) {
     fprintf(stderr, "\ncode at %p", (void *)code);
@@ -98,6 +172,7 @@ static void begin(uint8_t *m) {
     state[MEMORY] = (uint64_t)m;
     state[CODE_ADDRESS] = (uint64_t)code;
     wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);
+    load();
     ready = 1;
     if (getenv("LINUX_COUNTS")) { atexit(counts); signal(SIGTERM, on_end); }
 #endif

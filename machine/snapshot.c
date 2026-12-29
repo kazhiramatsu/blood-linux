@@ -2,7 +2,7 @@
 //
 // LINUX_SAVE names the file to write: the kernel boots, takes its console input to the end, and is written when it has
 // nothing left to do. LINUX_SNAPSHOT names one to go on from. Its pages are mapped, not read, so that a machine costs what
-// it touches.
+// it touches. The code that the translator made for the guest is kept behind the pages.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -25,13 +25,14 @@ enum { IRQ_SNAPSHOT = 8, IRQ_DROP_CACHES = 11 };
 typedef struct { uint64_t at, size, from; } run;
 typedef struct {
     char magic[16], id[72];
-    uint64_t length, clock, runs;
+    uint64_t length, clock, runs, translated; // `translated`: where that code is, or 0
     uint8_t globals[256];
     run run[RUNS];
 } head;
 _Static_assert(sizeof(head) <= HEAD, "the head of a snapshot");
 
-void wasm2blood_resume(uint8_t *m, size_t len, void *g);
+uint64_t wasm2blood_guest_save(int f, uint64_t at);
+void wasm2blood_guest_load(int f, uint64_t at), wasm2blood_resume(uint8_t *m, size_t len, void *g);
 extern uint64_t wasm2blood_start, wasm2blood_irq_word;
 
 static union { head h; uint8_t bytes[HEAD]; } file __attribute__((aligned(16)));
@@ -87,7 +88,7 @@ int32_t wasm2blood_snapshot(uint8_t *m, size_t len, void *g, int32_t result, int
     memcpy(&pages64, g, 4);
     uint64_t parts = (uint64_t)pages64 * 65536 / PART, at = HEAD, last = 0;
     memset(h, 0, sizeof *h);
-    memcpy(h->magic, "blood-linux 1", 14);
+    memcpy(h->magic, "blood-linux 2", 14);
     strncpy(h->id, KERNEL_ID, sizeof h->id - 1);
     h->length = len;
     h->clock = now() - wasm2blood_start;
@@ -111,9 +112,11 @@ int32_t wasm2blood_snapshot(uint8_t *m, size_t len, void *g, int32_t result, int
         at += PART;
         last = i;
     }
+    uint64_t code = wasm2blood_guest_save(f, at);
+    if (code) { h->translated = at; at += code; }
     put(f, file.bytes, HEAD, 0);
     if (close(f) || rename(next, path)) fail(path);
-    fprintf(stderr, "snapshot: %.1f MB in %llu parts\n", (double)at / 1e6, (unsigned long long)h->runs);
+    fprintf(stderr, "snapshot: %.1f MB in %llu parts, %.1f MB of it translated code\n", (double)at / 1e6, (unsigned long long)h->runs, (double)code / 1e6);
     exit(0);
 }
 
@@ -123,7 +126,7 @@ void wasm2blood_restore(void) {
     head *h = &file.h;
     int f = open(path, O_RDONLY | O_CLOEXEC);
     if (f < 0) fail(path);
-    if (pread(f, file.bytes, HEAD, 0) != HEAD || strcmp(h->magic, "blood-linux 1") || h->runs > RUNS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
+    if (pread(f, file.bytes, HEAD, 0) != HEAD || strcmp(h->magic, "blood-linux 2") || h->runs > RUNS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
     if (strcmp(h->id, KERNEL_ID)) { fprintf(stderr, "snapshot: %s belongs to another kernel\n", path); exit(5); }
     struct stat s;
     if (fstat(f, &s)) fail(path);
@@ -140,7 +143,8 @@ void wasm2blood_restore(void) {
             done += (uint64_t)n;
         }
     }
-    close(f);
+    if (h->translated) wasm2blood_guest_load(f, h->translated);
+    else close(f);
     wasm2blood_start = now() - h->clock;
     wasm2blood_stamp("mapped");
     wasm2blood_resume(m, h->length, h->globals);

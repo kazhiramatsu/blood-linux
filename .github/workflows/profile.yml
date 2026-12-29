@@ -1,0 +1,41 @@
+name: Profile
+
+# Where the time goes, for a branch whose name begins with "profile/". The numbers are in the log.
+on:
+  push:
+    branches: ['profile/**']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  profile:
+    name: Profile
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/tools
+      - uses: actions/cache@v6
+        with:
+          path: |
+            target/machine/blood-linux
+            target/machine/kernel.stamp
+          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('machine/**', 'harness/src/kernel.rs', 'harness/src/tools.rs') }}
+      - name: Install perf
+        run: |
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - run: cargo harness build
+      - run: cargo harness profile starts
+      - run: cargo harness profile spawn
+        if: always()
+      - run: cargo harness profile file
+        if: always()
