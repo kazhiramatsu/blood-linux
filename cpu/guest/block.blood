@@ -32,10 +32,12 @@ const PART_BACK: u32 = 5
 const PART_REGISTER: u32 = 6
 const PART_SIZE: u32 = 7
 
-/// Besides the reasons to come back: go to an address of the guest, look for the address in T0, load the vectors.
+/// Besides the reasons to come back: go to an address of the guest, look for the address in a register, load the vectors,
+/// a number of 64 bits.
 const GO: u32 = 16
 const MISSING: u32 = 17
 const VECTORS_NEEDED: u32 = 18
+const CONSTANT: u32 = 19
 
 const MOST_IN_BLOCK: u32 = 64
 const MOST_BLOCKS: u32 = 12
@@ -60,6 +62,8 @@ struct Block {
     run_last: u64 = 0
     run_base: u32 = 0
     run_moved: i64 = 0
+    /// Not 0: the run is of accesses to one address, the sum of two registers.
+    run_index: u32 = 0
 }
 
 const ON: u32 = 0
@@ -79,6 +83,18 @@ fn part(mut p: [u32], mut b: Block, why: u32, pc: u64, done: u32, register: u32,
     p[at + PART_REGISTER] = register
     p[at + PART_SIZE] = size
     b.parts += 1
+}
+
+/// rd = n. More than two instructions take longer than a load from behind the block.
+fn constant(mut c: [u32], mut p: [u32], mut b: Block, rd: u32, n: u64) {
+    let halves: u32 = 0
+    for i in 0u64..4u64 { if n >> i * 16 & 0xffff != 0 { halves += 1 } }
+    if halves < 3 {
+        number(mut c, mut b.o, rd, n)
+        return
+    }
+    put(mut c, mut b.o, 0x58000000 | rd)
+    part(mut p, mut b, CONSTANT, n, 0, 0, 0)
 }
 
 /// The instruction at `pc`, on which the translation depends from now on.
@@ -143,6 +159,17 @@ fn access_of(w: u32) -> Access {
     Access { ok: true, fp, writes, scale, way, n: signed(w, 12, 9) }
 }
 
+/// Not 0 for an access whose address is the sum of two registers: how it is made, so that those with the same address
+/// have the same.
+fn index_of(w: u32) -> u32 {
+    if w & 0x3b200c00 != 0x38200800 || bits(w, 14, 1) == 0 { return 0 }
+    let opc = bits(w, 22, 2)
+    let scale = w >> 30
+    let size = if bits(w, 26, 1) == 1 && opc >= 2 { 4u32 } else { scale }
+    if bits(w, 26, 1) == 1 { if opc >= 2 && scale != 0 { return 0 } } else if opc >= 2 && scale >= 2 && (opc == 3 || scale == 3) { return 0 }
+    1u32 << 31 | w & 0x001ff3e0 | (if bits(w, 12, 1) == 1 { size } else { 0u32 })
+}
+
 /// What an instruction does to the general register `r`, 31 being the stack pointer.
 @derive(Copy)
 struct Effect { stop: bool = false, last: bool = false, by: i64 = 0 }
@@ -158,10 +185,14 @@ fn effect(w: u32, host: u32, r: u32) -> Effect {
         }
         return Effect { last: true }
     }
+    // An address relative to the instruction.
+    if bits(w, 24, 5) == 16 { return Effect { last: rd == r && r != 31 } }
     let a = access_of(w)
     if !a.ok {
         // Hints, and the way to the thread's data.
         if w & 0xfffff01f == 0xd503201f || w & 0xffffffe0 == 0xd53bd040 && (rd != r || r == 31) { return Effect {} }
+        // An access with an index only changes what it loads.
+        if index_of(w) != 0 { return Effect { last: bits(w, 26, 1) == 0 && bits(w, 22, 2) != 0 && rd == r && r != 31 } }
         return Effect { stop: true }
     }
     if !a.fp && !a.writes && r != 31 && (rd == r || a.pair && bits(w, 10, 5) == r) { return Effect { last: true } }
@@ -214,7 +245,58 @@ fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u3
     b.run_last = last
     b.run_base = rn
     b.run_moved = 0
+    b.run_index = 0
     true
+}
+
+/// The same for accesses that add the same index to the same base.
+fn begin_indexed(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> bool {
+    let at = (b.pc & 4095).to_u32() / 4
+    if p[CAREFUL_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 { return false }
+    let index = index_of(w)
+    let rn = bits(w, 5, 5)
+    let rm = bits(w, 16, 5)
+    let size: u32 = 0
+    let writes = false
+    let count: u32 = 0
+    let last = b.pc
+    let pc = b.pc
+    let left = MOST_IN_BLOCK - b.done
+    while left > 0 {
+        let v = read(m, page, mut p, b, pc)
+        if index_of(v) == index {
+            let opc = bits(v, 22, 2)
+            let fp = bits(v, 26, 1) == 1
+            let one = 1u32 << (if fp && opc >= 2 { 4u32 } else { v >> 30 })
+            if one > size { size = one }
+            writes = writes || opc == 0 || fp && opc == 2
+            count += 1
+            last = pc
+        }
+        let e = effect(v, b.host, rn)
+        let f = if rm == 31 { Effect {} } else { effect(v, b.host, rm) }
+        if e.stop || f.stop || e.last || f.last || e.by != 0 || f.by != 0 { break }
+        pc += 4
+        if pc & 4095 == 0 { break }
+        left -= 1
+    }
+    if count < 2 { return false }
+    sum_of(mut c, mut b, w)
+    check(mut c, mut p, mut b, T0, size, writes)
+    let of = PARTS_AT + (b.parts - 1) * PART_WORDS + PART_SIZE
+    p[of] = p[of] | 4096
+    add(mut c, mut b.o, RUN, T0, T2, 0)
+    b.run_last = last
+    b.run_index = index
+    true
+}
+
+/// T0 = the address of an access with an index.
+fn sum_of(mut c: [u32], mut b: Block, w: u32) {
+    let from = base(mut c, mut b.o, bits(w, 5, 5), T0)
+    let by = value(mut c, mut b.o, bits(w, 16, 5), T1)
+    let scale = if bits(w, 26, 1) == 1 && bits(w, 22, 2) >= 2 { 4u32 } else { w >> 30 }
+    put(mut c, mut b.o, 0x8b200000 | by << 16 | bits(w, 13, 3) << 13 | (if bits(w, 12, 1) == 1 { scale } else { 0u32 }) << 10 | from << 5 | T0)
 }
 
 /// An access of the run.
@@ -263,23 +345,23 @@ fn in_run(mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> u32 {
     ON
 }
 
-/// Goes to the address of the guest in T0, which may be anywhere.
-fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block) {
-    put(mut c, mut b.o, 0xd3400000 | 2 << 16 | 14 << 10 | T0 << 5 | T1)
+/// Goes to the address of the guest in the register `to`, which may be anywhere.
+fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
+    put(mut c, mut b.o, 0xd3400000 | 2 << 16 | 14 << 10 | to << 5 | T1)
     add(mut c, mut b.o, T1, ST, T1, 4)
     put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
     put(mut c, mut b.o, 0xa9400000 | JUMPS % 4096 / 8 << 15 | T2 << 10 | T1 << 5 | T1)
-    sub(mut c, mut b.o, T1, T1, T0)
+    sub(mut c, mut b.o, T1, T1, to)
     put(mut c, mut b.o, 0xb5000000 | T1)
-    part(mut p, mut b, MISSING, 0, b.done, 0, 0)
+    part(mut p, mut b, MISSING, 0, b.done, to, 0)
     put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
 }
 
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
-        number(mut c, mut b.o, T0, to)
-        go_anywhere(mut c, mut p, mut b)
+        constant(mut c, mut p, mut b, T0, to)
+        go_anywhere(mut c, mut p, mut b, T0)
         return ENDED
     }
     let there = start_of(p, b, to)
@@ -435,7 +517,7 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
     if a.ok {
         if a.fp { need_vectors(mut c, mut p, mut b) }
         let goes_on = b.pc <= b.run_last && b.run_last != 0
-        if goes_on && b.run_base == bits(w, 5, 5) || !goes_on && begin_run(m, page, mut c, mut p, mut b, w, a) {
+        if goes_on && b.run_index == 0 && b.run_base == bits(w, 5, 5) || !goes_on && begin_run(m, page, mut c, mut p, mut b, w, a) {
             return in_run(mut c, mut p, mut b, w, a)
         }
     }
@@ -451,7 +533,7 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
         if !fp && opc == 3 { return ON }
         if fp && opc == 3 { return NOT_DONE }
         if fp { need_vectors(mut c, mut p, mut b) }
-        number(mut c, mut b.o, T0, (b.pc.to_i64() + signed(w, 5, 19) * 4).to_u64())
+        constant(mut c, mut p, mut b, T0, (b.pc.to_i64() + signed(w, 5, 19) * 4).to_u64())
         let size: u32 = if fp { 4u32 << opc } else if opc == 1 { 8 } else { 4 }
         check(mut c, mut p, mut b, T0, size, false)
         let form: u32 = if fp { match opc { 0 => 0x84400000, 1 => 0xc4400000, _ => 0x04c00000 } } else { match opc { 0 => 0x80400000, 1 => 0xc0400000, _ => 0x80800000 } }
@@ -492,9 +574,19 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
     if fp { need_vectors(mut c, mut p, mut b) }
     let va = T0
     if indexed {
-        let from = base(mut c, mut b.o, rn, T0)
-        let by = value(mut c, mut b.o, bits(w, 16, 5), T1)
-        put(mut c, mut b.o, 0x8b200000 | by << 16 | bits(w, 13, 3) << 13 | (if bits(w, 12, 1) == 1 { scale } else { 0u32 }) << 10 | from << 5 | T0)
+        let goes_on = b.pc <= b.run_last && b.run_last != 0
+        if goes_on && b.run_index == index_of(w) || !goes_on && begin_indexed(m, page, mut c, mut p, mut b, w) {
+            let form = 0x39000000 | w & 0xc4c00000 | RUN << 5
+            if fp { put(mut c, mut b.o, form | rt) } else if writes {
+                let one = value(mut c, mut b.o, rt, T1)
+                put(mut c, mut b.o, form | one)
+            } else {
+                put(mut c, mut b.o, form | target(rt, T1))
+                keep(mut c, mut b.o, rt, T1)
+            }
+            return ON
+        }
+        sum_of(mut c, mut b, w)
     } else {
         va = address(mut c, mut b, rn, if way == 1 { 0 } else { n })
     }
@@ -700,7 +792,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let next = b.pc + 4
     if top & 0x7c == 0x14 {
         let to = (b.pc.to_i64() + signed(w, 0, 26) * 4).to_u64()
-        if top >= 0x80 { number(mut c, mut b.o, 30, next) }
+        if top >= 0x80 { constant(mut c, mut p, mut b, 30, next) }
         b.done += 1
         return go(mut c, mut p, mut b, to)
     }
@@ -728,10 +820,15 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     }
     if w & 0xff9ffc1f == 0xd61f0000 && bits(w, 21, 2) != 3 {
         let from = value(mut c, mut b.o, bits(w, 5, 5), T0)
-        if from != T0 { copy_to(mut c, mut b.o, T0, from) }
-        if bits(w, 21, 2) == 1 { number(mut c, mut b.o, 30, next) }
+        let calls = bits(w, 21, 2) == 1
+        // xzr is no address to compare with, and x30 changes before the jump.
+        if from == 31 || from == 30 && calls {
+            copy_to(mut c, mut b.o, T0, from)
+            from = T0
+        }
+        if calls { constant(mut c, mut p, mut b, 30, next) }
         b.done += 1
-        go_anywhere(mut c, mut p, mut b)
+        go_anywhere(mut c, mut p, mut b, from)
         return ENDED
     }
     let rt = bits(w, 0, 5)
@@ -800,7 +897,7 @@ fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) ->
         let n = signed(w, 5, 19) * 4 + bits(w, 29, 2).to_i64()
         let to = if w >> 31 == 1 { (b.pc & ~4095u64).to_i64() + (n << 12) } else { b.pc.to_i64() + n }
         if rd != 31 {
-            number(mut c, mut b.o, target(rd, T0), to.to_u64())
+            constant(mut c, mut p, mut b, target(rd, T0), to.to_u64())
             keep(mut c, mut b.o, rd, T0)
         }
         return ON
@@ -878,6 +975,14 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
     let done = (p[at + PART_DONE] >> 8).to_u64()
     let pc = p[at + PART_LOW].to_u64() | p[at + PART_HIGH].to_u64() << 32
     let back = p[at + PART_BACK].to_u64()
+    if why == CONSTANT {
+        // Nothing gets here from above.
+        if b.o.at & 1 == 1 { put(mut c, mut b.o, 0) }
+        let _close = aim(mut c, from, b.o.at)
+        put(mut c, mut b.o, p[at + PART_LOW])
+        put(mut c, mut b.o, p[at + PART_HIGH])
+        return
+    }
     if why == GO && pc >> 12 == b.pc >> 12 {
         let there = start_of(p, b, pc)
         if there != 0 && aim(mut c, from, there.to_u64()) { return }
@@ -887,10 +992,13 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         GO => {
             if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, LOOKUP.to_u64() | (from + 1) << 32) } else {
                 number(mut c, mut b.o, T0, pc)
-                go_anywhere(mut c, mut p, mut b)
+                go_anywhere(mut c, mut p, mut b, T0)
             }
         }
-        MISSING => jump(mut c, mut b.o, b.common.second)
+        MISSING => {
+            if p[at + PART_REGISTER] != T0 { copy_to(mut c, mut b.o, T0, p[at + PART_REGISTER]) }
+            jump(mut c, mut b.o, b.common.second)
+        }
         VECTORS_NEEDED => {
             // T2 is where to go on.
             let here = b.o.at
