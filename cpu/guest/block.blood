@@ -312,7 +312,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     let masked = size & (size - 1) == 0 && size <= 8 || size == 64 || busy && size & (size - 1) == 0
     let half: u32 = if writes { 1 } else { 0 }
     if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
-        put(mut c, mut b.o, 0xd3400000 | 12 << 16 | 23 << 10 | va << 5 | T1)
+        number_of(mut c, mut b.o, T1, va)
         add(mut c, mut b.o, T1, ST, T1, 5)
         put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
         put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)

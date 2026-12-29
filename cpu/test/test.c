@@ -419,6 +419,11 @@ static int run_program(char **argv) {
         map_new(va, ms); for (u64 k = 0; k < fs; k++) *user(va + k) = file[off + k]; if (va + ms > top) top = va + ms; }
     u64 faults = 0;
     u64 brk0 = ((top + 4095) & ~4095ull) + (getenv("TOP") ? high * 31 % 8192 << 12 : 0), brk = brk0, maps = getenv("TOP") ? base - (high * 13 % 512 << 12) : 0x7f0000000000ull + (high * 77 % 4096 << 12), stack = (high ? 0xffff00000000ull : 0x7fff00000000ull) + 0xff00000 + (high * 131 % 65536 << 12);
+    // The same places in the translator's TLB for the stack, the data and the heap, or nearly so.
+    if (getenv("NEAR") && atoi(getenv("NEAR"))) {
+        u64 page = (brk0 >> 12) + (u64)atoi(getenv("NEAR")), like = page ^ page >> 12, *both[2] = {&stack, &maps};
+        for (int i = 0; i < 2; i++) *both[i] = (*both[i] >> 24 << 24) | ((like + i * 32 ^ *both[i] >> 24) & 4095) << 12;
+    }
     map_new(stack - 0x40000, 0x40000);
     u64 sp = stack - 4096, args[32]; int argc = 0; for (; argv[argc]; argc++) { args[argc] = sp; for (char *c = argv[argc];; c++) { *user(sp++) = (u8)*c; if (!*c) break; } }
     sp = stack - 8192 - shift * 16; u64 words[80]; int k = 0; words[k++] = argc; for (int i = 0; i < argc; i++) words[k++] = args[i]; words[k++] = 0; words[k++] = 0;

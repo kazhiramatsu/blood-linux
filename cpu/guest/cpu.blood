@@ -46,7 +46,10 @@ const FAULT_EVENT: u32 = 2
 
 /// The first word of the entry of the TLB for a page, and of the table of jumps for an address.
 @inline
-priv fn tlb_entry(page: u64) -> u64 { (TLB / 8).to_u64() + (page & (TLB_ENTRIES - 1)) * 4 }
+priv fn tlb_entry(page: u64) -> u64 { (TLB / 8).to_u64() + tlb_number(page) * 4 }
+/// The same as `number_of` in translated code.
+@inline
+priv fn tlb_number(page: u64) -> u64 { (page ^ page >> 12) & (TLB_ENTRIES - 1) }
 @inline
 priv fn jump_entry(pc: u64) -> u64 { (JUMPS / 8).to_u64() + (pc >> 2 & (JUMP_ENTRIES - 1)) * 2 }
 @inline
@@ -97,7 +100,7 @@ priv fn empty_jumps(mut s: [u64]) {
 @inline
 priv fn note_page(mut s: [u64], page: u64) {
     let used = s[TLB_USED / 8]
-    if used < TLB_LISTED { s[(TLB_LIST / 8).to_u64() + used] = page & (TLB_ENTRIES - 1) }
+    if used < TLB_LISTED { s[(TLB_LIST / 8).to_u64() + used] = tlb_number(page) }
     s[TLB_USED / 8] = used + 1
 }
 
@@ -150,9 +153,10 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
         return
     }
     for page in first..first + pages {
-        let at = tlb_entry(page)
-        empty_pair(mut s, at)
-        empty_pair(mut s, at + 2)
+        for place in [tlb_entry(page), tlb_entry(page ^ TLB_SECOND)] {
+            empty_pair(mut s, place)
+            empty_pair(mut s, place + 2)
+        }
         let of = p[(page & 1023)]
         while of != 0 {
             let record = PAGES_AT + (of - 1) * PAGE_WORDS

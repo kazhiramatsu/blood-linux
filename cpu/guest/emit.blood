@@ -52,6 +52,9 @@ const SLOT_COUNT: u32 = 4000
 /// Pairs for reading and pairs for writing: the page, and what to add to get an address of the host.
 const TLB: u32 = 32768
 const TLB_ENTRIES: u64 = 4096
+/// Each page has two places. The first is where all look; what is there moves to the second one, this far away, when
+/// another page needs it. So two pages in use never drive each other out.
+const TLB_SECOND: u64 = 2048
 /// Pairs: an address of the guest, and the code of the host for it.
 const JUMPS: u32 = 163840
 const JUMP_ENTRIES: u64 = 8192
@@ -265,9 +268,7 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     n += 1
     put(mut c, mut o, 0xb5000000 | b)
     // The entry. If the page is there already, the access goes on into the next page.
-    put(mut c, mut o, 0xd3400000 | 12 << 16 | 23 << 10 | a << 5 | b)
-    add(mut c, mut o, T0, ST, b, 5)
-    put(mut c, mut o, 0x91400000 | TLB / 4096 << 10 | T0 << 5 | T0)
+    place(mut c, mut o, T0, a, false)
     let mine: u32 = if writes { 2 } else { 0 }
     let other: u32 = if writes { 0 } else { 2 }
     put(mut c, mut o, 0xf9400000 | mine << 10 | T0 << 5 | T1)
@@ -276,6 +277,34 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     outs[n] = o.at
     n += 1
     put(mut c, mut o, 0xb4000000 | b)
+    // In its second place? Then the two change places. Both are listed already.
+    place(mut c, mut o, T2, a, true)
+    put(mut c, mut o, 0xf9400000 | mine << 10 | T2 << 5 | T1)
+    put(mut c, mut o, 0xd34cfc00 | a << 5 | b)
+    put(mut c, mut o, 0xcb400000 | T1 << 16 | 12 << 10 | b << 5 | b)
+    let absent = o.at
+    put(mut c, mut o, 0xb5000000 | b)
+    for i in 0u32..4u32 {
+        put(mut c, mut o, 0xf9400000 | i << 10 | T0 << 5 | T1)
+        put(mut c, mut o, 0xf9400000 | i << 10 | T2 << 5 | b)
+        put(mut c, mut o, 0xf9000000 | i << 10 | T2 << 5 | T1)
+        put(mut c, mut o, 0xf9000000 | i << 10 | T0 << 5 | b)
+    }
+    let there = o.at
+    put(mut c, mut o, 0x14000000)
+    let _absent = aim(mut c, absent, o.at)
+    // What is in the first place moves, if there is something.
+    put(mut c, mut o, 0xf9400000 | T0 << 5 | T1)
+    put(mut c, mut o, 0xd1000400 | T1 << 5 | b)
+    put(mut c, mut o, 0xd370fc00 | b << 5 | b) // lsr b, b, #48
+    let nothing = o.at
+    put(mut c, mut o, 0xb5000000 | b)
+    for i in 0u32..2u32 {
+        put(mut c, mut o, 0xa9400000 | i * 2 << 15 | b << 10 | T0 << 5 | T1)
+        put(mut c, mut o, 0xa9000000 | i * 2 << 15 | b << 10 | T2 << 5 | T1)
+    }
+    note_entry(mut c, mut o, a, true)
+    let _nothing = aim(mut c, nothing, o.at)
     load(mut c, mut o, T1, ROOT)
     for level in 0u32..4u32 {
         let shift = 39 - level * 9
@@ -316,15 +345,8 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     put(mut c, mut o, 0xa9000000 | mine << 15 | T1 << 10 | T0 << 5 | a)
     put(mut c, mut o, 0xb5000000 | 2 << 5 | T2)
     put(mut c, mut o, 0xa9000000 | other << 15 | T1 << 10 | T0 << 5 | a)
-    load(mut c, mut o, T1, TLB_USED)
-    add_number(mut c, mut o, b, T1, 1)
-    store(mut c, mut o, b, TLB_USED)
-    put(mut c, mut o, 0xd349fc00 | T1 << 5 | b) // lsr b, T1, #9
-    put(mut c, mut o, 0xb5000000 | 5 << 5 | b)
-    put(mut c, mut o, 0xd3400000 | 12 << 16 | 23 << 10 | a << 5 | a)
-    put(mut c, mut o, 0x91400000 | TLB_LIST / 4096 << 10 | ST << 5 | T0)
-    add(mut c, mut o, T0, T0, T1, 3)
-    put(mut c, mut o, 0xf9000000 | TLB_LIST % 4096 / 8 << 10 | T0 << 5 | a)
+    note_entry(mut c, mut o, a, false)
+    let _there = aim(mut c, there, o.at)
     load(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
@@ -339,6 +361,38 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     find_pair(mut c, mut o, writes, inside, failed)
 }
 
+/// rd = the number of the first place in the TLB for the address in `va`. The stack, the heap and the libraries lie far
+/// apart, often at the same distance from a multiple of 16 MB, so the bits above count as well.
+fn number_of(mut c: [u32], mut o: Out, rd: u32, va: u32) {
+    put(mut c, mut o, 0xca400000 | va << 16 | 12 << 10 | va << 5 | rd) // eor rd, va, va, lsr #12
+    put(mut c, mut o, 0xd3400000 | 12 << 16 | 23 << 10 | rd << 5 | rd)
+}
+
+/// rd = the first or the second place in the TLB for the address in `va`.
+priv fn place(mut c: [u32], mut o: Out, rd: u32, va: u32, second: bool) {
+    number_of(mut c, mut o, rd, va)
+    if second { put(mut c, mut o, 0xd2400000 | (64 - TLB_SECOND.trailing_zeros().to_u32()) << 16 | rd << 5 | rd) } // eor
+    add(mut c, mut o, rd, ST, rd, 5)
+    put(mut c, mut o, 0x91400000 | TLB / 4096 << 10 | rd << 5 | rd)
+}
+
+/// Lists this place of the address in `va` among those that were filled. T1, T2 and x10 are lost.
+priv fn note_entry(mut c: [u32], mut o: Out, va: u32, second: bool) {
+    let b: u32 = 10
+    load(mut c, mut o, T1, TLB_USED)
+    add_number(mut c, mut o, b, T1, 1)
+    store(mut c, mut o, b, TLB_USED)
+    put(mut c, mut o, 0xd349fc00 | T1 << 5 | b) // lsr b, T1, #9
+    let full = o.at
+    put(mut c, mut o, 0xb5000000 | b)
+    number_of(mut c, mut o, b, va)
+    if second { put(mut c, mut o, 0xd2400000 | (64 - TLB_SECOND.trailing_zeros().to_u32()) << 16 | b << 5 | b) }
+    put(mut c, mut o, 0x91400000 | TLB_LIST / 4096 << 10 | ST << 5 | T2)
+    add(mut c, mut o, T2, T2, T1, 3)
+    put(mut c, mut o, 0xf9000000 | TLB_LIST % 4096 / 8 << 10 | T2 << 5 | b)
+    let _full = aim(mut c, full, o.at)
+}
+
 /// Points the slot at the pair for the address in ADDRESS. If the page is not there either, walks on `inside`.
 priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u64) -> u64 {
     let a: u32 = 9
@@ -348,18 +402,25 @@ priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u
     store(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9000000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
     load(mut c, mut o, a, ADDRESS)
-    put(mut c, mut o, 0xd3400000 | 12 << 16 | 23 << 10 | a << 5 | b)
-    add(mut c, mut o, b, ST, b, 5)
-    put(mut c, mut o, 0x91400000 | TLB / 4096 << 10 | b << 5 | b)
-    if writes { add_number(mut c, mut o, b, b, 16) }
     put(mut c, mut o, 0xf8606800 | T1 << 16 | ST << 5 | T0) // ldr T0, [ST, T1]
+    let found: [u64; 2] = [0; 2]
+    for i in 0u64..2u64 {
+        place(mut c, mut o, b, a, i == 1)
+        if writes { add_number(mut c, mut o, b, b, 16) }
+        put(mut c, mut o, 0xf9400000 | b << 5 | T2)
+        sub(mut c, mut o, T2, a, T2)
+        put(mut c, mut o, 0xd34cfc00 | T2 << 5 | T2)
+        found[i] = o.at
+        put(mut c, mut o, 0xb4000000 | T2)
+    }
+    // Nowhere yet. The walk fills the first place.
+    place(mut c, mut o, b, a, false)
+    if writes { add_number(mut c, mut o, b, b, 16) }
     put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b) // str b, [ST, T1]
+    jump(mut c, mut o, inside)
+    for i in 0u64..2u64 { let _found = aim(mut c, found[i], o.at) }
+    put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b)
     sub(mut c, mut o, T0, T0, b)
-    put(mut c, mut o, 0xf9400000 | b << 5 | T2)
-    sub(mut c, mut o, T2, a, T2)
-    put(mut c, mut o, 0xd34cfc00 | T2 << 5 | T2)
-    put(mut c, mut o, 0xb5000000 | T2)
-    let _walk = aim(mut c, o.at - 1, inside)
     // The slot was right: the access goes on into the next page or is not a multiple of its size.
     let right = o.at
     put(mut c, mut o, 0xb4000000 | T0)
