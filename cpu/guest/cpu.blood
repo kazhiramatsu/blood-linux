@@ -63,9 +63,7 @@ priv fn tlb_entry(page: u64) -> u64 { (TLB / 8).to_u64() + tlb_number(page) * 4 
 @inline
 priv fn tlb_number(page: u64) -> u64 { (page ^ page >> 12) & (TLB_ENTRIES - 1) }
 @inline
-priv fn jump_entry(pc: u64) -> u64 { (JUMPS / 8).to_u64() + (pc >> 2 & (JUMP_ENTRIES - 1)) * 2 }
-@inline
-priv fn second_entry(pc: u64) -> u64 { (SECOND_JUMPS / 8).to_u64() + ((pc ^ pc >> 13) >> 2 & (JUMP_ENTRIES - 1)) * 2 }
+priv fn jump_entry(pc: u64) -> u64 { (JUMPS / 8).to_u64() + (pc >> 2 & (JUMP_ENTRIES - 1)) * 4 }
 
 /// The page of an empty entry of the TLB. No address of a guest is that high, so nothing is there: a slot may lead any
 /// address to any entry. Should a program try, it gets a page that is nobody's, and does no harm.
@@ -96,15 +94,13 @@ priv fn empty_jumps(mut s: [u64]) {
     if used > JUMPS_LISTED {
         for i in 0u64..JUMP_ENTRIES {
             s[jump_entry(i * 4)] = (i ^ 1) << 2
-            s[second_entry(i * 4)] = (i ^ 1) << 2
+            s[jump_entry(i * 4) + 2] = (i ^ 1) << 2
         }
         return
     }
     for i in 0u64..used {
         let entry = s[JUMPS_LIST + i]
-        let first = (JUMPS / 8).to_u64()
-        let number = (if entry < first + JUMP_ENTRIES * 2 { entry - first } else { entry - (SECOND_JUMPS / 8).to_u64() }) / 2
-        s[entry] = (number ^ 1) << 2
+        s[entry] = ((entry - (JUMPS / 8).to_u64()) / 4 ^ 1) << 2
     }
 }
 
@@ -120,7 +116,7 @@ priv fn note_page(mut s: [u64], page: u64) {
 @inline @overflow(wrap)
 priv fn note_jump(mut s: [u64], pc: u64, at: u64) {
     let entry = jump_entry(pc)
-    if jump_entry(s[entry]) == entry && s[entry] != pc { entry = second_entry(pc) }
+    if jump_entry(s[entry]) == entry && s[entry] != pc { entry += 2 }
     s[entry] = pc
     s[entry + 1] = s[CODE_ADDRESS] + at * 4
     let used = s[JUMPS_USED]
@@ -153,7 +149,7 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
             empty_pair(mut s, tlb_entry(page) + 2)
         }
         s[jump_entry(0)] = 4
-        s[second_entry(0)] = 4
+        s[jump_entry(0) + 2] = 4
         forget(mut s, mut p, made.end)
     }
 }
