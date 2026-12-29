@@ -134,10 +134,10 @@ pub fn boots(tools: &Tools, results: &mut Results) -> Result<()> {
 /// Writes a snapshot of a machine whose shell waits for its first command.
 pub fn snapshot(tools: &Tools) -> Result<std::path::PathBuf> {
     let path = tools.build().join("snapshot");
-    // The machine is written when its console input has ended, so that is a file here. BusyBox's shell sleeps for 20 ms before
-    // its first command if it is interactive, which is over then.
+    // The machine is written when its console input has ended, so that is a file here. At a prompt, BusyBox sleeps for 20 ms
+    // after each line, whatever machine it is on. `read` does not, so the shell of the snapshot waits in one.
     let input = tools.build().join("first");
-    fs::write(&input, "true\n")?;
+    fs::write(&input, "while read -r line; do eval \"$line\"; done\n")?;
     run(machine(tools).env("LINUX_SAVE", &path).stdin(fs::File::open(input)?))?;
     Ok(path)
 }
