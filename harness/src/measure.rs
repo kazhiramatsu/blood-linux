@@ -84,8 +84,16 @@ fn session(tools: &Tools, engine: &str, commands: &str) -> Result<process::Usage
     process::measure(&mut command(tools, engine, &script), input.as_bytes())
 }
 
+/// The part number of the processor, as in 3401 for 0xd49.
+fn processor() -> Option<f64> {
+    let info = fs::read_to_string("/proc/cpuinfo").ok()?;
+    let part = info.lines().find_map(|l| l.strip_prefix("CPU part")?.trim_start().strip_prefix(": 0x"))?;
+    u32::from_str_radix(part.trim(), 16).ok().map(f64::from)
+}
+
 pub fn all(tools: &Tools) -> Result<Results> {
     let mut results = Results::new();
+    results.extend(processor().map(|part| ("host.cpu".into(), part)));
     // In a process of its own: the peak memory of a child is at least that of the process that starts it.
     run(Command::new(std::env::current_exe()?).arg("build"))?;
     check::processor(tools, &mut results)?;
