@@ -176,7 +176,8 @@ fn snapshot_of(machine: &mut Command, tools: &Tools, name: &str, before: &str) -
 }
 
 /// How many of some machines do not go on from a snapshot with all their processes, each in its own memory. With random addresses,
-/// no two of the processes have their code at the same place.
+/// no two of the processes have their code at the same place, and the first to run is not the one that ran last. Should it have the
+/// page tables of that one, the kernel puts it right as if a page were missing, so the machine checks this itself and stops.
 fn processes(tools: &Tools) -> Result<u32> {
     // A snapshot is written when nothing happens for 20 ms, so they have to sleep for longer.
     let count = "n=$0; while :; do usleep 200000; n=$((n + 1)); echo $n > /tmp/n$0; done";
@@ -186,7 +187,14 @@ fn processes(tools: &Tools) -> Result<u32> {
     let input = format!("{read}; usleep 500000; {read}; echo ready\n{POWER_OFF}");
     let mut failed = 0;
     for _ in 0..PROCESSES {
-        let usage = process::measure(machine(tools).env("LINUX_SNAPSHOT", &path), input.as_bytes())?;
+        let usage = match process::measure(machine(tools).env("LINUX_SNAPSHOT", &path), input.as_bytes()) {
+            Ok(usage) => usage,
+            Err(e) => {
+                eprintln!("a machine with several processes: {e}");
+                failed += 1;
+                continue;
+            }
+        };
         let pairs = usage.lines.iter().filter_map(|l| l.1.split_once(' ')).filter_map(|(a, b)| a.parse().ok().zip(b.parse().ok()));
         let seen: Vec<(usize, u32)> = pairs.collect();
         let good = seen.len() == 8 && (0..4).all(|i| seen[i].0 == i + 1 && seen[i + 4].0 == i + 1 && seen[i].1 < seen[i + 4].1);

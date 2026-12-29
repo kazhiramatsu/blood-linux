@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 typedef uint32_t run_t(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs);
 run_t wasm2blood_kw_run;
 void wasm2blood_kw_flush(uint8_t *m, size_t mn, void *g, uint64_t pgd);
@@ -18,6 +19,7 @@ static int (*flush)(uint64_t from, uint64_t to);
 static uint64_t (*save)(int f, uint64_t at);
 static void (*load)(int f, uint64_t at), (*begin)(uint8_t *m), (*memory)(void *at[4], uint64_t size[4]);
 static int began;
+static uint64_t wanted; // The page tables that the kernel named last before the first program ran.
 // The kernel's emulator keeps what it finds in the page tables, but it runs seldom. So it is told of changes when it next does,
 // and in any case the first time: what it knows may be from the machine that this one goes on from.
 static int stale = 1;
@@ -43,6 +45,9 @@ uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint
         wasm2blood_guest_begin(m);
         wasm2blood_irq_word = *(uint64_t *)(m + cpu + 16);
         wasm2blood_processor = cpu;
+        // With those of another process, most programs would only fail to find a page, and the kernel would put it right without a
+        // word. But one at the same addresses would read and write what is not its own.
+        if (wanted && *(uint64_t *)(m + cpu + 8) != wanted) { fprintf(stderr, "the first program has the page tables of another one\n"); abort(); }
         wasm2blood_stamp("translator");
         began = 1;
     }
@@ -60,6 +65,7 @@ uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint
 // noted. A machine from a snapshot may begin with another process than the one that ran last.
 int32_t wasm2blood_guest_flush(uint64_t from, uint64_t to) { return flush && flush(from, to) ? stale = 1 : 0; }
 int32_t wasm2blood_guest_tables(uint8_t *m, size_t mn, uint64_t pgd) {
+    if (!wasm2blood_processor) wanted = pgd;
     if (!wasm2blood_guest_flush(0, UINT64_MAX) || !wasm2blood_processor) return 0;
     *(uint64_t *)(m + wasm2blood_processor + 8) = pgd;
     return 1;
