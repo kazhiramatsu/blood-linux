@@ -865,6 +865,30 @@ static int rewritten(void) {
     if (bad) printf("written code: event %u at %llx, %llu rounds were left, %llu calls got something else, %llu hand-overs\n", e, (unsigned long long)r.pc, (unsigned long long)r.x[1], (unsigned long long)r.x[3], (unsigned long long)(handed - before));
     return bad;
 }
+// Restoring translations starts with an empty TLB. Exercise a saved
+// load and store with the data now mapped on the guest's first page.
+static int kept_data(int restored) {
+    const u64 pc = GUEST + 32768, va = restored ? 0 : 0x5006000;
+    u32 *code = (u32 *)(m + CODE + 32768);
+    code[0] = 0xf9400020; // ldr x0, [x1]
+    code[1] = 0xd4000001; // svc #0
+    code[2] = 0xf9000020; // str x0, [x1]
+    code[3] = 0xd4000001; // svc #0
+    map_page(pc, CODE + 32768, 0x5b);
+    map_page(va, DATA, 0xd7);
+    *q(DATA + 8) = 65;
+    regs_t r = {.pc = pc, .sp = STACK};
+    r.x[1] = va + 8;
+    if (sigsetjmp(back, 1)) {
+        printf("saved data access raised signal %d after restore=%d\n", caught, restored);
+        return 1;
+    }
+    if (guest_run(&r, 10) != 1 || r.x[0] != 65) { puts("saved load read the wrong data"); return 1; }
+    r.x[0] = 77;
+    r.pc = pc + 8;
+    if (guest_run(&r, 10) != 1 || *q(DATA + 8) != 77) { puts("saved store wrote the wrong data"); return 1; }
+    return 0;
+}
 // A guard is local to one machine. First translate a page until it has a
 // guard and save it. In the next machine give a different page the same
 // guard number through an alias, then execute it at the old address.
@@ -889,6 +913,7 @@ static int kept_guard(const char *save, const char *load) {
             return 1;
         }
     }
+    if (kept_data(load != NULL)) return 1;
     if (save) {
         int f = open(save, O_RDWR | O_CREAT | O_TRUNC, 0600);
         if (f < 0 || !wasm2blood_guest_save(f, 0) || close(f)) { perror("KEEP"); return 1; }
