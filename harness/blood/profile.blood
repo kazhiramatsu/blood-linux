@@ -72,21 +72,12 @@ priv fn report(data: str, keys: str, lines: u64) needs { Machine } fails { Failu
 
 /// One workload: counters, the busiest functions, and the busiest translated code.
 fn Tools.profile_work(t: Tools, name: str) needs { Machine } fails { Failure } {
-    t.build_machine()?
-    let (script, code, data, addresses) = (t.build("profile.sh"), t.build("code.bin"), t.build("work.data"), t.build("addresses.txt"))
+    let script = t.build("measured.txt")
     write_text(script, long_run(name)?)?
-    let events = "cycles:u,instructions:u,branch-misses:u,L1-icache-load-misses:u,iTLB-load-misses:u,dTLB-load-misses:u,L1-dcache-load-misses:u"
     let machine = t.fresh_machine().set("LINUX_COUNTS", "1")
-    for line in finish(perf(["stat", "-e", events], machine).reading(script))?.err.lines() {
-        if line.contains(":u") || line.starts_with("cpu:") || line.starts_with("handed over:") || line.starts_with("guards:") { say(line) }
-    }
-    let recorded = finish(perf(["record", "-q", "-e", "cycles:u", "-o", data.clone()], machine).set("LINUX_DUMP", code).reading(script))?
-    report(data, "symbol", 40)?
-    write_text(addresses, output(program("perf", ["script", "-F", "ip", "-i", data]))?)?
-    let base = ""
-    for line in recorded.err.lines() { if cut(line, "code at ") is .Some(("", rest)) { base = rest } }
-    if base.is_empty() { fail Failure { message: "the machine did not say where its code is" } }
-    say(output(program("python3", ["-I", t.at("harness/hot.py"), addresses, code, base]))?)
+    let rec = perf(["record", "-q", "-F", "5999", "-e", "cpu-clock:u", "-o", t.build("cpu-sample")], machine)
+    let result = finish(rec.reading(script))?
+    if !result.ok { fail bad("failed to record guest workload") }
 }
 
 /// A line of /proc/self/maps: the addresses, what is allowed, and the name.

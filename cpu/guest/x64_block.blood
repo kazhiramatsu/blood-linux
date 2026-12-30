@@ -771,7 +771,7 @@ fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u
 
 /// Translates the code at `pc`, whose page is at `page` of the memory, and returns where it starts.
 @overflow(wrap)
-fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block) -> u64 {
+fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block) -> u64 needs { guest.Machine } {
     // Where the processor begins to read.
     while b.o.at % 32 != 0 { bytes(mut c, mut b.o, 0xcc, 1) }
     let start = b.o.at
@@ -790,11 +790,37 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block)
         with_number(mut c, mut b.o, SUB, true, reg(LEFT), 1)
         let _at = jump_if(mut c, mut b.o, BELOW, 0)
         part(mut p, mut b, guest.SPENT, first, 0, 0, 0, 0)
+        guest.Machine.labels(begin, b.o.at, 8)
         let how = guest.ON
         while how == guest.ON {
             b.at = b.o.at
             let w = guest.read(m, page, mut p, b, b.pc)
+            let active = b.run_last != 0 && b.pc <= b.run_last
             how = step(m, page, mut c, mut p, mut b, w)
+            let group = guest.bits(w, 25, 4)
+            let cat: u32 = if group & 5 == 4 {
+                let idx = (b.pc & 4095).to_u32() / 4
+                if active { 46 }
+                else if b.pc < b.run_last { 16 }
+                else if p[guest.WANDERS_AT + b.page * 32 + idx / 32] >> (idx & 31) & 1 == 1 { 5 }
+                else if guest.bits(w, 5, 5) == 31 { 44 }
+                else if guest.bits(w, 27, 3) == 5 { 43 }
+                else if guest.bits(w, 26, 1) != 0 { 45 }
+                else if w >> 22 & 1 == 1 { 39 } else { 40 }
+            } else if group & 14 == 10 {
+                if w >> 26 == 37 { 51 } else if w & 0xfffffc1f == 0xd65f0000 { 52 }
+                else if w >> 24 == 0x54 { 49 } else if w >> 26 == 5 { 6 }
+                else if w >> 25 & 63 == 26 { 25 } else if w >> 25 & 63 == 27 { 26 } else { 3 }
+            } else if group & 7 == 7 { 56 }
+            else if group == 5 || group == 13 {
+                if is_move(w) { 27 }
+                else if w >> 28 & 1 == 0 {
+                    if w >> 24 & 1 == 0 { if guest.bits(w, 10, 6) == 0 { 28 } else { 29 } }
+                    else if w >> 29 & 1 == 1 { 30 } else { 31 }
+                } else if guest.bits(w, 21, 4) == 4 { 32 } else { 1 }
+            } else if w >> 23 & 7 == 2 { if w >> 29 & 1 == 1 { 33 } else { 34 } }
+            else if w >> 23 & 7 == 6 { 35 } else { 48 }
+            if how != guest.NOT_DONE { guest.Machine.labels(b.at, b.o.at, cat) }
             if how == guest.ON {
                 if b.pc < b.run_last { b.run_moved += guest.effect(w, 31, b.run_base).by }
                 b.done += 1
@@ -824,7 +850,17 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block)
     }
     let i: u32 = 0
     while i < b.parts {
+        let before = b.o.at
         finish(mut c, mut p, mut b, i)
+        let at = guest.PARTS_AT + i * guest.PART_WORDS
+        let group: u32 = match p[at + guest.PART_WHY] {
+            guest.MISSING => 23
+            guest.VECTORS_NEEDED => 24
+            guest.MISS_READ | guest.MISS_WRITE => if p[at + guest.PART_SIZE] >> 16 != 0 { 21 } else { 22 }
+            guest.GO => 7
+            _ => 9
+        }
+        guest.Machine.labels(before, b.o.at, group)
         i += 1
     }
     start

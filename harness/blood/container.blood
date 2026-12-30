@@ -17,12 +17,12 @@ fn Tools.image_with(t: Tools, dir: str, store: Store, move source: ImageSource, 
     t.boot_image(dir, store.for_run(move source, cmd.dir)?, limits)?
 }
 
-fn Tools.image_prefix(t: Tools) -> str { t.build("image-initrd-v3") }
+fn Tools.image_prefix(t: Tools) -> str { t.build("image-initrd-v4") }
 
 priv fn Tools.write_initrd(t: Tools, path: str, dir: str, payload: [u8]) needs { Machine, std.os.Libc } fails { Failure } {
     let prefix = if exists(t.image_prefix()) { read_bytes(t.image_prefix())? } else {
         // A machine built by an earlier checkout can still use one file.
-        let helper = t.build("blood-enter-v3")
+        let helper = t.build("blood-enter-v4")
         let enter = if exists(helper) { read_bytes(helper)? } else { t.enter_program(dir)? }
         linux.initrd_prefix(read_bytes(t.initramfs())?, enter)
     }
@@ -160,7 +160,22 @@ fn Tools.images_test(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fa
     if echo.status() != 0 || echo.stdout != [1u8, 0, 255] { failed += 1; warn("failed: image input (exit ${echo.status()})") }
     let missing = c.exec(linux.Command { args: ["/missing"], dir: "/", user: "0", timeout_ms: 5000 })?
     if missing.status() != 127 { failed += 1; warn("failed: missing image command (exit ${missing.status()})") }
-    say("images: $failed of 4 failed")
+    let mark = c.exec(linux.Command { args: ["/bin/sh", "-ec", "echo temporary >/dev/shm/probe"], user: "0", dir: "/" })?
+    let archive = c.vm.guest.exec(archive_command()) catch { e => fail runtime_error(e) }
+    if mark.status() != 0 || archive.status() != 0 { fail bad("unable to collect the test image") }
+    let files = linux.Tree.from_tar(move archive.stdout) catch { e => fail runtime_error(e) }
+    if !files.has("message") || files.has("dev/shm/probe") || files.has("dev/null") || files.has("proc/self") || files.has("sys/class") {
+        failed += 1
+        warn("failed: image archive includes temporary mounts or omits a regular file")
+    }
+    // The first collection removed every mount. A second one must
+    // stop at the failed unmount, before emitting any archive bytes.
+    let again = c.vm.guest.exec(archive_command()) catch { e => fail runtime_error(e) }
+    if again.status() != 126 || !again.stdout.is_empty() {
+        failed += 1
+        warn("failed: collecting an image with missing mounts (exit ${again.status()})")
+    }
+    say("images: $failed of 6 failed")
     r.set("images.failed", failed.to_f64())
 }
 
@@ -174,11 +189,11 @@ test "prepared and legacy machine builds produce identical container input" {
         let helper = [4u8, 0, 5]
         let payload = [6u8, 0, 7]
         atomic(t.initramfs(), base)?
-        atomic(t.build("blood-enter-v3"), helper)?
+        atomic(t.build("blood-enter-v4"), helper)?
         t.write_initrd("$dir/old", dir, payload)?
         let prefix = linux.initrd_prefix(base, helper)
         atomic(t.image_prefix(), prefix)?
-        remove(t.build("blood-enter-v3"))?
+        remove(t.build("blood-enter-v4"))?
         t.write_initrd("$dir/new", dir, payload)?
         assert read_bytes("$dir/old")? == read_bytes("$dir/new")?
         assert read_bytes(t.image_prefix())? == prefix

@@ -87,7 +87,7 @@ static void pieces(piece p[PIECES]) {
 uint64_t wasm2blood_guest_save(int f, uint64_t at) {
     if (ready <= 0) return 0;
     memset(&head, 0, sizeof head);
-    head = (kept){"translated 11", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
+    head = (kept){"translated 10", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
     piece p[PIECES];
     pieces(p);
     uint64_t to = at + PART;
@@ -132,7 +132,7 @@ static int take(int f, uint64_t from, piece p, int runs) {
 void wasm2blood_guest_load(int f, uint64_t at) {
     const char *wanted = getenv("LINUX_JIT");
     if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
-        || strcmp(head.magic, "translated 11") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
+        || strcmp(head.magic, "translated 10") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
     void *memory[4];
     uint64_t size[4], from = at + PART;
     wasm2blood_guest_memory(memory, size);
@@ -179,7 +179,29 @@ static uint32_t last_guard, ended_guards, asked_guards; static int guard_error; 
 
 static int counting;
 static void say_handed(void);
+static uint8_t category[(CODE_WORDS * 4u)];
+
+void wasm2blood_cpu_labels(uint64_t start, uint64_t end, uint32_t id) {
+    for (uint64_t i = start; i < end && i < (CODE_WORDS * 4u); ++i) if (!category[i]) category[i] = id;
+}
+
+static void show_groups(void) {
+    const char *names[] = {"other","arithmetic","memory","control","slot","indexed","fixed_jump","indirect_jump","budget","tail","io","lookup","walk","slot_short","slot_pair","slot_busy","slot_run","indexed_run","indexed_busy","indexed_short","indexed_pair","slot_miss","index_miss","jump_miss","vector_miss","test_zero","test_bit","move","logical","logical_shift","add_flags","add","choose","immediate_flags","immediate","bitfield","code_link","code_round","code_install","load","store","call_target","return_target","pair","stack","vector","run_data","writeback","literal","branch_condition","compute","call","ret","slot_stack","indexed_stack","states","arithmetic_vector"};
+    char path[128];
+    snprintf(path, sizeof path, "/tmp/perf-%d.map", getpid());
+    FILE *out = fopen(path, "wx");
+    if (out) {
+        for (uint64_t i = 0, n; i < state[NEXT_WORD]; i = n) {
+            n = i + 1;
+            while (n < state[NEXT_WORD] && category[i] == category[n]) n++;
+            fprintf(out, "%lx %lx label_%s\n", (unsigned long)((uint8_t *)code + i), (unsigned long)(n - i), names[category[i]]);
+        }
+        fclose(out);
+    }
+}
+
 static void counts(void) {
+    show_groups();
     say_handed();
     fprintf(stderr, "\ncode at %p", (void *)code);
     fprintf(stderr, "\ncpu: entered %llu, interpreted %llu, translated %llu, filled %llu, flushed %llu; %llu words, %llu pages\n",

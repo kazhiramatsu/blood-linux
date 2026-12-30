@@ -11,6 +11,51 @@ pub fn Tree.from_tar(move bytes: Vec<u8>) -> Tree fails { Error } {
     tree
 }
 
+/// Keep large regular files in their original buffers. A metadata-only
+/// entry goes through the same archive path and duplicate checks as any
+/// other file. Charge the omitted payload and padding to the same limit.
+pub struct LocalFiles {
+    index: Tar = Tar {}
+    pending: Vec<(str, Vec<u8>)> = []
+    omitted: u64 = 0
+}
+
+pub fn LocalFiles.remaining(files: LocalFiles) -> u64 fails { Error } {
+    let used = files.index.bytes.len() + files.omitted
+    if used > MAX_TAR - 1024 { fail invalid("tar archive too large") }
+    MAX_TAR - 1024 - used
+}
+
+pub fn LocalFiles.file(mut files: LocalFiles, name: str, move data: std.bytes.Bytes, mode: u64) fails { Error } {
+    if data.len() < 262144 || basename(name).starts_with(".wh.") {
+        files.index.file(name, data.view_of(), mode)?
+        return
+    }
+    files.index.file(name, [], mode)?
+    let padded = (data.len() + 511) / 512 * 512
+    if padded > files.remaining()? { fail invalid("tar archive too large") }
+    files.omitted += padded
+    files.pending.push((name.clone(), data.into_vec()))
+}
+
+pub fn LocalFiles.finish(move files: LocalFiles) -> Tree fails { Error } {
+    let _space = files.remaining()?
+    let LocalFiles { index, pending, omitted } = move files
+    let tree = Tree.from_tar(index.finish())?
+    tree.bytes += omitted
+    while !pending.is_empty() {
+        let (name, data) = pending.pop() catch { _ => fail invalid("incomplete context") }
+        let .Some(e) = tree.files.lookup(name) else { fail invalid("missing local file: $name") }
+        if e.kind != FILE || e.size != 0 { fail invalid("invalid local file: $name") }
+        e.layer = tree.layers.len()
+        e.start = 0
+        e.size = data.len()
+        tree.layers.push(move data)
+        tree.files.insert(name, move e)
+    }
+    tree
+}
+
 pub fn Tree.document(t: Tree, name: str) -> str fails { Error } {
     let path = relative(name)?
     let .Some(e) = t.files.lookup(path) else { fail invalid("missing build file: $name") }
