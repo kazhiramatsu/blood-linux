@@ -67,6 +67,14 @@ struct Block {
     run_moved: i64 = 0
     /// Not 0: the run is of accesses to one address, the sum of two registers.
     run_index: u32 = 0
+    // For a host with x86-64 only. Where the run begins, from its base register as it was then:
+    run_low: i64 = 0
+    /// What the host's flags are: 0: nothing of the guest's, 1: its flags, 2: its flags, but the carry is a borrow.
+    flags: u32 = 0
+    /// The instruction before `known_until` has put this number into a register.
+    known: u64 = 0
+    known_register: u32 = 0
+    known_until: u64 = 0
 }
 
 const ON: u32 = 0
@@ -203,10 +211,27 @@ fn effect(w: u32, host: u32, r: u32) -> Effect {
     Effect {}
 }
 
-/// Begins a run at the access at hand if others with the same base register follow.
-fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> bool {
+/// Accesses that follow each other and go to one place, or near it.
+@derive(Copy)
+struct Run {
+    ok: bool = false
+    /// From where to where they go, from the base register as it is now.
+    low: i64 = 0
+    high: i64 = 0
+    writes: bool = false
+    /// The last one.
+    last: u64 = 0
+}
+
+/// Whether the access at hand may not begin a run.
+priv fn alone(p: [u32], b: Block) -> bool {
     let at = (b.pc & 4095).to_u32() / 4
-    if p[CAREFUL_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 { return false }
+    p[CAREFUL_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1
+}
+
+/// The run that begins at the access at hand if others with the same base register follow.
+fn run_of(m: [u8], page: u64, mut p: [u32], b: Block, w: u32, a: Access) -> Run {
+    if alone(p, b) { return Run {} }
     let rn = bits(w, 5, 5)
     let low = a.offset()
     let high = low + a.bytes().to_i64()
@@ -238,24 +263,30 @@ fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u3
         if pc & 4095 == 0 { break }
         left -= 1
     }
-    if count < 2 { return false }
-    let va = address(mut c, mut b, rn, low)
-    check(mut c, mut p, mut b, va, (high - low).to_u32(), writes)
+    Run { ok: count >= 2, low, high, writes, last }
+}
+
+/// Begins a run at the access at hand if others with the same base register follow.
+fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> bool {
+    let run = run_of(m, page, mut p, b, w, a)
+    if !run.ok { return false }
+    let rn = bits(w, 5, 5)
+    let va = address(mut c, mut b, rn, run.low)
+    check(mut c, mut p, mut b, va, (run.high - run.low).to_u32(), run.writes)
     let of = PARTS_AT + (b.parts - 1) * PART_WORDS + PART_SIZE
     p[of] = p[of] | 4096
     add(mut c, mut b.o, RUN, va, T2, 0)
-    if low != 0 { add_number(mut c, mut b.o, RUN, RUN, 0 - low) }
-    b.run_last = last
+    if run.low != 0 { add_number(mut c, mut b.o, RUN, RUN, 0 - run.low) }
+    b.run_last = run.last
     b.run_base = rn
     b.run_moved = 0
     b.run_index = 0
     true
 }
 
-/// The same for accesses that add the same index to the same base.
-fn begin_indexed(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> bool {
-    let at = (b.pc & 4095).to_u32() / 4
-    if p[CAREFUL_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 { return false }
+/// The run that begins at the access at hand if others follow that add the same index to the same base.
+fn indexed_run_of(m: [u8], page: u64, mut p: [u32], b: Block, w: u32) -> Run {
+    if alone(p, b) { return Run {} }
     let index = index_of(w)
     let rn = bits(w, 5, 5)
     let rm = bits(w, 16, 5)
@@ -283,14 +314,20 @@ fn begin_indexed(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w
         if pc & 4095 == 0 { break }
         left -= 1
     }
-    if count < 2 { return false }
+    Run { ok: count >= 2, high: size.to_i64(), writes, last }
+}
+
+/// The same for accesses that add the same index to the same base.
+fn begin_indexed(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> bool {
+    let run = indexed_run_of(m, page, mut p, b, w)
+    if !run.ok { return false }
     sum_of(mut c, mut b, w)
-    check(mut c, mut p, mut b, T0, size, writes)
+    check(mut c, mut p, mut b, T0, run.high.to_u32(), run.writes)
     let of = PARTS_AT + (b.parts - 1) * PART_WORDS + PART_SIZE
     p[of] = p[of] | 4096
     add(mut c, mut b.o, RUN, T0, T2, 0)
-    b.run_last = last
-    b.run_index = index
+    b.run_last = run.last
+    b.run_index = index_of(w)
     true
 }
 

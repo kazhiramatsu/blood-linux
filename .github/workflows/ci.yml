@@ -27,7 +27,58 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
-      - run: ./harness.sh check
+      - run: ./harness.sh check --notes "$RUNNER_TEMP/notes"
+      # What the processor made of this repository's own tests, for hosts that do not know the guest's instructions. Of BusyBox
+      # it holds only the checksums of what it printed.
+      - if: matrix.os == 'ubuntu-24.04-arm'
+        uses: actions/upload-artifact@v7
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes
+          retention-days: 7
+
+  x86-64:
+    name: Tests (ubuntu-24.04)
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/tools
+      - uses: actions/download-artifact@v8
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes
+      - run: ./harness.sh check --notes "$RUNNER_TEMP/notes"
+
+  # The same KPIs on the other processor. Only the ones on ARM go into the history.
+  kpi-x86-64:
+    name: KPI (x86-64)
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/tools
+      - uses: actions/cache@v6
+        with:
+          path: |
+            target/machine/libkernel.a
+            target/machine/kernel.stamp
+          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes
+      - name: Get a BusyBox of the host to compare with
+        run: sudo apt-get install -y --no-install-recommends busybox-static
+      - name: Allow reading the CPU's instruction counter
+        run: sudo sysctl -w kernel.perf_event_paranoid=2
+      - name: Measure
+        run: ./harness.sh measure --notes "$RUNNER_TEMP/notes" --out "$RUNNER_TEMP/kpi"
+      - name: Show the result
+        if: always()
+        run: cat "$RUNNER_TEMP/kpi/KPI.md" >> "$GITHUB_STEP_SUMMARY"
 
   kpi:
     name: KPI

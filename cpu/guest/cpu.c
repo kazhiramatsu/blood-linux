@@ -13,6 +13,15 @@
 #elif defined(__aarch64__)
 #include <sys/auxv.h>
 #endif
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+// Offsets into the code count its instructions, or bytes where those differ in length.
+#if defined(__aarch64__)
+enum { UNIT = 4 };
+#else
+enum { UNIT = 1 };
+#endif
 
 enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 327680 + PAGES * 1024 };
 enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, NOBODYS = 63, COUNTS = 53248, NEXT_SLOT = COUNTS + 9, SLOTS_READY = COUNTS + 11 };
@@ -69,7 +78,7 @@ static uint64_t up(uint64_t n) { return (n + PART - 1) & ~(uint64_t)(PART - 1); 
 typedef struct { void *to; uint64_t size; } piece;
 enum { PIECES = 4 };
 static void pieces(piece p[PIECES]) {
-    p[0] = (piece){code, up(head.next_word * 4)};
+    p[0] = (piece){code, up(head.next_word * UNIT)};
     p[1] = (piece){tables, up((STARTS_AT + head.next_page * 1024) * 4)};
     p[2] = (piece){copies, up(head.next_page * 4096)};
     p[3] = (piece){state, SLOTS_SIZE};
@@ -105,7 +114,7 @@ void wasm2blood_guest_memory(void *at[4], uint64_t size[4]);
 void wasm2blood_guest_load(int f, uint64_t at) {
     const char *wanted = getenv("LINUX_JIT");
     if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
-        || strcmp(head.magic, "translated 3") || head.host != features() || head.next_word >= CODE_WORDS || head.next_page > PAGES) { close(f); return; }
+        || strcmp(head.magic, "translated 3") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
     void *memory[4];
     uint64_t size[4], from = at + PART;
     wasm2blood_guest_memory(memory, size);
@@ -139,7 +148,7 @@ static void take_loaded(void) {}
 static void large_code(void) {
 #if defined(__linux__)
     const char *small = getenv("LINUX_SMALL");
-    size_t files = loaded ? up(head.next_word * 4) : 0; // This much is the file's.
+    size_t files = loaded ? up(head.next_word * UNIT) : 0; // This much is the file's.
     if (!small || !*small) madvise((uint8_t *)code + files, CODE_WORDS * 4ul - files, MADV_HUGEPAGE);
 #endif
 }
@@ -158,7 +167,7 @@ static void counts(void) {
     fprintf(stderr, "guards: %u, ended %u; asked %u times, last error %d, memory at %p\n", page_size ? last_guard / (uint32_t)(page_size / 4096) : 0, ended_guards, asked_guards, guard_error, (void *)memory);
     const char *path = getenv("LINUX_DUMP");
     FILE *f = path ? fopen(path, "wb") : NULL;
-    if (f) { fwrite(code, 4, state[NEXT_WORD], f); fclose(f); }
+    if (f) { fwrite(code, UNIT, state[NEXT_WORD], f); fclose(f); }
 }
 
 // The last things that happened: why translated code came back, or what the kernel's emulator said, and where.
@@ -184,7 +193,7 @@ typedef struct { uint64_t number, pc, before, event, after_pc, after, budget, le
 /// Where the translator's memory lies: the state, the tables, the copies of pages, the code. It is mapped here, but holds
 /// nothing before `begin`.
 void wasm2blood_guest_memory(void *at[4], uint64_t size[4]) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
     if (!state) {
         // Parts of a file at the same places of the windows in which the system maps files. These never have large pages: a machine
         // that goes on from a snapshot touches little of them, and to clear a large page takes a while.
@@ -215,7 +224,19 @@ static uint64_t features(void) {
     return (has >> 7 & 1) | (has >> 8 & 1) << 1 | (has >> 3 & 1) << 2 | (has >> 6 & has >> 5 & 1) << 3 | (has >> 20 & 1) << 4;
 #endif
 }
-#elif defined(__linux__)
+#elif defined(__x86_64__)
+// 0 if the processor lacks something that all translated code needs, which is what x86-64-v3 has.
+static uint64_t features(void) {
+    unsigned a, b, c, d, more, extra, own;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return 0;
+    if (!__get_cpuid_count(7, 0, &a, &more, &extra, &d) || !__get_cpuid(0x80000001, &a, &b, &own, &d)) return 0;
+    unsigned saves = 0;
+    if (c >> 27 & 1) __asm__("xgetbv" : "=a"(saves), "=d"(d) : "c"(0)); // The system keeps the whole vector registers.
+    int fits = (c >> 28 & c >> 20 & c >> 12 & 1) && (more >> 3 & more >> 5 & more >> 8 & 1) && (own & own >> 5 & 1) && (saves & 6) == 6; // AVX, SSE4.2, FMA; BMI1, AVX2, BMI2; LAHF, LZCNT.
+    const char *trust = getenv("LINUX_X64"); // Rosetta runs all this, but does not say so.
+    return fits || (trust && *trust == '1') ? 31 | 256 : 0;
+}
+#else
 static uint64_t features(void) { return 0; }
 #endif
 
@@ -229,8 +250,9 @@ void wasm2blood_guest_begin(uint8_t *m) {
         trace_step = getenv("LINUX_TRACE_STEP") ? strtoull(getenv("LINUX_TRACE_STEP"), NULL, 0) : 0;
     }
     ready = -1;
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__)
     if (wanted && *wanted == '0') return;
+    if (!features()) return;
     void *at[4];
     uint64_t size[4];
     wasm2blood_guest_memory(at, size);
@@ -240,7 +262,7 @@ void wasm2blood_guest_begin(uint8_t *m) {
     state[ITSELF] = (uint64_t)state;
     state[TABLES] = (uint64_t)tables;
     static uint8_t nobodys[4096] __attribute__((aligned(4096)));
-    state[NOBODYS] = (uint64_t)nobodys - EMPTY;
+    state[NOBODYS] = (uint64_t)nobodys - (UNIT == 4 ? EMPTY : 0); // As the other pages of the TLB have it.
     wasm2blood_cpu_empty(state, STATE_WORDS);
     if (loaded) take_loaded(); else wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);
     large_code();
@@ -258,14 +280,14 @@ void wasm2blood_cpu_open(void) {
 void wasm2blood_cpu_close(uint32_t *c, size_t cn, uint64_t from, uint64_t to) {
 #if defined(__APPLE__)
     pthread_jit_write_protect_np(1);
-    sys_icache_invalidate(c + from, (to - from) * 4);
-#else
+    sys_icache_invalidate((char *)c + from * UNIT, (to - from) * UNIT);
+#elif defined(__aarch64__)
     __builtin___clear_cache((char *)(c + from), (char *)(c + to));
 #endif
 }
 
 void wasm2blood_cpu_enter(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint64_t at, uint64_t then) {
-    ((void (*)(uint64_t *, uint32_t *, uint32_t *))c)(s, c + at, c + then);
+    ((void (*)(uint64_t *, char *, char *))c)(s, (char *)c + at * UNIT, (char *)c + then * UNIT);
     note(s[35], s[32], at);
 }
 

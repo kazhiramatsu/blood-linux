@@ -121,13 +121,17 @@ priv fn note_page(mut s: [u64], page: u64) {
     s[TLB_USED / 8] = used + 1
 }
 
-/// Jumps to `pc` find the code at the word `at`.
+/// How many bytes the offsets into the code count.
+@inline
+priv fn unit(s: [u64]) -> u64 { if s[HOST] & x64.HERE.to_u64() != 0 { 1 } else { 4 } }
+
+/// Jumps to `pc` find the code at `at`.
 @inline @overflow(wrap)
 priv fn note_jump(mut s: [u64], pc: u64, at: u64) {
     let entry = jump_entry(pc)
     if jump_entry(s[entry]) == entry && s[entry] != pc { entry += 2 }
     s[entry] = pc
-    s[entry + 1] = s[CODE_ADDRESS] + at * 4
+    s[entry + 1] = s[CODE_ADDRESS] + at * unit(s)
     let used = s[JUMPS_USED]
     if used < JUMPS_LISTED { s[JUMPS_LIST + used] = entry }
     s[JUMPS_USED] = used + 1
@@ -166,7 +170,7 @@ priv fn ready_slots(mut s: [u64], count: u64) {
 @export("wasm2blood_cpu_begin") pub fn begin(mut s: [u64], mut c: [u32], mut p: [u32]) {
     provide { Machine } {
         Machine.open()
-        let made = common(mut c)
+        let made = if unit(s) == 1 { x64.common(mut c) } else { common(mut c) }
         Machine.close(c, 0, made.end)
         s[CODE] = made.leave | made.vectors << 16 | made.end << 32 | made.second << 48
         s[WALKS] = made.walk_read | made.walk_write << 16
@@ -261,7 +265,8 @@ priv fn fill(m: [u8], mut s: [u64], cpu: u64, va: u64, writes: bool) -> bool {
     // For the user, and accessed before.
     if entry & 0x50 != 0x50 { return false }
     let page = va & ~4095u64
-    let add = s[MEMORY] + word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12) - page
+    let add = s[MEMORY] + word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
+    if unit(s) == 4 { add -= page }
     let reads = entry & 2 != 0
     let stores = entry & 0x84 == 0x84
     if writes && !stores || !writes && !reads { return false }
@@ -381,9 +386,14 @@ priv fn take_care(mut s: [u64], mut c: [u32], mut p: [u32], made: Common, bits: 
     if begin != STARTS_AT + (of - 1) * 1024 + at { p[STARTS_AT + (of - 1) * 1024 + at] = 0 }
     let b = Block { o: Out { at: s[NEXT_WORD] }, common: made, host: 0, page: of - 1, pc }
     Machine.open()
-    leave(mut c, mut b, pc - done * 4, LOOKUP.to_u64() | (old + 1) << 32)
-    c[old] = 0x14000000
-    let _ok = aim(mut c, old, s[NEXT_WORD])
+    if unit(s) == 1 {
+        x64.leave(mut c, mut b, pc - done * 4, LOOKUP.to_u64() | (old + 2) << 32)
+        x64.redirect(mut c, old, s[NEXT_WORD])
+    } else {
+        leave(mut c, mut b, pc - done * 4, LOOKUP.to_u64() | (old + 1) << 32)
+        c[old] = 0x14000000
+        let _ok = aim(mut c, old, s[NEXT_WORD])
+    }
     Machine.close(c, s[NEXT_WORD], b.o.at)
     Machine.close(c, old, old + 1)
     s[NEXT_WORD] = b.o.at
@@ -397,6 +407,7 @@ priv fn get_registers(m: [u8], mut s: [u64], regs: u64) {
     s[FPCR / 8] = std.bytes.load_u32_le(m, regs + 268).to_u64()
     s[FPSR / 8] = std.bytes.load_u32_le(m, regs + 272).to_u64()
     s[THREAD / 8] = word(m, regs + 280)
+    s[(x64.CONTROL / 8)] = x64.control_word(s[FPCR / 8])
 }
 
 @overflow(wrap)
@@ -438,6 +449,8 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
     s[MONITOR / 8] = 0xffffffffffffffff
     s[LIVE / 8] = 0
     s[BUDGET / 8] = budget
+    // How a translation for x86-64 computes does not fit what the guest wants, until it wants something else.
+    let foreign = unit(s) == 1 && !x64.rounds_only(s[FPCR / 8])
     // Instructions that have been counted.
     let counted = budget
     // Where the last block ended, to be led to the next one.
@@ -449,7 +462,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
         let at: u64 = 0
         let then: u64 = 0
         let left = s[BUDGET / 8]
-        let alone = s[31] & 15 != 0 || left == 0 || pc & 3 != 0
+        let alone = s[31] & 15 != 0 || left == 0 || pc & 3 != 0 || foreign
         let missed = false
         if !alone {
             let page = code_page(m, mut s, mut p, mut k, cpu, pc)
@@ -461,7 +474,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
             if page != 0 {
                 at = p[STARTS_AT + (page - 1) * 1024 + (pc & 4095).to_u32() / 4].to_u64()
                 if at == 0 {
-                    if s[NEXT_WORD] + 65536 > c.len() {
+                    if s[NEXT_WORD] * unit(s) + 262144 > c.len() * 4 {
                         forget(mut s, mut p, made.end)
                         link = 0
                         continue
@@ -471,7 +484,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     let b = Block { o: Out { at: s[NEXT_WORD] }, common: made, host, page: page - 1, pc, slot: s[NEXT_SLOT].to_u32() }
                     let known = lines_of(p, page - 1)
                     Machine.open()
-                    at = translate(m, from, mut c, mut p, mut b)
+                    at = if unit(s) == 1 { x64.translate(m, from, mut c, mut p, mut b) } else { translate(m, from, mut c, mut p, mut b) }
                     Machine.close(c, at, b.o.at)
                     let fresh = lines_of(p, page - 1) & ~known
                     while fresh != 0 {
@@ -489,7 +502,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                 if link != 0 {
                     Machine.open()
                     let site = link - 1
-                    if !aim(mut c, site, at) {
+                    if unit(s) == 1 { x64.aim(mut c, site, at) } else if !aim(mut c, site, at) {
                         let there = aimed(c, site)
                         c[there] = 0x14000000
                         let _ok = aim(mut c, there, at)
@@ -528,7 +541,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                 if (va & 4095) + (size & 4095) <= 4096 && fill(m, mut s, cpu, va, why == MISS_WRITE) {
                     // On with the same instruction, for which its block has to be charged again.
                     s[BUDGET / 8] -= info >> 8 & 255
-                    at = (s[RESUME / 8] - s[CODE_ADDRESS]) / 4
+                    at = (s[RESUME / 8] - s[CODE_ADDRESS]) / unit(s)
                     if s[LIVE / 8] != 0 {
                         then = at
                         at = made.vectors
@@ -602,6 +615,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                 return event
             }
             get_registers(m, mut s, regs)
+            foreign = unit(s) == 1 && !x64.rounds_only(s[FPCR / 8])
             s[BUDGET / 8] = rest
             s[INFO / 8] = 0
         }

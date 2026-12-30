@@ -1,0 +1,859 @@
+/// Translates blocks of the guest's code for an x86-64 processor. What a block is, its parts and the tables are those of `block.blood`.
+namespace guest.x64
+
+// What `Block.flags` says.
+const CARRY: u32 = 1
+const BORROW: u32 = 2
+
+/// Like `guest.part`, for the jump just made. `offset` is added to the register for the address of an access.
+fn part(mut p: [u32], mut b: guest.Block, why: u32, pc: u64, done: u32, register: u32, offset: i64, size: u32) {
+    let at = guest.PARTS_AT + b.parts * guest.PART_WORDS
+    p[at + guest.PART_FROM] = (b.o.at - 4).to_u32()
+    p[at + guest.PART_WHY] = why
+    p[at + guest.PART_DONE] = done
+    p[at + guest.PART_LOW] = (pc & 0xffffffff).to_u32()
+    p[at + guest.PART_HIGH] = (pc >> 32).to_u32()
+    p[at + guest.PART_BACK] = b.at.to_u32()
+    p[at + guest.PART_REGISTER] = register | (offset & 0xffffff).to_u32() << 8
+    p[at + guest.PART_SIZE] = size
+    b.parts += 1
+}
+
+/// The host's register with the value of the guest's general register `r`, which may take `spare` for it. No flags change.
+fn value(mut c: [u32], mut b: guest.Block, r: u32, spare: u32) -> u32 {
+    if r == 31 {
+        number(mut c, mut b.o, spare, 0)
+        return spare
+    }
+    if held(r) { return HOME[r] }
+    load(mut c, mut b.o, spare, r * 8)
+    spare
+}
+
+/// The same where 31 is the stack pointer.
+fn base(mut c: [u32], mut b: guest.Block, r: u32, spare: u32) -> u32 { if r == 31 { SP } else { value(mut c, mut b, r, spare) } }
+
+/// The same as an operand, which may be in memory.
+fn operand(mut c: [u32], mut b: guest.Block, r: u32, spare: u32) -> Rm {
+    if r == 31 {
+        number(mut c, mut b.o, spare, 0)
+        return reg(spare)
+    }
+    home(r)
+}
+
+/// Where an instruction may leave the guest's register `r`; `keep` has to follow.
+fn target(r: u32, spare: u32) -> u32 { if r != 31 && held(r) { HOME[r] } else { spare } }
+fn keep(mut c: [u32], mut b: guest.Block, r: u32, spare: u32) { if r != 31 && !held(r) { store(mut c, mut b.o, spare, r * 8) } }
+
+/// Sets the guest's register `r` to a number. No flags change.
+fn set(mut c: [u32], mut b: guest.Block, r: u32, n: u64) {
+    if r == 31 { return }
+    if held(r) {
+        number(mut c, mut b.o, HOME[r], n)
+    } else if fits(n) {
+        long(mut c, mut b.o, 0xc7, true, 0, home(r), 4)
+        bytes(mut c, mut b.o, n & 0xffffffff, 4)
+    } else {
+        number(mut c, mut b.o, T0, n)
+        store(mut c, mut b.o, T0, r * 8)
+    }
+}
+
+/// d = n + number. While the host's flags are the guest's, they stay as they are.
+fn add_number(mut c: [u32], mut b: guest.Block, wide: bool, d: u32, n: u32, by: i64) {
+    if by == 0 { if d != n || !wide { ins(mut c, mut b.o, MOV, wide, d, reg(n)) } } else if d == n && b.flags == 0 {
+        with_number(mut c, mut b.o, ADD, wide, reg(d), by)
+    } else { ins(mut c, mut b.o, LEA, wide, d, near(n, by)) }
+}
+
+/// d = n op m, with the flags of that. T0 may be lost, unless d or n is something else than it.
+fn compute(mut c: [u32], mut b: guest.Block, op: u32, wide: bool, d: u32, n: u32, m: Rm, swaps: bool) {
+    if d != n && !m.memory && m.base == d {
+        if swaps {
+            ins(mut c, mut b.o, op, wide, d, reg(n))
+            return
+        }
+        copy_to(mut c, mut b.o, T0, n)
+        ins(mut c, mut b.o, op, wide, T0, m)
+        copy_to(mut c, mut b.o, d, T0)
+        return
+    }
+    copy_to(mut c, mut b.o, d, n)
+    ins(mut c, mut b.o, op, wide, d, m)
+}
+
+// The guest's flags. An instruction that sets them leaves them in the host's flags. They also go to the state unless it is
+// known that nobody will look there: the next instruction that wants them follows at once, and wherever the guest goes from
+// there, they are set again first. The state then holds old flags, which only a signal handler that inspects them could see.
+
+/// What an instruction does with the flags.
+const PLAIN: u32 = 0
+/// Neither it nor its translation touches them.
+const KEEPS: u32 = 1
+const READS: u32 = 2
+const READS_AND_SETS: u32 = 3
+/// Reads them, and its translation loses them.
+const READS_LAST: u32 = 4
+const SETS: u32 = 5
+const BRANCHES: u32 = 6
+/// Goes to one of two places without them.
+const FORKS: u32 = 7
+const GOES: u32 = 8
+/// Nobody knows.
+const LEAVES: u32 = 9
+
+fn flag_use(w: u32) -> u32 {
+    match guest.bits(w, 25, 4) {
+        8 | 9 => match guest.bits(w, 23, 3) {
+            0 | 1 => KEEPS
+            2 => if guest.bits(w, 29, 1) == 1 { SETS } else if guest.bits(w, 0, 5) != 31 { KEEPS } else { PLAIN }
+            4 => if guest.bits(w, 29, 2) == 3 { SETS } else { PLAIN }
+            5 => if guest.bits(w, 29, 2) != 3 { KEEPS } else { PLAIN }
+            6 => if is_extension(w) { KEEPS } else { PLAIN }
+            _ => PLAIN
+        }
+        5 | 13 => {
+            if w >> 28 & 1 == 0 {
+                if w >> 24 & 1 == 0 { return if w >> 29 & 3 == 3 { SETS } else if is_move(w) { KEEPS } else { PLAIN } }
+                if w >> 29 & 1 == 1 { return SETS }
+                return if is_sum(w) { KEEPS } else { PLAIN }
+            }
+            match guest.bits(w, 21, 4) {
+                0 => if w >> 29 & 1 == 1 { READS_AND_SETS } else { READS_LAST }
+                2 => READS_AND_SETS
+                4 => READS
+                _ => PLAIN
+            }
+        }
+        10 | 11 => {
+            let top = w >> 24
+            if top & 0x7c == 0x14 { return if top >= 0x80 { LEAVES } else { GOES } }
+            if top == 0x54 { return BRANCHES }
+            if top & 0x7c == 0x34 { return FORKS }
+            if w & 0xfffff01f == 0xd503201f { KEEPS } else { LEAVES }
+        }
+        // FCMP, FCCMP and FCSEL, for floats and doubles.
+        15 | 7 => {
+            if w & 0xff20fc07 == 0x1e202000 { return SETS }
+            if w & 0xff200400 != 0x1e200400 { return PLAIN }
+            if w >> 23 & 1 == 1 { return LEAVES }
+            if w >> 11 & 1 == 1 { READS } else { READS_AND_SETS }
+        }
+        _ => PLAIN
+    }
+}
+
+/// UXTB, UXTH, SXTB, SXTH, SXTW and the move of 32 bits.
+fn is_extension(w: u32) -> bool {
+    let s = guest.bits(w, 10, 6)
+    guest.bits(w, 16, 6) == 0 && guest.bits(w, 29, 2) != 1 && (s == 7 || s == 15 || s == 31)
+}
+/// ORR with the zero register.
+fn is_move(w: u32) -> bool { w & 0x7fe0ffe0 == 0x2a0003e0 }
+/// ADD without a shift that the host's addresses cannot have.
+fn is_sum(w: u32) -> bool { w >> 30 & 1 == 0 && w >> 21 & 1 == 0 && w >> 22 & 3 == 0 && guest.bits(w, 10, 6) <= 3 }
+
+fn away(w: u32, pc: u64) -> u64 {
+    let top = w >> 24
+    let n = if top & 0x7c == 0x14 { guest.signed(w, 0, 26) } else if top & 0x7e == 0x36 { guest.signed(w, 5, 14) } else { guest.signed(w, 5, 19) }
+    (pc.to_i64() + n * 4).to_u64()
+}
+
+/// Whether all ways on from `pc` set the flags before anything reads them. `deep` limits how many branches are followed.
+fn dead(m: [u8], page: u64, mut p: [u32], b: guest.Block, from: u64, deep: u32) -> bool {
+    let pc = from
+    for _ in 0..10 {
+        if pc >> 12 != b.pc >> 12 { return false }
+        let w = guest.read(m, page, mut p, b, pc)
+        match flag_use(w) {
+            SETS => return true
+            PLAIN | KEEPS => {}
+            GOES => {
+                pc = away(w, pc)
+                continue
+            }
+            FORKS => return deep > 0 && dead(m, page, mut p, b, away(w, pc), deep - 1) && dead(m, page, mut p, b, pc + 4, deep - 1)
+            _ => return false
+        }
+        pc += 4
+    }
+    false
+}
+
+/// Whether the flags that the instruction at hand sets need not go to the state.
+fn covered(m: [u8], page: u64, mut p: [u32], b: guest.Block) -> bool {
+    let pc = b.pc + 4
+    let there = true
+    // How many of the next instructions are in this block for sure.
+    let left = guest.MOST_IN_BLOCK - 1 - b.done
+    while left > 0 && pc & 4095 != 0 {
+        let w = guest.read(m, page, mut p, b, pc)
+        // The first instruction with vector registers has to look whether they are there, which takes the host's flags.
+        if guest.bits(w, 25, 3) == 7 && !b.vectors { there = false }
+        match flag_use(w) {
+            SETS => return true
+            KEEPS => {}
+            PLAIN => there = false
+            READS => if !there { return false }
+            READS_AND_SETS => return there
+            READS_LAST => {
+                if !there { return false }
+                there = false
+            }
+            BRANCHES => return there && dead(m, page, mut p, b, away(w, pc), 2) && dead(m, page, mut p, b, pc + 4, 2)
+            FORKS => return dead(m, page, mut p, b, away(w, pc), 2) && dead(m, page, mut p, b, pc + 4, 2)
+            GOES => return dead(m, page, mut p, b, away(w, pc), 2)
+            _ => return false
+        }
+        pc += 4
+        left -= 1
+    }
+    false
+}
+
+/// The instruction at hand has left its flags in the host's, with a carry or a borrow. T0 is lost.
+fn flags_set(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, kind: u32) {
+    b.flags = kind
+    if covered(m, page, mut p, b) { return }
+    want(mut c, mut b, CARRY)
+    bytes(mut c, mut b.o, 0xc0900f9f, 4) // lahf; seto al
+    ins(mut c, mut b.o, MOV_TO, false, T0, state(guest.FLAGS))
+}
+
+/// Has the guest's flags in the host's, with the carry as `kind` says, or as it is if that is 0. T0 is lost if they were not there.
+fn want(mut c: [u32], mut b: guest.Block, kind: u32) {
+    if b.flags == 0 {
+        ins(mut c, mut b.o, MOVZX16, false, T0, state(guest.FLAGS))
+        bytes(mut c, mut b.o, 0x9e7f04, 3) // add al, 127; sahf
+        b.flags = CARRY
+    }
+    if kind != 0 && b.flags != kind {
+        bytes(mut c, mut b.o, 0xf5, 1) // cmc
+        b.flags = kind
+    }
+}
+
+const ALWAYS: u32 = 16
+priv const CONDITIONS: [u32; 14] = [4, 5, 3, 2, 8, 9, 0, 1, 7, 6, 13, 12, 15, 14]
+
+/// The host's condition for the guest's, whose flags are in the host's flags after this. T0 may be lost.
+fn condition(mut c: [u32], mut b: guest.Block, code: u32) -> u32 {
+    if code >= 14 { return ALWAYS }
+    want(mut c, mut b, if code >> 1 == 4 { BORROW } else { 0 })
+    let x = CONDITIONS[code]
+    if code >> 1 == 1 && b.flags == CARRY { x ^ 1 } else { x }
+}
+
+/// Goes to the address of the guest in T0, which may be anywhere.
+fn go_anywhere(mut c: [u32], mut p: [u32], mut b: guest.Block) {
+    jump_place(mut c, mut b.o)
+    ins(mut c, mut b.o, CMP, true, T0, state_by(T1, 3, guest.JUMPS))
+    let _at = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+    part(mut p, mut b, guest.MISSING, 0, b.done, T0, 0, 0)
+    jump_to(mut c, mut b.o, state_by(T1, 3, guest.JUMPS + 8))
+}
+
+/// Ends the block by going to `to`.
+fn go(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u64) -> u32 {
+    if to >> 12 != b.pc >> 12 {
+        number(mut c, mut b.o, T0, to)
+        go_anywhere(mut c, mut p, mut b)
+        return guest.ENDED
+    }
+    let there = guest.start_of(p, b, to)
+    if there == 0 {
+        b.pc = to
+        return guest.FOLLOW
+    }
+    let _at = jump(mut c, mut b.o, there.to_u64())
+    guest.ENDED
+}
+
+/// If `condition` holds, goes to `to`.
+fn branch(mut c: [u32], mut p: [u32], mut b: guest.Block, condition: u32, to: u64) {
+    let there = if to >> 12 == b.pc >> 12 { guest.start_of(p, b, to) } else { 0 }
+    let _at = jump_if(mut c, mut b.o, condition, there.to_u64())
+    if there == 0 { part(mut p, mut b, guest.GO, to, b.done, 0, 0, 0) }
+}
+
+/// Leaves for the reason `why` with the address `pc`.
+fn leave(mut c: [u32], mut b: guest.Block, pc: u64, why: u64) {
+    number(mut c, mut b.o, T0, pc)
+    number(mut c, mut b.o, T1, why)
+    let _at = jump(mut c, mut b.o, b.common.leave)
+}
+
+/// to = the address of the host for the guest's address `from` + `n`, where `size` bytes are accessed. T1 is lost.
+/// The slot remembers the page as in the other translator. It may lead to any page, so both ends of the access have to be in it.
+fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: i64, size: u32, writes: bool) {
+    let at = (b.pc & 4095).to_u32() / 4
+    let slot: u32 = 0
+    let half: u32 = if writes { 1 } else { 0 }
+    if n == 0 { copy_to(mut c, mut b.o, to, from) } else { ins(mut c, mut b.o, LEA, true, to, near(from, n)) }
+    if p[guest.WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 {
+        place(mut c, mut b.o, T1, to)
+        ins(mut c, mut b.o, LEA, true, T1, state_by(T1, 0, guest.TLB + half * 16))
+    } else {
+        let k = b.slot + ((b.slot ^ half) & 1)
+        if k >= guest.SLOT_COUNT { k = half }
+        b.slot = k + 1
+        slot = guest.SLOTS / 8 + k
+        load(mut c, mut b.o, T1, slot * 8)
+    }
+    ins(mut c, mut b.o, SUB, true, to, near(T1, 0))
+    with_number(mut c, mut b.o, CMP, true, reg(to), 4096 - size.to_i64())
+    let _at = jump_if(mut c, mut b.o, ABOVE, 0)
+    part(mut p, mut b, if writes { guest.MISS_WRITE } else { guest.MISS_READ }, b.pc, b.done, from, n, size | slot << 16)
+    ins(mut c, mut b.o, ADD, true, to, near(T1, 8))
+}
+
+/// The check just made is for a run of accesses.
+priv fn for_run(mut p: [u32], b: guest.Block) {
+    let of = guest.PARTS_AT + (b.parts - 1) * guest.PART_WORDS + guest.PART_SIZE
+    p[of] = p[of] | 4096
+}
+
+/// Leaves translated code after this instruction if the stack pointer is no longer a multiple of 16.
+fn check_stack(mut c: [u32], mut p: [u32], mut b: guest.Block) {
+    test_number(mut c, mut b.o, false, reg(SP), 15)
+    let _at = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+    part(mut p, mut b, guest.LOOKUP, b.pc + 4, b.done + 1, 0, 0, 0)
+}
+
+/// Leaves this instruction to the interpreter unless `condition` holds.
+fn need(mut c: [u32], mut p: [u32], mut b: guest.Block, condition: u32) {
+    let _at = jump_if(mut c, mut b.o, condition ^ 1, 0)
+    part(mut p, mut b, guest.INTERPRET, b.pc, b.done, 0, 0, 0)
+}
+
+fn check_aligned(mut c: [u32], mut p: [u32], mut b: guest.Block, va: u32, scale: u32) {
+    if scale == 0 { return }
+    test_number(mut c, mut b.o, false, reg(va), (1u32 << scale) - 1)
+    need(mut c, mut p, mut b, ZERO)
+}
+
+/// Adds `n` to the base register after an access.
+fn write_back(mut c: [u32], mut p: [u32], mut b: guest.Block, rn: u32, n: i64) {
+    if rn == 31 {
+        add_number(mut c, mut b, true, SP, SP, n)
+        if n & 15 != 0 { check_stack(mut c, mut p, mut b) }
+    } else if held(rn) { add_number(mut c, mut b, true, HOME[rn], HOME[rn], n) } else { with_number(mut c, mut b.o, ADD, true, home(rn), n) }
+}
+
+/// Loads the guest's register `rt` from `m`, or stores it there. T0 is lost. `opc` is that of the instructions for one register.
+fn transfer(mut c: [u32], mut b: guest.Block, scale: u32, opc: u32, rt: u32, m: Rm) {
+    if opc == 0 {
+        let stored = if rt == 31 { 16 } else { value(mut c, mut b, rt, T0) }
+        store_from(mut c, mut b, scale, stored, m)
+        return
+    }
+    let d = target(rt, T0)
+    if opc == 1 {
+        load_to(mut c, mut b, scale, d, m)
+    } else {
+        ins(mut c, mut b.o, match scale { 0 => MOVSX8, 1 => MOVSX16, _ => MOVSXD }, opc == 2, d, m)
+    }
+    keep(mut c, mut b, rt, T0)
+}
+
+/// d = 1, 2, 4 or 8 bytes at `m`, and zeros above.
+fn load_to(mut c: [u32], mut b: guest.Block, scale: u32, d: u32, m: Rm) {
+    ins(mut c, mut b.o, match scale { 0 => MOVZX8, 1 => MOVZX16, _ => MOV }, scale == 3, d, m)
+}
+
+/// The host's register `r`, or zeros if that is 16, to 1, 2, 4 or 8 bytes at `m`.
+fn store_from(mut c: [u32], mut b: guest.Block, scale: u32, r: u32, m: Rm) {
+    if scale == 1 { bytes(mut c, mut b.o, 0x66, 1) }
+    if r == 16 {
+        let count: u64 = match scale { 0 => 1, 1 => 2, _ => 4 }
+        long(mut c, mut b.o, if scale == 0 { 0xc6 } else { 0xc7 }, scale == 3, 0, m, count)
+        bytes(mut c, mut b.o, 0, count)
+    } else if scale == 0 { ins(mut c, mut b.o, 0x88 | BYTE, false, r, m) } else { ins(mut c, mut b.o, MOV_TO, scale == 3, r, m) }
+}
+
+/// Begins a run at the access at hand if others with the same base register follow.
+priv fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, a: guest.Access) -> bool {
+    let run = guest.run_of(m, page, mut p, b, w, a)
+    if !run.ok { return false }
+    let rn = guest.bits(w, 5, 5)
+    let from = base(mut c, mut b, rn, T0)
+    check(mut c, mut p, mut b, RUN, from, run.low, (run.high - run.low).to_u32(), run.writes)
+    for_run(mut p, b)
+    b.run_last = run.last
+    b.run_base = rn
+    b.run_moved = 0
+    b.run_low = run.low
+    b.run_index = 0
+    true
+}
+
+/// The same for accesses that add the same index to the same base.
+priv fn begin_indexed(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> bool {
+    let run = guest.indexed_run_of(m, page, mut p, b, w)
+    if !run.ok { return false }
+    sum_of(mut c, mut b, w)
+    check(mut c, mut p, mut b, RUN, T0, 0, run.high.to_u32(), run.writes)
+    for_run(mut p, b)
+    b.run_last = run.last
+    b.run_index = guest.index_of(w)
+    true
+}
+
+/// T0 = the address of an access with an index. T1 may be lost.
+priv fn sum_of(mut c: [u32], mut b: guest.Block, w: u32) {
+    let from = base(mut c, mut b, guest.bits(w, 5, 5), T0)
+    let by = extended(mut c, mut b, guest.bits(w, 16, 5), guest.bits(w, 13, 3), true)
+    let shift_by = if guest.bits(w, 12, 1) == 0 { 0 } else if guest.bits(w, 26, 1) == 1 && guest.bits(w, 22, 2) >= 2 { 4u32 } else { w >> 30 }
+    if shift_by > 3 {
+        copy_to(mut c, mut b.o, T1, by)
+        shift(mut c, mut b.o, SHL, true, reg(T1), shift_by)
+        by = T1
+        shift_by = 0
+    }
+    ins(mut c, mut b.o, LEA, true, T0, sum(from, by, shift_by, 0))
+}
+
+/// The register with the guest's `rm`, extended as `option` says. T1 may be lost. No flags change.
+priv fn extended(mut c: [u32], mut b: guest.Block, rm: u32, option: u32, wide: bool) -> u32 {
+    if option & 3 == 3 || !wide && option & 3 == 2 { return value(mut c, mut b, rm, T1) }
+    let from = operand(mut c, mut b, rm, T1)
+    let op = match option { 0 => MOVZX8 | BYTE, 1 => MOVZX16, 2 => MOV, 4 => MOVSX8 | BYTE, 5 => MOVSX16, _ => MOVSXD }
+    ins(mut c, mut b.o, op, option >= 4, T1, from)
+    T1
+}
+
+/// Loads and stores.
+fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
+    let a = guest.access_of(w)
+    let rt = guest.bits(w, 0, 5)
+    let rn = guest.bits(w, 5, 5)
+    if a.ok {
+        let second = guest.bits(w, 10, 5)
+        if a.fp { need_vectors(mut c, mut p, mut b) }
+        let place = near(T2, 0)
+        let goes_on = b.pc <= b.run_last && b.run_last != 0
+        if goes_on && b.run_index == 0 && b.run_base == rn || !goes_on && begin_run(m, page, mut c, mut p, mut b, w, a) {
+            place = near(RUN, b.run_moved + a.offset() - b.run_low)
+        } else {
+            let from = base(mut c, mut b, rn, T0)
+            check(mut c, mut p, mut b, T2, from, a.offset(), a.bytes(), a.writes)
+        }
+        let opc = if a.pair { if a.writes { 0u32 } else if !a.fp && w >> 30 == 1 { 2 } else { 1 } } else { guest.bits(w, 22, 2) }
+        if a.fp { transfer_vector(mut c, mut b, a.scale, a.writes, rt, place) } else { transfer(mut c, mut b, a.scale, opc, rt, place) }
+        if a.pair {
+            place.disp += 1i64 << a.scale.to_i64()
+            if a.fp { transfer_vector(mut c, mut b, a.scale, a.writes, second, place) } else { transfer(mut c, mut b, a.scale, opc, second, place) }
+        }
+        if a.changes() { write_back(mut c, mut p, mut b, rn, a.n) }
+        return guest.ON
+    }
+    let fp = guest.bits(w, 26, 1) == 1
+    let kind = guest.bits(w, 27, 3)
+    if kind == 3 {
+        // From an address relative to the instruction.
+        if guest.bits(w, 24, 2) != 0 { return guest.NOT_DONE }
+        let opc = w >> 30
+        if opc == 3 { return if fp { guest.NOT_DONE } else { guest.ON } }
+        if fp { need_vectors(mut c, mut p, mut b) }
+        number(mut c, mut b.o, T0, away(w, b.pc))
+        let scale: u32 = if fp { opc + 2 } else if opc == 1 { 3 } else { 2 }
+        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, false)
+        if fp { transfer_vector(mut c, mut b, scale, false, rt, near(T2, 0)) } else { transfer(mut c, mut b, scale, if opc == 2 { 2 } else { 1 }, rt, near(T2, 0)) }
+        return guest.ON
+    }
+    if kind == 1 { return if fp { structures(mut c, mut p, mut b, w) } else { exclusive(mut c, mut p, mut b, w) } }
+    if kind != 7 { return guest.NOT_DONE }
+    let opc = guest.bits(w, 22, 2)
+    let scale = w >> 30
+    if fp {
+        if opc >= 2 {
+            if scale != 0 { return guest.NOT_DONE }
+            scale = 4
+        }
+    } else if opc == 3 && scale >= 2 { return guest.NOT_DONE }
+    let hint = !fp && opc == 2 && scale == 3
+    let indexed = guest.bits(w, 24, 2) == 0 && guest.bits(w, 21, 1) == 1
+    if indexed {
+        if guest.bits(w, 10, 2) == 0 { return if fp { guest.NOT_DONE } else { atomic(mut c, mut p, mut b, w) } }
+        if guest.bits(w, 10, 2) != 2 || guest.bits(w, 14, 1) == 0 { return guest.NOT_DONE }
+    }
+    if hint { return if indexed || guest.bits(w, 24, 2) == 1 || guest.bits(w, 24, 2) == 0 && guest.bits(w, 10, 2) == 0 { guest.ON } else { guest.NOT_DONE } }
+    if !indexed { return guest.NOT_DONE }
+    if fp { need_vectors(mut c, mut p, mut b) }
+    let writes = opc == 0 || fp && opc == 2
+    let place = near(T2, 0)
+    let goes_on = b.pc <= b.run_last && b.run_last != 0
+    if goes_on && b.run_index == guest.index_of(w) || !goes_on && begin_indexed(m, page, mut c, mut p, mut b, w) {
+        place = near(RUN, 0)
+    } else {
+        sum_of(mut c, mut b, w)
+        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, writes)
+    }
+    if fp { transfer_vector(mut c, mut b, scale, writes, rt, place) } else { transfer(mut c, mut b, scale, opc, rt, place) }
+    guest.ON
+}
+
+/// Load and store exclusive, and loads and stores with an order. With a single processor there is nothing to wait for or to lock:
+/// what the guest has seen since its load tells whether its store succeeds.
+priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
+    let scale = w >> 30
+    let rt = guest.bits(w, 0, 5)
+    let rn = guest.bits(w, 5, 5)
+    let loads = guest.bits(w, 22, 1) == 1
+    let size = 1u32 << scale
+    if guest.bits(w, 24, 6) != 8 { return guest.NOT_DONE }
+    let ordered = guest.bits(w, 23, 1) == 1
+    if guest.bits(w, 21, 1) == 1 {
+        if !ordered || guest.bits(w, 10, 5) != 31 { return guest.NOT_DONE }
+        // Compare and swap.
+        let rs = guest.bits(w, 16, 5)
+        let from = base(mut c, mut b, rn, T0)
+        check_aligned(mut c, mut p, mut b, from, scale)
+        check(mut c, mut p, mut b, T2, from, 0, size, true)
+        load_to(mut c, mut b, scale, T1, near(T2, 0))
+        let wanted = value(mut c, mut b, rs, T0)
+        cut(mut c, mut b, scale, T0, wanted)
+        ins(mut c, mut b.o, CMP, true, T0, reg(T1))
+        let differs = skip_if(mut c, mut b.o, NOT_ZERO)
+        let stored = if rt == 31 { 16 } else { value(mut c, mut b, rt, T0) }
+        store_from(mut c, mut b, scale, stored, near(T2, 0))
+        land(mut c, b.o, differs)
+        if rs != 31 { ins(mut c, mut b.o, MOV_TO, true, T1, home(rs)) }
+        return guest.ON
+    }
+    if ordered {
+        if guest.bits(w, 15, 1) == 0 { return guest.NOT_DONE }
+        let from = base(mut c, mut b, rn, T0)
+        check_aligned(mut c, mut p, mut b, from, scale)
+        check(mut c, mut p, mut b, T2, from, 0, size, !loads)
+        transfer(mut c, mut b, scale, if loads { 1 } else { 0 }, rt, near(T2, 0))
+        return guest.ON
+    }
+    let from = base(mut c, mut b, rn, T0)
+    check_aligned(mut c, mut p, mut b, from, scale)
+    check(mut c, mut p, mut b, T2, from, 0, size, !loads)
+    if loads {
+        store(mut c, mut b.o, from, guest.MONITOR)
+        let d = target(rt, T0)
+        load_to(mut c, mut b, scale, d, near(T2, 0))
+        store(mut c, mut b.o, d, guest.MONITORED)
+        keep(mut c, mut b, rt, T0)
+        return guest.ON
+    }
+    let rs = guest.bits(w, 16, 5)
+    ins(mut c, mut b.o, CMP, true, from, state(guest.MONITOR))
+    let other = skip_if(mut c, mut b.o, NOT_ZERO)
+    load_to(mut c, mut b, scale, T1, near(T2, 0))
+    ins(mut c, mut b.o, CMP, true, T1, state(guest.MONITORED))
+    let changed = skip_if(mut c, mut b.o, NOT_ZERO)
+    let stored = if rt == 31 { 16 } else { value(mut c, mut b, rt, T0) }
+    store_from(mut c, mut b, scale, stored, near(T2, 0))
+    land(mut c, b.o, other)
+    land(mut c, b.o, changed)
+    // The flags still say whether it was done.
+    long(mut c, mut b.o, 0xc7, true, 0, state(guest.MONITOR), 4)
+    bytes(mut c, mut b.o, 0xffffffff, 4)
+    if rs != 31 {
+        ins(mut c, mut b.o, SET | NOT_ZERO | BYTE, false, 0, reg(T0))
+        ins(mut c, mut b.o, MOVZX8 | BYTE, false, T0, reg(T0))
+        ins(mut c, mut b.o, MOV_TO, true, T0, home(rs))
+    }
+    guest.ON
+}
+
+/// d = the low 1, 2, 4 or 8 bytes of `n`.
+priv fn cut(mut c: [u32], mut b: guest.Block, scale: u32, d: u32, n: u32) {
+    ins(mut c, mut b.o, match scale { 0 => MOVZX8 | BYTE, 1 => MOVZX16, _ => MOV }, scale == 3, d, reg(n))
+}
+
+/// Instructions that read memory, compute and write it back; and a load with an order.
+priv fn atomic(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
+    let code = guest.bits(w, 12, 4)
+    let scale = w >> 30
+    let rs = guest.bits(w, 16, 5)
+    let rt = guest.bits(w, 0, 5)
+    let loads = code == 12
+    if loads && (rs != 31 || guest.bits(w, 22, 2) != 2) || !loads && (code > 8 || code >= 4 && code <= 7 && scale < 2) { return guest.NOT_DONE }
+    let from = base(mut c, mut b, guest.bits(w, 5, 5), T0)
+    check_aligned(mut c, mut p, mut b, from, scale)
+    check(mut c, mut p, mut b, T2, from, 0, 1u32 << scale, !loads)
+    if loads {
+        transfer(mut c, mut b, scale, 1, rt, near(T2, 0))
+        return guest.ON
+    }
+    load_to(mut c, mut b, scale, T1, near(T2, 0))
+    let wide = scale == 3
+    let with = value(mut c, mut b, rs, T0)
+    copy_to(mut c, mut b.o, T0, with)
+    match code {
+        0 => ins(mut c, mut b.o, ADD, wide, T0, reg(T1))
+        1 => vex(mut c, mut b.o, ANDN, wide, false, T0, T0, reg(T1), 0)
+        2 => ins(mut c, mut b.o, XOR, wide, T0, reg(T1))
+        3 => ins(mut c, mut b.o, OR, wide, T0, reg(T1))
+        8 => {}
+        _ => {
+            // The larger or the smaller one, with or without a sign.
+            ins(mut c, mut b.o, CMP, wide, T0, reg(T1))
+            let old_wins: u32 = match code { 4 => 12, 5 => 15, 6 => BELOW, _ => ABOVE }
+            ins(mut c, mut b.o, CMOV | old_wins, wide, T0, reg(T1))
+        }
+    }
+    store_from(mut c, mut b, scale, T0, near(T2, 0))
+    if rt != 31 { ins(mut c, mut b.o, MOV_TO, true, T1, home(rt)) }
+    guest.ON
+}
+
+/// Branches, and what else is in their part of the instructions.
+fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
+    let top = w >> 24
+    let next = b.pc + 4
+    if top & 0x7c == 0x14 {
+        if top >= 0x80 { set(mut c, mut b, 30, next) }
+        b.done += 1
+        return go(mut c, mut p, mut b, away(w, b.pc))
+    }
+    if top == 0x54 {
+        if guest.bits(w, 4, 1) == 1 { return guest.NOT_DONE }
+        let x = condition(mut c, mut b, w & 15)
+        b.done += 1
+        if x == ALWAYS { return go(mut c, mut p, mut b, away(w, b.pc)) }
+        branch(mut c, mut p, mut b, x, away(w, b.pc))
+        return go(mut c, mut p, mut b, next)
+    }
+    if top & 0x7c == 0x34 {
+        let rt = guest.bits(w, 0, 5)
+        if top & 2 == 0 {
+            if rt == 31 { ins(mut c, mut b.o, XOR, false, T0, reg(T0)) } else if held(rt) {
+                ins(mut c, mut b.o, TEST, top >= 0x80, HOME[rt], home(rt))
+            } else { with_number(mut c, mut b.o, CMP, top >= 0x80, home(rt), 0) }
+        } else {
+            let bit = guest.bits(w, 19, 5)
+            if rt == 31 { ins(mut c, mut b.o, XOR, false, T0, reg(T0)) } else if top < 0x80 {
+                test_number(mut c, mut b.o, false, home(rt), 1 << bit)
+            } else if held(rt) {
+                number(mut c, mut b.o, T0, 1u64 << (bit + 32).to_u64())
+                ins(mut c, mut b.o, TEST, true, T0, home(rt))
+            } else { test_number(mut c, mut b.o, false, state(rt * 8 + 4), 1 << bit) }
+        }
+        b.done += 1
+        branch(mut c, mut p, mut b, if top & 1 == 0 { ZERO } else { NOT_ZERO }, away(w, b.pc))
+        return go(mut c, mut p, mut b, next)
+    }
+    if w & 0xff9ffc1f == 0xd61f0000 && guest.bits(w, 21, 2) != 3 {
+        let from = value(mut c, mut b, guest.bits(w, 5, 5), T0)
+        copy_to(mut c, mut b.o, T0, from)
+        if guest.bits(w, 21, 2) == 1 {
+            // Not by way of T0.
+            number(mut c, mut b.o, T1, next)
+            store(mut c, mut b.o, T1, 30 * 8)
+        }
+        b.done += 1
+        go_anywhere(mut c, mut p, mut b)
+        return guest.ENDED
+    }
+    let rt = guest.bits(w, 0, 5)
+    match w & 0xffffffe0 {
+        0xd53bd040 => {
+            if rt != 31 {
+                load(mut c, mut b.o, target(rt, T0), guest.THREAD)
+                keep(mut c, mut b, rt, T0)
+            }
+            return guest.ON
+        }
+        0xd51bd040 => {
+            let from = value(mut c, mut b, rt, T0)
+            store(mut c, mut b.o, from, guest.THREAD)
+            return guest.ON
+        }
+        // The flags are in the state: whatever reads them so keeps them there.
+        0xd53b4200 => {
+            ins(mut c, mut b.o, MOV, false, T0, state(guest.FLAGS))
+            number(mut c, mut b.o, T1, FLAG_BITS.to_u64())
+            vex(mut c, mut b.o, PEXT, false, false, T0, T0, reg(T1), 0)
+            shift(mut c, mut b.o, SHL, false, reg(T0), 28)
+            if rt != 31 { ins(mut c, mut b.o, MOV_TO, true, T0, home(rt)) }
+            return guest.ON
+        }
+        0xd51b4200 => {
+            let from = value(mut c, mut b, rt, T0)
+            ins(mut c, mut b.o, MOV, false, T0, reg(from))
+            shift(mut c, mut b.o, SHR, false, reg(T0), 28)
+            number(mut c, mut b.o, T1, FLAG_BITS.to_u64())
+            vex(mut c, mut b.o, PDEP, false, false, T0, T0, reg(T1), 0)
+            ins(mut c, mut b.o, MOV_TO, false, T0, state(guest.FLAGS))
+            return guest.ON
+        }
+        // DC ZVA clears 64 bytes.
+        0xd53b00e0 => {
+            set(mut c, mut b, rt, 4)
+            return guest.ON
+        }
+        0xd53b4400 => {
+            if rt != 31 {
+                load(mut c, mut b.o, target(rt, T0), guest.FPCR)
+                keep(mut c, mut b, rt, T0)
+            }
+            return guest.ON
+        }
+        0xd50b7420 => {
+            let from = value(mut c, mut b, rt, T0)
+            copy_to(mut c, mut b.o, T0, from)
+            with_number(mut c, mut b.o, AND, true, reg(T0), -64)
+            check(mut c, mut p, mut b, T2, T0, 0, 64, true)
+            vex(mut c, mut b.o, 0x157, false, false, 0, 0, reg(0), 0)
+            for i in 0i64..4i64 { vex(mut c, mut b.o, MOVUPS_TO, false, false, 0, 0, near(T2, i * 16), 0) }
+            return guest.ON
+        }
+        _ => {}
+    }
+    if w & 0xffe0001f == 0xd4000001 {
+        leave(mut c, mut b, b.pc, guest.SYSCALL.to_u64())
+        return guest.ENDED
+    }
+    // Hints do nothing. With a single processor, neither do barriers.
+    if w & 0xfffff01f == 0xd503201f { return guest.ON }
+    if w & 0xfffff01f == 0xd503301f {
+        let code = guest.bits(w, 5, 3)
+        if code == 2 {
+            long(mut c, mut b.o, 0xc7, true, 0, state(guest.MONITOR), 4)
+            bytes(mut c, mut b.o, 0xffffffff, 4)
+            return guest.ON
+        }
+        return if code >= 4 && code <= 6 { guest.ON } else { guest.NOT_DONE }
+    }
+    guest.NOT_DONE
+}
+
+fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
+    // Whatever does not say that it keeps the host's flags loses them.
+    match flag_use(w) { PLAIN | SETS | FORKS | GOES | LEAVES => b.flags = 0, _ => {} }
+    let group = guest.bits(w, 25, 4)
+    if group & 5 == 4 { return memory(m, page, mut c, mut p, mut b, w) }
+    if group & 14 == 10 { return control(mut c, mut p, mut b, w) }
+    if guest.bits(w, 24, 5) == 16 {
+        let n = guest.signed(w, 5, 19) * 4 + guest.bits(w, 29, 2).to_i64()
+        let to = if w >> 31 == 1 { (b.pc & ~4095u64).to_i64() + (n << 12) } else { b.pc.to_i64() + n }
+        set(mut c, mut b, guest.bits(w, 0, 5), to.to_u64())
+        return guest.ON
+    }
+    if guest.plan(w, 31) == 0 { return guest.NOT_DONE }
+    match group {
+        8 | 9 => immediate(m, page, mut c, mut p, mut b, w)
+        5 | 13 => register(m, page, mut c, mut p, mut b, w)
+        _ => vector(m, page, mut c, mut p, mut b, w)
+    }
+}
+
+/// Translates the code at `pc`, whose page is at `page` of the memory, and returns where it starts.
+@overflow(wrap)
+fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block) -> u64 {
+    // Where the processor begins to read.
+    while b.o.at % 32 != 0 { bytes(mut c, mut b.o, 0xcc, 1) }
+    let start = b.o.at
+    let blocks: u32 = 0
+    while true {
+        let begin = b.o.at
+        let first = b.pc
+        p[guest.STARTS_AT + b.page * 1024 + (first & 4095).to_u32() / 4] = begin.to_u32()
+        b.done = 0
+        b.vectors = false
+        b.run_last = 0
+        b.first_part = b.parts
+        b.flags = 0
+        b.known_until = 0
+        // How many instructions this is gets known below. The number is the fourth byte.
+        with_number(mut c, mut b.o, SUB, true, reg(LEFT), 1)
+        let _at = jump_if(mut c, mut b.o, BELOW, 0)
+        part(mut p, mut b, guest.SPENT, first, 0, 0, 0, 0)
+        let how = guest.ON
+        while how == guest.ON {
+            b.at = b.o.at
+            let w = guest.read(m, page, mut p, b, b.pc)
+            how = step(m, page, mut c, mut p, mut b, w)
+            if how == guest.ON {
+                if b.pc < b.run_last { b.run_moved += guest.effect(w, 31, b.run_base).by }
+                b.done += 1
+                let next = b.pc + 4
+                if next & 4095 == 0 || b.done == guest.MOST_IN_BLOCK { how = go(mut c, mut p, mut b, next) } else { b.pc = next }
+            }
+        }
+        if how == guest.NOT_DONE {
+            b.o.at = b.at
+            leave(mut c, mut b, b.pc, guest.INTERPRET.to_u64())
+        }
+        let count = begin + 3
+        let k = (count & 3).to_u32() * 8
+        c[count / 4] = c[count / 4] & ~(255u32 << k) | b.done << k
+        for i in b.first_part..b.parts {
+            let at = guest.PARTS_AT + i * guest.PART_WORDS + guest.PART_DONE
+            p[at] = p[at] << 8 | b.done - p[at]
+        }
+        blocks += 1
+        if how != guest.FOLLOW { break }
+        if blocks >= guest.MOST_BLOCKS || b.parts > 1200 {
+            let _on = jump(mut c, mut b.o, 0)
+            b.done = 0
+            part(mut p, mut b, guest.GO, b.pc, 0, 0, 0, 0)
+            break
+        }
+    }
+    let i: u32 = 0
+    while i < b.parts {
+        finish(mut c, mut p, mut b, i)
+        i += 1
+    }
+    start
+}
+
+/// Makes the part `i`.
+priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
+    let at = guest.PARTS_AT + i * guest.PART_WORDS
+    let from = p[at + guest.PART_FROM].to_u64()
+    let why = p[at + guest.PART_WHY]
+    let left = (p[at + guest.PART_DONE] & 255).to_u64()
+    let done = (p[at + guest.PART_DONE] >> 8).to_u64()
+    let pc = p[at + guest.PART_LOW].to_u64() | p[at + guest.PART_HIGH].to_u64() << 32
+    let back = p[at + guest.PART_BACK].to_u64()
+    if why == guest.GO && pc >> 12 == b.pc >> 12 {
+        let there = guest.start_of(p, b, pc)
+        if there != 0 {
+            aim(mut c, from, there.to_u64())
+            return
+        }
+    }
+    aim(mut c, from, b.o.at)
+    match why {
+        guest.GO => {
+            if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, guest.LOOKUP.to_u64() | (from + 1) << 32) } else {
+                number(mut c, mut b.o, T0, pc)
+                go_anywhere(mut c, mut p, mut b)
+            }
+        }
+        guest.MISSING => { let _at = jump(mut c, mut b.o, b.common.second) }
+        guest.VECTORS_NEEDED => {
+            // T2 is where to go on.
+            place_of(mut c, mut b.o, T2, from + 4)
+            let _at = jump(mut c, mut b.o, b.common.vectors)
+        }
+        guest.MISS_READ | guest.MISS_WRITE => {
+            let register = p[at + guest.PART_REGISTER]
+            let offset = (register.to_i32() >> 8).to_i64()
+            let va = register & 255
+            if offset != 0 {
+                ins(mut c, mut b.o, LEA, true, T0, near(va, offset))
+                va = T0
+            }
+            store(mut c, mut b.o, va, guest.ADDRESS)
+            place_of(mut c, mut b.o, T2, back)
+            let slot = p[at + guest.PART_SIZE] >> 16
+            let m = b.common
+            if slot != 0 { number(mut c, mut b.o, T1, slot.to_u64() * 8) }
+            // Its page may be known to the kernel already. If not, on behind the jump.
+            place_of(mut c, mut b.o, T0, b.o.at + 12)
+            let _at = jump(mut c, mut b.o, if slot != 0 { if why == guest.MISS_WRITE { m.find_write } else { m.find_read } } else if why == guest.MISS_WRITE { m.walk_write } else { m.walk_read })
+            leave(mut c, mut b, pc, why.to_u64() | left << 8 | (p[at + guest.PART_SIZE] & 0xffff).to_u64() << 16 | done << 32)
+        }
+        _ => leave(mut c, mut b, pc, why.to_u64() | left << 8)
+    }
+}

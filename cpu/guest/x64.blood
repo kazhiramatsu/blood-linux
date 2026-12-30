@@ -1,0 +1,682 @@
+/// Runs the guest's arm64 code on an x86-64 processor: how the host's instructions are written, and the code all blocks share.
+/// Offsets into the code count bytes here, not words.
+/// Of a pair in the TLB the second word is the page itself as an address of the host, not what to add.
+namespace guest.x64
+
+// Registers of the host. rsp stays the host's stack.
+/// rax, rcx and rdx hold nothing from one instruction of the guest to the next.
+const T0: u32 = 0
+const T1: u32 = 1
+const T2: u32 = 2
+/// Points 128 bytes behind the start of the state, so that all registers of the guest are within reach of a short offset.
+const ST: u32 = 5
+priv const BIAS: i64 = 128
+/// While a run of accesses lasts: the address of the host for the lowest byte of the run.
+const RUN: u32 = 14
+/// Instructions that may still run.
+const LEFT: u32 = 15
+/// Where the guest's registers live: those that programs use most have one of the host's, the others (16) stay in the state.
+/// The last one is the stack pointer.
+const HOME: [u32; 32] = [3, 6, 7, 8, 9, 10, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 11, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 13]
+const SP: u32 = 13
+
+/// The bit of `HOST` that says that the host is an x86-64 processor.
+const HERE: u32 = 256
+
+// More of the state, as byte offsets: the guest's vector registers while they are used, and the control word for floating point,
+// for the guest and as it is now.
+const VECTOR_AT: u32 = 450560
+const CONTROL: u32 = 451072
+const CONTROL_NOW: u32 = 451076
+
+// The guest's flags in the state look as LAHF and SETO leave them in ax: N 15, Z 14, C 8, V 0.
+const FLAG_BITS: u32 = 0xc101
+
+// An instruction: its opcode in the low 8 bits, which table it is from (0F: 1, 0F38: 2, 0F3A: 3), and the prefix (66: 1, F3: 2, F2: 3).
+const O66: u32 = 1 << 10
+const OF3: u32 = 2 << 10
+const OF2: u32 = 3 << 10
+/// A register of 8 bits is meant, which takes a prefix to tell sil from dh.
+const BYTE: u32 = 1 << 12
+const MOV: u32 = 0x8b
+const MOV_TO: u32 = 0x89
+const LEA: u32 = 0x8d
+const ADD: u32 = 0x03
+const OR: u32 = 0x0b
+const ADC: u32 = 0x13
+const SBB: u32 = 0x1b
+const AND: u32 = 0x23
+const SUB: u32 = 0x2b
+const XOR: u32 = 0x33
+const CMP: u32 = 0x3b
+const TEST: u32 = 0x85
+const IMUL: u32 = 0x1af
+const MOVZX8: u32 = 0x1b6
+const MOVZX16: u32 = 0x1b7
+const MOVSX8: u32 = 0x1be
+const MOVSX16: u32 = 0x1bf
+const MOVSXD: u32 = 0x63
+const CMOV: u32 = 0x140
+const SET: u32 = 0x190
+const LZCNT: u32 = 0x1bd | 2 << 10
+// Shifts by a number, and what else has its operation in the field of a register.
+const ROL: u32 = 0
+const ROR: u32 = 1
+const SHL: u32 = 4
+const SHR: u32 = 5
+const SAR: u32 = 7
+// With three operands.
+const SHLX: u32 = 0x2f7 | 1 << 10
+const SARX: u32 = 0x2f7 | 2 << 10
+const SHRX: u32 = 0x2f7 | 3 << 10
+const RORX: u32 = 0x3f0 | 3 << 10
+const ANDN: u32 = 0x2f2
+const PEXT: u32 = 0x2f5 | 2 << 10
+const PDEP: u32 = 0x2f5 | 3 << 10
+const MOVUPS: u32 = 0x110
+const MOVUPS_TO: u32 = 0x111
+
+// Conditions.
+const BELOW: u32 = 2
+const NOT_BELOW: u32 = 3
+const ZERO: u32 = 4
+const NOT_ZERO: u32 = 5
+const ABOVE: u32 = 7
+
+/// An operand: a register, or a place in memory.
+@derive(Copy)
+struct Rm {
+    base: u32
+    /// 16: none.
+    index: u32 = 16
+    scale: u32 = 0
+    memory: bool = false
+    /// `disp` is an offset into the code.
+    code: bool = false
+    disp: i64 = 0
+}
+
+@inline
+fn reg(r: u32) -> Rm { Rm { base: r } }
+@inline
+fn near(base: u32, disp: i64) -> Rm { Rm { base, disp, memory: true } }
+@inline
+fn sum(base: u32, index: u32, scale: u32, disp: i64) -> Rm { Rm { base, index, scale, disp, memory: true } }
+@inline
+fn state(offset: u32) -> Rm { near(ST, offset.to_i64() - BIAS) }
+@inline
+fn state_by(index: u32, scale: u32, offset: u32) -> Rm { sum(ST, index, scale, offset.to_i64() - BIAS) }
+@inline
+fn in_code(at: u64) -> Rm { Rm { base: 5, code: true, disp: at.to_i64(), memory: true } }
+
+/// Where the guest's register `r` is, 31 being the stack pointer.
+@inline
+fn home(r: u32) -> Rm { if HOME[r] < 16 { reg(HOME[r]) } else { state(r * 8) } }
+@inline
+fn held(r: u32) -> bool { HOME[r] < 16 }
+
+/// Appends the low `count` bytes of `v`. What follows them in the last words is lost.
+@inline @overflow(wrap)
+fn bytes(mut c: [u32], mut o: guest.Out, v: u64, count: u64) {
+    let i = o.at / 4
+    let k = (o.at & 3) * 8
+    let low = c[i].to_u64() & ((1u64 << k) - 1) | v << k
+    c[i] = low.to_u32()
+    c[i + 1] = (low >> 32).to_u32()
+    if k != 0 { c[i + 2] = (v >> (64 - k)).to_u32() }
+    o.at += count
+}
+
+/// Changes the four bytes at `at`.
+@overflow(wrap)
+fn change(mut c: [u32], at: u64, v: u32) {
+    let i = at / 4
+    let k = (at & 3) * 8
+    if k == 0 {
+        c[i] = v
+        return
+    }
+    let both = c[i].to_u64() | c[i + 1].to_u64() << 32
+    both = both & ~(0xffffffffu64 << k) | v.to_u64() << k
+    c[i] = both.to_u32()
+    c[i + 1] = (both >> 32).to_u32()
+}
+
+/// A short jump forward over code that has less than 128 bytes, taken if `condition` holds. `land` says where it goes.
+fn skip_if(mut c: [u32], mut o: guest.Out, condition: u32) -> u64 {
+    bytes(mut c, mut o, (0x70 | condition).to_u64(), 2)
+    o.at
+}
+fn skip(mut c: [u32], mut o: guest.Out) -> u64 {
+    bytes(mut c, mut o, 0xeb, 2)
+    o.at
+}
+/// The jump that ends at `from` goes here.
+fn land(mut c: [u32], o: guest.Out, from: u64) {
+    let at = from - 1
+    let k = (at & 3).to_u32() * 8
+    c[at / 4] = c[at / 4] & ~(255u32 << k) | (o.at - from).to_u32() << k
+}
+
+/// Makes the branch whose distance is at `at` go to `to`.
+@overflow(wrap)
+fn aim(mut c: [u32], at: u64, to: u64) { change(mut c, at, (to - at - 4).to_u32()) }
+
+/// The block at `at` is no longer the one to run: whoever gets there goes to `to`.
+fn redirect(mut c: [u32], at: u64, to: u64) {
+    let k = (at & 3).to_u32() * 8
+    c[at / 4] = c[at / 4] & ~(255u32 << k) | 0xe9u32 << k
+    aim(mut c, at + 1, to)
+}
+
+/// Whether the guest's control word for floating point only says how to round. Translated code knows nothing else.
+fn rounds_only(fpcr: u64) -> bool { fpcr & ~0xc00000u64 == 0 }
+
+/// The host's control word for the guest's. Up and down have their places the other way round.
+fn control_word(fpcr: u64) -> u64 { 0x1f80 | (fpcr >> 23 & 1) << 13 | (fpcr >> 22 & 1) << 14 }
+
+/// The bytes that name the operands: `r` and `m`. `after` bytes of the instruction follow them.
+@overflow(wrap)
+fn operands(mut c: [u32], mut o: guest.Out, r: u32, m: Rm, after: u64) {
+    let field = (r & 7) << 3
+    if !m.memory {
+        bytes(mut c, mut o, (0xc0 | field | m.base & 7).to_u64(), 1)
+        return
+    }
+    if m.code {
+        let far = m.disp.to_u64() - (o.at + 5 + after)
+        bytes(mut c, mut o, (field | 5).to_u64() | (far & 0xffffffff) << 8, 5)
+        return
+    }
+    let small = m.disp >= -128 && m.disp < 128
+    let mode: u32 = if m.disp == 0 && m.base & 7 != 5 { 0 } else if small { 1 } else { 2 }
+    let v: u64 = 0
+    let n: u64 = 1
+    if m.index < 16 || m.base & 7 == 4 {
+        let index = if m.index < 16 { m.index & 7 } else { 4 }
+        v = (mode << 6 | field | 4 | (m.scale << 6 | index << 3 | m.base & 7) << 8).to_u64()
+        n = 2
+    } else { v = (mode << 6 | field | m.base & 7).to_u64() }
+    let d = m.disp.to_u64()
+    if mode == 1 {
+        v = v | (d & 255) << (n * 8)
+        n += 1
+    } else if mode == 2 {
+        v = v | (d & 0xffffffff) << (n * 8)
+        n += 4
+    }
+    bytes(mut c, mut o, v, n)
+}
+
+/// An instruction with the register `r`, or more of the operation in its place, and `m`; `after` bytes of it follow.
+fn long(mut c: [u32], mut o: guest.Out, op: u32, wide: bool, r: u32, m: Rm, after: u64) {
+    let v: u64 = 0
+    let n: u64 = 0
+    let prefix = op >> 10 & 3
+    if prefix != 0 {
+        v = match prefix { 1 => 0x66, 2 => 0xf3, _ => 0xf2 }
+        n = 8
+    }
+    let rex = (if wide { 8u32 } else { 0 }) | r >> 3 << 2 | (if m.index < 16 { m.index >> 3 << 1 } else { 0 }) | (if m.code { 0 } else { m.base >> 3 })
+    if rex != 0 || op & BYTE != 0 && (r >= 4 || !m.memory && m.base >= 4) {
+        v = v | (0x40 | rex).to_u64() << n
+        n += 8
+    }
+    let table = op >> 8 & 3
+    if table != 0 {
+        v = v | 0x0fu64 << n
+        n += 8
+        if table != 1 {
+            v = v | (if table == 2 { 0x38u64 } else { 0x3a }) << n
+            n += 8
+        }
+    }
+    v = v | (op & 255).to_u64() << n
+    bytes(mut c, mut o, v, n / 8 + 1)
+    operands(mut c, mut o, r, m, after)
+}
+
+@inline
+fn ins(mut c: [u32], mut o: guest.Out, op: u32, wide: bool, r: u32, m: Rm) { long(mut c, mut o, op, wide, r, m, 0) }
+
+/// An instruction with a third operand `v`, a register. `wide` is its bit W, `full` that it works on 256 bits.
+fn vex(mut c: [u32], mut o: guest.Out, op: u32, wide: bool, full: bool, r: u32, v: u32, m: Rm, after: u64) {
+    let table = op >> 8 & 3
+    let low = op >> 10 & 3 | (if full { 4u32 } else { 0 }) | (~v & 15) << 3
+    let x = if m.index < 16 { m.index >> 3 } else { 0 }
+    let base = if m.code { 0 } else { m.base >> 3 }
+    if table == 1 && !wide && x == 0 && base == 0 {
+        bytes(mut c, mut o, (0xc5 | ((r >> 3 ^ 1) << 7 | low) << 8 | (op & 255) << 16).to_u64(), 3)
+    } else {
+        let first = (r >> 3 ^ 1) << 7 | (x ^ 1) << 6 | (base ^ 1) << 5 | table
+        bytes(mut c, mut o, (0xc4 | first << 8 | (low | (if wide { 128u32 } else { 0 })) << 16 | (op & 255) << 24).to_u64(), 4)
+    }
+    operands(mut c, mut o, r, m, after)
+}
+
+fn copy_to(mut c: [u32], mut o: guest.Out, rd: u32, rs: u32) { if rd != rs { ins(mut c, mut o, MOV, true, rd, reg(rs)) } }
+fn load(mut c: [u32], mut o: guest.Out, r: u32, offset: u32) { ins(mut c, mut o, MOV, true, r, state(offset)) }
+fn store(mut c: [u32], mut o: guest.Out, r: u32, offset: u32) { ins(mut c, mut o, MOV_TO, true, r, state(offset)) }
+
+/// m = m op n, where `op` is one of those with two operands. The number has to fit into 32 bits with its sign.
+fn with_number(mut c: [u32], mut o: guest.Out, op: u32, wide: bool, m: Rm, n: i64) {
+    let which = op >> 3
+    if n >= -128 && n < 128 {
+        long(mut c, mut o, 0x83, wide, which, m, 1)
+        bytes(mut c, mut o, n.to_u64() & 255, 1)
+    } else {
+        long(mut c, mut o, 0x81, wide, which, m, 4)
+        bytes(mut c, mut o, n.to_u64() & 0xffffffff, 4)
+    }
+}
+
+fn shift(mut c: [u32], mut o: guest.Out, how: u32, wide: bool, m: Rm, n: u32) {
+    if n == 0 { return }
+    long(mut c, mut o, 0xc1, wide, how, m, 1)
+    bytes(mut c, mut o, n.to_u64(), 1)
+}
+
+/// Whether the number is what 32 bits with their sign say.
+@inline
+fn fits(n: u64) -> bool { n.to_i64() >= -2147483648 && n.to_i64() < 2147483648 }
+
+/// r = n. The host's flags stay as they are.
+fn number(mut c: [u32], mut o: guest.Out, r: u32, n: u64) {
+    if n >> 32 == 0 {
+        if r >= 8 { bytes(mut c, mut o, 0x41, 1) }
+        bytes(mut c, mut o, (0xb8 | r & 7).to_u64() | n << 8, 5)
+    } else if fits(n) {
+        long(mut c, mut o, 0xc7, true, 0, reg(r), 4)
+        bytes(mut c, mut o, n & 0xffffffff, 4)
+    } else {
+        bytes(mut c, mut o, (0x48 | r >> 3 | (0xb8 | r & 7) << 8).to_u64(), 2)
+        bytes(mut c, mut o, n, 8)
+    }
+}
+
+/// A test of bits: the flags are those of m & n.
+fn test_number(mut c: [u32], mut o: guest.Out, wide: bool, m: Rm, n: u32) {
+    if n < 128 && (m.memory || m.base < 4) {
+        long(mut c, mut o, 0xf6, false, 0, m, 1)
+        bytes(mut c, mut o, n.to_u64(), 1)
+        return
+    }
+    long(mut c, mut o, 0xf7, wide, 0, m, 4)
+    bytes(mut c, mut o, n.to_u64(), 4)
+}
+
+/// A jump to `to`, or if that is 0 one to be aimed later. Returns where its distance is.
+fn jump(mut c: [u32], mut o: guest.Out, to: u64) -> u64 {
+    bytes(mut c, mut o, 0xe9, 5)
+    if to != 0 { aim(mut c, o.at - 4, to) }
+    o.at - 4
+}
+
+fn jump_if(mut c: [u32], mut o: guest.Out, condition: u32, to: u64) -> u64 {
+    bytes(mut c, mut o, (0x800f | condition << 8).to_u64(), 6)
+    if to != 0 { aim(mut c, o.at - 4, to) }
+    o.at - 4
+}
+
+fn jump_to(mut c: [u32], mut o: guest.Out, m: Rm) { ins(mut c, mut o, 0xff, false, 4, m) }
+fn push(mut c: [u32], mut o: guest.Out, r: u32) { if r >= 8 { bytes(mut c, mut o, 0x5041 | (r & 7).to_u64() << 8, 2) } else { bytes(mut c, mut o, (0x50 | r).to_u64(), 1) } }
+fn pop(mut c: [u32], mut o: guest.Out, r: u32) { if r >= 8 { bytes(mut c, mut o, 0x5841 | (r & 7).to_u64() << 8, 2) } else { bytes(mut c, mut o, (0x58 | r).to_u64(), 1) } }
+/// r = where the code at `to` is.
+fn place_of(mut c: [u32], mut o: guest.Out, r: u32, to: u64) { ins(mut c, mut o, LEA, true, r, in_code(to)) }
+
+/// The registers that the host's functions expect back, but for rsp.
+priv const KEPT: [u32; 6] = [3, 5, 12, 13, 14, 15]
+
+/// Where the table is that turns what a comparison of floating point leaves in ah into the guest's flags. At a fixed place, as
+/// all blocks need it.
+const COMPARED: u64 = 16
+
+/// The code to get in and out. It is the same for all blocks.
+fn common(mut c: [u32]) -> guest.Common {
+    let o = guest.Out { at: 0 }
+    let made = guest.Common {}
+    // enter(state, where to go, what T2 is there)
+    let over = jump(mut c, mut o, 0)
+    while o.at < COMPARED { bytes(mut c, mut o, 0xcc, 1) }
+    // Greater: C. Less: N. Equal: Z and C. Not to be compared: C and V.
+    for i in 0u64..0x46 { bytes(mut c, mut o, match i { 0 => 0x100, 1 => 0x8000, 0x40 => 0x4100, 0x45 => 0x101, _ => 0 }, 2) }
+    aim(mut c, over, o.at)
+    for r in KEPT { push(mut c, mut o, r) }
+    ins(mut c, mut o, LEA, true, ST, near(7, BIAS))
+    copy_to(mut c, mut o, T0, 6)
+    ins(mut c, mut o, MOV, false, T1, state(guest.FLAGS))
+    shift(mut c, mut o, SHR, false, reg(T1), 28)
+    number(mut c, mut o, 8, FLAG_BITS.to_u64())
+    vex(mut c, mut o, PDEP, false, false, T1, T1, reg(8), 0)
+    store(mut c, mut o, T1, guest.FLAGS)
+    load(mut c, mut o, LEFT, guest.BUDGET)
+    load(mut c, mut o, RUN, guest.RUN_KEPT)
+    for r in 0u32..32u32 { if held(r) { load(mut c, mut o, HOME[r], r * 8) } }
+    jump_to(mut c, mut o, reg(T0))
+    // Looks for the address in T0 in its second place in the table of jumps, and goes there. T1 says where that is, see `go_anywhere`.
+    made.second = o.at
+    ins(mut c, mut o, CMP, true, T0, state_by(T1, 3, guest.JUMPS + 16))
+    let other = jump_if(mut c, mut o, NOT_ZERO, 0)
+    jump_to(mut c, mut o, state_by(T1, 3, guest.JUMPS + 24))
+    aim(mut c, other, o.at)
+    find_code(mut c, mut o)
+    number(mut c, mut o, T1, guest.LOOKUP.to_u64())
+    // T0: the guest's address, T1: why, T2: where to go on.
+    made.leave = o.at
+    store(mut c, mut o, T0, guest.PC)
+    store(mut c, mut o, T1, guest.INFO)
+    store(mut c, mut o, T2, guest.RESUME)
+    store(mut c, mut o, LEFT, guest.BUDGET)
+    store(mut c, mut o, RUN, guest.RUN_KEPT)
+    for r in 0u32..32u32 { if held(r) { store(mut c, mut o, HOME[r], r * 8) } }
+    ins(mut c, mut o, MOV, false, T0, state(guest.FLAGS))
+    number(mut c, mut o, T1, FLAG_BITS.to_u64())
+    vex(mut c, mut o, PEXT, false, false, T0, T0, reg(T1), 0)
+    shift(mut c, mut o, SHL, false, reg(T0), 28)
+    store(mut c, mut o, T0, guest.FLAGS)
+    with_number(mut c, mut o, CMP, true, state(guest.LIVE), 0)
+    let skip = jump_if(mut c, mut o, ZERO, 0)
+    load(mut c, mut o, T0, guest.VECTORS)
+    move_vectors(mut c, mut o, false)
+    // What went wrong with floating point, in the guest's order: invalid, division by 0, overflow, underflow, not exact.
+    ins(mut c, mut o, 0x1ae, false, 3, state(CONTROL_NOW))
+    ins(mut c, mut o, MOV, false, T0, state(CONTROL_NOW))
+    ins(mut c, mut o, MOV, false, T1, reg(T0))
+    with_number(mut c, mut o, AND, false, reg(T1), 1)
+    shift(mut c, mut o, SHR, false, reg(T0), 1)
+    with_number(mut c, mut o, AND, false, reg(T0), 0x1e)
+    ins(mut c, mut o, OR, false, T0, reg(T1))
+    ins(mut c, mut o, 0x09, true, T0, state(guest.FPSR))
+    number(mut c, mut o, T0, 0x1f80)
+    ins(mut c, mut o, MOV_TO, false, T0, state(CONTROL_NOW))
+    ins(mut c, mut o, 0x1ae, false, 2, state(CONTROL_NOW))
+    aim(mut c, skip, o.at)
+    bytes(mut c, mut o, 0x77f8c5, 3) // vzeroupper
+    for i in 0u64..6u64 { pop(mut c, mut o, KEPT[5 - i]) }
+    bytes(mut c, mut o, 0xc3, 1)
+    // Loads the vector registers, then goes to T2.
+    made.vectors = o.at
+    load(mut c, mut o, T0, guest.VECTORS)
+    move_vectors(mut c, mut o, true)
+    ins(mut c, mut o, 0x1ae, false, 2, state(CONTROL))
+    long(mut c, mut o, 0xc7, true, 0, state(guest.LIVE), 4)
+    bytes(mut c, mut o, 1, 4)
+    jump_to(mut c, mut o, reg(T2))
+    made.walk_read = o.at
+    made.find_read = walk_tables(mut c, mut o, false)
+    made.walk_write = o.at
+    made.find_write = walk_tables(mut c, mut o, true)
+    made.end = o.at
+    made
+}
+
+/// The vector registers from where T0 points to where they are used, or back. xmm0 is lost.
+priv fn move_vectors(mut c: [u32], mut o: guest.Out, in: bool) {
+    for v in 0u32..8u32 { vex(mut c, mut o, if in { MOVUPS } else { MOVUPS_TO }, false, false, VECTOR_HOME + v, 0, near(T0, v.to_i64() * 16), 0) }
+    for i in 4u32..16u32 {
+        let there = near(T0, i.to_i64() * 32)
+        let here = state(VECTOR_AT + i * 32)
+        vex(mut c, mut o, MOVUPS, false, true, 0, 0, if in { there } else { here }, 0)
+        vex(mut c, mut o, MOVUPS_TO, false, true, 0, 0, if in { here } else { there }, 0)
+    }
+}
+/// The guest's v0 to v7 are the host's xmm8 to xmm15. The others stay in the state.
+const VECTOR_HOME: u32 = 8
+
+/// Looks for the address in T0 among the code of the pages that are known to be what they were, puts it into a table of jumps,
+/// and goes there. What `code_page` and `note_jump` do, but it need not leave the translated code: after a change to another
+/// process both tables are empty, and hundreds of jumps come by here. Goes on behind this if there is no such code. T1 and T2
+/// are lost.
+priv fn find_code(mut c: [u32], mut o: guest.Out) {
+    let page: u32 = 6
+    let at: u32 = 7
+    let old: u32 = 3
+    for r in [page, at, old] { push(mut c, mut o, r) }
+    // No instruction is there: the kernel has to know.
+    test_number(mut c, mut o, false, reg(T0), 3)
+    let odd = jump_if(mut c, mut o, NOT_ZERO, 0)
+    load(mut c, mut o, T1, guest.TABLES)
+    copy_to(mut c, mut o, page, T0)
+    shift(mut c, mut o, SHR, true, reg(page), 12)
+    ins(mut c, mut o, MOV, false, at, reg(page))
+    with_number(mut c, mut o, AND, false, reg(at), 1023)
+    ins(mut c, mut o, MOV, false, T2, sum(T1, at, 2, 0))
+    // The pages of the bucket. T2 is the number of the next one and 1.
+    let next = o.at
+    ins(mut c, mut o, TEST, false, T2, reg(T2))
+    let none = jump_if(mut c, mut o, ZERO, 0)
+    ins(mut c, mut o, MOV, false, at, reg(T2))
+    shift(mut c, mut o, SHL, false, reg(at), 4)
+    let record = ((guest.PAGES_AT - guest.PAGE_WORDS) * 4).to_i64()
+    ins(mut c, mut o, MOV, false, T2, sum(T1, at, 0, record + 8))
+    ins(mut c, mut o, CMP, true, page, sum(T1, at, 0, record))
+    let _other = jump_if(mut c, mut o, NOT_ZERO, next)
+    ins(mut c, mut o, MOV, false, old, sum(T1, at, 0, record + 12))
+    ins(mut c, mut o, CMP, false, old, state(guest.ROUND * 8))
+    let _older = jump_if(mut c, mut o, NOT_ZERO, next)
+    // Where the code for the instruction starts.
+    shift(mut c, mut o, SHL, false, reg(at), 8)
+    ins(mut c, mut o, MOV, false, T2, reg(T0))
+    with_number(mut c, mut o, AND, false, reg(T2), 4092)
+    ins(mut c, mut o, ADD, true, at, reg(T1))
+    ins(mut c, mut o, MOV, false, T2, sum(at, T2, 0, (guest.STARTS_AT * 4).to_i64() - 4096))
+    ins(mut c, mut o, TEST, false, T2, reg(T2))
+    let absent = jump_if(mut c, mut o, ZERO, 0)
+    ins(mut c, mut o, ADD, true, T2, state(guest.CODE_ADDRESS * 8))
+    // Its first place, or the second one if another address is there. An empty one holds an address of another entry.
+    jump_place(mut c, mut o)
+    ins(mut c, mut o, LEA, true, at, state_by(T1, 3, guest.JUMPS))
+    ins(mut c, mut o, MOV, false, old, near(at, 0))
+    with_number(mut c, mut o, AND, false, reg(old), JUMP_MASK)
+    ins(mut c, mut o, CMP, false, old, reg(T1))
+    let free = jump_if(mut c, mut o, NOT_ZERO, 0)
+    with_number(mut c, mut o, ADD, true, reg(at), 16)
+    aim(mut c, free, o.at)
+    ins(mut c, mut o, MOV_TO, true, T0, near(at, 0))
+    ins(mut c, mut o, MOV_TO, true, T2, near(at, 8))
+    // The first ones are listed.
+    load(mut c, mut o, old, guest.JUMPS_USED * 8)
+    with_number(mut c, mut o, ADD, true, state(guest.JUMPS_USED * 8), 1)
+    with_number(mut c, mut o, CMP, true, reg(old), guest.JUMPS_LISTED.to_i64())
+    let full = jump_if(mut c, mut o, NOT_BELOW, 0)
+    ins(mut c, mut o, SUB, true, at, reg(ST))
+    with_number(mut c, mut o, ADD, true, reg(at), BIAS)
+    shift(mut c, mut o, SHR, true, reg(at), 3)
+    ins(mut c, mut o, MOV_TO, true, at, state_by(old, 3, guest.JUMPS_LIST.to_u32() * 8))
+    aim(mut c, full, o.at)
+    for r in [old, at, page] { pop(mut c, mut o, r) }
+    jump_to(mut c, mut o, reg(T2))
+    for from in [odd, none, absent] { aim(mut c, from, o.at) }
+    for r in [old, at, page] { pop(mut c, mut o, r) }
+}
+
+/// T1 = an eighth of the distance of the first place in the table of jumps for the address in T0: its bits 2 to 12.
+fn jump_place(mut c: [u32], mut o: guest.Out) {
+    ins(mut c, mut o, MOV, false, T1, reg(T0))
+    with_number(mut c, mut o, AND, false, reg(T1), JUMP_MASK)
+}
+const JUMP_MASK: i64 = 2047 * 4
+
+const PLACES: i64 = 4095 * 32
+priv const SECOND: i64 = 2048 * 32
+
+/// r = how far the first place in the TLB for the address in `va` is from its start. The same as `tlb_number`.
+fn place(mut c: [u32], mut o: guest.Out, r: u32, va: u32) {
+    copy_to(mut c, mut o, r, va)
+    shift(mut c, mut o, SHR, true, reg(r), 12)
+    ins(mut c, mut o, XOR, true, r, reg(va))
+    shift(mut c, mut o, SHR, false, reg(r), 7)
+    with_number(mut c, mut o, AND, false, reg(r), PLACES)
+}
+
+/// Lists the place `r`, a distance, among those of the TLB that were filled. T0 and T2 are lost.
+priv fn note_entry(mut c: [u32], mut o: guest.Out, r: u32) {
+    load(mut c, mut o, T0, guest.TLB_USED)
+    with_number(mut c, mut o, ADD, true, state(guest.TLB_USED), 1)
+    with_number(mut c, mut o, CMP, true, reg(T0), guest.TLB_LISTED.to_i64())
+    let full = jump_if(mut c, mut o, NOT_BELOW, 0)
+    ins(mut c, mut o, MOV, false, T2, reg(r))
+    shift(mut c, mut o, SHR, false, reg(T2), 5)
+    ins(mut c, mut o, MOV_TO, true, T2, state_by(T0, 3, guest.TLB_LIST))
+    aim(mut c, full, o.at)
+}
+
+/// Puts the page of the address in ADDRESS into the TLB and goes to T2, or to T0 if the kernel has to see to the page.
+/// T0 to T2, xmm0 and xmm1 are lost.
+/// Returns where to go instead if the access has a slot, whose offset in the state is in T1. The page may only be another
+/// one than the last time.
+priv fn walk_tables(mut c: [u32], mut o: guest.Out, writes: bool) -> u64 {
+    let va: u32 = 6
+    let first: u32 = 7
+    let outs: [u64; 20] = [0; 20]
+    let n: u64 = 0
+    let mine: u32 = if writes { 16 } else { 0 }
+    store(mut c, mut o, T0, guest.FAILED)
+    store(mut c, mut o, T2, guest.RESUME)
+    push(mut c, mut o, va)
+    push(mut c, mut o, first)
+    let inside = o.at
+    load(mut c, mut o, va, guest.ADDRESS)
+    copy_to(mut c, mut o, T0, va)
+    shift(mut c, mut o, SHR, true, reg(T0), 48)
+    outs[n] = jump_if(mut c, mut o, NOT_ZERO, 0)
+    n += 1
+    // The entry. If the page is there already, the access goes on into the next page.
+    place(mut c, mut o, first, va)
+    copy_to(mut c, mut o, T2, va)
+    with_number(mut c, mut o, AND, true, reg(T2), -4096)
+    ins(mut c, mut o, CMP, true, T2, state_by(first, 0, guest.TLB + mine))
+    outs[n] = jump_if(mut c, mut o, ZERO, 0)
+    n += 1
+    // In its second place? Then the two change places. Both are listed already.
+    ins(mut c, mut o, MOV, false, T1, reg(first))
+    with_number(mut c, mut o, XOR, false, reg(T1), SECOND)
+    ins(mut c, mut o, CMP, true, T2, state_by(T1, 0, guest.TLB + mine))
+    let absent = jump_if(mut c, mut o, NOT_ZERO, 0)
+    vex(mut c, mut o, MOVUPS, false, true, 0, 0, state_by(first, 0, guest.TLB), 0)
+    vex(mut c, mut o, MOVUPS, false, true, 1, 0, state_by(T1, 0, guest.TLB), 0)
+    vex(mut c, mut o, MOVUPS_TO, false, true, 0, 0, state_by(T1, 0, guest.TLB), 0)
+    vex(mut c, mut o, MOVUPS_TO, false, true, 1, 0, state_by(first, 0, guest.TLB), 0)
+    let there = jump(mut c, mut o, 0)
+    aim(mut c, absent, o.at)
+    // What is in the first place moves, if there is something.
+    ins(mut c, mut o, MOV, true, T0, state_by(first, 0, guest.TLB))
+    with_number(mut c, mut o, SUB, true, reg(T0), 1)
+    shift(mut c, mut o, SHR, true, reg(T0), 48)
+    let nothing = jump_if(mut c, mut o, NOT_ZERO, 0)
+    vex(mut c, mut o, MOVUPS, false, true, 0, 0, state_by(first, 0, guest.TLB), 0)
+    vex(mut c, mut o, MOVUPS_TO, false, true, 0, 0, state_by(T1, 0, guest.TLB), 0)
+    note_entry(mut c, mut o, T1)
+    aim(mut c, nothing, o.at)
+    load(mut c, mut o, T0, guest.ROOT)
+    for level in 0u32..4u32 {
+        copy_to(mut c, mut o, T1, va)
+        shift(mut c, mut o, SHR, true, reg(T1), 39 - level * 9)
+        with_number(mut c, mut o, AND, false, reg(T1), 511)
+        ins(mut c, mut o, MOV, true, T0, sum(T0, T1, 3, 0))
+        test_number(mut c, mut o, false, reg(T0), 1)
+        outs[n] = jump_if(mut c, mut o, ZERO, 0)
+        n += 1
+        if level < 3 {
+            test_number(mut c, mut o, false, reg(T0), 14)
+            outs[n] = jump_if(mut c, mut o, NOT_ZERO, 0)
+        } else {
+            // For the user, accessed before, and with the right to do this. T2 tells whether the other thing is not allowed.
+            let need: i64 = if writes { 0xd4 } else { 0x52 }
+            ins(mut c, mut o, MOV, false, T2, reg(T0))
+            ins(mut c, mut o, 0xf7, false, 2, reg(T2))
+            test_number(mut c, mut o, false, reg(T2), need.to_u32())
+            outs[n] = jump_if(mut c, mut o, NOT_ZERO, 0)
+            with_number(mut c, mut o, AND, false, reg(T2), if writes { 0x02 } else { 0x84 })
+        }
+        n += 1
+        // The page it names has to be in the memory.
+        shift(mut c, mut o, SHL, true, reg(T0), 10)
+        shift(mut c, mut o, SHR, true, reg(T0), 20)
+        ins(mut c, mut o, CMP, true, T0, state(guest.LIMIT))
+        outs[n] = jump_if(mut c, mut o, NOT_BELOW, 0)
+        n += 1
+        shift(mut c, mut o, SHL, true, reg(T0), 12)
+        ins(mut c, mut o, ADD, true, T0, state(guest.PHYSICAL))
+    }
+    with_number(mut c, mut o, AND, true, reg(va), -4096)
+    ins(mut c, mut o, MOV_TO, true, va, state_by(first, 0, guest.TLB + mine))
+    ins(mut c, mut o, MOV_TO, true, T0, state_by(first, 0, guest.TLB + mine + 8))
+    // The other half is the same page, or empty, but never 0, see `empty_if_unused`.
+    ins(mut c, mut o, TEST, false, T2, reg(T2))
+    let both = jump_if(mut c, mut o, ZERO, 0)
+    number(mut c, mut o, va, guest.EMPTY)
+    load(mut c, mut o, T0, guest.NOBODYS)
+    aim(mut c, both, o.at)
+    ins(mut c, mut o, MOV_TO, true, va, state_by(first, 0, guest.TLB + 16 - mine))
+    ins(mut c, mut o, MOV_TO, true, T0, state_by(first, 0, guest.TLB + 24 - mine))
+    note_entry(mut c, mut o, first)
+    aim(mut c, there, o.at)
+    load(mut c, mut o, T2, guest.RESUME)
+    pop(mut c, mut o, first)
+    pop(mut c, mut o, va)
+    jump_to(mut c, mut o, reg(T2))
+    let failed = o.at
+    for i in 0u64..n { aim(mut c, outs[i], failed) }
+    load(mut c, mut o, T0, guest.FAILED)
+    load(mut c, mut o, T2, guest.RESUME)
+    pop(mut c, mut o, first)
+    pop(mut c, mut o, va)
+    jump_to(mut c, mut o, reg(T0))
+    find_pair(mut c, mut o, mine, inside, failed)
+}
+
+/// Points the slot at the pair for the address in ADDRESS. If the page is not there either, walks on `inside`.
+priv fn find_pair(mut c: [u32], mut o: guest.Out, mine: u32, inside: u64, failed: u64) -> u64 {
+    let va: u32 = 6
+    let pair: u32 = 7
+    let start = o.at
+    store(mut c, mut o, T0, guest.FAILED)
+    store(mut c, mut o, T2, guest.RESUME)
+    push(mut c, mut o, va)
+    push(mut c, mut o, pair)
+    load(mut c, mut o, va, guest.ADDRESS)
+    copy_to(mut c, mut o, T2, va)
+    with_number(mut c, mut o, AND, true, reg(T2), -4096)
+    let found: [u64; 2] = [0; 2]
+    for i in 0u64..2u64 {
+        place(mut c, mut o, pair, va)
+        if i == 1 { with_number(mut c, mut o, XOR, false, reg(pair), SECOND) }
+        ins(mut c, mut o, LEA, true, pair, state_by(pair, 0, guest.TLB + mine))
+        ins(mut c, mut o, CMP, true, T2, near(pair, 0))
+        found[i] = jump_if(mut c, mut o, ZERO, 0)
+    }
+    // Nowhere yet. The walk fills the first place.
+    place(mut c, mut o, pair, va)
+    ins(mut c, mut o, LEA, true, pair, state_by(pair, 0, guest.TLB + mine))
+    ins(mut c, mut o, MOV_TO, true, pair, state_by(T1, 0, 0))
+    let _walk = jump(mut c, mut o, inside)
+    for i in 0u64..2u64 { aim(mut c, found[i], o.at) }
+    ins(mut c, mut o, MOV, true, T0, state_by(T1, 0, 0))
+    ins(mut c, mut o, MOV_TO, true, pair, state_by(T1, 0, 0))
+    ins(mut c, mut o, SUB, true, T0, reg(pair))
+    // The slot was right: the access goes on into the next page.
+    let right = jump_if(mut c, mut o, ZERO, 0)
+    // From one page to the next is how it should be. Anything else counts.
+    with_number(mut c, mut o, CMP, true, reg(T0), -32)
+    let next = jump_if(mut c, mut o, ZERO, 0)
+    ins(mut c, mut o, MOV, false, pair, reg(T1))
+    shift(mut c, mut o, SHR, false, reg(pair), 2)
+    ins(mut c, mut o, MOVZX16, false, T0, state_by(pair, 0, guest.WRONG))
+    with_number(mut c, mut o, ADD, false, reg(T0), 1)
+    ins(mut c, mut o, MOV_TO | O66, false, T0, state_by(pair, 0, guest.WRONG))
+    shift(mut c, mut o, SHR, false, reg(T0), guest.WRONG_BITS)
+    let limit = jump_if(mut c, mut o, NOT_ZERO, 0)
+    aim(mut c, next, o.at)
+    load(mut c, mut o, T2, guest.RESUME)
+    pop(mut c, mut o, pair)
+    pop(mut c, mut o, va)
+    jump_to(mut c, mut o, reg(T2))
+    aim(mut c, limit, o.at)
+    ins(mut c, mut o, XOR, false, T0, reg(T0))
+    ins(mut c, mut o, MOV_TO | O66, false, T0, state_by(pair, 0, guest.WRONG))
+    aim(mut c, right, o.at)
+    store(mut c, mut o, T1, guest.WANDERED)
+    let _failed = jump(mut c, mut o, failed)
+    start
+}

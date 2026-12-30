@@ -1,0 +1,553 @@
+/// The guest's instructions that compute with general registers, for an x86-64 processor.
+namespace guest.x64
+
+/// Moves the host's register `r` to the guest's `rd`. No flags change.
+fn give(mut c: [u32], mut b: guest.Block, rd: u32, r: u32) {
+    if rd == 31 { return }
+    if held(rd) { copy_to(mut c, mut b.o, HOME[rd], r) } else { store(mut c, mut b.o, r, rd * 8) }
+}
+
+/// r = r op n for any number, of which only 32 bits count if not `wide`. T2 may be lost. The sign flag is only right if `signs`.
+fn with_any(mut c: [u32], mut b: guest.Block, op: u32, wide: bool, r: u32, n: u64, signs: bool) {
+    let low = n.to_u32().to_i32().to_i64()
+    if !wide { with_number(mut c, mut b.o, op, false, reg(r), low) } else if op == AND && n >> (if signs { 31 } else { 32 }) == 0 {
+        with_number(mut c, mut b.o, op, false, reg(r), low)
+    } else if fits(n) { with_number(mut c, mut b.o, op, true, reg(r), low) } else {
+        number(mut c, mut b.o, T2, n)
+        ins(mut c, mut b.o, op, true, r, reg(T2))
+    }
+}
+
+/// The number that a logical instruction has.
+@overflow(wrap)
+fn logical_number(w: u32) -> u64 {
+    let imms = guest.bits(w, 10, 6)
+    let size: u32 = 64
+    if guest.bits(w, 22, 1) == 0 {
+        size = 32
+        while imms & size != 0 { size = size / 2 }
+    }
+    let ones = (imms & (size - 1)) + 1
+    let one: u64 = if ones == 64 { ~0u64 } else { (1u64 << ones.to_u64()) - 1 }
+    let turn = guest.bits(w, 16, 6) & (size - 1)
+    let all: u64 = if size == 64 { ~0u64 } else { (1u64 << size.to_u64()) - 1 }
+    if turn != 0 { one = (one >> turn.to_u64() | one << (size - turn).to_u64()) & all }
+    while size < 64 {
+        one = one | one << size.to_u64()
+        size = size * 2
+    }
+    if w >> 31 == 1 { one } else { one & 0xffffffff }
+}
+
+fn immediate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
+    let wide = w >> 31 == 1
+    let opc = guest.bits(w, 29, 2)
+    let rd = guest.bits(w, 0, 5)
+    let rn = guest.bits(w, 5, 5)
+    match guest.bits(w, 23, 3) {
+        2 => {
+            let n = guest.bits(w, 10, 12).to_i64() << (guest.bits(w, 22, 1) * 12).to_i64()
+            let subtracts = opc & 2 != 0
+            if opc & 1 == 0 {
+                let by = if subtracts { 0 - n } else { n }
+                if rd == rn && rd != 31 && !held(rd) && wide && b.flags == 0 {
+                    with_number(mut c, mut b.o, ADD, true, home(rd), by)
+                    return guest.ON
+                }
+                let from = base(mut c, mut b, rn, T0)
+                let d = if rd == 31 { SP } else { target(rd, T0) }
+                add_number(mut c, mut b, wide, d, from, by)
+                if rd == 31 {
+                    // Adding a multiple of 16 to the stack pointer keeps it one.
+                    if rn != 31 || n & 15 != 0 || !wide { check_stack(mut c, mut p, mut b) }
+                } else { keep(mut c, mut b, rd, T0) }
+                return guest.ON
+            }
+            if rd == 31 && subtracts {
+                let from = home(rn)
+                if n == 0 && !from.memory { ins(mut c, mut b.o, TEST, wide, from.base, from) } else { with_number(mut c, mut b.o, CMP, wide, from, n) }
+            } else {
+                let from = base(mut c, mut b, rn, T0)
+                let d = target(rd, T0)
+                copy_to(mut c, mut b.o, d, from)
+                with_number(mut c, mut b.o, if subtracts { SUB } else { ADD }, wide, reg(d), n)
+                keep(mut c, mut b, rd, T0)
+            }
+            flags_set(m, page, mut c, mut p, mut b, if subtracts { BORROW } else { CARRY })
+        }
+        4 => {
+            let n = logical_number(w)
+            if opc == 3 && rd == 31 {
+                if rn == 31 { ins(mut c, mut b.o, XOR, false, T0, reg(T0)) } else if !wide || n >> 31 == 0 {
+                    test_number(mut c, mut b.o, false, home(rn), n.to_u32())
+                } else if fits(n) { test_number(mut c, mut b.o, true, home(rn), n.to_u32()) } else {
+                    number(mut c, mut b.o, T0, n)
+                    ins(mut c, mut b.o, TEST, true, T0, home(rn))
+                }
+                flags_set(m, page, mut c, mut p, mut b, CARRY)
+                return guest.ON
+            }
+            if opc == 1 && rn == 31 && rd != 31 {
+                set(mut c, mut b, rd, n)
+                return guest.ON
+            }
+            let d = if rd == 31 && opc != 3 { SP } else { target(rd, T0) }
+            let from = value(mut c, mut b, rn, T0)
+            copy_to(mut c, mut b.o, d, from)
+            with_any(mut c, mut b, match opc { 1 => OR, 2 => XOR, _ => AND }, wide, d, n, opc == 3)
+            if rd == 31 && opc != 3 { check_stack(mut c, mut p, mut b) } else { keep(mut c, mut b, rd, T0) }
+            if opc == 3 { flags_set(m, page, mut c, mut p, mut b, CARRY) }
+        }
+        5 => {
+            let at = (guest.bits(w, 21, 2) * 16).to_u64()
+            let n = guest.bits(w, 5, 16).to_u64() << at
+            if opc == 3 && !(b.known_until == b.pc && b.known_register == rd) {
+                if rd == 31 { return guest.ON }
+                let from = value(mut c, mut b, rd, T0)
+                ins(mut c, mut b.o, MOV, wide, T0, reg(from))
+                shift(mut c, mut b.o, ROR, wide, reg(T0), at.to_u32())
+                bytes(mut c, mut b.o, 0xb866 | n >> at << 16, 4) // mov ax, n
+                shift(mut c, mut b.o, ROL, wide, reg(T0), at.to_u32())
+                give(mut c, mut b, rd, T0)
+                return guest.ON
+            }
+            if opc == 3 { n = n | b.known & ~(0xffffu64 << at) } else if opc == 0 { n = ~n }
+            if !wide { n = n & 0xffffffff }
+            set(mut c, mut b, rd, n)
+            b.known = n
+            b.known_register = rd
+            b.known_until = b.pc + 4
+        }
+        6 => bitfield(mut c, mut b, w, wide, opc)
+        _ => {
+            let by = guest.bits(w, 10, 6)
+            let rm = guest.bits(w, 16, 5)
+            if rn == rm {
+                let d = target(rd, T0)
+                let from = operand(mut c, mut b, rm, T0)
+                vex(mut c, mut b.o, RORX, wide, false, d, 0, from, 1)
+                bytes(mut c, mut b.o, by.to_u64(), 1)
+                keep(mut c, mut b, rd, T0)
+                return guest.ON
+            }
+            let from = operand(mut c, mut b, rm, T0)
+            ins(mut c, mut b.o, MOV, wide, T0, from)
+            if by != 0 {
+                let above = value(mut c, mut b, rn, T1)
+                long(mut c, mut b.o, 0x1ac, wide, above, reg(T0), 1)
+                bytes(mut c, mut b.o, by.to_u64(), 1)
+            }
+            give(mut c, mut b, rd, T0)
+        }
+    }
+    guest.ON
+}
+
+/// SBFM, BFM and UBFM, which are all shifts by a number and all extensions.
+@overflow(wrap)
+priv fn bitfield(mut c: [u32], mut b: guest.Block, w: u32, wide: bool, opc: u32) {
+    let rd = guest.bits(w, 0, 5)
+    let rn = guest.bits(w, 5, 5)
+    let r = guest.bits(w, 16, 6)
+    let s = guest.bits(w, 10, 6)
+    let size: u32 = if wide { 64 } else { 32 }
+    if opc == 1 {
+        if rd == 31 { return }
+        let count = if s >= r { s - r + 1 } else { s + 1 }
+        let mask: u64 = if count == 64 { ~0u64 } else { (1u64 << count.to_u64()) - 1 }
+        let from = value(mut c, mut b, rn, T0)
+        copy_to(mut c, mut b.o, T0, from)
+        if s >= r { shift(mut c, mut b.o, SHR, wide, reg(T0), r) } else {
+            shift(mut c, mut b.o, SHL, wide, reg(T0), size - r)
+            mask = mask << (size - r).to_u64()
+        }
+        with_any(mut c, mut b, AND, wide, T0, mask, false)
+        ins(mut c, mut b.o, MOV, wide, T1, home(rd))
+        with_any(mut c, mut b, AND, wide, T1, ~mask, false)
+        ins(mut c, mut b.o, OR, wide, T0, reg(T1))
+        give(mut c, mut b, rd, T0)
+        return
+    }
+    let signs = opc == 0
+    let d = target(rd, T0)
+    if is_extension(w) {
+        let from = operand(mut c, mut b, rn, T0)
+        let op = match s { 7 => BYTE | (if signs { MOVSX8 } else { MOVZX8 }), 15 => if signs { MOVSX16 } else { MOVZX16 }, _ => if signs && wide { MOVSXD } else { MOV } }
+        ins(mut c, mut b.o, op, signs && wide, d, from)
+        keep(mut c, mut b, rd, T0)
+        return
+    }
+    let from = value(mut c, mut b, rn, T0)
+    copy_to(mut c, mut b.o, d, from)
+    let right = if signs { SAR } else { SHR }
+    if s >= r && s == size - 1 {
+        if r == 0 { if !wide { ins(mut c, mut b.o, MOV, false, d, reg(d)) } } else { shift(mut c, mut b.o, right, wide, reg(d), r) }
+    } else if s >= r && !signs && s - r < 31 {
+        shift(mut c, mut b.o, SHR, wide, reg(d), r)
+        with_number(mut c, mut b.o, AND, false, reg(d), ((1u64 << (s - r + 1).to_u64()) - 1).to_i64())
+    } else {
+        // To the top, and back to where it belongs.
+        let up = size - 1 - s
+        shift(mut c, mut b.o, SHL, wide, reg(d), up)
+        shift(mut c, mut b.o, right, wide, reg(d), if s >= r { up + r } else { up - (size - r) })
+    }
+    keep(mut c, mut b, rd, T0)
+}
+
+/// The guest's register `rm`, shifted by a number. T1 may be lost, and the flags.
+priv fn shifted(mut c: [u32], mut b: guest.Block, w: u32, wide: bool) -> Rm {
+    let by = guest.bits(w, 10, 6)
+    let from = operand(mut c, mut b, guest.bits(w, 16, 5), T1)
+    if by == 0 { return from }
+    ins(mut c, mut b.o, MOV, wide, T1, from)
+    shift(mut c, mut b.o, match guest.bits(w, 22, 2) { 0 => SHL, 1 => SHR, 2 => SAR, _ => ROR }, wide, reg(T1), by)
+    reg(T1)
+}
+
+fn register(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
+    let wide = w >> 31 == 1
+    let rd = guest.bits(w, 0, 5)
+    let rn = guest.bits(w, 5, 5)
+    let rm = guest.bits(w, 16, 5)
+    let opc = guest.bits(w, 29, 2)
+    if guest.bits(w, 28, 1) == 0 {
+        if guest.bits(w, 24, 1) == 0 {
+            logical(m, page, mut c, mut p, mut b, w)
+            return guest.ON
+        }
+        let subtracts = opc & 2 != 0
+        let sets = opc & 1 == 1
+        let op = if subtracts { SUB } else { ADD }
+        if guest.bits(w, 21, 1) == 1 {
+            // With an extended register, and stack pointers.
+            let by = guest.bits(w, 10, 3)
+            let x = extended(mut c, mut b, rm, guest.bits(w, 13, 3), wide)
+            if by > 0 && (subtracts || sets || by > 3) {
+                copy_to(mut c, mut b.o, T1, x)
+                shift(mut c, mut b.o, SHL, wide, reg(T1), by)
+                x = T1
+                by = 0
+            }
+            let n = base(mut c, mut b, rn, T0)
+            if sets {
+                sum_or_less(m, page, mut c, mut p, mut b, op, wide, rd, n, reg(x))
+                return guest.ON
+            }
+            let d = if rd == 31 { SP } else { target(rd, T0) }
+            if subtracts { compute(mut c, mut b, SUB, wide, d, n, reg(x), false) } else { ins(mut c, mut b.o, LEA, wide, d, sum(n, x, by, 0)) }
+            if rd == 31 { check_stack(mut c, mut p, mut b) } else { keep(mut c, mut b, rd, T0) }
+            return guest.ON
+        }
+        if !sets && is_sum(w) {
+            let n = value(mut c, mut b, rn, T0)
+            let x = value(mut c, mut b, rm, T1)
+            let d = target(rd, T0)
+            let by = guest.bits(w, 10, 6)
+            if d == n && by == 0 && b.flags == 0 { ins(mut c, mut b.o, ADD, wide, d, reg(x)) } else { ins(mut c, mut b.o, LEA, wide, d, sum(n, x, by, 0)) }
+            keep(mut c, mut b, rd, T0)
+            return guest.ON
+        }
+        let x = shifted(mut c, mut b, w, wide)
+        let n = value(mut c, mut b, rn, T0)
+        if sets { sum_or_less(m, page, mut c, mut p, mut b, op, wide, rd, n, x) } else {
+            compute(mut c, mut b, op, wide, target(rd, T0), n, x, !subtracts)
+            keep(mut c, mut b, rd, T0)
+        }
+        return guest.ON
+    }
+    let op = guest.bits(w, 21, 4)
+    if op >= 8 {
+        multiply(mut c, mut b, w, wide, op)
+        return guest.ON
+    }
+    match op {
+        0 => {
+            // With the carry of the guest's flags.
+            let kind = if opc & 2 != 0 { BORROW } else { CARRY }
+            want(mut c, mut b, kind)
+            let n = value(mut c, mut b, rn, T0)
+            let x = operand(mut c, mut b, rm, T1)
+            compute(mut c, mut b, if opc & 2 != 0 { SBB } else { ADC }, wide, target(rd, T0), n, x, opc & 2 == 0)
+            keep(mut c, mut b, rd, T0)
+            if opc & 1 == 1 { flags_set(m, page, mut c, mut p, mut b, kind) } else { b.flags = 0 }
+        }
+        2 => compare_if(m, page, mut c, mut p, mut b, w, wide)
+        4 => choose(mut c, mut b, w, wide)
+        _ => return if opc & 2 != 0 { one_source(mut c, mut b, w, wide) } else { two_sources(mut c, mut b, w, wide) }
+    }
+    guest.ON
+}
+
+/// rd = n op x with the flags of that, or only the flags if there is no rd.
+priv fn sum_or_less(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, op: u32, wide: bool, rd: u32, n: u32, x: Rm) {
+    if rd == 31 && op == SUB { ins(mut c, mut b.o, CMP, wide, n, x) } else {
+        compute(mut c, mut b, op, wide, target(rd, T0), n, x, op == ADD)
+        keep(mut c, mut b, rd, T0)
+    }
+    flags_set(m, page, mut c, mut p, mut b, if op == SUB { BORROW } else { CARRY })
+}
+
+/// AND, ORR and EOR with a shifted register, or with all its bits turned over.
+priv fn logical(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) {
+    let wide = w >> 31 == 1
+    let rd = guest.bits(w, 0, 5)
+    let rn = guest.bits(w, 5, 5)
+    let rm = guest.bits(w, 16, 5)
+    let opc = guest.bits(w, 29, 2)
+    let turned = guest.bits(w, 21, 1) == 1
+    if is_move(w) {
+        if rm == 31 { set(mut c, mut b, rd, 0) } else if wide && held(rm) { give(mut c, mut b, rd, HOME[rm]) } else {
+            ins(mut c, mut b.o, MOV, wide, target(rd, T0), home(rm))
+            keep(mut c, mut b, rd, T0)
+        }
+        return
+    }
+    let x = shifted(mut c, mut b, w, wide)
+    let d = target(rd, T0)
+    if turned && (opc == 0 || opc == 3) {
+        if x.memory {
+            ins(mut c, mut b.o, MOV, true, T1, x)
+            x = reg(T1)
+        }
+        let n = operand(mut c, mut b, rn, T0)
+        vex(mut c, mut b.o, ANDN, wide, false, d, x.base, n, 0)
+        keep(mut c, mut b, rd, T0)
+    } else if turned {
+        ins(mut c, mut b.o, MOV, wide, T1, x)
+        ins(mut c, mut b.o, 0xf7, wide, 2, reg(T1))
+        if rn == 31 && opc == 1 { give(mut c, mut b, rd, T1) } else {
+            let n = value(mut c, mut b, rn, T0)
+            compute(mut c, mut b, if opc == 1 { OR } else { XOR }, wide, d, n, reg(T1), true)
+            keep(mut c, mut b, rd, T0)
+        }
+    } else {
+        let n = value(mut c, mut b, rn, T0)
+        if opc == 3 && rd == 31 { ins(mut c, mut b.o, TEST, wide, n, x) } else {
+            compute(mut c, mut b, match opc { 1 => OR, 2 => XOR, _ => AND }, wide, d, n, x, true)
+            keep(mut c, mut b, rd, T0)
+        }
+    }
+    if opc == 3 { flags_set(m, page, mut c, mut p, mut b, CARRY) }
+}
+
+/// CCMP and CCMN: the flags of a comparison if a condition holds, and given ones otherwise.
+priv fn compare_if(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, wide: bool) {
+    let x = condition(mut c, mut b, guest.bits(w, 12, 4))
+    let kind = if w >> 30 & 1 == 1 { BORROW } else { CARRY }
+    let rn = guest.bits(w, 5, 5)
+    let rm = guest.bits(w, 16, 5)
+    let other = if x == ALWAYS { 0 } else { skip_if(mut c, mut b.o, x ^ 1) }
+    let n = value(mut c, mut b, rn, T0)
+    if kind == CARRY {
+        copy_to(mut c, mut b.o, T0, n)
+        n = T0
+    }
+    let op = if kind == CARRY { ADD } else { CMP }
+    if guest.bits(w, 11, 1) == 1 { with_number(mut c, mut b.o, op, wide, reg(n), rm.to_i64()) } else {
+        let with = operand(mut c, mut b, rm, T1)
+        ins(mut c, mut b.o, op, wide, n, with)
+    }
+    if other != 0 {
+        let over = skip(mut c, mut b.o)
+        land(mut c, b.o, other)
+        let carry = guest.bits(w, 1, 1) ^ (if kind == BORROW { 1u32 } else { 0 })
+        number(mut c, mut b.o, T0, (guest.bits(w, 2, 2) << 14 | carry << 8 | w & 1).to_u64())
+        bytes(mut c, mut b.o, 0x9e7f04, 3) // add al, 127; sahf
+        land(mut c, b.o, over)
+    }
+    flags_set(m, page, mut c, mut p, mut b, kind)
+}
+
+/// CSEL and its kin: rn if a condition holds, or else rm, one more than it, or its bits turned over, or both. Keeps the flags.
+priv fn choose(mut c: [u32], mut b: guest.Block, w: u32, wide: bool) {
+    let rd = guest.bits(w, 0, 5)
+    let rn = guest.bits(w, 5, 5)
+    let rm = guest.bits(w, 16, 5)
+    let how = guest.bits(w, 30, 1) * 2 + guest.bits(w, 10, 1)
+    let x = condition(mut c, mut b, guest.bits(w, 12, 4))
+    if x == ALWAYS {
+        let from = operand(mut c, mut b, rn, T0)
+        ins(mut c, mut b.o, MOV, wide, T0, from)
+        give(mut c, mut b, rd, T0)
+        return
+    }
+    if rn == 31 && rm == 31 && how == 1 {
+        ins(mut c, mut b.o, SET | x ^ 1 | BYTE, false, 0, reg(T0))
+        ins(mut c, mut b.o, MOVZX8 | BYTE, false, target(rd, T0), reg(T0))
+        keep(mut c, mut b, rd, T0)
+        return
+    }
+    let first = operand(mut c, mut b, rn, T1)
+    if how == 0 && rd != 31 && held(rd) && rm != 31 {
+        let d = HOME[rd]
+        if rn == rd { ins(mut c, mut b.o, CMOV | x ^ 1, wide, d, home(rm)) } else {
+            ins(mut c, mut b.o, MOV, true, d, home(rm))
+            ins(mut c, mut b.o, CMOV | x, wide, d, first)
+        }
+        return
+    }
+    if rm == 31 { number(mut c, mut b.o, T0, match how { 1 => 1, 2 => ~0u64, _ => 0 }) } else {
+        ins(mut c, mut b.o, MOV, true, T0, home(rm))
+        if how >= 2 { ins(mut c, mut b.o, 0xf7, true, 2, reg(T0)) }
+        if how & 1 == 1 { ins(mut c, mut b.o, LEA, true, T0, near(T0, 1)) }
+    }
+    ins(mut c, mut b.o, CMOV | x, wide, T0, first)
+    give(mut c, mut b, rd, T0)
+}
+
+priv fn multiply(mut c: [u32], mut b: guest.Block, w: u32, wide: bool, op: u32) {
+    let rd = guest.bits(w, 0, 5)
+    let rn = guest.bits(w, 5, 5)
+    let rm = guest.bits(w, 16, 5)
+    let ra = guest.bits(w, 10, 5)
+    if op == 10 || op == 14 {
+        // The upper half of 128 bits.
+        let n = value(mut c, mut b, rn, T0)
+        copy_to(mut c, mut b.o, T0, n)
+        let with = operand(mut c, mut b, rm, T1)
+        ins(mut c, mut b.o, 0xf7, true, if op == 10 { 5 } else { 4 }, with)
+        give(mut c, mut b, rd, T2)
+        return
+    }
+    let n = operand(mut c, mut b, rn, T1)
+    let with = operand(mut c, mut b, rm, T0)
+    if op == 8 {
+        ins(mut c, mut b.o, MOV, wide, T1, n)
+        ins(mut c, mut b.o, IMUL, wide, T1, with)
+    } else {
+        // Two registers of 32 bits.
+        let extends = if op == 9 { MOVSXD } else { MOV }
+        ins(mut c, mut b.o, extends, op == 9, T1, n)
+        ins(mut c, mut b.o, extends, op == 9, T0, with)
+        ins(mut c, mut b.o, IMUL, true, T1, reg(T0))
+    }
+    let less = guest.bits(w, 15, 1) == 1
+    if ra == 31 {
+        if less { ins(mut c, mut b.o, 0xf7, wide, 3, reg(T1)) }
+        give(mut c, mut b, rd, T1)
+        return
+    }
+    if less {
+        ins(mut c, mut b.o, MOV, true, T0, home(ra))
+        ins(mut c, mut b.o, SUB, wide, T0, reg(T1))
+        give(mut c, mut b, rd, T0)
+    } else {
+        ins(mut c, mut b.o, ADD, wide, T1, home(ra))
+        give(mut c, mut b, rd, T1)
+    }
+}
+
+priv fn two_sources(mut c: [u32], mut b: guest.Block, w: u32, wide: bool) -> u32 {
+    let rd = guest.bits(w, 0, 5)
+    let rn = guest.bits(w, 5, 5)
+    let rm = guest.bits(w, 16, 5)
+    let code = guest.bits(w, 10, 6)
+    if code >= 16 {
+        // CRC32C, which the host knows. The other polynomial is left to the emulator.
+        if code < 20 { return guest.NOT_DONE }
+        let from = operand(mut c, mut b, rm, T1)
+        let old = value(mut c, mut b, rn, T0)
+        ins(mut c, mut b.o, MOV, false, T0, reg(old))
+        if code == 21 { bytes(mut c, mut b.o, 0x66, 1) }
+        ins(mut c, mut b.o, OF2 | (if code == 20 { 0x2f0 | BYTE } else { 0x2f1 }), code == 23, T0, from)
+        give(mut c, mut b, rd, T0)
+        return guest.ON
+    }
+    if code >= 8 {
+        let by = value(mut c, mut b, rm, T1)
+        if code == 11 {
+            copy_to(mut c, mut b.o, T1, by)
+            let from = value(mut c, mut b, rn, T0)
+            copy_to(mut c, mut b.o, T0, from)
+            ins(mut c, mut b.o, 0xd3, wide, ROR, reg(T0))
+            // A turn by 0 leaves the upper half as it was.
+            if !wide { ins(mut c, mut b.o, MOV, false, T0, reg(T0)) }
+            give(mut c, mut b, rd, T0)
+            return guest.ON
+        }
+        let from = operand(mut c, mut b, rn, T0)
+        vex(mut c, mut b.o, match code { 8 => SHLX, 9 => SHRX, _ => SARX }, wide, false, target(rd, T0), by, from, 0)
+        keep(mut c, mut b, rd, T0)
+        return guest.ON
+    }
+    // Divisions, where the guest knows no errors: by 0 is 0, and the smallest number by -1 is itself.
+    let from = operand(mut c, mut b, rm, T1)
+    ins(mut c, mut b.o, MOV, wide, T1, from)
+    let n = value(mut c, mut b, rn, T0)
+    ins(mut c, mut b.o, MOV, wide, T0, reg(n))
+    ins(mut c, mut b.o, TEST, wide, T1, reg(T1))
+    let zero = skip_if(mut c, mut b.o, ZERO)
+    let minus: u64 = 0
+    if code == 3 {
+        with_number(mut c, mut b.o, CMP, wide, reg(T1), -1)
+        minus = skip_if(mut c, mut b.o, ZERO)
+        if wide { bytes(mut c, mut b.o, 0x9948, 2) } else { bytes(mut c, mut b.o, 0x99, 1) }
+        ins(mut c, mut b.o, 0xf7, wide, 7, reg(T1))
+    } else {
+        ins(mut c, mut b.o, XOR, false, T2, reg(T2))
+        ins(mut c, mut b.o, 0xf7, wide, 6, reg(T1))
+    }
+    let done = skip(mut c, mut b.o)
+    let too: u64 = 0
+    if minus != 0 {
+        land(mut c, b.o, minus)
+        ins(mut c, mut b.o, 0xf7, wide, 3, reg(T0))
+        too = skip(mut c, mut b.o)
+    }
+    land(mut c, b.o, zero)
+    number(mut c, mut b.o, T0, 0)
+    land(mut c, b.o, done)
+    if too != 0 { land(mut c, b.o, too) }
+    give(mut c, mut b, rd, T0)
+    guest.ON
+}
+
+/// T0 = its bytes the other way round.
+priv fn turn_bytes(mut c: [u32], mut b: guest.Block, wide: bool) { if wide { bytes(mut c, mut b.o, 0xc80f48, 3) } else { bytes(mut c, mut b.o, 0xc80f, 2) } }
+
+priv fn one_source(mut c: [u32], mut b: guest.Block, w: u32, wide: bool) -> u32 {
+    let rd = guest.bits(w, 0, 5)
+    let code = guest.bits(w, 10, 6)
+    let from = operand(mut c, mut b, guest.bits(w, 5, 5), T0)
+    if code == 4 {
+        ins(mut c, mut b.o, LZCNT, wide, target(rd, T0), from)
+        keep(mut c, mut b, rd, T0)
+        return guest.ON
+    }
+    if code == 1 && wide { return guest.NOT_DONE }
+    ins(mut c, mut b.o, MOV, wide, T0, from)
+    match code {
+        0 => {
+            turn_bytes(mut c, mut b, wide)
+            // Within each byte halves change places, then quarters, then bits.
+            for (mask, by) in [(0x0f0f0f0f0f0f0f0fu64, 4u32), (0x3333333333333333, 2), (0x5555555555555555, 1)] {
+                copy_to(mut c, mut b.o, T1, T0)
+                shift(mut c, mut b.o, SHR, true, reg(T1), by)
+                number(mut c, mut b.o, T2, if wide { mask } else { mask & 0xffffffff })
+                ins(mut c, mut b.o, AND, true, T1, reg(T2))
+                ins(mut c, mut b.o, AND, true, T0, reg(T2))
+                shift(mut c, mut b.o, SHL, true, reg(T0), by)
+                ins(mut c, mut b.o, OR, true, T0, reg(T1))
+            }
+        }
+        1 => {
+            turn_bytes(mut c, mut b, false)
+            shift(mut c, mut b.o, ROR, false, reg(T0), 16)
+        }
+        2 => {
+            turn_bytes(mut c, mut b, wide)
+            if wide { shift(mut c, mut b.o, ROR, true, reg(T0), 32) }
+        }
+        3 => turn_bytes(mut c, mut b, true)
+        _ => {
+            // How many bits below the highest one are like it.
+            copy_to(mut c, mut b.o, T1, T0)
+            shift(mut c, mut b.o, SAR, wide, reg(T1), 1)
+            ins(mut c, mut b.o, XOR, wide, T0, reg(T1))
+            ins(mut c, mut b.o, LZCNT, wide, T0, reg(T0))
+            with_number(mut c, mut b.o, SUB, false, reg(T0), 1)
+        }
+    }
+    give(mut c, mut b, rd, T0)
+    guest.ON
+}

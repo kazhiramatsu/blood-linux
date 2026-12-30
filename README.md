@@ -23,13 +23,13 @@ The idea comes from goccy's [go-linux](https://github.com/goccy/go-linux), which
   <img alt="Run time, memory and starting times from the first commit to the latest" src="../kpi/progress-light.svg">
 </picture>
 
-GitHub Actions measures all of this again on every push to `main`, on Linux on ARM. The numbers are in [KPI.md](../kpi/KPI.md) and the data behind the charts is in [history.tsv](../kpi/history.tsv), both on the `kpi` branch.
+GitHub Actions measures all of this again on every push to `main`, on Linux on ARM. It also checks the same conditions on Linux on x86-64, without charts. The numbers are in [KPI.md](../kpi/KPI.md) and the data behind the charts is in [history.tsv](../kpi/history.tsv), both on the `kpi` branch.
 
 unkernel runs in Node.js here, with its JIT, and go-linux with its JIT for basic blocks. All three run the same BusyBox on a kernel with one processor.
 
 ## Usage
 
-You need Linux on ARM, Git, curl, cpio, clang with lld, and 11 GB of memory for the build, which takes about five minutes.
+You need Linux on ARM, or on x86-64 with AVX2, Git, curl, cpio, clang with lld, and 11 GB of memory for the build, which takes about five minutes.
 
 ```sh
 ./harness.sh setup   # download the pinned Blood, wasm2blood and unkernel into .tools
@@ -78,7 +78,7 @@ Three machines work on each new snapshot before it is ready:
 
 ### The guest's processor
 
-Guest and host are both arm64, so most instructions are copied as they are, with some registers renumbered. What touches memory cannot be copied: the guest's addresses are its own, and every access has to go through the page tables that the guest's kernel keeps.
+On an arm64 host, most instructions are copied as they are, with some registers renumbered. What touches memory cannot be copied: the guest's addresses are its own, and every access has to go through the page tables that the guest's kernel keeps.
 
 - **Memory**: a table of 4,096 entries says where the guest's pages are, with two places for each page, so that two pages in use never drive each other out. Each access remembers the entry that it needed last and only checks that it is still the right one, which takes five instructions. Several accesses with the same base register share one check. When the entry is missing, translated code walks the kernel's page tables itself.
 - **Control flow**: up to 12 blocks are translated in one go, and blocks jump to each other directly. Returns and indirect jumps go through a hash table.
@@ -86,11 +86,13 @@ Guest and host are both arm64, so most instructions are copied as they are, with
 - **Kept code**: machines that boot run the same programs each time, so the first one can leave its translated code in a file for the others (`LINUX_CODE`). A snapshot has its own. Pages from there are compared as well before they run, and a file only fits the build that made it.
 - **What it does not know** goes to unkernel's emulator, one instruction at a time.
 
-Mistakes here show up as random crashes in the guest, so `cpu/test` compares translated code with the processor itself: each instruction, random sequences, compiled C functions, and whole BusyBox programs whose pages move while they run.
+An x86-64 host has another translator for the instructions themselves (`cpu/guest/x64*.blood`); all of the above is the same. The host has only 16 general registers, so the nine that programs use most stay in registers, and the others in memory. The guest's flags are the host's as long as nothing in between needs them, and are only written down if someone may read them later. Where the two processors compute differently, the result decides: if it is not a number, does not fit, or lies just at the border of an underflow, the emulator does that instruction again.
+
+Mistakes here show up as random crashes in the guest, so `cpu/test` compares translated code with the processor itself: each instruction, random sequences, compiled C functions, and whole BusyBox programs whose pages move while they run. An x86-64 processor cannot say what is right, so there the tests compare with what one on ARM has written down.
 
 ## What works
 
-- **Hosts**: Linux on ARM. The translator of the guest's code also passes its tests on macOS on ARM, but the whole machine has not been tried there. On x86-64 there is no translator yet, so the guest's code is interpreted.
+- **Hosts**: Linux on ARM and on x86-64. The translator of the guest's code also passes its tests on macOS on ARM, but the whole machine has not been tried there. On x86-64 processors without AVX2, BMI2 or FMA the guest's code is interpreted.
 - **The guest**: one processor, a console, and an initramfs with BusyBox, and 256 MB of memory.
 - **Missing**: disks, network, more than one processor, x86-64 programs. unkernel and go-linux have all of these.
 
@@ -105,7 +107,7 @@ These conditions must hold in every workload, and CI fails if one is missed:
 Beyond that, a machine should start almost like a process: within 2.5 times the time that BusyBox `sh` takes natively. CI also fails if a value gets worse than in the previous commit; times are compared with the latest one that was measured on the same processor. [KPI.md](../kpi/KPI.md) shows which conditions hold at the moment.
 
 ```sh
-./harness.sh check            # types, lints, and the guest's processor against the host's
+./harness.sh check            # types, lints, and the guest's processor against the host's; x86-64 needs --notes
 ./harness.sh translator       # build only the translator of the guest's code (seconds)
 ./harness.sh measure          # measure and judge the KPIs, draw the charts
 ./harness.sh definitions      # how each KPI is measured
