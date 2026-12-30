@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <libkern/OSCacheControl.h>
@@ -63,8 +62,7 @@ static void *map_at(uint64_t place, size_t by, size_t size, int prot) {
 // Translated code kept in a file, each part at a multiple of PART: this head, then all the code, the tables up to where the code of
 // the last page starts and the copies of the pages. Each is one mapping. The file has to be
 // from this build, which whoever names it sees to: then the code that all blocks share is what this one would make.
-enum { PART = 16384, SLOT_COUNT = 4000 }; // SLOT_COUNT as in emit.blood.
-#define TRANSLATED "translated 11"
+enum { PART = 16384 };
 typedef struct {
     char magic[16];
     uint64_t host, next_word, next_page, round, next_slot, slots, common, walks, finds;
@@ -87,7 +85,7 @@ static void pieces(piece p[PIECES]) {
 uint64_t wasm2blood_guest_save(int f, uint64_t at) {
     if (ready <= 0) return 0;
     memset(&head, 0, sizeof head);
-    head = (kept){TRANSLATED, state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS]};
+    head = (kept){"translated 13", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS]};
     piece p[PIECES];
     pieces(p);
     uint64_t to = at + PART;
@@ -126,23 +124,14 @@ static int take(int f, uint64_t from, piece p, int runs) {
 /// Takes the translated code in the file `f` at `at`, if it is for a processor like this one. Before `begin`.
 void wasm2blood_guest_load(int f, uint64_t at) {
     const char *wanted = getenv("LINUX_JIT");
-    struct stat file;
-    if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || fstat(f, &file) || file.st_size < PART
-        || at > (uint64_t)file.st_size - PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
-        || memcmp(head.magic, TRANSLATED, sizeof TRANSLATED) || head.host != features()
-        || !head.next_word || head.next_word >= CODE_WORDS * 4ul / UNIT || head.next_page > PAGES
-        || head.next_slot > head.slots || head.slots > SLOT_COUNT) { close(f); return; }
+    if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
+        || strcmp(head.magic, "translated 13") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
     void *memory[4];
     uint64_t size[4], from = at + PART;
     wasm2blood_guest_memory(memory, size);
     if (!state) { close(f); return; }
     piece p[PIECES];
     pieces(p);
-    // mmap can succeed beyond the end of a short file and then fault
-    // on the first access. Check all pieces before replacing any pages.
-    uint64_t end = from;
-    for (int i = 0; i < PIECES; i++) end += p[i].size;
-    if (end > (uint64_t)file.st_size) { close(f); return; }
     for (int i = 0; i < PIECES; i++) {
         if (p[i].size && !take(f, from, p[i], !i)) {
 #if defined(__linux__)

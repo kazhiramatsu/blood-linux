@@ -160,6 +160,8 @@ priv fn ready_slots(mut s: [u64], count: u64) {
 /// The TLB and the table of jumps are 0 here, and entries for the address 0 are only right in the place that belongs to it. So
 /// these are the only ones to empty.
 @export("wasm2blood_cpu_empty") pub fn empty(mut s: [u64]) {
+    empty_pair(mut s, STACK_PAIR.to_u64() / 8)
+    empty_pair(mut s, STACK_PAIR.to_u64() / 8 + 2)
     for page in [0u64, TLB_SECOND] {
         empty_pair(mut s, tlb_entry(page))
         empty_pair(mut s, tlb_entry(page) + 2)
@@ -215,6 +217,9 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
     let count = s[CHANGED]
     if count == 0 { return }
     s[CHANGED] = 0
+    // A remap or permission change can affect either stack mapping.
+    empty_pair(mut s, STACK_PAIR.to_u64() / 8)
+    empty_pair(mut s, STACK_PAIR.to_u64() / 8 + 2)
     if count > CHANGES_MOST {
         flush(mut s, mut p, 0, ~0u64)
         return

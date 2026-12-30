@@ -274,7 +274,7 @@ fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u3
     if !run.ok { return false }
     let rn = bits(w, 5, 5)
     let va = address(mut c, mut b, rn, run.low)
-    check(mut c, mut p, mut b, va, (run.high - run.low).to_u32(), run.writes, rn == 31 && run.low & 15 == 0)
+    check(mut c, mut p, mut b, va, (run.high - run.low).to_u32(), run.writes, rn == 31, run.low)
     let of = PARTS_AT + (b.parts - 1) * PART_WORDS + PART_SIZE
     p[of] = p[of] | 4096
     add(mut c, mut b.o, RUN, va, T2, 0)
@@ -450,15 +450,21 @@ fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
 /// processor need not know the address to get there, and goes on with a guess while it computes one from the other.
 /// The slot may lead to any page, also to the next one, so both ends of the access have to be in it. For one that is a
 /// multiple of its size a single mask tells; others lose their slot.
-fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: bool, stack: bool = false) {
+fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: bool, stack: bool = false, offset: i64 = 0) {
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let busy = b.pc <= b.run_last && b.run_last != 0
-    // Translated code keeps SP aligned. For multiples of 16 from SP
-    // the single mask still checks the full page and the low four bits.
-    let masked = size & (size - 1) == 0 && (size <= 8 || size == 64 || busy || stack && size == 16)
+    let masked = size & (size - 1) == 0 && (size <= 8 || size == 64 || busy)
     let half: u32 = if writes { 1 } else { 0 }
-    if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
+    if stack && (offset & 15) + size.to_i64() <= 16 {
+        // SP stays 16-byte aligned. A span within one such group
+        // cannot cross a page, even with a negative displacement.
+        let pair = STACK_PAIR + half * 16
+        load(mut c, mut b.o, T1, pair)
+        load(mut c, mut b.o, T2, pair + 8)
+        put(mut c, mut b.o, 0xcb400000 | va << 16 | 12 << 10 | T1 << 5 | T1)
+        slot = STACK_PAIR / 8
+    } else if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
         number_of(mut c, mut b.o, T1, va)
         add(mut c, mut b.o, T1, ST, T1, 5)
         put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
@@ -663,7 +669,7 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
     } else {
         va = address(mut c, mut b, rn, if way == 1 { 0 } else { n })
     }
-    check(mut c, mut p, mut b, va, 1u32 << scale, writes, !indexed && rn == 31 && (way == 1 || n & 15 == 0))
+    check(mut c, mut p, mut b, va, 1u32 << scale, writes, !indexed && rn == 31, if way == 1 { 0 } else { n })
     access(mut c, mut b, w, va, rt)
     if way & 1 == 1 { write_back(mut c, mut p, mut b, rn, n) }
     ON
@@ -682,7 +688,7 @@ fn pair(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let scale = if fp { opc + 2 } else { 2 + (opc >> 1) }
     let n = signed(w, 15, 7) << scale.to_i64()
     let va = address(mut c, mut b, rn, if way == 1 { 0 } else { n })
-    check(mut c, mut p, mut b, va, 2u32 << scale, !loads, rn == 31 && (way == 1 || n & 15 == 0))
+    check(mut c, mut p, mut b, va, 2u32 << scale, !loads, rn == 31, if way == 1 { 0 } else { n })
     add(mut c, mut b.o, T0, va, T2, 0)
     let form = 0x29000000 | w & 0xc4400000 | T0 << 5
     if fp {
@@ -1102,11 +1108,31 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
             jump(mut c, mut b.o, b.common.vectors)
         }
         MISS_READ | MISS_WRITE => {
-            store(mut c, mut b.o, p[at + PART_REGISTER], ADDRESS)
+            let va = p[at + PART_REGISTER]
+            let slot = p[at + PART_SIZE] >> 16
+            if slot == STACK_PAIR / 8 {
+                // Populate the fast pair only after checking the primary
+                // TLB entry with the requested access permission.
+                let half: u32 = if why == MISS_WRITE { 1 } else { 0 }
+                number_of(mut c, mut b.o, T1, va)
+                add(mut c, mut b.o, T1, ST, T1, 5)
+                put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
+                put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
+                sub(mut c, mut b.o, T1, va, T1)
+                put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
+                let miss = b.o.at
+                put(mut c, mut b.o, 0xb5000000 | T1)
+                put(mut c, mut b.o, 0xd34cfc00 | va << 5 | T1)
+                store(mut c, mut b.o, T1, STACK_PAIR + half * 16)
+                store(mut c, mut b.o, T2, STACK_PAIR + half * 16 + 8)
+                jump(mut c, mut b.o, from + 1)
+                let _other = aim(mut c, miss, b.o.at)
+                slot = 0
+            }
+            store(mut c, mut b.o, va, ADDRESS)
             let here = b.o.at
             put(mut c, mut b.o, 0x10000000 | T2)
             let _ok = aim(mut c, here, back)
-            let slot = p[at + PART_SIZE] >> 16
             if slot != 0 { number(mut c, mut b.o, T1, slot.to_u64() * 8) }
             // Its page may be known to the kernel already. If not, on behind the jump.
             put(mut c, mut b.o, 0x10000040 | T0)
