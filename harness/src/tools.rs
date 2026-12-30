@@ -1,7 +1,7 @@
 //! Pinned outside tools, all kept in `.tools` inside the project, and the paths of what is built.
 //! Only `cargo harness setup` uses the network, and every download is checked against its SHA-256 or its commit.
 
-use crate::{Result, fail};
+use crate::{Result, fail, release};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -9,9 +9,8 @@ use std::{
     process::Command,
 };
 
-const BLOOD: &str = "0.0.26";
 /// The translator from WebAssembly to Blood.
-const WASM2BLOOD: (&str, &str) = ("https://github.com/kazhiramatsu/wasm2blood.git", "dde1622a33d4c21187562c9430925538dbff758f");
+const WASM2BLOOD: (&str, &str) = ("https://github.com/kazhiramatsu/wasm2blood.git", "926cff823423011676e4845cee0a0a4bb8d17e12");
 /// The kernel, and the JavaScript host that it is compared with.
 const UNKERNEL: &str = "https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261211-8c60aa6.tgz";
 const UNKERNEL_SHA: &str = "8171889657a74a951d824f1bc9ab8b0347b3f124aa313a3cf4f6acd64ec75a74";
@@ -83,20 +82,22 @@ impl Tools {
     pub fn setup(&self) -> Result<()> {
         fs::create_dir_all(self.dir.join("bin"))?;
         fs::create_dir_all(self.dir.join("home"))?;
-        if !self.dir.join("blood/blood").exists() {
-            let (platform, sha) = match (std::env::consts::OS, std::env::consts::ARCH) {
-                ("macos", "aarch64") => ("macos-arm64", "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"),
-                ("linux", "aarch64") => ("linux-arm64", "5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"),
-                ("linux", "x86_64") => ("linux-x86_64", "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"),
-                (os, arch) => return fail(format!("Blood {BLOOD} has no build for {os} {arch}")),
-            };
-            let archive = self.download(&format!("https://github.com/anomalyco/blood/releases/download/v{BLOOD}/blood-{BLOOD}-{platform}.tar.gz"), sha)?;
+        let (compiler, built) = (self.dir.join("blood"), self.dir.join("bin"));
+        if compiler.exists() && !output(self.blood().arg("--version"))?.starts_with(&format!("blood {} ", release::version())) {
+            // What another version has built goes with it.
+            fs::remove_dir_all(&compiler)?;
+            fs::remove_dir_all(&built)?;
+            fs::create_dir_all(&built)?;
+        }
+        if !compiler.exists() {
+            let (url, sha) = release::archive()?;
+            let archive = self.download(&url, sha)?;
             let unpacked = self.dir.join("unpack");
             fs::create_dir_all(&unpacked)?;
             run(Command::new("tar").arg("xzf").arg(&archive).arg("-C").arg(&unpacked))?;
             // The archive may or may not have a top-level directory.
             let inner = fs::read_dir(&unpacked)?.filter_map(|e| Some(e.ok()?.path())).find(|p| p.join("blood").is_file());
-            fs::rename(inner.unwrap_or(unpacked), self.dir.join("blood"))?;
+            fs::rename(inner.unwrap_or(unpacked), &compiler)?;
             fs::remove_file(archive)?;
         }
         println!("{}", output(self.blood().arg("--version"))?.trim());

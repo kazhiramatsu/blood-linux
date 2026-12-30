@@ -11,6 +11,7 @@ mod measure;
 mod order;
 mod process;
 mod profile;
+mod release;
 mod tools;
 
 use std::{
@@ -38,6 +39,7 @@ usage: cargo harness COMMAND
   record --results FILE --out DIR  add measured results to the history in DIR, draw the charts
   render --out DIR                 draw the charts again from the data in DIR
   definitions                      print what each KPI means
+  blood [--update]                 is there a newer release of Blood? --update pins it
   profile starts|WORKLOAD          where the time goes (Linux with `perf`)
 
 `build` takes several minutes and 11 GB of memory. The heavy commands are meant for GitHub Actions (.github/workflows/ci.yml).
@@ -88,6 +90,7 @@ fn dispatch(args: Vec<String>) -> Result<ExitCode> {
                 measure::start(&tools, &tools.build().join("snapshot"))?;
             }
         }
+        Some("blood") => release::check(&tools, args.iter().any(|a| a == "--update"))?,
         Some("definitions") => print!("{}", kpi::definitions()),
         _ => {
             print!("{USAGE}");

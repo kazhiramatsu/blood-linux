@@ -28,7 +28,7 @@ jobs:
           path: |
             target/machine/libkernel.a
             target/machine/kernel.stamp
-          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('machine/host.blood', 'harness/src/kernel.rs', 'harness/src/tools.rs') }}
+          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/src/kernel.rs', 'harness/src/tools.rs') }}
       - name: Install perf
         run: |
           sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null

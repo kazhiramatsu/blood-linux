@@ -18,7 +18,7 @@ runs:
           .tools/bin
           .tools/unkernel
           ~/.cargo/registry
-        key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/src/tools.rs', 'Cargo.lock') }}
+        key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'harness/src/tools.rs', 'Cargo.lock') }}
     - name: Linker
       if: runner.os == 'Linux'
       shell: bash

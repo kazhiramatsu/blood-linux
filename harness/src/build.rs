@@ -1,7 +1,7 @@
 //! Builds the machine: the translated kernel, the translator of the guest's code, and the test of the latter.
 
 use crate::{
-    Result, fail, kernel, order,
+    Result, fail, kernel, order, release,
     tools::{Tools, output, run},
 };
 use std::{fs, path::Path, process::Command};
@@ -51,12 +51,12 @@ fn workspace(tools: &Tools) -> Result<()> {
     Ok(fs::create_dir_all(tools.build())?)
 }
 
-/// The kernel. Takes several minutes and 11 GB of memory, so it is kept until something that it is made from changes.
+/// The kernel. Takes several minutes and 11 GB of memory, so it is kept until something that it is made from or with changes.
 pub fn kernel(tools: &Tools) -> Result<()> {
     let build = tools.build();
     kernel::translate(tools)?;
     let stamp = build.join("kernel.stamp");
-    let now = fingerprint(&build.join("kernel"))?;
+    let now = format!("{} {}", release::version(), fingerprint(&build.join("kernel"))?);
     if tools.library("kernel").exists() && fs::read_to_string(&stamp).is_ok_and(|old| old == now) {
         return Ok(());
     }

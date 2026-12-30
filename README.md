@@ -109,9 +109,12 @@ cargo harness check         # formatting, lints, and the guest's processor again
 cargo harness translator    # build only the translator of the guest's code (seconds)
 cargo harness measure       # measure and judge the KPIs, draw the charts
 cargo harness definitions   # how each KPI is measured
+cargo harness blood         # is there a newer release of Blood? --update pins it
 ```
 
 `build` and `measure` are heavy, so normally leave them to GitHub Actions.
+
+Blood is released almost daily. If there is a newer version than the pinned one, a daily run on GitHub Actions tests and measures blood-linux with it.
 
 ## Licence
 
