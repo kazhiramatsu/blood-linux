@@ -201,7 +201,7 @@ fn trial_client(port: u64, password: str) needs { Machine } fails { Failure } {
             for k in 0..2 {
                 let j = (i + k) % 2
                 let executable = if j == 0 { name.clone() } else { "$root/$name" }
-                let args = ["-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres"]
+                let args: Vec<str> = ["-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres"]
                 let p = program(executable, args)
                 if !simple {
                     p = p.with(["-XqAtw", "-v", "ON_ERROR_STOP=1", "-c", "SELECT current_database(), current_user, current_setting('server_version_num')::int / 10000, inet_server_port();"])
