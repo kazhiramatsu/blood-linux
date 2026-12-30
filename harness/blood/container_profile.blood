@@ -133,7 +133,7 @@ priv fn profile_copy(revs: [Revision], dir: str) needs { Machine } fails { Failu
     payload[payload.len() - 1] = 23
     let digest = linux.digest(payload)
     write_bytes("$dir/context/payload", payload)?
-    write_text("$dir/context/Dockerfile", "FROM alpine:latest\nCOPY payload /payload\nCMD [\"/bin/sha256sum\",\"/payload\"]\n")?
+    write_text("$dir/context/Dockerfile", "FROM alpine:latest\nCOPY payload /payload\nCMD [\"/bin/busybox\",\"sha256sum\",\"/payload\"]\n")?
     let samples = [ImageTimes {}, ImageTimes {}]
     let expected = ""
     for i in 0..12 {
