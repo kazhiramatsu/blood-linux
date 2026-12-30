@@ -29,21 +29,26 @@ priv fn docker_loads(blood: Program, native: Program, dir: str, name: str, mut r
     image.tags = [name.clone()]
     let archive = "$dir/alpine.tar"
     write_bytes(archive, image.save() catch { e => fail runtime_error(e) })?
-    let (a, b) = (ImageTimes {}, ImageTimes {})
+    let (a, b) = (Imports {}, Imports {})
     for i in 0..12 {
         let order = if i % 2 == 0 { [true, false] } else { [false, true] }
         for own in order {
             let cli = if own { blood.clone() } else { native.clone() }
             let u = measure(cli.clone().with(["load", "-i", archive.clone()]), "")?
+            let p = cli.clone().with(["run", "--rm", "--pull", "never", "--network", "none", name.clone(), "/bin/echo", "ready"])
+            let ignored = Imports {}
+            if i == 0 { ignored.record(u, p)? }
+            else if own { a.record(u, p)? }
+            else { b.record(u, p)? }
             let layers = output(cli.clone().with(["image", "inspect", "--format", "{{json .RootFS.Layers}}", name.clone()]))?
             if layers.trim() != std.json.encode(image.diffs) { fail bad("docker load changed the image layers") }
-            if i > 0 {
-                if own { a.ms.push(u.ms) } else { b.ms.push(u.ms) }
-            }
             if i != 11 { run(cli.with(["image", "rm", name.clone()]))? }
         }
     }
-    image_pair(a, b, "docker.load", "docker CLI load", "docker", mut r)
+    // The client counters omit work in the two servers.
+    a.clients_only()
+    b.clients_only()
+    report_imports(a, b, "docker", "docker", mut r)
 }
 
 priv fn docker_sample(op: str, p: Program, mut times: ImageTimes) needs { Machine } fails { Failure } {

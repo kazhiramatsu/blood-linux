@@ -55,9 +55,10 @@ const FILES: f64 = 0.15
 
 // The two series time different interfaces. A native Docker comparison
 // includes the Docker CLI on both sides. Do not mix the two numerators.
-const CONTAINER_OPS: [(str, str); 8] = [
+const CONTAINER_OPS: [(str, str); 10] = [
     ("build", "Dockerfile build"), ("start", "Alpine to first output"), ("exit", "Alpine through exit"),
-    ("exec", "Live exec"), ("load", "OCI import"), ("ready", "PostgreSQL TCP ready"),
+    ("exec", "Live exec"), ("load", "OCI import"), ("first", "First start after import"),
+    ("total", "Import plus first start"), ("ready", "PostgreSQL TCP ready"),
     ("query", "First SQL from launch"), ("connect", "New psql connection and SELECT")
 ]
 
@@ -80,6 +81,8 @@ priv fn container_method(op: str, cli: bool) -> str {
             else { "Five running Alpine machines per tool and 31 new command sessions each after warmup, through /bin/echo ready exiting successfully" }
         "load" => if cli { "Eleven docker load calls on the same archive, removing the tag between imports. Layers may remain cached" }
             else { "Eleven imports of the same local Alpine archive into empty stores, including verification on blood-linux and EROFS conversion on go-linux" }
+        "first" => "Eleven starts to first output immediately after import. Each pair uses the same archive"
+        "total" => "Median of eleven per-trial sums of import and first start to output, excluding image inspection and deletion"
         "ready" => "Five empty PostgreSQL 16 databases, from local image to TCP readiness detected by pg_isready"
         "query" => "From the same five launches through the first authenticated SQL response"
         _ => "Five new psql clients on running servers, including TCP, SCRAM authentication, SELECT and exit"
@@ -476,7 +479,7 @@ priv fn container_details(r: Results) -> str {
         }
         if prefix == "image" {
             out.push("\n| Million user instructions through exit | blood-linux | go-linux |\n|---|---:|---:|\n")
-            for (op, what) in [("build", "Build"), ("start", "Run"), ("load", "OCI import")] {
+            for (op, what) in [("build", "Build"), ("start", "Run"), ("load", "OCI import"), ("first", "First start after import"), ("total", "Import plus first start")] {
                 out.push("| $what | ${cell(r.number("image.$op.blood.minstr"), 1)} | ${cell(r.number("image.$op.golinux.minstr"), 1)} |\n")
             }
         }
