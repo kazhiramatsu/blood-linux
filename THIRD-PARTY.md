@@ -2,7 +2,7 @@
 
 This repository holds only blood-linux's own code, which is under the GPL, version 2 or later ([LICENSE](LICENSE)). It contains no part of Linux, BusyBox or unkernel, neither as source nor translated or compiled.
 
-`cargo harness setup` and `cargo harness build` download and make the rest on your machine, in the directories `.tools` and `target`, which Git ignores.
+`./harness.sh setup` and `./harness.sh build` download and make the rest on your machine, in the directories `.tools` and `target`, which Git ignores.
 
 ## What the built machine contains
 
@@ -27,8 +27,7 @@ Translating the kernel to another language does not change its licence. These ar
 
 These are used to build, test or compare, and are not part of the machine:
 
-- [Blood](https://blood-lang.org) 0.0.26, the compiler. Its runtime library is linked into what it builds.
+- [Blood](https://blood-lang.org) 0.0.27, the compiler. Its runtime library is linked into what it builds.
 - [wasm2blood](https://github.com/kazhiramatsu/wasm2blood), which translates WebAssembly to Blood.
 - [go-linux](https://github.com/goccy/go-linux) v0.4.1 (MIT) with [linuxwasm2go](https://github.com/goccy/linuxwasm2go) (GPL-2.0-only), only for measuring.
 - [Node.js](https://nodejs.org), only for measuring.
-- The Rust crates in `Cargo.lock`, for the harness.

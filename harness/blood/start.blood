@@ -1,0 +1,38 @@
+namespace harness
+
+// Starts programs that answer within a millisecond, again and again. `harness/programs/start.c` does that and takes the times.
+
+/// A program, and what it is told at once. It answers with a line that ends in "ready" or begins with "Linux ".
+struct Starter { name: str, program: Program, input: str = "" }
+
+/// What a program did in all of its starts: the ms until it answered and until it ended, and its peak memory in MB.
+struct Starts { name: str, answer: Vec<f64>, end: Vec<f64>, peak: Vec<f64> }
+
+fn Starts.new(name: str) -> Starts { Starts { name: name.clone(), answer: [], end: [], peak: [] } }
+
+/// The program that starts others, and what it has to be told for this.
+fn Tools.starter(t: Tools, all: Vec<Starter>, rounds: u64) -> Program needs { Machine } fails { Failure } {
+    let start = t.build("start")
+    make_dir(t.build(""))?
+    run(program("clang", ["-O2", t.at("harness/programs/start.c"), "-o", start.clone()]))?
+    let p = program(start, ["$rounds"])
+    for s in all { p = p.with([s.name.clone(), s.input.clone()]).with(s.program.environment).with([s.program.path.clone()]).with(s.program.arguments).with(["---"]) }
+    p
+}
+
+/// Starts them by turns, so that the state of the host is the same for all of them.
+fn Tools.take_turns(t: Tools, all: Vec<Starter>, rounds: u64) -> Vec<Starts> needs { Machine } fails { Failure } {
+    let found: Vec<Starts> = []
+    for s in all { found.push(Starts.new(s.name)) }
+    for line in output(t.starter(all, rounds)?)?.lines() {
+        let w = line.split(" ")
+        for s in mut found {
+            if s.name != w[0] { continue }
+            s.answer.push(number(w[1])?)
+            s.end.push(number(w[2])?)
+            // Linux counts in units of 1024 bytes, macOS in bytes.
+            s.peak.push(number(w[3])? * (if std.os.linux() { 1024.0 } else { 1.0 }) / 1e6)
+        }
+    }
+    found
+}

@@ -12,9 +12,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   profile:
     name: Profile
@@ -28,20 +25,20 @@ jobs:
           path: |
             target/machine/libkernel.a
             target/machine/kernel.stamp
-          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/src/kernel.rs', 'harness/src/tools.rs') }}
+          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
       - name: Install perf
         run: |
           sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
           sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-      - run: cargo harness build
-      - run: cargo harness profile starts
+      - run: ./harness.sh build
+      - run: ./harness.sh profile starts
       # These take their time. The message of the commit asks for them.
       - name: Each workload
         if: contains(github.event.head_commit.message, 'workloads')
-        run: for name in loop clock spawn file; do echo "Run cargo harness profile $name"; cargo harness profile $name; done
+        run: for name in loop clock spawn file; do echo "Run ./harness.sh profile $name"; ./harness.sh profile $name; done
       - name: The order of functions
         if: contains(github.event.head_commit.message, 'order')
         timeout-minutes: 3
         run: |
-          time cargo harness profile order
+          time ./harness.sh profile order
           echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"

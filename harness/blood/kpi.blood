@@ -1,0 +1,330 @@
+namespace harness
+
+// The KPIs: what each one means, its limit, and how a run is judged.
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Has to hold. The harness fails otherwise.
+    Must
+    /// A goal. Missing it is reported, not failed; getting worse than the previous commit fails.
+    Goal
+    /// Written down only.
+    Record
+}
+
+@derive(Copy)
+pub enum Limit { Below(f64), AtMost(f64), AtLeast(f64) }
+
+/// How a KPI comes from the raw numbers. Of two tools, blood-linux is divided by the other one, so below 1 is better.
+pub enum Value {
+    /// How many workloads there are.
+    Workloads
+    /// One of the raw numbers.
+    Number(str)
+    /// One raw number divided by another.
+    Ratio { over: str, under: str }
+    /// The worst ratio, or the geometric mean, over the workloads.
+    Worst { tool: str, base: str, what: str }
+    Mean { tool: str, base: str, what: str }
+}
+
+pub struct Kpi {
+    id: str
+    title: str
+    kind: Kind
+    limit: Limit
+    /// How much worse than the previous commit still counts as noise, as a fraction.
+    noise: f64
+    how: str
+    value: Value
+}
+
+const TIME: f64 = 0.15
+const COUNT: f64 = 0.05
+const MEMORY: f64 = 0.10
+/// Most of what a machine from a snapshot takes are pages of files. How many the system maps along with a page that is needed
+/// depends on how they lie in its cache: one and the same commit took 8.2 MB in one run and 8.6 in the next.
+const FILES: f64 = 0.15
+
+fn kpis() -> Vec<Kpi> {
+    [
+        Kpi {
+            id: "workloads", title: "Workloads", kind: .Record, limit: .AtLeast(6.0), noise: 0.0
+            how: "Number of workloads that the KPIs for speed cover. When it changes, those are not compared with the previous commit"
+            value: .Workloads
+        }
+        Kpi {
+            id: "host", title: "Processor of the host", kind: .Record, limit: .AtLeast(0.0), noise: 0.0
+            how: "The part number that Linux reports. GitHub's hosts differ in speed, so times are compared with the latest earlier commit measured on the same processor"
+            value: .Number("host.cpu")
+        }
+        Kpi {
+            id: "correct", title: "Wrong results", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "How often the output of a workload differs between blood-linux, unkernel and go-linux"
+            value: .Number("mismatches")
+        }
+        Kpi {
+            id: "boots", title: "Failed boots", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "Of 40 boots, half of them with random addresses and every other one with code from an earlier boot, those that did not get to a shell and a clean end. One more machine has to show what is typed, and what a program writes, before the line ends"
+            value: .Number("boots.failed")
+        }
+        Kpi {
+            id: "cpu", title: "Failed processor tests", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "Of 7 tests that compare translated code with the processor itself: every instruction on registers, every load and store, those that fail, code that has moved, random sequences, compiled functions, and whole programs whose pages move while they run"
+            value: .Number("cpu.failed")
+        }
+        Kpi {
+            id: "time.worst", title: "Run time vs unkernel (worst)", kind: .Must, limit: .Below(1.0), noise: TIME
+            how: "Worst time ratio among the workloads. Both sides translate the guest's code at run time"
+            value: .Worst { tool: "blood", base: "unkernel", what: "ms" }
+        }
+        Kpi {
+            id: "time.mean", title: "Run time vs unkernel (mean)", kind: .Goal, limit: .AtMost(0.25), noise: TIME
+            how: "Geometric mean of the same ratios"
+            value: .Mean { tool: "blood", base: "unkernel", what: "ms" }
+        }
+        Kpi {
+            id: "golinux.time.worst", title: "Run time vs go-linux (worst)", kind: .Must, limit: .Below(1.0), noise: TIME
+            how: "Worst time ratio among the workloads to go-linux with its JIT for basic blocks. Below 1, blood-linux is faster in every one of them"
+            value: .Worst { tool: "blood", base: "golinux", what: "ms" }
+        }
+        Kpi {
+            id: "golinux.time.mean", title: "Run time vs go-linux (mean)", kind: .Goal, limit: .AtMost(0.70), noise: TIME
+            how: "Geometric mean of the same ratios"
+            value: .Mean { tool: "blood", base: "golinux", what: "ms" }
+        }
+        Kpi {
+            id: "emulator.time.worst", title: "Run time vs unkernel, both interpreting (worst)", kind: .Must, limit: .Below(1.0), noise: TIME
+            how: "Worst time ratio when neither side translates the guest's code. This compares the code of wasm2blood with that of V8"
+            value: .Worst { tool: "blood0", base: "unkernel0", what: "ms" }
+        }
+        Kpi {
+            id: "emulator.time.mean", title: "Run time vs unkernel, both interpreting (mean)", kind: .Goal, limit: .AtMost(0.60), noise: TIME
+            how: "Geometric mean of the same ratios"
+            value: .Mean { tool: "blood0", base: "unkernel0", what: "ms" }
+        }
+        Kpi {
+            id: "memory.worst", title: "Peak memory vs unkernel (worst)", kind: .Must, limit: .Below(1.0), noise: MEMORY
+            how: "Worst ratio of the maximum RSS of the process that holds the machine"
+            value: .Worst { tool: "blood", base: "unkernel", what: "peak_mb" }
+        }
+        Kpi {
+            id: "memory.mean", title: "Peak memory vs unkernel (mean)", kind: .Goal, limit: .AtMost(0.50), noise: MEMORY
+            how: "Geometric mean of the same ratios"
+            value: .Mean { tool: "blood", base: "unkernel", what: "peak_mb" }
+        }
+        Kpi {
+            id: "instructions.mean", title: "Instructions vs unkernel (mean)", kind: .Goal, limit: .AtMost(0.40), noise: COUNT
+            how: "Geometric mean of the ratios of instructions in user mode, boot not included"
+            value: .Mean { tool: "blood", base: "unkernel", what: "minstr" }
+        }
+        Kpi {
+            id: "start.ratio", title: "Start from a snapshot vs a native process", kind: .Goal, limit: .AtMost(2.5), noise: TIME
+            how: "Time from starting blood-linux until its shell has answered, divided by the same for BusyBox sh as a native process. Medians of 200, taken by turns"
+            value: .Ratio { over: "start.snapshot.answer", under: "start.sh.answer" }
+        }
+        Kpi {
+            id: "start.ms", title: "Start from a snapshot (ms)", kind: .Goal, limit: .AtMost(2.0), noise: TIME
+            how: "The same time for blood-linux alone"
+            value: .Number("start.snapshot.answer")
+        }
+        Kpi {
+            id: "start.mb", title: "Peak memory of a machine from a snapshot (MB)", kind: .Goal, limit: .AtMost(16.0), noise: FILES
+            how: "Maximum RSS of that process, which includes pages that machines share"
+            value: .Number("start.snapshot.peak_mb")
+        }
+        Kpi {
+            id: "boot.ratio", title: "Boot vs unkernel", kind: .Must, limit: .Below(1.0), noise: TIME
+            how: "Time from starting the program until the shell of a machine that boots has answered, divided by the same for unkernel"
+            value: .Ratio { over: "start.blood.answer", under: "start.unkernel.answer" }
+        }
+        Kpi {
+            id: "boot.ms", title: "Boot (ms)", kind: .Goal, limit: .AtMost(20.0), noise: TIME
+            how: "The same time for blood-linux alone. The code that the first machine has translated is kept for the others"
+            value: .Number("start.blood.answer")
+        }
+        Kpi {
+            id: "boot.first.ms", title: "First boot (ms)", kind: .Record, limit: .AtMost(20.0), noise: TIME
+            how: "The same time for a machine that finds no code from an earlier one and translates all of it"
+            value: .Number("start.first.answer")
+        }
+        Kpi {
+            id: "snapshot.mb", title: "Size of a snapshot (MB)", kind: .Record, limit: .AtMost(16.0), noise: MEMORY
+            how: "The file with a machine whose shell waits for its first command"
+            value: .Number("snapshot.mb")
+        }
+        Kpi {
+            id: "snapshot.disk.mb", title: "Room for a snapshot on the disk (MB)", kind: .Record, limit: .AtMost(16.0), noise: MEMORY
+            how: "What that file takes there. Long parts of it that are 0 are not stored"
+            value: .Number("snapshot.disk.mb")
+        }
+    ]
+}
+
+/// Raw numbers by name.
+pub struct Results { numbers: Map<str, f64> }
+
+fn Results.new() -> Results { Results { numbers: Map.new() } }
+
+fn Results.number(r: Results, name: str) -> Option<f64> { r.numbers.lookup(name) }
+
+fn Results.set(mut r: Results, name: str, value: f64) { r.numbers.insert(name.clone(), value) }
+
+fn Results.add(mut r: Results, name: str, value: f64) { r.set(name, value + (r.number(name) ?? 0.0)) }
+
+/// Lines of a name and a number, in the order of the names.
+fn Results.lines(r: Results) -> str {
+    let order: Vec<str> = []
+    for name in r.numbers.keys_view() { order.push(name.clone()) }
+    order.sort()
+    let out = ""
+    for name in order { out.push("$name\t${fixed(r.number(name) ?? 0.0, 4)}\n") }
+    out
+}
+
+/// Takes in what [[Results.lines]] wrote.
+fn Results.read(mut r: Results, text: str) fails { Failure } {
+    for line in text.lines() {
+        if cut(line, "\t") is .Some((name, value)) { r.set(name, number(value)?) }
+    }
+}
+
+/// `run.TOOL.WORKLOAD.WHAT` of one tool divided by that of another.
+fn Results.ratio(r: Results, tool: str, base: str, name: str, what: str) -> Option<f64> {
+    r.quotient("run.$tool.$name.$what", "run.$base.$name.$what")
+}
+
+priv fn Results.quotient(r: Results, over: str, under: str) -> Option<f64> { .Some(r.number(over)? / r.number(under)?) }
+
+fn Kpi.of(k: Kpi, r: Results) -> Option<f64> {
+    match k.value {
+        .Workloads => .Some(WORK.len().to_f64())
+        .Number(name) => r.number(name)
+        .Ratio { over, under } => r.quotient(over, under)
+        .Worst { tool, base, what } => {
+            let most = 0.0f64
+            for (name, _) in WORK { most = std.f64.max(most, r.ratio(tool, base, name, what)?) }
+            .Some(most)
+        }
+        .Mean { tool, base, what } => {
+            let sum = 0.0f64
+            for (name, _) in WORK { sum = sum + std.f64.ln(r.ratio(tool, base, name, what)?) }
+            .Some(std.f64.exp(sum / WORK.len().to_f64()))
+        }
+    }
+}
+
+priv fn Kpi.met(k: Kpi, value: f64) -> bool {
+    match k.limit { .Below(l) => value < l, .AtMost(l) => value <= l, .AtLeast(l) => value >= l }
+}
+
+/// Whether the value depends on how fast the host is.
+fn Kpi.depends_on_host(k: Kpi) -> bool { k.noise == TIME }
+
+/// Whether it sums up all workloads, so that adding one changes it.
+priv fn Kpi.covers_workloads(k: Kpi) -> bool {
+    match k.value { .Worst { .. } | .Mean { .. } => true, _ => false }
+}
+
+priv fn Kpi.worse(k: Kpi, value: f64, before: f64) -> bool {
+    // The history keeps four digits.
+    let now = std.f64.round(value * 1e4) / 1e4
+    if k.limit is .AtLeast(_) { now < before * (1.0 - k.noise) - 1e-9 } else { now > before * (1.0 + k.noise) + 1e-9 }
+}
+
+priv fn shown(value: Option<f64>) -> str {
+    let .Some(v) = value else { return "—" }
+    fixed(v, if v == std.f64.trunc(v) || std.f64.abs(v) >= 100.0 { 0 } else { 2 })
+}
+
+pub struct Verdict { markdown: str, failures: Vec<str> }
+
+/// Judges a run against the limits and against the earlier commits, the latest of which is last.
+fn judge(r: Results, earlier: [Row], host: Option<f64>) -> Verdict {
+    let failures: Vec<str> = []
+    let out = "| Kind | KPI | Limit | Before | Now | Verdict |\n|---|---|---|---|---|---|\n"
+    for k in kpis() {
+        let limit = match k.limit {
+            .Below(l) => "below ${shown(.Some(l))}"
+            .AtMost(l) => "at most ${shown(.Some(l))}"
+            .AtLeast(l) => "at least ${shown(.Some(l))}"
+        }
+        let kind = match k.kind { .Must => "**must**", .Goal => "goal", .Record => "record" }
+        let value = k.of(r)
+        let before: Option<f64> = .None
+        let comparable = false
+        for i in 0..earlier.len() {
+            let row = earlier[earlier.len() - 1 - i]
+            // Times are compared with the latest commit that was measured on the same processor.
+            if k.depends_on_host() && (host.is_none() || row.number("host") != host) { continue }
+            before = row.number(k.id)
+            comparable = !k.covers_workloads() || row.number("workloads") == .Some(WORK.len().to_f64())
+            break
+        }
+        let worse = match (value, before) { (.Some(v), .Some(b)) => comparable && k.worse(v, b), _ => false }
+        let state = match value {
+            .None => if k.kind == .Must { "❌ could not be measured" } else { "— not measured" }
+            .Some(v) => if k.kind == .Record { "—" }
+                else if k.kind == .Must && !k.met(v) { "❌ required, but missed" }
+                else if worse { "❌ worse than before" }
+                else if !k.met(v) { "⚠️ not reached yet" }
+                else { "✅" }
+        }
+        if state.starts_with("❌") {
+            failures.push("${k.title}: ${shown(value)} ($state, limit: $limit, before: ${shown(before)})")
+        }
+        out.push("| $kind | ${k.title} | $limit | ${shown(before)} | ${shown(value)} | $state |\n")
+    }
+    Verdict { markdown: out, failures }
+}
+
+fn definitions() -> str {
+    let out = "| ID | KPI | How it is measured |\n|---|---|---|\n"
+    for k in kpis() { out.push("| `${k.id}` | ${k.title} | ${k.how} |\n") }
+    out
+}
+
+/// A number, or a dash where there is none.
+priv fn cell(value: Option<f64>, decimals: u64) -> str { if value is .Some(v) { fixed(v, decimals) } else { "—" } }
+
+/// The head of a table with a column for each workload.
+priv fn workloads(first: str) -> str {
+    let (head, line) = ("| $first |", "|---|")
+    for (name, _) in WORK {
+        head.push(" $name |")
+        line.push("---:|")
+    }
+    "$head\n$line\n"
+}
+
+/// Raw numbers side by side, for reading a KPI's cause.
+fn details(r: Results) -> str {
+    let out = "**Run time compared with others**, below 1 is faster\n\n${workloads("Compared with")}"
+    for (title, base) in [("unkernel", "unkernel"), ("go-linux", "golinux")] {
+        out.push("| $title |")
+        for (name, _) in WORK {
+            match r.ratio("blood", base, name, "ms") {
+                .Some(v) => out.push(if v < 1.0 { " ${fixed(v, 2)} |" } else { " **${fixed(v, 2)}** ❌ |" })
+                .None => out.push(" — |")
+            }
+        }
+        out.push("\n")
+    }
+    out.push("\n")
+    for (what, title) in [("ms", "Run time, ms"), ("peak_mb", "Peak memory of the process, MB"), ("minstr", "Million instructions, boot not included")] {
+        out.push("**$title**\n\n${workloads("Engine")}")
+        for (engine, name) in ENGINES {
+            out.push("| $name |")
+            for (workload, _) in WORK { out.push(" ${cell(r.number("run.$engine.$workload.$what"), 1)} |") }
+            out.push("\n")
+        }
+        out.push("\n")
+    }
+    out.push("**Starting**, medians\n\n| What | Answer, ms | End, ms | Peak, MB |\n|---|---:|---:|---:|\n")
+    for (name, title) in STARTS {
+        out.push("| $title |")
+        for what in ["answer", "end", "peak_mb"] { out.push(" ${cell(r.number("start.$name.$what"), 2)} |") }
+        out.push("\n")
+    }
+    out
+}

@@ -1,0 +1,167 @@
+namespace harness
+
+// Pinned outside tools, all kept in `.tools` inside the project, and the paths of what is built. Only `setup` uses the network,
+// and every download is checked against its SHA-256 or its commit.
+
+/// The translator from WebAssembly to Blood.
+const WASM2BLOOD: str = "https://github.com/kazhiramatsu/wasm2blood.git"
+const WASM2BLOOD_COMMIT: str = "926cff823423011676e4845cee0a0a4bb8d17e12"
+/// The kernel, and the JavaScript host that it is compared with.
+const UNKERNEL: str = "https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261211-8c60aa6.tgz"
+const UNKERNEL_SHA: str = "8171889657a74a951d824f1bc9ab8b0347b3f124aa313a3cf4f6acd64ec75a74"
+
+/// Where everything is, and how many programs to run at once.
+pub struct Tools { root: str, width: u64 }
+
+fn Tools.at(t: Tools, path: str) -> str { "${t.root}/$path" }
+
+/// Everything that is made from the kernel. It is under the kernel's licence, so it stays out of the repository.
+fn Tools.build(t: Tools, path: str) -> str { t.at("target/machine/$path") }
+
+fn Tools.machine(t: Tools) -> str { t.build("blood-linux") }
+
+/// The two libraries that the machine is linked from: "kernel" and "guest".
+fn Tools.library(t: Tools, name: str) -> str { t.build("lib$name.a") }
+
+fn Tools.cpu_test(t: Tools) -> str { t.build("cputest") }
+
+fn Tools.initramfs(t: Tools) -> str { t.build("initrd") }
+
+fn Tools.unkernel(t: Tools, path: str) -> str { t.at(".tools/unkernel/package/$path") }
+
+/// The version of Blood that is in use.
+fn Tools.version(t: Tools) -> str needs { std.sys.Fs } fails { Failure } { read_text(t.at("harness/blood.txt"))?.lines()[0].clone() }
+
+/// One program for each commit and compiler, so that a new pin takes effect.
+fn Tools.wasm2blood(t: Tools) -> str needs { std.sys.Fs } fails { Failure } {
+    t.at(".tools/bin/wasm2blood-${WASM2BLOOD_COMMIT[0..7]}-${t.version()?}")
+}
+
+/// The Blood compiler, with its cache kept out of the user's home directory.
+fn Tools.blood(t: Tools, arguments: Vec<str>) -> Program { program(t.at(".tools/bin/blood"), arguments) }
+
+/// Go, with everything it downloads or caches kept in `.tools`.
+fn Tools.go(t: Tools, arguments: Vec<str>) -> Program {
+    program("go", arguments).set("GOPATH", t.at(".tools/go")).set("GOCACHE", t.at(".tools/go-cache")).set("GOFLAGS", "-modcacherw").set("GOTOOLCHAIN", "local")
+}
+
+fn Tools.require(t: Tools) needs { std.sys.Fs } fails { Failure } {
+    for path in [t.wasm2blood()?, t.unkernel("dist/unkernel.wasm")] {
+        if !exists(path) { fail Failure { message: "$path is missing. Run `./harness.sh setup` first." } }
+    }
+}
+
+fn Tools.setup(t: Tools) needs { Machine } fails { Failure } {
+    say(output(t.blood(["--version"]))?.trim())
+    if !exists(t.unkernel("")) {
+        let archive = t.download(UNKERNEL, UNKERNEL_SHA)?
+        make_dir(t.at(".tools/unkernel"))?
+        run(program("tar", ["xzf", archive.clone(), "-C", t.at(".tools/unkernel")]))?
+        remove(archive)?
+    }
+    let built = t.wasm2blood()?
+    if !exists(built) {
+        say("building wasm2blood ${WASM2BLOOD_COMMIT[0..7]}")
+        let source = t.at(".tools/wasm2blood-$WASM2BLOOD_COMMIT")
+        make_dir(source)?
+        run(program("git", ["init", "-q"]).in_dir(source))?
+        // Git checks that the content belongs to this commit.
+        run(program("git", ["fetch", "-q", "--depth", "1", WASM2BLOOD, WASM2BLOOD_COMMIT]).in_dir(source))?
+        run(program("git", ["checkout", "-q", "FETCH_HEAD"]).in_dir(source))?
+        run(t.blood(["build", "--release", "-o", built.clone()]).in_dir("$source/converter"))?
+    }
+    say("ready: ${t.root}/.tools")
+}
+
+priv fn Tools.download(t: Tools, url: str, sha: str) -> str needs { Machine } fails { Failure } {
+    say("downloading $url")
+    let path = t.at(".tools/download")
+    run(program("curl", ["-fsSL", "--retry", "2", "-o", "$path", "$url"]))?
+    let hash = std.crypto.Sha256.new()
+    hash.update(read_bytes(path)?)
+    let actual = std.enc.hex_str(hash.finish())
+    if actual != sha {
+        remove(path)?
+        fail Failure { message: "$url: expected SHA-256 $sha, got $actual" }
+    }
+    path
+}
+
+// ---- which version of Blood this project uses, and whether there is a newer one ----
+
+const RELEASES: str = "https://github.com/anomalyco/blood/releases"
+
+priv fn curl(arguments: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { Failure } {
+    output(program("curl", ["-fsS", "--retry", "2"]).with(arguments))?
+}
+
+/// Says whether there is a newer release than the pinned one, and pins it if asked to.
+fn Tools.releases(t: Tools, update: bool) needs { Machine } fails { Failure } {
+    let file = t.at("harness/blood.txt")
+    // The version in the first line, then the SHA-256 of the archive for each platform.
+    let pinned = read_text(file)?.lines()
+    let version = pinned[0].clone()
+    // This address leads to the one of the latest release. Unlike GitHub's API, it has no limit that hosts of CI share.
+    let to = curl(["-o", "/dev/null", "-w", "%{redirect_url}", "$RELEASES/latest"])?
+    let latest = if cut(to, "/tag/v") is .Some((_, v)) { v.trim() } else { "" }
+    let odd = latest.is_empty()
+    for i in 0..latest.len() {
+        let c = latest.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c == '.' || c == '-' || c == '+') { odd = true }
+    }
+    if odd { fail Failure { message: "$RELEASES/latest leads to \"$to\"" } }
+    if latest == version {
+        say("Blood $latest is the latest release, and the one in use.")
+        return
+    }
+    // On GitHub Actions, this line becomes a note on the page of the run.
+    let note = if std.sys.Env.var("GITHUB_ACTIONS").is_some() { "::notice title=Blood::" } else { "" }
+    say("${note}Blood $latest is out, and $version is in use. What is new: $RELEASES/tag/v$latest")
+    if update {
+        let sums = curl(["-L", "$RELEASES/download/v$latest/SHA256SUMS.txt"])?.lines()
+        let pin = "$latest\n"
+        for i in 1..pinned.len() {
+            let .Some((_, platform)) = cut(pinned[i], "  ") else { continue }
+            let found = false
+            for line in sums {
+                if cut(line, "  ") is .Some((sha, name)) && name == "blood-$latest-$platform.tar.gz" {
+                    pin.push("$sha  $platform\n")
+                    found = true
+                }
+            }
+            if !found { fail Failure { message: "Blood $latest has no archive for $platform" } }
+        }
+        write_text(file, pin)?
+        say("harness/blood.txt now names it. The next run of `./harness.sh` downloads it.")
+    }
+}
+
+// ---- keeping caches small ----
+
+/// A full build of everything takes about a tenth of this, so a cache this large is mostly outdated files.
+const TARGET_LIMIT: u64 = 2 << 30
+const BLOOD_LIMIT: u64 = 1 << 30
+
+/// Empties each cache that has outgrown its limit. Measurements in `target/kpi` are results, not cache, and stay, as does the
+/// harness itself.
+fn Tools.trim(t: Tools) needs { Machine } fails { Failure } {
+    if size(t.at("target"))? > TARGET_LIMIT {
+        for name in names(t.at("target")) {
+            if name != "kpi" && name != "harness.exe" { drop_cache(t.at("target/$name"))? }
+        }
+    }
+    let cache = t.at(".tools/home/.cache")
+    if size(cache)? > BLOOD_LIMIT { drop_cache(cache)? }
+}
+
+priv fn drop_cache(path: str) needs { Machine } fails { Failure } {
+    warn("cache too large, removing $path")
+    remove(path)?
+}
+
+/// Disk space used below a path, in bytes. Linked files count nothing.
+priv fn size(path: str) -> u64 needs { Machine } fails { Failure } {
+    if !exists(path) { return 0 }
+    let text = output(program("du", ["-sk", "$path"]))?
+    whole(text.split("\t")[0])? * 1024
+}

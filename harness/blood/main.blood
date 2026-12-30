@@ -1,0 +1,97 @@
+/// One command for everything: builds the machine, decides whether a change is good, keeps the history and draws the charts.
+namespace harness
+
+const USAGE: str = "usage: ./harness.sh COMMAND
+
+  setup                            download the pinned wasm2blood and unkernel into .tools
+  build                            translate the kernel and build the machine into target/machine
+  translator                       build only the translator of the guest's code
+  run                              boot to a shell on this terminal
+  check                            types, lints, and the guest's processor against the host's
+  measure [--out DIR]              measure the KPIs, judge them, add this commit to the history, draw the charts
+  record --results FILE --out DIR  add measured results to the history in DIR, draw the charts
+  render --out DIR                 draw the charts again from the data in DIR
+  definitions                      print what each KPI means
+  blood [--update]                 is there a newer release of Blood? --update pins it
+  profile starts|order|WORKLOAD    where the time goes (Linux with `perf`)
+
+`build` takes several minutes and 11 GB of memory. The heavy commands are meant for GitHub Actions (.github/workflows/ci.yml).
+"
+
+pub fn main() -> u8 {
+    provide { Machine, std.os.Libc } {
+        try { dispatch(std.os.args())? } catch {
+            Failure { message } => { warn("error: $message"); 1 }
+        }
+    }
+}
+
+/// The word behind `name`.
+priv fn option(words: Vec<str>, name: str) -> Option<str> {
+    for n in 1..words.len() { if words[n - 1] == name { return .Some(words[n].clone()) } }
+    .None
+}
+
+priv fn verdict(failed: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    for f in failed { warn("failed: $f") }
+    if failed.is_empty() { 0 } else { 1 }
+}
+
+priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+    let t = Tools { root: std.sys.Env.var("HARNESS_ROOT") ?? ".", width: std.num.min(std.os.cpu_count(), 8) }
+    let command = if words.is_empty() { "" } else { words[0].clone() }
+    let out = option(words, "--out") ?? t.at("target/kpi")
+    t.trim()?
+    match command {
+        "setup" => t.setup()?
+        "build" => {
+            t.require()?
+            t.build_machine()?
+            say("ready: ${t.machine()}")
+        }
+        "translate" => t.translate()?
+        "translator" => t.build_translator()?
+        "run" => {
+            t.require()?
+            t.build_machine()?
+            return if hand_over(t.new_machine())? { 0 } else { 1 }
+        }
+        "check" => return verdict(t.check()?)
+        "measure" => {
+            t.require()?
+            let r = t.measure_all()?
+            write_results(t.build("results.tsv"), r)?
+            make_dir(out)?
+            return verdict(t.record(out, r)?)
+        }
+        "record" => {
+            let .Some(file) = option(words, "--results") else { fail Failure { message: "record needs --results FILE" } }
+            // Whoever measured has already said what is missed.
+            let _ = t.record(out, read_results(file)?)?
+        }
+        "render" => render(out)?
+        "definitions" => say(definitions().trim_end())
+        "blood" => t.releases(words.contains("--update"))?
+        "profile" => {
+            let .Some(what) = option(words, "profile") else { fail Failure { message: "profile what?" } }
+            match what {
+                "starts" => t.profile_starts()?
+                "order" => t.profile_order()?
+                _ => t.profile_work(what)?
+            }
+        }
+        // Steps of `measure` and `profile` that run as separate processes.
+        "processor" => {
+            let failed = t.processor()?
+            let r = Results.new()
+            r.set("cpu.failed", failed.len().to_f64())
+            write_results(t.build("processor.tsv"), r)?
+            return verdict(failed)
+        }
+        _ => {
+            say(USAGE)
+            return 2
+        }
+    }
+    0
+}

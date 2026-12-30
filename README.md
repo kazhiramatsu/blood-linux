@@ -1,6 +1,6 @@
 # blood-linux
 
-blood-linux runs a Linux machine inside one ordinary process. The kernel is Linux itself, compiled to WebAssembly by [unkernel](https://github.com/pithings/unkernel) and translated to [Blood](https://blood-lang.org) by [wasm2blood](https://github.com/kazhiramatsu/wasm2blood). It needs no root, no KVM and no daemon.
+blood-linux runs a Linux machine inside one ordinary process. The kernel is Linux itself, compiled to WebAssembly by [unkernel](https://github.com/pithings/unkernel) and translated to [Blood](https://blood-lang.org) by its sister project [wasm2blood](https://github.com/kazhiramatsu/wasm2blood). It needs no root, no KVM and no daemon.
 
 The idea comes from goccy's [go-linux](https://github.com/goccy/go-linux), which does the same with Go. blood-linux is about speed: how much faster can the same kernel run the same programs?
 
@@ -29,11 +29,11 @@ unkernel runs in Node.js here, with its JIT, and go-linux with its JIT for basic
 
 ## Usage
 
-You need Linux on ARM, Rust, Git, curl, cpio, clang with lld, and 11 GB of memory for the build, which takes about five minutes.
+You need Linux on ARM, Git, curl, cpio, clang with lld, and 11 GB of memory for the build, which takes about five minutes.
 
 ```sh
-cargo harness setup   # download the pinned Blood, wasm2blood and unkernel into .tools
-cargo harness run     # translate the kernel, build the machine, boot it to a shell
+./harness.sh setup   # download the pinned Blood, wasm2blood and unkernel into .tools
+./harness.sh run     # translate the kernel, build the machine, boot it to a shell
 ```
 
 The machine is `target/machine/blood-linux`. `poweroff -f` ends it, and `echo o > /proc/sysrq-trigger` does so without starting a program. It takes its settings from the environment:
@@ -72,7 +72,7 @@ Three machines work on each new snapshot before it is ready:
 
 ## How it works
 
-1. **The kernel** (`harness/src/kernel.rs`): takes unkernel's Wasm module, gives it a memory of its own, translates it with wasm2blood and connects it to the host.
+1. **The kernel** (`harness/blood/kernel.blood`): takes unkernel's Wasm module, gives it a memory of its own, translates it with wasm2blood and connects it to the host.
 2. **The host** (`machine/`): what the kernel asks of the outside. A console, clocks, random numbers, a stack for each task, and snapshots.
 3. **The guest's processor** (`cpu/guest/`): programs in the machine are ordinary arm64 programs for Linux. unkernel has an emulator for them, which was the slowest part by far. blood-linux translates their code while it runs.
 
@@ -105,14 +105,19 @@ These conditions must hold in every workload, and CI fails if one is missed:
 Beyond that, a machine should start almost like a process: within 2.5 times the time that BusyBox `sh` takes natively. CI also fails if a value gets worse than in the previous commit; times are compared with the latest one that was measured on the same processor. [KPI.md](../kpi/KPI.md) shows which conditions hold at the moment.
 
 ```sh
-cargo harness check         # formatting, lints, and the guest's processor against the host's
-cargo harness translator    # build only the translator of the guest's code (seconds)
-cargo harness measure       # measure and judge the KPIs, draw the charts
-cargo harness definitions   # how each KPI is measured
-cargo harness blood         # is there a newer release of Blood? --update pins it
+./harness.sh check            # types, lints, and the guest's processor against the host's
+./harness.sh translator       # build only the translator of the guest's code (seconds)
+./harness.sh measure          # measure and judge the KPIs, draw the charts
+./harness.sh definitions      # how each KPI is measured
+./harness.sh profile starts   # where the time of a start goes; also `order` or the name of a workload
+./harness.sh blood            # is there a newer release of Blood? --update pins it
 ```
 
+The harness is written in Blood, like most of blood-linux. `harness.sh` downloads the pinned compiler, builds the harness with it, and runs it.
+
 `build` and `measure` are heavy, so normally leave them to GitHub Actions.
+
+A machine from a snapshot answers in about a millisecond, so how the time is taken matters. The harness starts a machine and a native BusyBox `sh` by turns, 200 times each, and compares the medians. The time ends when the answer arrives. A small C program ([start.c](harness/programs/start.c)) does this, because a larger one takes longer to start others. While it waits, it keeps asking for output instead of sleeping, because otherwise the time that Linux takes to wake it up would count as well, on both sides.
 
 Blood is released almost daily. If there is a newer version than the pinned one, a daily run on GitHub Actions tests and measures blood-linux with it.
 

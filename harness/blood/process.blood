@@ -1,0 +1,182 @@
+namespace harness
+
+// Runs a program with some input, times what it prints, and reads what the kernel counted for it. This process has to stay
+// smaller than anything it measures: on Linux, a program starts with the peak memory of the one that launched it.
+
+/// Room for `posix_spawn_file_actions_t`: 80 bytes on Linux, one pointer on macOS.
+@repr(C)
+struct SpawnActions { words: [u64; 16] }
+
+@repr(C) @derive(Copy)
+struct PipeEnds { read: i32, write: i32 }
+
+@repr(C) @derive(Copy)
+struct Awaited { fd: i32, events: i16, happened: i16 }
+
+extern service Kernel {
+    fn pipe(mut p: PipeEnds) -> i32 fails { std.os.Errno } = "pipe"
+    fn read(fd: i32, @ptr mut to: [u8], size: u64) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, @ptr from: [u8], size: u64) -> i64 fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn poll(mut a: Awaited, count: u64, ms: i32) -> i32 = "poll"
+    fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    fn signal(number: i32, handler: u64) -> u64 = "signal"
+    fn begin(mut a: SpawnActions) -> i32 = "posix_spawn_file_actions_init"
+    fn end(mut a: SpawnActions) -> i32 = "posix_spawn_file_actions_destroy"
+    fn copy(mut a: SpawnActions, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn drop(mut a: SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose"
+    fn enter(mut a: SpawnActions, dir: std.ffi.CStr) -> i32 = "posix_spawn_file_actions_addchdir_np"
+    fn spawn(mut pid: i32, path: std.ffi.CStr, actions: SpawnActions, attributes: u64, @ptr arguments: [u64], @ptr variables: [u64]) -> i32 = "posix_spawnp"
+}
+
+const READABLE: i16 = 1
+const PIPE_BROKEN: i32 = 13
+const KILLED: i32 = 9
+
+/// Nothing that is measured here takes this long, so a program that does hangs.
+const LIMIT_MS: i32 = 120_000
+
+/// A running program. Its input stays open until `finish`, as that of a console does.
+struct Child { name: str, pid: i32, input: i32, output: i32, started: u64 }
+
+/// Pointers to C strings, with a null pointer at the end.
+priv fn pointers(texts: Vec<str>) -> Vec<u64> needs { std.mem.Arena } fails { Failure } {
+    let all: Vec<u64> = []
+    for t in texts {
+        let text = std.ffi.CStr.from_str(t) catch { _ => fail Failure { message: "\"$t\" contains a zero" } }
+        all.push(text.as_ptr())
+    }
+    all.push(0)
+    all
+}
+
+priv fn new_pipe() -> PipeEnds needs { Kernel } fails { Failure } {
+    let ends = PipeEnds { read: 0, write: 0 }
+    let _ = Kernel.pipe(mut ends) catch { _ => fail Failure { message: "no pipe" } }
+    ends
+}
+
+/// Starts a program with pipes for its input and output, or on this terminal.
+priv fn launch(p: Program, on_terminal: bool) -> Child needs { std.sys.Env, Kernel } fails { Failure } {
+    provide { std.mem.Arena } {
+        let arguments: Vec<str> = [p.path.clone()]
+        for a in p.arguments { arguments.push(a.clone()) }
+        let own = variables(p)
+        let (argv, envp) = (pointers(arguments)?, pointers(own)?)
+        let path = std.ffi.CStr.from_str(p.path) catch { _ => fail Failure { message: "a path contains a zero" } }
+        let dir = std.ffi.CStr.from_str(if p.dir.is_empty() { "." } else { p.dir }) catch { _ => fail Failure { message: "a path contains a zero" } }
+        let actions = SpawnActions { words: [0u64; 16] }
+        let _ = Kernel.begin(mut actions)
+        let _ = Kernel.enter(mut actions, dir)
+        let (input, output) = (PipeEnds { read: -1, write: -1 }, PipeEnds { read: -1, write: -1 })
+        if !on_terminal {
+            input = new_pipe()?
+            output = new_pipe()?
+            let _ = Kernel.copy(mut actions, input.read, 0)
+            let _ = Kernel.copy(mut actions, output.write, 1)
+            for fd in [input.read, input.write, output.read, output.write] { let _ = Kernel.drop(mut actions, fd) }
+        }
+        let pid = 0i32
+        let started = std.perf.now_ns()
+        let refused = Kernel.spawn(mut pid, path, actions, 0, argv, envp)
+        let _ = Kernel.close(input.read)
+        let _ = Kernel.close(output.write)
+        let _ = Kernel.end(mut actions)
+        if refused != 0 {
+            let _ = Kernel.close(input.write)
+            let _ = Kernel.close(output.read)
+            fail Failure { message: "${p.path} does not start (error $refused)" }
+        }
+        Child { name: p.shown(), pid, input: input.write, output: output.read, started }
+    }
+}
+
+priv fn Child.since(c: Child) -> f64 { (std.perf.now_ns() - c.started).to_f64() / 1e6 }
+
+/// Gives the program some input, which has to fit into a pipe. A program that needs none may be gone by now.
+fn Child.type_in(c: Child, text: str) needs { Kernel } {
+    if text.is_empty() { return }
+    let old = Kernel.signal(PIPE_BROKEN, 1)
+    let _ = Kernel.write(c.input, std.bytes.of_str(text), text.len()) catch { _ => 0 }
+    let _ = Kernel.signal(PIPE_BROKEN, old)
+}
+
+/// Adds what the program prints next to `to`. False if that was all, or nothing came for `ms`.
+fn Child.hear(c: Child, mut to: std.bytes.Bytes, ms: i32) -> bool needs { Kernel } {
+    let awaited = Awaited { fd: c.output, events: READABLE, happened: 0 }
+    if Kernel.poll(mut awaited, 1, ms) == 0 { return false }
+    let part: [u8; 16384] = [0u8; 16384]
+    let n = Kernel.read(c.output, mut part, 16384) catch { _ => 0 }
+    if n <= 0 { return false }
+    to.push_bytes(part[0..n.to_u64()])
+    true
+}
+
+/// What has been printed, from a place on.
+fn text_from(all: std.bytes.Bytes, from: u64) -> str { std.text.from_utf8_lossy(all.view_of()[from..all.len()]) }
+
+/// Waits for the program to end.
+fn Child.finish(c: Child, kill: bool) -> (std.sys.Exit, std.perf.RusageDelta) needs { std.sys.Process, Kernel } fails { Failure } {
+    if kill { let _ = Kernel.kill(c.pid, KILLED) }
+    let end = std.perf.wait4_rusage(c.pid) catch { _ => fail Failure { message: "${c.name}: nothing to wait for" } }
+    for fd in [c.input, c.output] { if fd >= 0 { let _ = Kernel.close(fd) } }
+    end
+}
+
+/// Starts a program that someone talks with.
+fn talk(p: Program) -> Child needs { std.sys.Env, Kernel } fails { Failure } { launch(p, false)? }
+
+/// Leaves the terminal to a program. True if it succeeds.
+fn hand_over(p: Program) -> bool needs { std.sys.Env, std.sys.Process, Kernel } fails { Failure } { launch(p, true)?.finish(false)?.0 == .Code(0) }
+
+/// A line of output, with the time in ms from the start of the program until it was there.
+struct Heard { at: f64, text: str }
+
+pub struct Usage {
+    out: str
+    lines: Vec<Heard>
+    ms: f64
+    peak_mb: f64
+    /// Millions of instructions that the processor completed in user mode. Only Linux tells, and only with
+    /// `sysctl kernel.perf_event_paranoid` at 2 or less.
+    minstr: Option<f64>
+}
+
+fn Usage.line(u: Usage, start: str) -> Option<Heard> {
+    for l in u.lines { if l.text.starts_with(start) { return .Some(l.clone()) } }
+    .None
+}
+
+/// Runs a program that has to succeed.
+fn measure(p: Program, input: str) -> Usage needs { std.sys.Env, std.sys.Process, Kernel } fails { Failure } {
+    let counters = std.perf.HwCounters.open_inherited()
+    defer counters.close()
+    let c = launch(p, false)?
+    c.type_in(input)
+    let (all, seen) = (std.bytes.Bytes.new(), 0u64)
+    let times: Vec<(f64, u64)> = []
+    while c.hear(mut all, LIMIT_MS) {
+        let now = c.since()
+        while seen < all.len() {
+            seen += 1
+            if all.byte(seen - 1) == 10 { times.push((now, seen)) }
+        }
+    }
+    let hangs = c.since() >= LIMIT_MS.to_f64()
+    let (exit, usage) = c.finish(hangs)?
+    let ms = c.since()
+    let out = text_from(all, 0)
+    if exit != .Code(0) {
+        let from = if out.len() > 3000 { std.text.floor_char_boundary(out, out.len() - 3000) } else { 0 }
+        fail Failure { message: "${p.shown()} ${if hangs { "took too long" } else { "failed ($exit)" }}\n${out[from..out.len()]}" }
+    }
+    let from = 0u64
+    let lines: Vec<Heard> = []
+    for (at, end) in times {
+        lines.push(Heard { at, text: std.text.from_utf8_lossy(all.view_of()[from..end]).trim().clone() })
+        from = end
+    }
+    let counted = counters.read().instructions
+    let minstr: Option<f64> = if counted is .Some(n) { .Some(n.to_f64() / 1e6) } else { .None }
+    Usage { out, lines, ms, peak_mb: (usage.peak_rss_bytes ?? 0).to_f64() / 1e6, minstr }
+}

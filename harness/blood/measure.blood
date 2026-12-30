@@ -1,0 +1,329 @@
+namespace harness
+
+// Runs the same work in blood-linux, unkernel and go-linux, and starts machines again and again. The numbers get names like
+// `run.ENGINE.WORKLOAD.ms`. What they mean is decided in `kpi.blood`.
+
+/// What the guest does: a name, and a shell command whose output has to be the same everywhere.
+const WORK: [(str, str); 6] = [
+    ("loop", r#"i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done; echo $i"#)
+    ("clock", r#"i=0; while [ $i -lt 20000 ]; do read -t 0 x < /proc/uptime; i=$((i+1)); done; echo $i"#)
+    ("spawn", r#"i=0; while [ $i -lt 300 ]; do /bin/true; i=$((i+1)); done; echo $i"#)
+    ("file", "dd if=/dev/zero of=/tmp/f bs=64k count=512 2>/dev/null; cat /tmp/f | cksum; rm /tmp/f")
+    ("sort", "seq 100000 | sort -r")
+    ("sha256", "dd if=/dev/zero bs=64k count=256 2>/dev/null | sha256sum")
+]
+
+/// All with the same kernel, the same BusyBox and one processor. The last two interpret the guest's code.
+const ENGINES: [(str, str); 5] = [
+    ("blood", "blood-linux")
+    ("unkernel", "unkernel in Node.js, with its JIT")
+    ("golinux", "go-linux, with its JIT for basic blocks")
+    ("blood0", "blood-linux without translation")
+    ("unkernel0", "unkernel in Node.js, without its JIT")
+]
+
+/// Machines and processes that are started again and again: an engine or a program, and what it does until it is ready.
+const STARTS: [(str, str); 7] = [
+    ("true", "A native process: /bin/true, start to end")
+    ("sh", "A native process: BusyBox sh answers")
+    ("snapshot", "blood-linux from a snapshot: its shell answers")
+    ("blood", "blood-linux boots: its shell answers")
+    ("first", "blood-linux boots for the first time: its shell answers")
+    ("unkernel", "unkernel boots: its shell answers")
+    ("golinux", "go-linux boots: its shell answers")
+]
+
+const BOOTS: u64 = 40
+/// Machines that go on from a snapshot with several processes.
+const PROCESSES: u64 = 10
+const POWER_OFF: str = "poweroff -f\n"
+/// The same without starting a program for it: the shell itself asks the kernel.
+const POWER_OFF_FAST: str = "echo o > /proc/sysrq-trigger\n"
+/// The console echoes what is typed; only the answer is the word "ready".
+const ASK: str = "echo re''ady\n"
+/// What a native shell is told.
+const ANSWER: str = "${ASK}exit\n"
+/// The command line of a kernel that gives every program random addresses.
+const RANDOM: str = "console=hvc0 rdinit=/init kw.aslr=1"
+
+/// blood-linux, about to boot. It finds no code from an earlier boot yet.
+fn Tools.fresh_machine(t: Tools) -> Program { program(t.machine(), []).set("LINUX_INITRD", t.initramfs()) }
+
+/// blood-linux, about to boot.
+fn Tools.new_machine(t: Tools) -> Program { t.fresh_machine().set("LINUX_CODE", t.build("code")) }
+
+/// The same program with a file as its input.
+fn Program.reading(p: Program, path: str) -> Program {
+    let shell = program("/bin/sh", ["-c", "exec \"$$0\" \"$$@\" < \"$$INPUT\"", p.path.clone()]).with(p.arguments)
+    for variable in p.environment { shell.environment.push(variable.clone()) }
+    shell.dir = p.dir.clone()
+    shell.set("INPUT", path)
+}
+
+priv fn Tools.engine(t: Tools, name: str, script: str) -> Program {
+    match name {
+        "golinux" => program(t.build("golinux"), [script.clone()])
+        "unkernel" => program("node", [t.unkernel("dist/cli.mjs"), "--distro", "none", "--mem", "256"])
+        "unkernel0" => program("node", [t.unkernel("dist/cli.mjs"), "--distro", "none", "--mem", "256", "--no-jit"])
+        "blood0" => t.new_machine().set("LINUX_JIT", "0")
+        "first" => t.fresh_machine()
+        "random" => t.new_machine().set("LINUX_CMDLINE", RANDOM)
+        "random.first" => t.fresh_machine().set("LINUX_CMDLINE", RANDOM)
+        _ => t.new_machine()
+    }
+}
+
+/// Runs shell commands in a new machine and lets it end.
+priv fn Tools.session(t: Tools, engine: str, commands: str) -> Usage needs { Machine } fails { Failure } {
+    let script = t.build("script.sh")
+    write_text(script, commands)?
+    measure(t.engine(engine, script), if engine == "golinux" { "" } else { "\n$commands$POWER_OFF" })?
+}
+
+/// The part number of the processor, as in 3401 for 0xd49.
+priv fn processor_part() -> Option<u64> needs { std.sys.Fs } {
+    let info = read_text("/proc/cpuinfo") catch { _ => return .None }
+    for line in info.lines() {
+        if line.starts_with("CPU part") {
+            let digits = cut(line, "0x")?.1
+            return .Some(std.num.parse_u64_radix(digits.trim(), 16) catch { _ => return .None })
+        }
+    }
+    .None
+}
+
+/// Another process of this program.
+fn Tools.other(t: Tools, arguments: Vec<str>) -> Program needs { std.sys.Process } fails { Failure } {
+    let this = std.sys.Process.self_path() catch { _ => fail Failure { message: "where is this program?" } }
+    program(this, arguments).in_dir(t.root)
+}
+
+fn Tools.measure_all(t: Tools) -> Results needs { Machine } fails { Failure } {
+    let r = Results.new()
+    if processor_part() is .Some(part) { r.set("host.cpu", part.to_f64()) }
+    // In processes of their own: the peak memory of a child is at least that of the process that starts it.
+    run(t.other(["build"])?)?
+    let _ = watch(t.other(["processor"])?)?
+    r.read(read_text(t.build("processor.tsv"))?)?
+    t.boots(mut r)?
+    let others = t.others()?
+    t.starts(others, mut r)?
+    t.work(others, mut r)?
+    r
+}
+
+/// The engines to compare with, as far as they can be had here.
+priv fn Tools.others(t: Tools) -> Vec<str> needs { Machine } fails { Failure } {
+    let found: Vec<str> = ["blood", "blood0"]
+    let node = try { finish(program("node", ["--version"]))?.ok } catch { _ => false }
+    if node {
+        found.push("unkernel")
+        found.push("unkernel0")
+    }
+    let built = finish(t.go(["build", "-o", t.build("golinux"), "."]).in_dir(t.at("harness/programs/golinux")))?
+    if built.ok { found.push("golinux") } else { warn("go-linux is missing from the comparison: ${built.err}") }
+    found
+}
+
+/// Boots again and again, with and without kept code. Half of these machines have random addresses, and so what goes wrong with
+/// them is random too.
+priv fn Tools.boots(t: Tools, mut r: Results) needs { Machine } fails { Failure } {
+    let failed = 0u64
+    remove(t.build("code"))? // The first of these leaves its own for the others.
+    for i in 0..BOOTS {
+        try {
+            let u = t.session(["blood", "first", "random", "random.first"][i % 4], "uname -a\nls /\nls -l /bin | head -3\n")?
+            if u.line("Linux ").is_none() { fail Failure { message: "a boot without an answer:\n${u.out}" } }
+        } catch {
+            Failure { message } => {
+                warn(message)
+                failed += 1
+            }
+        }
+    }
+    try { t.unfinished_lines()? } catch {
+        Failure { message } => {
+            warn(message)
+            failed += 1
+        }
+    }
+    say("boots: $failed of $BOOTS failed")
+    r.set("boots.failed", failed.to_f64())
+}
+
+/// The machine keeps output back until a line is complete, but not while someone waits for it: what is typed shows before the
+/// line ends, and so does what a program writes before it sleeps.
+priv fn Tools.unfinished_lines(t: Tools) needs { Machine } fails { Failure } {
+    let c = talk(t.new_machine())?
+    let (all, from, late) = (std.bytes.Bytes.new(), 0u64, "")
+    for (typed, answer) in [("\nprintf 'half''way'; read -r line; echo \"$$line\"\n", "halfway"), ("typed", "typed"), ("\necho 'the ''end'\n", "the end")] {
+        c.type_in(typed)
+        while !text_from(all, from).contains(answer) {
+            if !c.hear(mut all, 10_000) {
+                late = answer.clone()
+                break
+            }
+        }
+        if !late.is_empty() { break }
+        from = all.len()
+    }
+    let _ = c.finish(true)?
+    if !late.is_empty() { fail Failure { message: "a machine kept \"$late\" back:\n${text_from(all, 0)}" } }
+}
+
+/// Writes a snapshot of a machine whose shell waits for its first command, in the file `name`. It learns which pages a start
+/// writes from a machine that gets the input `trial`.
+fn Tools.snapshot(t: Tools, name: str, trial: str) -> str needs { Machine } fails { Failure } {
+    t.snapshot_of(t.new_machine().set("LINUX_TRY", trial), name, "")?
+}
+
+/// The same of a `machine` with other settings, whose shell has run the commands in `before`.
+priv fn Tools.snapshot_of(t: Tools, machine: Program, name: str, before: str) -> str needs { Machine } fails { Failure } {
+    // The machine is written when its console input has ended, so that is a file here. At a prompt, BusyBox sleeps for 20 ms
+    // after each line, whatever machine it is on. `read` does not, so the shell of the snapshot waits in one.
+    write_text(t.build("first"), "${before}while read -r line; do eval \"$$line\"; done\n")?
+    run(machine.clone().set("LINUX_SAVE", t.build(name)).reading(t.build("first")))?
+    t.build(name)
+}
+
+/// How many of some machines do not go on from a snapshot with all their processes, each in its own memory. With random addresses,
+/// no two of the processes have their code at the same place, and the first to run is not the one that ran last. Should it have the
+/// page tables of that one, the kernel puts it right as if a page were missing, so the machine checks this itself and stops.
+priv fn Tools.processes(t: Tools) -> u64 needs { Machine } fails { Failure } {
+    // A snapshot is written when nothing happens for 20 ms, so they have to sleep for longer.
+    let before = r#"for i in 1 2 3 4; do sh -c 'n=$0; while :; do usleep 200000; n=$((n + 1)); echo $n > /tmp/n$0; done' ${i}0000 & done; usleep 500000
+"#
+    let path = t.snapshot_of(t.new_machine().set("LINUX_CMDLINE", RANDOM), "processes", before)?
+    let read = r#"for i in 1 2 3 4; do until read -r n < /tmp/n${i}0000; do :; done; echo $((n / 10000)) $((n % 10000)); done"#
+    let failed = 0u64
+    for _ in 0..PROCESSES {
+        try {
+            let u = measure(t.new_machine().set("LINUX_SNAPSHOT", path), "$read; usleep 500000; $read; echo ready\n$POWER_OFF")?
+            let seen: Vec<(u64, u64)> = []
+            for l in u.lines {
+                let words = l.text.split(" ")
+                if words.len() == 2 && number_in(words[0]) && number_in(words[1]) { seen.push((whole(words[0])?, whole(words[1])?)) }
+            }
+            let good = seen.len() == 8
+            if good { for i in 0..4 { if seen[i].0 != i + 1 || seen[i + 4].0 != i + 1 || seen[i].1 >= seen[i + 4].1 { good = false } } }
+            if !good { fail Failure { message: "it did not go on:\n${u.out}" } }
+        } catch {
+            Failure { message } => {
+                warn("a machine with several processes: $message")
+                failed += 1
+            }
+        }
+    }
+    say("processes: $failed of $PROCESSES machines did not go on with all of them")
+    failed
+}
+
+/// The console input for a longer run of one workload.
+fn long_run(name: str) -> str fails { Failure } {
+    for (known, body) in WORK { if known == name { return "\nfor r in $$(seq 5); do ($body) > /dev/null; done\n$POWER_OFF" } }
+    fail Failure { message: "there is no workload \"$name\"" }
+}
+
+fn median(values: Vec<f64>) -> f64 {
+    let all = values.clone()
+    all.sort_by({ (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    all[all.len() / 2]
+}
+
+/// How long it takes from starting a program to its answer, and to its end.
+priv fn Tools.starts(t: Tools, engines: Vec<str>, mut r: Results) needs { Machine } fails { Failure } {
+    let snapshot = t.snapshot("snapshot", "")?
+    // Always in units of 512 bytes. Parts that are 0 take no room.
+    let format = if std.os.linux() { ["-c", "%s %b"] } else { ["-f", "%z %b"] }
+    let sizes = output(program("stat", [format[0].clone(), format[1].clone(), snapshot.clone()]))?.trim().split(" ")
+    r.set("snapshot.mb", number(sizes[0])? / 1e6)
+    r.set("snapshot.disk.mb", number(sizes[1])? * 512.0 / 1e6)
+    let script = t.build("start.sh")
+    write_text(script, ASK)?
+    let all = t.take_turns([
+        Starter { name: "true", program: program("/bin/true", []) }
+        Starter { name: "sh", program: program(t.busybox()?, ["sh"]), input: ANSWER }
+        Starter { name: "snapshot", program: t.new_machine().set("LINUX_SNAPSHOT", snapshot), input: "$ASK$POWER_OFF" }
+    ], 200)?
+    for (name, _) in STARTS {
+        if name == "true" || name == "sh" || name == "snapshot" { continue }
+        if (name == "unkernel" || name == "golinux") && !engines.contains(name) { continue }
+        let s = Starts.new(name)
+        let times = if name == "blood" || name == "first" { 30u64 } else { 5 }
+        for _ in 0..times { s.take(measure(t.engine(name, script), if name == "golinux" { "" } else { "\n$ASK$POWER_OFF" })?)? }
+        all.push(s)
+    }
+    for s in all {
+        r.set("start.${s.name}.answer", median(s.answer))
+        r.set("start.${s.name}.end", median(s.end))
+        // On Linux, a program starts with the peak memory of the one that launched it. Native ones never get beyond that.
+        let native = s.name == "true" || s.name == "sh"
+        if !native { r.set("start.${s.name}.peak_mb", median(s.peak)) }
+        let memory = if native { "" } else { ", ${fixed(median(s.peak), 1)} MB" }
+        say("start ${s.name}: answers after ${fixed(median(s.answer), 2)} ms, ends after ${fixed(median(s.end), 2)} ms$memory")
+    }
+}
+
+priv fn Starts.take(mut s: Starts, u: Usage) fails { Failure } {
+    let answer: Option<f64> = .None
+    for l in u.lines { if answer.is_none() && l.text.ends_with("ready") { answer = .Some(l.at) } }
+    let .Some(at) = answer else { fail Failure { message: "${s.name} started but did not answer:\n${u.out}" } }
+    s.answer.push(at)
+    s.end.push(u.ms)
+    s.peak.push(u.peak_mb)
+}
+
+/// The checksum in a line, if there is one. What is typed shows as well, without it.
+priv fn checksum(line: str) -> Option<str> {
+    let (head, sum) = cut(line, "@END ")?
+    if head.is_empty() && !sum.is_empty() && sum.byte(0) >= '0' && sum.byte(0) <= '9' { .Some(sum) } else { .None }
+}
+
+/// Every workload in a machine of its own, for its memory and instructions; the time is taken between two marks in the output.
+priv fn Tools.work(t: Tools, engines: Vec<str>, mut r: Results) needs { Machine } fails { Failure } {
+    let mismatches = 0u64
+    let sums: Map<str, str> = Map.new()
+    for (engine, _) in ENGINES {
+        if !engines.contains(engine) { continue }
+        let rounds = if engine.ends_with("0") { 1u64 } else { 3 }
+        let empty = t.session(engine, "true\n")?.minstr
+        for (name, body) in WORK {
+            let u = t.session(engine, "for r in $$(seq $rounds); do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $$(cksum < /tmp/out)\"; done\n")?
+            let begin: Option<f64> = .None
+            let times: Vec<f64> = []
+            for l in u.lines {
+                if l.text == "@BEGIN" {
+                    begin = .Some(l.at)
+                } else if checksum(l.text) is .Some(sum) {
+                    if begin is .Some(b) { times.push(l.at - b) }
+                    begin = .None
+                    let known = sums.lookup(name) ?? sum.clone()
+                    if known != sum {
+                        warn("$engine $name: another result, $sum")
+                        mismatches += 1
+                    }
+                    sums.insert(name.clone(), known)
+                }
+            }
+            if times.len() != rounds { fail Failure { message: "$engine $name: ${times.len()} of $rounds rounds\n${u.out}" } }
+            let best = times[0]
+            for v in times { best = std.f64.min(best, v) }
+            say("$engine $name: ${fixed(best, 1)} ms, ${fixed(u.peak_mb, 1)} MB")
+            r.set("run.$engine.$name.ms", best)
+            r.set("run.$engine.$name.peak_mb", u.peak_mb)
+            if u.minstr is .Some(all) && empty is .Some(none) { r.set("run.$engine.$name.minstr", (all - none) / rounds.to_f64()) }
+        }
+    }
+    // Machines from a snapshot, with the translated code that is kept in it, have to come to the same results.
+    for (name, body) in WORK {
+        // Without the space, the shell would take it for arithmetic.
+        let u = measure(t.new_machine().set("LINUX_SNAPSHOT", t.build("snapshot")), "echo \"@END $$( ($body) | cksum)\"\n$POWER_OFF")?
+        let found = ""
+        for l in u.lines { if checksum(l.text) is .Some(sum) { found = sum } }
+        if found != (sums.lookup(name) ?? "") || found.is_empty() {
+            warn("from a snapshot, $name: another result, $found\n${u.out}")
+            mismatches += 1
+        }
+    }
+    r.set("mismatches", (mismatches + t.processes()?).to_f64())
+}

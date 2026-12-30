@@ -1,0 +1,64 @@
+namespace harness
+
+// Tests that need no kernel: the translator of the guest's code against the processor itself.
+
+/// The BusyBox of the initramfs. It is a static program for Linux on ARM.
+fn Tools.busybox(t: Tools) -> str needs { Machine } fails { Failure } {
+    let path = t.build("initramfs/bin/busybox")
+    if !exists(path) {
+        make_dir(t.build("initramfs"))?
+        // cpio also complains about the device files, which only root can make.
+        let _ = finish(program("cpio", ["-id", "--quiet", "bin/busybox"]).in_dir(t.build("initramfs")).reading(t.initramfs()))?
+        if !exists(path) { fail Failure { message: "the initramfs holds no bin/busybox" } }
+    }
+    path
+}
+
+/// Every instruction, alone and in sequences, and whole programs, each compared with the processor or with one instruction at a
+/// time. Returns what failed.
+fn Tools.processor(t: Tools) -> Vec<str> needs { Machine } fails { Failure } {
+    t.build_cpu_test()?
+    let parts = [("registers", "r"), ("faults", "n"), ("moved code", "c"), ("memory", "m"), ("sequences", "s"), ("functions", "f"), ("programs", "")]
+    let runs: Vec<Program> = []
+    for (_, only) in parts { if !only.is_empty() { runs.push(program(t.cpu_test(), []).set("ONLY", only).set("PAGES", "300")) } }
+    runs.push(program("bash", [t.at("cpu/test/programs.sh"), t.cpu_test(), t.busybox()?]).in_dir(t.build("")))
+    let done = t.batch(runs)?
+    let failed: Vec<str> = []
+    for i in 0..done.len() {
+        let lines = done[i].out.lines()
+        for k in 0..std.num.min(lines.len(), 60) { say(lines[k]) }
+        if !done[i].ok {
+            say("${parts[i].0}: failed\n${done[i].err}")
+            failed.push(parts[i].0.clone())
+        }
+    }
+    failed
+}
+
+/// Runs many programs at once, as many as there are cores.
+priv fn Tools.batch(t: Tools, programs: Vec<Program>) -> Vec<Finished> needs { std.sys.Process, std.sys.Env } fails { Failure } {
+    let commands: Vec<std.sys.Command> = []
+    for p in programs { commands.push(p.command()) }
+    let all: Vec<Finished> = []
+    for done in (std.sys.run_batch(commands, t.width) catch { e => fail Failure { message: "${e.path}: ${e.kind}" } }) { all.push(finished(done)) }
+    all
+}
+
+/// Types, lints, and the guest's processor against the host's. Returns what failed.
+fn Tools.check(t: Tools) -> Vec<str> needs { Machine } fails { Failure } {
+    t.require()?
+    let failed: Vec<str> = []
+    for package in ["harness", "cpu/guest", "cpu/plug", "cpu/test"] {
+        say("== blood check, in $package")
+        if !watch(t.blood(["check", "."]).in_dir(t.at(package)))? { failed.push("check of $package") }
+    }
+    say("== blood lint, in harness")
+    if !watch(t.blood(["lint", "."]).in_dir(t.at("harness")))? { failed.push("lint") }
+    say("== blood test, in harness")
+    if !watch(t.blood(["test"]).in_dir(t.at("harness")))? { failed.push("tests") }
+    if std.os.host_cpu() is .Aarch64 {
+        t.translate()?
+        for name in t.processor()? { failed.push(name.clone()) }
+    }
+    failed
+}

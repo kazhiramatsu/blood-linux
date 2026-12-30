@@ -1,0 +1,208 @@
+namespace harness
+
+// The README's charts as SVG, one file for light and one for dark backgrounds.
+
+pub struct Theme { name: str, surface: str, ink: str, quiet: str, grid: str, series: [str; 3] }
+
+fn themes() -> Vec<Theme> {
+    [
+        Theme { name: "light", surface: "#ffffff", ink: "#191919", quiet: "#666666", grid: "#e4e4e4", series: ["#257de0", "#f47230", "#00b894"] }
+        Theme { name: "dark", surface: "#191919", ink: "#efefef", quiet: "#9c9c9c", grid: "#333333", series: ["#338ced", "#e76624", "#00a888"] }
+    ]
+}
+
+const WIDTH: f64 = 780.0
+
+const REFERENCE: str = r#"stroke-width="1.5" stroke-dasharray="6 4""#
+const THIN: str = r#"stroke-width="1""#
+
+struct Svg { out: str }
+
+priv fn tenth(x: f64) -> str { fixed(x, 1) }
+
+fn Svg.new(t: Theme, height: f64, title: str, subtitle: str) -> Svg {
+    let (w, h) = (fixed(WIDTH, 0), fixed(height, 0))
+    let svg = Svg { out: "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $h\" width=\"$w\" height=\"$h\" role=\"img\" aria-label=\"$title\" font-family=\"system-ui, sans-serif\">\n<rect width=\"100%\" height=\"100%\" fill=\"${t.surface}\"/>\n" }
+    svg.text(16.0, 26.0, 15, t.ink, "start", title)
+    svg.text(16.0, 45.0, 12, t.quiet, "start", subtitle)
+    svg
+}
+
+fn Svg.text(mut s: Svg, x: f64, y: f64, size: u32, color: str, anchor: str, text: str) {
+    let weight = if size > 14 { " font-weight=\"600\"" } else { "" }
+    s.out.push("<text x=\"${tenth(x)}\" y=\"${tenth(y)}\" font-size=\"$size\" fill=\"$color\" text-anchor=\"$anchor\"$weight>$text</text>\n")
+}
+
+fn Svg.line(mut s: Svg, x1: f64, y1: f64, x2: f64, y2: f64, color: str, style: str) {
+    s.out.push("<line x1=\"${tenth(x1)}\" y1=\"${tenth(y1)}\" x2=\"${tenth(x2)}\" y2=\"${tenth(y2)}\" stroke=\"$color\" $style/>\n")
+}
+
+/// A bar that starts at `x`, with a rounded end.
+priv fn Svg.bar(mut s: Svg, x: f64, y: f64, width: f64, color: str, title: str) {
+    let w = std.f64.max(width, 4.0)
+    s.out.push("<path d=\"M${tenth(x)} ${tenth(y)}h${tenth(w - 4.0)}a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h${tenth(4.0 - w)}z\" fill=\"$color\"><title>$title</title></path>\n")
+}
+
+fn Svg.finish(move s: Svg) -> str {
+    s.out.push("</svg>\n")
+    s.out
+}
+
+/// Every workload in the latest commit, relative to unkernel, with marks for go-linux.
+fn speed(t: Theme, r: Results) -> Option<str> {
+    let panels = [("Run time", "ms"), ("Peak memory", "peak_mb")]
+    if r.ratio("blood", "unkernel", WORK[0].0, "ms").is_none() { return .None }
+    let (top, row, left) = (84.0f64, 26.0f64, 76.0f64)
+    let end = top + row * WORK.len().to_f64()
+    let svg = Svg.new(
+        t, end + 20.0, "blood-linux compared with unkernel (unkernel = 1.00, shorter is better)"
+        "Same kernel, same programs, one processor, guest code translated by both. Vertical marks: go-linux."
+    )
+    let width = (WIDTH - left - 16.0) / panels.len().to_f64()
+    let most = 1.0f64
+    for (_, what) in panels {
+        for (name, _) in WORK {
+            for tool in ["blood", "golinux"] { most = std.f64.max(most, r.ratio(tool, "unkernel", name, what) ?? 0.0) }
+        }
+    }
+    for i in 0..WORK.len() { svg.text(left - 10.0, top + row * i.to_f64() + 15.0, 12, t.ink, "end", WORK[i].0) }
+    for p in 0..panels.len() {
+        let (title, what) = panels[p]
+        let x = left + width * p.to_f64()
+        let scale = (width - 72.0) / most
+        svg.text(x, top - 14.0, 12, t.quiet, "start", title)
+        svg.line(x, top, x, end, t.grid, THIN)
+        svg.line(x + scale, top - 6.0, x + scale, end, t.quiet, REFERENCE)
+        for i in 0..WORK.len() {
+            let name = WORK[i].0
+            let .Some(blood) = r.ratio("blood", "unkernel", name, what) else { continue }
+            let y = top + row * i.to_f64() + 3.0
+            svg.bar(x, y, blood * scale, t.series[0], "$name $title: ${fixed(blood, 2)}")
+            svg.text(x + width - 24.0, y + 12.0, 12, t.ink, "end", fixed(blood, 2))
+            if r.ratio("golinux", "unkernel", name, what) is .Some(other) {
+                let at = x + other * scale
+                svg.line(at, y - 2.0, at, y + 18.0, t.surface, r#"stroke-width="6""#)
+                svg.line(at, y - 2.0, at, y + 18.0, t.ink, r#"stroke-width="2.5""#)
+            }
+        }
+    }
+    .Some(Svg.finish(move svg))
+}
+
+/// How long it takes until a shell answers.
+fn start(t: Theme, r: Results) -> Option<str> {
+    let rows: Vec<(str, str, f64)> = []
+    let most = 0.0f64
+    for (name, title) in STARTS {
+        if name == "true" { continue }
+        if r.number("start.$name.answer") is .Some(ms) {
+            rows.push((name.clone(), title.clone(), ms))
+            most = std.f64.max(most, ms)
+        }
+    }
+    if rows.is_empty() { return .None }
+    let (top, row, left) = (66.0f64, 26.0f64, 330.0f64)
+    let svg = Svg.new(
+        t, top + row * rows.len().to_f64() + 16.0, "Starting a machine (shorter is better)"
+        "Median time from starting the program until its shell has answered, in milliseconds."
+    )
+    let scale = (WIDTH - left - 90.0) / most
+    svg.line(left, top, left, top + row * rows.len().to_f64(), t.grid, THIN)
+    for i in 0..rows.len() {
+        let (name, title, ms) = rows[i]
+        let y = top + row * i.to_f64() + 3.0
+        svg.text(left - 10.0, y + 12.0, 12, t.ink, "end", title.split(":")[0])
+        let ours = name == "snapshot" || name == "blood" || name == "first"
+        svg.bar(left, y, ms * scale, if ours { t.series[0] } else { t.quiet }, "$title: ${fixed(ms, 2)} ms")
+        svg.text(left + std.f64.max(ms * scale, 4.0) + 8.0, y + 12.0, 12, t.ink, "start", fixed(ms, if ms < 100.0 { 1 } else { 0 }))
+    }
+    .Some(Svg.finish(move svg))
+}
+
+/// One part of the progress chart, with the unit behind its numbers and a line to compare with.
+struct Panel { title: str, unit: str, series: [(str, str); 2], reference: Option<(str, f64)> }
+
+/// The averages and the starting times from the first commit to the latest one.
+fn progress(t: Theme, rows: Vec<Row>) -> str {
+    let n = rows.len()
+    let subtitle = if n == 0 { "No measurements yet" } else if n == 1 { "First commit ${rows[0].commit} (${rows[0].date})" } else {
+        "From the first commit ${rows[0].commit} (${rows[0].date}) to the latest ${rows[n - 1].commit} (${rows[n - 1].date}), $n measurements"
+    }
+    let svg = Svg.new(t, 310.0, "Progress by commit (lower is better)", subtitle)
+    svg.panel(t, rows, 48.0, Panel {
+        title: "Compared with unkernel, mean", unit: ""
+        series: [("Run time", "time.mean"), ("Peak memory", "memory.mean")], reference: .Some(("unkernel 1.00", 1.0))
+    })
+    svg.panel(t, rows, 430.0, Panel {
+        title: "Until a shell answers, ms", unit: " ms", series: [("Boot", "boot.ms"), ("Snapshot", "start.ms")], reference: .None
+    })
+    Svg.finish(move svg)
+}
+
+struct EndLabel { x: f64, y: f64, text: str, color: str }
+
+priv fn Svg.panel(mut s: Svg, t: Theme, rows: Vec<Row>, left: f64, p: Panel) {
+    let (right, top, bottom, n) = (left + 216.0, 86.0f64, 262.0f64, rows.len())
+    s.text(left, 70.0, 12, t.quiet, "start", p.title)
+    let most = if p.reference is .Some((_, v)) { v } else { 1e-3 }
+    for row in rows { for (_, id) in p.series { most = std.f64.max(most, row.number(id) ?? 0.0) } }
+    most = most * 1.05
+    // Steps of 1, 2 or 5 times a power of ten, about five of them.
+    let power = std.f64.pow(10.0, std.f64.floor(std.f64.log10(most / 5.0)))
+    let step = 10.0 * power
+    for factor in [5.0f64, 2.0, 1.0] { if most / (factor * power) <= 5.0 { step = factor * power } }
+    let ticks = std.f64.ceil(most / step).to_u64()
+    let digits = if step < 0.1 { 2u64 } else if step < 1.0 { 1 } else { 0 }
+    let scale = (bottom - top) / (ticks.to_f64() * step)
+    let between = if n < 2 { 0.0 } else { (right - left - 20.0) / (n - 1).to_f64() }
+    let first = if n < 2 { (left + right) / 2.0 } else { left + 10.0 }
+    for tick in 0..=ticks {
+        let v = tick.to_f64() * step
+        let y = bottom - scale * v
+        s.text(left - 8.0, y + 4.0, 11, t.quiet, "end", fixed(v, digits))
+        s.line(left, y, right, y, t.grid, THIN)
+    }
+    if p.reference is .Some((name, v)) {
+        let y = bottom - scale * v
+        s.line(left, y, right, y, t.quiet, REFERENCE)
+        s.text(right, y - 6.0, 11, t.quiet, "end", name)
+    }
+    // Labels under a readable number of commits, always with the first and the latest.
+    let every = std.num.max((n + 3) / 4, 1)
+    for i in 0..n {
+        if i == n - 1 || i % every == 0 && i + every < n {
+            let x = first + between * i.to_f64()
+            s.text(x, bottom + 18.0, 11, t.quiet, "middle", rows[i].commit)
+            s.text(x, bottom + 32.0, 11, t.quiet, "middle", if rows[i].date.len() >= 10 { rows[i].date[5..10] } else { "" })
+        }
+    }
+    let labels: Vec<EndLabel> = []
+    for k in 0..2 {
+        let (name, id) = p.series[k]
+        let points: Vec<str> = []
+        let (x, y, last) = (0.0f64, 0.0f64, 0.0f64)
+        for i in 0..n {
+            let .Some(v) = rows[i].number(id) else { continue }
+            x = first + between * i.to_f64()
+            y = bottom - scale * v
+            last = v
+            points.push("${tenth(x)},${tenth(y)}")
+        }
+        if points.is_empty() { continue }
+        if points.len() > 1 {
+            s.out.push("<polyline points=\"${std.text.join(points, " ")}\" stroke=\"${t.series[k]}\" fill=\"none\" stroke-width=\"2\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>\n")
+        }
+        let shown = "${fixed(last, if last < 10.0 { 2 } else { 0 })}${p.unit}"
+        s.out.push("<circle cx=\"${tenth(x)}\" cy=\"${tenth(y)}\" r=\"4.5\" fill=\"${t.series[k]}\" stroke=\"${t.surface}\" stroke-width=\"2\"><title>$name: $shown</title></circle>\n")
+        labels.push(EndLabel { x, y, text: "$name $shown", color: t.series[k].clone() })
+    }
+    // Names at the line ends, kept apart and tied to their line when they had to move.
+    labels.sort_by({ (a: EndLabel, b: EndLabel) -> Ordering => if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { .Equal } })
+    let lowest = top
+    for l in labels {
+        let at = std.f64.min(std.f64.max(l.y, lowest), bottom)
+        lowest = at + 18.0
+        s.line(l.x + 7.0, l.y, right + 10.0, at, l.color, THIN)
+        s.text(right + 14.0, at + 4.0, 12, t.ink, "start", l.text)
+    }
+}

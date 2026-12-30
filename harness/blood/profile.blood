@@ -1,0 +1,201 @@
+namespace harness
+
+// Where the time goes, for people who tune. Needs Linux with `perf`, and `sysctl kernel.perf_event_paranoid=-1
+// kernel.kptr_restrict=0`.
+
+/// The parts of a start, as the machine itself sees them, and what the processor did in many of them.
+fn Tools.profile_starts(t: Tools) needs { Machine } fails { Failure } {
+    t.build_machine()?
+    let snapshot = t.snapshot("snapshot", "")?
+    // What the kernel wrote, read and waited for, once.
+    let once = t.build("once.sh")
+    write_text(once, "echo re''ady\npoweroff -f\n")?
+    say(finish(t.new_machine().set("LINUX_SNAPSHOT", snapshot).set("LINUX_TIME", "1").set("LINUX_COUNTS", "1").reading(once))?.err)
+    // Snapshots that learned the pages of a start from other input, by turns, and one without these pages. Each machine answers
+    // and ends in one of two ways: `echo` and a program that switches off, or a program and the shell itself switches off.
+    let all: Vec<Starter> = [Starter { name: "native", program: program(t.busybox()?, ["sh"]), input: ANSWER }]
+    for (name, learned) in [("nothing", ""), ("line", "\n"), ("uname", "uname -a\n"), ("uname-end", "uname -a\npoweroff -f\n")] {
+        let known = name == "nothing"
+        let from = if known { "$snapshot" } else { t.snapshot("snapshot-$name", learned)? }
+        for (kind, input) in [("echo", "$ASK$POWER_OFF"), ("uname", "uname -a\n$POWER_OFF_FAST")] {
+            let machine = t.new_machine().set("LINUX_SNAPSHOT", from).set("LINUX_HOT", if known { "0" } else { "1" })
+            all.push(Starter { name: "$name,$kind", program: machine, input: input.clone() })
+        }
+    }
+    say("What was learned before the snapshot, and what the machine is told:")
+    for s in t.take_turns(all, 150)? {
+        say("start ${s.name}: answer after ${fixed(median(s.answer), 2)} ms, end after ${fixed(median(s.end), 2)} ms; best answer ${fixed(least(s.answer), 2)} ms")
+    }
+    t.faults(snapshot, once)?
+    let data = t.build("starts.data")
+    let again: Vec<Starter> = [Starter { name: "snapshot", program: t.new_machine().set("LINUX_SNAPSHOT", snapshot), input: "$ASK$POWER_OFF" }]
+    let events = "page-faults,minor-faults,context-switches,cycles:u,cycles:k,instructions:u,instructions:k"
+    say(finish(perf(["stat", "-e", events], t.starter(again, 200)?))?.err)
+    run(perf(["record", "-q", "-F", "15000", "-o", data.clone()], t.starter(again, 300)?))?
+    for keys in ["comm,dso", "comm,dso,symbol"] { report(data, keys, 70)? }
+    // What the host's kernel does for a machine, with all that it calls.
+    run(perf(["record", "-q", "-g", "-F", "15000", "-o", data.clone()], t.starter(again, 300)?))?
+    say("Of all samples, with what is called:")
+    show(output(program("perf", [
+        "report", "--stdio", "--children", "-g", "none", "--percent-limit", "0.2", "--comm", "blood-linux", "--sort", "symbol", "-i", data
+    ]))?, 140)
+}
+
+priv fn least(values: Vec<f64>) -> f64 {
+    let low = values[0]
+    for v in values { low = std.f64.min(low, v) }
+    low
+}
+
+/// `perf` with these arguments and a program that it watches.
+priv fn perf(arguments: Vec<str>, watched: Program) -> Program {
+    let p = program("perf", arguments).with([watched.path.clone()]).with(watched.arguments)
+    p.dir = watched.dir.clone()
+    p.environment = watched.environment.clone()
+    p
+}
+
+/// The first lines of a report of `perf`.
+priv fn show(text: str, most: u64) needs { std.sys.Stdio } {
+    let shown = 0u64
+    for line in text.lines() {
+        if line.starts_with("#") || line.trim().is_empty() || shown == most { continue }
+        say(line[0..std.text.floor_char_boundary(line, std.num.min(line.len(), 150))].trim_end())
+        shown += 1
+    }
+}
+
+priv fn report(data: str, keys: str, lines: u64) needs { Machine } fails { Failure } {
+    show(output(program("perf", ["report", "--stdio", "--no-children", "--percent-limit", "0.3", "--sort", keys.clone(), "-i", data.clone()]))?, lines)
+    say("")
+}
+
+/// One workload: counters, the busiest functions, and the busiest translated code.
+fn Tools.profile_work(t: Tools, name: str) needs { Machine } fails { Failure } {
+    t.build_machine()?
+    let (script, code, data, addresses) = (t.build("profile.sh"), t.build("code.bin"), t.build("work.data"), t.build("addresses.txt"))
+    write_text(script, long_run(name)?)?
+    let events = "cycles:u,instructions:u,branch-misses:u,L1-icache-load-misses:u,iTLB-load-misses:u,dTLB-load-misses:u,L1-dcache-load-misses:u"
+    let machine = t.fresh_machine().set("LINUX_COUNTS", "1")
+    for line in finish(perf(["stat", "-e", events], machine).reading(script))?.err.lines() {
+        if line.contains(":u") || line.starts_with("cpu:") || line.starts_with("handed over:") || line.starts_with("guards:") { say(line) }
+    }
+    let recorded = finish(perf(["record", "-q", "-e", "cycles:u", "-o", data.clone()], machine).set("LINUX_DUMP", code).reading(script))?
+    report(data, "symbol", 40)?
+    write_text(addresses, output(program("perf", ["script", "-F", "ip", "-i", data]))?)?
+    let base = ""
+    for line in recorded.err.lines() { if cut(line, "code at ") is .Some(("", rest)) { base = rest } }
+    if base.is_empty() { fail Failure { message: "the machine did not say where its code is" } }
+    say(output(program("python3", ["-I", t.at("harness/hot.py"), addresses, code, base]))?)
+}
+
+/// A line of /proc/self/maps: the addresses, what is allowed, and the name.
+struct Mapping { from: u64, to: u64, name: str, total: u64, symbols: Map<str, u64> }
+
+priv fn hexadecimal(text: str) -> Option<u64> { .Some(std.num.parse_u64_radix(text, 16) catch { _ => return .None }) }
+
+priv fn words(line: str) -> Vec<str> {
+    let all: Vec<str> = []
+    for w in line.replace("\t", " ").split(" ") { if !w.is_empty() { all.push(w.clone()) } }
+    all
+}
+
+/// Which mappings one start touches by its page faults, and what touches them.
+priv fn Tools.faults(t: Tools, snapshot: str, input: str) needs { Machine } fails { Failure } {
+    let data = t.build("faults.data")
+    let machine = t.new_machine().set("LINUX_SNAPSHOT", snapshot).set("LINUX_TIME", "maps")
+    let said = finish(perf(["record", "-q", "-e", "page-faults", "-c", "1", "-d", "-o", data.clone()], machine).reading(input))?
+    let maps: Vec<Mapping> = []
+    for line in said.err.lines() {
+        let w = words(line)
+        if w.len() < 2 { continue }
+        let .Some((from, to)) = cut(w[0], "-") else { continue }
+        let (.Some(a), .Some(b)) = (hexadecimal(from), hexadecimal(to)) else { continue }
+        let path = (if w.len() > 5 { w[5].clone() } else { "" }).split("/")
+        maps.push(Mapping { from: a, to: b, name: "${w[1]} ${path[path.len() - 1]}", total: 0, symbols: Map.new() })
+    }
+    let count = 0u64
+    for line in output(program("perf", ["script", "-F", "addr,ip,sym", "-i", data]))?.lines() {
+        let w = words(line)
+        if w.is_empty() { continue }
+        let at = hexadecimal(w[0]) ?? 0
+        let symbol = short(w[w.len() - 1])
+        let k = 0u64
+        while k < maps.len() && !(maps[k].from <= at && at < maps[k].to) { k += 1 }
+        if k == maps.len() { maps.push(Mapping { from: at >> 20 << 20, to: (at >> 20 << 20) + (1 << 20), name: "not mapped at the end", total: 0, symbols: Map.new() }) }
+        maps[k].total += 1
+        let before = maps[k].symbols.lookup(symbol) ?? 0
+        maps[k].symbols.insert(symbol, before + 1)
+        count += 1
+    }
+    say("$count page faults")
+    for m in maps {
+        if m.total == 0 { continue }
+        let who: Vec<(str, u64)> = []
+        for name in m.symbols.keys_view() { who.push((name.clone(), m.symbols.lookup(name) ?? 0)) }
+        who.sort_by({ (a: (str, u64), b: (str, u64)) -> Ordering => b.1.cmp(a.1) })
+        let list: Vec<str> = []
+        for i in 0..std.num.min(who.len(), 8) { list.push("${who[i].0} ${who[i].1}") }
+        say("${m.total} at ${std.text.fmt_hex_u64(m.from, 1)}, ${(m.to - m.from) >> 10} KB ${m.name}: ${std.text.join(list, ", ")}")
+    }
+}
+
+/// Writes `machine/order.txt`: the functions that a start uses with a program that is started by the shell, then what a boot uses
+/// besides, and then what the workloads do.
+fn Tools.profile_order(t: Tools) needs { Machine } fails { Failure } {
+    t.build_machine()?
+    let snapshot = t.snapshot("snapshot", "")?
+    let trace = t.build("trace")
+    run(program("clang", ["-O2", t.at("harness/programs/trace.c"), "-o", trace.clone()]))?
+    // Names by address.
+    let (functions, places): (Map<str, str>, str) = (Map.new(), "")
+    for line in output(program("nm", ["-n", "--defined-only", t.machine()]))?.lines() {
+        let w = line.split(" ")
+        if w.len() != 3 || w[1] != "t" && w[1] != "T" && w[1] != "W" && w[1] != "i" { continue }
+        let .Some(at) = hexadecimal(w[0]) else { continue }
+        let address = std.text.fmt_hex_u64(at, 1)
+        // Names with a dollar sign in front are marks of the assembler, not functions.
+        if w[2].starts_with("$$") || at % 4 != 0 || functions.contains(address) { continue }
+        functions.insert(address.clone(), short(w[2]))
+        places.push("$address\n")
+    }
+    write_text(t.build("functions.txt"), places)?
+    let first_line = "echo re''ady\n/bin/true\n"
+    let work = ""
+    for (_, body) in WORK { work.push("$body\n") }
+    // A shell that boots asks for the console with an empty line. A boot leaves its code for the next one, which is what most have.
+    let machines = [
+        (t.new_machine().set("LINUX_SNAPSHOT", snapshot), first_line.clone())
+        (t.new_machine(), "\n$first_line")
+        (t.fresh_machine(), "\n$first_line")
+        (t.new_machine(), "\n$work")
+    ]
+    run(t.new_machine().reading(t.build("once.sh"))) catch { _ => () }
+    let (order, known): (Vec<str>, Set<str>) = ([], Set.new())
+    for (machine, input) in machines {
+        write_text(t.build("order.sh"), "$input$POWER_OFF")?
+        let traced = program(trace, [t.build("functions.txt"), t.build("reached.txt"), machine.path.clone()])
+        traced.environment = machine.environment.clone()
+        run(traced.reading(t.build("order.sh")))?
+        let reached = read_text(t.build("reached.txt"))?.lines()
+        say("${reached.len()} functions")
+        for address in reached {
+            let name = functions.lookup(address) ?? ""
+            if !known.contains(name) {
+                known.insert(name.clone())
+                order.push(name)
+            }
+        }
+    }
+    say("${order.len()} functions in all")
+    let (text, width) = ("", 0u64)
+    for name in order {
+        width += name.len() + 1
+        if width > 120 {
+            text.push("\n")
+            width = name.len()
+        } else if !text.is_empty() { text.push(" ") }
+        text.push(name)
+    }
+    write_text(t.at("machine/order.txt"), "$text\n")?
+}

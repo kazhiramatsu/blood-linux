@@ -1,6 +1,0 @@
-[workspace]
-members = ["harness"]
-resolver = "3"
-
-[profile.release]
-panic = "abort"

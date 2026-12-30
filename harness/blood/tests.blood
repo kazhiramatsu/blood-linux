@@ -1,0 +1,87 @@
+namespace harness
+
+// Quick tests of the harness itself.
+
+priv fn shell(script: str) -> Program { program("/bin/sh", ["-c", script.clone()]) }
+
+test "output comes with the time at which it was there" {
+    provide { Machine } {
+        let u = measure(shell("read -r x; echo \"got $$x\"; sleep 0.1; echo done"), "it\n")?
+        assert u.out == "got it\ndone\n"
+        let (.Some(first), .Some(last)) = (u.line("got"), u.line("done")) else { assert false; return }
+        assert first.at < last.at && last.at - first.at > 90.0 && last.at <= u.ms
+    }
+}
+
+test "starts are timed until the answer and until the end" {
+    provide { Machine } {
+        let t = Tools { root: std.sys.Env.var("HARNESS_ROOT") ?? "..", width: 1 }
+        let found = t.take_turns([
+            Starter { name: "shell", program: shell("read -r x; eval \"$$x\"; sleep 0.05").set("WORD", "ready"), input: "echo $$WORD\n" }
+            Starter { name: "true", program: shell(":") }
+        ], 2)?
+        assert found.len() == 2 && found[0].name == "shell" && found[0].answer.len() == 2 && found[1].end.len() == 2
+        for i in 0..2 {
+            assert found[0].answer[i] > 0.0 && found[0].end[i] - found[0].answer[i] > 45.0
+            assert found[1].answer[i] == found[1].end[i] && found[0].peak[i] > 0.1
+        }
+    }
+}
+
+test "long output is complete" {
+    provide { Machine } {
+        let u = measure(shell("i=0; while [ $$i -lt 30000 ]; do echo \"line $$i\"; i=$$((i+1)); done"), "")?
+        assert u.lines.len() == 30000 && u.lines[29999].text == "line 29999"
+    }
+}
+
+test "a program that fails is a failure" {
+    provide { Machine } {
+        let message = try { measure(shell("echo why; exit 3"), "")?.out } catch { Failure { message } => message }
+        assert message.contains("failed") && message.contains("why")
+        // It does not matter if someone reads the input.
+        assert measure(program("/bin/echo", ["yes"]), "text\n")?.out == "yes\n"
+    }
+}
+
+test "a console stays open until the end" {
+    provide { Machine } {
+        let c = talk(shell("while read -r x; do echo \"<$$x>\"; done"))?
+        let all = std.bytes.Bytes.new()
+        for word in ["one", "two"] {
+            c.type_in("$word\n")
+            while !text_from(all, 0).contains("<$word>") { assert c.hear(mut all, 5000) }
+        }
+        assert !c.hear(mut all, 20)
+        let _ = c.finish(true)?
+    }
+}
+
+test "a file as the input" {
+    provide { Machine } {
+        let path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/blood-linux-input"
+        write_text(path, "some text")?
+        assert output(program("cat", ["-", "null"]).in_dir("/dev").reading(path))? == "some text"
+        remove(path)?
+    }
+}
+
+test "marks in the output" {
+    assert (checksum("@END 123 45") ?? "") == "123 45"
+    assert checksum("~ # echo \"@END $$(cksum)\"").is_none()
+    assert short("blood$$x12$$0abc") == "x12" && short("memcpy") == "memcpy"
+}
+
+test "addresses" {
+    // `trace` writes them the same way.
+    assert std.text.fmt_hex_u64(0x40ab10, 1) == "40ab10"
+    assert (hexadecimal("ffff8000") ?? 0) == 0xffff8000 && hexadecimal("main").is_none()
+}
+
+test "data of the kernel" {
+    let out: Vec<u8> = []
+    // Four characters stand for three bytes, the lowest bits first.
+    unpack("****", 3, mut out)
+    unpack("~(((", 1, mut out)
+    assert out == [130, 32, 8, 52]
+}

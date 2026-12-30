@@ -1,0 +1,496 @@
+namespace harness
+
+// Turns unkernel's WebAssembly module into a Blood package: gives it a memory of its own, translates it with wasm2blood, and
+// connects it to the host functions in `machine/`.
+
+struct Function { name: str, index: u64 }
+
+/// A custom section `unkernel.*`. One of them is the initramfs.
+struct Extra { name: str, bytes: Vec<u8> }
+
+/// What the module holds.
+struct Parts { wasm: Vec<u8>, extras: Vec<Extra>, functions: Vec<Function> }
+
+/// The functions that `connect` changes or calls: those that run or concern the guest's code, where a machine from a snapshot
+/// begins, and what brings the tasks to rest for one.
+const KNOWN: [str; 8] = ["__wasm_init_memory", "kw_cpu_setup", "kw_run", "kw_resume", "kw_set_pgd", "kw_flush_tlb_all", "kw_flush_tlb_range", "kw_parkd_fn"]
+
+struct Reader { bytes: Vec<u8>, at: u64 }
+
+priv fn Reader.byte(mut r: Reader) -> u8 fails { Failure } {
+    if r.at >= r.bytes.len() { fail Failure { message: "the module ends too early" } }
+    r.at += 1
+    r.bytes[r.at - 1]
+}
+
+priv fn Reader.number(mut r: Reader) -> u64 fails { Failure } {
+    let (value, shift) = (0u64, 0u64)
+    while true {
+        let b = r.byte()?
+        if shift > 63 { fail Failure { message: "a number in the module is too long" } }
+        value = value | ((b & 127).to_u64() << shift)
+        shift += 7
+        if b < 128 { break }
+    }
+    value
+}
+
+priv fn Reader.take(mut r: Reader, n: u64) -> Vec<u8> fails { Failure } {
+    if n > r.bytes.len() - r.at { fail Failure { message: "the module ends too early" } }
+    r.at += n
+    r.bytes.view_of()[r.at - n..r.at].to_vec()
+}
+
+priv fn Reader.name(mut r: Reader) -> str fails { Failure } {
+    let n = r.number()?
+    std.text.from_utf8_lossy(r.take(n)?)
+}
+
+priv fn push_number(mut out: Vec<u8>, value: u64) {
+    let n = value
+    while n > 127 {
+        out.push((n & 127).to_u8() | 128)
+        n = n >> 7
+    }
+    out.push(n.to_u8())
+}
+
+priv fn section(mut out: Vec<u8>, id: u8, body: Vec<u8>) {
+    out.push(id)
+    push_number(mut out, body.len())
+    out.push_bytes(body)
+}
+
+/// Replaces the imported memory by one of the module's own, `pages` of 64 KiB, and takes the custom sections out. wasm2blood
+/// brings an implementation of WASI, but the kernel wants the one of `machine/`. So its imports get another module's name.
+priv fn prepare(module: Vec<u8>, pages: u64) -> Parts fails { Failure } {
+    let r = Reader { bytes: module.clone(), at: 0 }
+    let head = r.take(8)?
+    if head != [0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0] { fail Failure { message: "not a WebAssembly module" } }
+    let parts = Parts { wasm: head, extras: [], functions: [] }
+    let (memory, placed) = (false, false)
+    while r.at < r.bytes.len() {
+        let id = r.byte()?
+        let size = r.number()?
+        let body = r.take(size)?
+        if id >= 6 && id <= 12 && !placed && memory {
+            let own: Vec<u8> = [1, 1]
+            push_number(mut own, pages)
+            push_number(mut own, 65536)
+            section(mut parts.wasm, 5, own)
+            placed = true
+        }
+        if id == 0 {
+            let b = Reader { bytes: body.clone(), at: 0 }
+            let name = b.name()?
+            if name == "name" { parts.functions = known_functions(mut b)? }
+            if name.starts_with("unkernel.") {
+                parts.extras.push(Extra { name: name[9..name.len()].clone(), bytes: body.view_of()[b.at..body.len()].to_vec() })
+            } else {
+                section(mut parts.wasm, id, body)
+            }
+        } else if id == 2 {
+            let b = Reader { bytes: body.clone(), at: 0 }
+            let (count, kept): (u64, Vec<u8>) = (0, [])
+            for _ in 0..b.number()? {
+                let from = b.name()?
+                if from == "wasi_snapshot_preview1" { from = "wasi" }
+                let start = b.at
+                let _ = b.name()?
+                let kind = b.byte()?
+                if kind == 0 {
+                    let _ = b.number()?
+                    count += 1
+                    push_number(mut kept, from.len())
+                    kept.push_bytes(std.bytes.of_str(from))
+                    kept.push_bytes(body.view_of()[start..b.at])
+                } else if kind == 2 {
+                    let flags = b.byte()?
+                    let _ = b.number()?
+                    if flags & 1 != 0 { let _ = b.number()? }
+                    memory = true
+                } else {
+                    fail Failure { message: "the kernel imports something of kind $kind" }
+                }
+            }
+            let imports: Vec<u8> = []
+            push_number(mut imports, count)
+            imports.push_bytes(kept)
+            section(mut parts.wasm, id, imports)
+        } else {
+            section(mut parts.wasm, id, body)
+        }
+    }
+    if !placed || parts.functions.len() != KNOWN.len() {
+        fail Failure { message: "this is not the kernel that blood-linux knows: no imported memory, or not all functions" }
+    }
+    parts
+}
+
+priv fn known_functions(mut names: Reader) -> Vec<Function> fails { Failure } {
+    let found: Vec<Function> = []
+    while names.at < names.bytes.len() {
+        let kind = names.byte()?
+        let size = names.number()?
+        let b = Reader { bytes: names.take(size)?, at: 0 }
+        if kind != 1 { continue }
+        for _ in 0..b.number()? {
+            let index = b.number()?
+            let name = b.name()?
+            let known = false
+            for k in KNOWN { if k == name { known = true } }
+            if known { found.push(Function { name, index }) }
+        }
+    }
+    found
+}
+
+// ---- finding places in the source that wasm2blood writes ----
+
+/// Where `what` begins in `text`, or a failure that says `otherwise`.
+priv fn place(text: str, what: str, otherwise: str) -> u64 fails { Failure } {
+    text.find(what) catch { _ => fail Failure { message: otherwise.clone() } }
+}
+
+/// What is between `from` and `to`.
+priv fn between(text: str, from: str, to: str) -> str fails { Failure } {
+    let start = place(text, from, "wasm2blood wrote no \"$from\"")? + from.len()
+    let size = place(text[start..text.len()], to, "no \"$to\" behind \"$from\"")?
+    text[start..start + size].clone()
+}
+
+/// The line that begins at `at`.
+priv fn line_at(text: str, at: u64) -> str {
+    let end = at
+    while end < text.len() && text.byte(end) != '\n' { end += 1 }
+    text[at..end].clone()
+}
+
+priv fn number_in(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    !text.is_empty()
+}
+
+/// The end of the function at `at`: behind its last line, before the brace.
+priv fn end_of(source: str, at: u64) -> u64 fails { Failure } { at + place(source[at..source.len()], "\n}\n", "a function without an end")? }
+
+/// Declares on every function that it reaches the host, except on the few that only touch memory.
+priv fn needs_host(source: str) -> str {
+    let out = ""
+    for line in source.lines() {
+        let is_function = (line.starts_with("priv fn ") || line.starts_with("pub fn ") || line.starts_with("@inline")) && line.contains(" fn ")
+        for plain in ["fn write_bytes(", "fn bytes(", "fn read_bytes(", "fn memory_pages("] { if line.contains(plain) { is_function = false } }
+        if is_function && cut(line, " {") is .Some((head, rest)) {
+            out.push(head)
+            out.push(" needs { Host } {")
+            out.push(rest)
+        } else {
+            out.push(line)
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// What an import of the kernel does. Devices that the host does not have answer -19, "no such device".
+priv fn import_body(name: str, result: str) -> str fails { Failure } {
+    if cut(name, "wasi_") is .Some(("", call)) {
+        // The parameters that the function in C takes; it gets the memory first.
+        let parameters = match call {
+            "proc_exit" => return "Host.proc_exit(p0)"
+            "fd_close" => return "Host.fd_close(p0)"
+            "sched_yield" => return "0i32"
+            "args_sizes_get" | "args_get" | "random_get" | "fd_filestat_get" | "fd_prestat_get" => "01"
+            "clock_time_get" => "02"
+            "fd_write" | "fd_read" | "poll_oneoff" => "0123"
+            "path_open" => "02348"
+            _ => fail Failure { message: "the kernel imports $name, which the host does not have" }
+        }
+        let list = ""
+        for i in 0..parameters.len() { list.push(", p${parameters[i..i + 1]}") }
+        return "Host.$call(mut m$list)"
+    }
+    if name == "unkernel_wasm_switch_to" { return "Host.switch_to(mut m, mut g, p0, p1, p2, p3)" }
+    if name == "unkernel_wasm_dump_stacktrace" { return "Host.dump_stacktrace(mut m, p0, p1)" }
+    if name == "unkernel_wasm_snapshot_point" { return "Host.snapshot(mut m, mut g, p0, p1, p2, p3)" }
+    if name.ends_with("_init") || name.ends_with("block_info") { return "-19$result" }
+    if name.ends_with("console_size") || name.ends_with("block_reap") || name.ends_with("kw_host_jit_caps") { return "0$result" }
+    if result.is_empty() { "assert false" } else { "assert false\n  0$result" }
+}
+
+priv fn imports(source: str) -> str fails { Failure } {
+    let out = ""
+    let inside = false
+    for line in source.lines() {
+        if inside {
+            // The body that wasm2blood wrote.
+            if line == "}" { inside = false }
+        } else if line.starts_with("priv fn import_") && line.ends_with(" {") {
+            let head = line[0..line.len() - 2].clone()
+            let result = if cut(head, ") -> ") is .Some((_, r)) { r } else { "" }
+            out.push("$head needs { Host } {\n  ${import_body(between(head, "priv fn import_", "(")?, result)?}\n}\n")
+            inside = true
+        } else {
+            out.push("$line\n")
+        }
+    }
+    out
+}
+
+/// The size of the kernel's global variables, which are kept with a snapshot.
+priv fn globals_size(library: str) -> u64 fails { Failure } {
+    let size = 0u64
+    for field in between(library, "pub struct G {", "}")?.split(",") {
+        let words = field.trim().split(" ")
+        let ty = words[words.len() - 1].clone()
+        let bytes = match ty {
+            "i32" | "f32" => 4u64
+            "i64" | "f64" => 8u64
+            _ => fail Failure { message: "a global variable of type \"$ty\"" }
+        }
+        size = (size + bytes - 1) / bytes * bytes + bytes
+    }
+    (size + 7) / 8 * 8
+}
+
+/// A source without a part, and the name of the function that did what is missing.
+struct Split { source: str, name: str }
+
+/// A kernel that goes on from a snapshot first resets its emulator of the guest's processor, which writes to all of a table of
+/// 1.8 MB. That would be most of what a machine writes at its start. So it is done before the snapshot is written, and this takes
+/// it out of the function at `at`.
+priv fn without_reset(source: str, at: u64) -> Split fails { Failure } {
+    let end = end_of(source, at)?
+    let body = source[at..end].clone()
+    // Two loops make it forget what the host's JIT made, which there is none of here. Then it asks the host for a JIT.
+    let loops = place(body, " v3 = 9294304i64\n while true {\n", "kw_resume begins in another way")?
+    let ask = place(body, " v7 = f", "kw_resume does not ask for a JIT")?
+    let reset = if ask > loops { body[loops..ask].clone() } else { "" }
+    let (stores, zeros) = (0u64, 0u64)
+    for line in reset.lines() {
+        if line.contains("st16(") || line.contains("st32(") { stores += 1 }
+        if line.ends_with(", 0, 0i32)") { zeros += 1 }
+    }
+    if stores != 25 || zeros != stores || reset.split("while true").len() != 3 {
+        fail Failure { message: "kw_resume is not the function that blood-linux knows" }
+    }
+    // The first call behind that, with the emulator's part of the memory, drops all code that it has decoded.
+    let call = ask + 1 + place(body[ask + 1..body.len()], "\n x", "kw_resume does not drop the emulator's code")? + 1
+    let line = line_at(body, call)
+    let name = match cut(line, "(move pass(mut m), mut g, v2)") {
+        .Some((name, "")) => name.trim().clone()
+        _ => fail Failure { message: "kw_resume drops the emulator's code in another way" }
+    }
+    let new = "${source[0..at]}${body[0..loops]}${body[ask..call]}${body[call + line.len() + 1..body.len()]}${source[end..source.len()]}"
+    Split { source: new, name }
+}
+
+/// The kernel's task that parks the others waits for a request in the loop of the function at `at`, which is `kw_parkd_fn`, the
+/// function with the number `index`. When it has taken one, it now asks the host whether that is all. In a machine that goes on
+/// from there it begins again, and does first what it has to do in a machine that goes on from a snapshot.
+priv fn freezes(source: str, at: u64, index: u64) -> str fails { Failure } {
+    let body = source[at..end_of(source, at)?].clone()
+    let restored = between(body, " if ld32(m, ", "i32, 0) != 0 {\n")?
+    // While there is none: `if requested == done`. Then `current = requested`, `value = wanted`, `wanted = 0`, `snapshot = value`.
+    let requested = between(body, "\n  if ld32(m, ", "i32, 0) == ld32(m, ")?
+    let (takes, start, from) = (0u64, 0u64, 0u64)
+    for line in body.lines() {
+        if line.starts_with("  st32(mut m, ") && line.ends_with("i32, 0, ld32(m, ${requested}i32, 0))") {
+            takes += 1
+            start = from
+        }
+        from += line.len() + 1
+    }
+    if takes != 1 { fail Failure { message: "kw_parkd_fn takes no request, or several" } }
+    let next = start
+    let four: Vec<str> = []
+    for _ in 0..4 {
+        four.push(line_at(body, next))
+        next += four[four.len() - 1].len() + 1
+    }
+    let wanted = between(four[1], "ld32(m, ", "i32")?
+    if four[2] != "  st32(mut m, ${wanted}i32, 0, 0i32)" || !four[3].starts_with("  st32(mut m, ") || !number_in(restored) {
+        fail Failure { message: "kw_parkd_fn is not the function that blood-linux knows" }
+    }
+    let new = "  if Host.freeze(mut m, mut g) != 0 {\n   st32(mut m, ${restored}i32, 0, 1i32)\n   return x$index(move pass(mut m), mut g, 0i64)\n  }\n"
+    "${source[0..at + next]}$new${source[at + next..source.len()]}"
+}
+
+/// The memory of a machine that boots is 0, and yet the function at `at` clears all of the kernel's own data that has no other
+/// value, almost 10 MB. This leaves it to the host. The function is `__wasm_init_memory`, which runs before all others.
+priv fn clears_first(source: str, at: u64) -> str fails { Failure } {
+    let end = end_of(source, at)?
+    let lines: Vec<str> = []
+    let found = 0u64
+    for line in source[at..end].lines() {
+        if line.starts_with(" fill(mut m, ") && line.ends_with("i32)") {
+            if cut(line[13..line.len() - 4], "i32, 0i32, ") is .Some((where_, size)) {
+                if whole(size)? >= 1 << 20 {
+                    lines.push(" Host.clear(mut m, ${whole(where_)?}i64, ${size}i64)")
+                    found += 1
+                    continue
+                }
+            }
+        }
+        lines.push(line.clone())
+    }
+    if found != 1 { fail Failure { message: "__wasm_init_memory is not the function that blood-linux knows" } }
+    "${source[0..at]}${std.text.join(lines, "\n")}${source[end..source.len()]}"
+}
+
+/// Later in the boot, the kernel clears 9 MB of that again, for its emulator of the guest's processor. Most of it stays 0. This
+/// leaves it to the host as well, in the function at `at`, which is `kw_cpu_setup`.
+priv fn clears(source: str, at: u64) -> str fails { Failure } {
+    let body = source[at..end_of(source, at)?].clone()
+    let begin = place(body, "\n while true {\n", "kw_cpu_setup clears nothing")? + 1
+    let rest = body[begin..body.len()].clone()
+    let base = whole(between(rest, " while true {\n  v1 = (v0 + ", "i64)\n")?)?
+    let size = whole(between(rest, "\n  if v0 != ", "i64 { continue }\n")?)?
+    let known = " while true {\n  v1 = (v0 + ${base}i64)\n"
+    for n in 0..9 {
+        let to = if n == 0 { "v1" } else if n == 8 { "(v1 - (-64i64))" } else { "(v1 + ${n * 8}i64)" }
+        known.push("  st64(mut m, $to.to_i32(), 0, 0i64)\n")
+    }
+    known.push("  v0 = (v0 + 72i64)\n  if v0 != ${size}i64 { continue }\n  break\n }\n")
+    // Before the loop, `v0` is only declared, as 0.
+    if !rest.starts_with(known) || body[0..begin].contains("\n v0 = ") || !body.contains("\n let v0 = 0i64\n") || size % 72 != 0 {
+        fail Failure { message: "kw_cpu_setup is not the function that blood-linux knows" }
+    }
+    let new = " Host.clear(mut m, ${base}i64, ${size}i64)\n v0 = ${size}i64\n v1 = ${base + size - 72}i64\n"
+    "${source[0..at + begin]}$new${source[at + begin + known.len()..source.len()]}"
+}
+
+priv fn Parts.index(p: Parts, name: str) -> u64 fails { Failure } {
+    for f in p.functions { if f.name == name { return f.index } }
+    fail Failure { message: "the kernel has no $name" }
+}
+
+/// A function that gets another body. What was `x12` is `o12` then.
+struct Replacement { index: u64, call: str, found: u64 }
+
+/// Connects the translated kernel in `package` with `machine/`, which leads to the translator of the guest's code.
+priv fn connect(package: str, machine: str, parts: Parts) needs { std.sys.Fs } fails { Failure } {
+    let calls = [
+        ("kw_run", "Host.guest_run(mut w, mut g, p0, p1)")
+        // The emulator behind them need not know if translated code runs.
+        ("kw_flush_tlb_range", "if Host.guest_flush(p1, p2) == 0i32 { o#(move w, mut g, p0, p1, p2) }")
+        ("kw_flush_tlb_all", "if Host.guest_flush(0i64, -1i64) == 0i32 { o#(move w, mut g) }")
+        ("kw_set_pgd", "if Host.guest_tables(mut w, p0) == 0i32 { o#(move w, mut g, p0) }")
+    ]
+    let replaced: Vec<Replacement> = []
+    for (name, call) in calls {
+        let index = parts.index(name)?
+        replaced.push(Replacement { index, call: call.replace("#", "$index"), found: 0 })
+    }
+    let resume = "priv fn x${parts.index("kw_resume")?}("
+    let (parkd, setup, first) = (parts.index("kw_parkd_fn")?, parts.index("kw_cpu_setup")?, parts.index("__wasm_init_memory")?)
+    let (reset, frozen, cleared) = ("", 0u64, 0u64)
+    for name in names(package) {
+        if !name.starts_with("code_") { continue }
+        let source = needs_host(read_text("$package/$name")?)
+        for i in 0..replaced.len() {
+            let head = "priv fn x${replaced[i].index}(move w: [u8], mut g: G"
+            let start = source.find(head) catch { _ => continue }
+            let line = line_at(source, start)
+            if !line.ends_with(" needs { Host } {") { fail Failure { message: "a function of another shape" } }
+            let end = end_of(source, start)? + 3
+            source = "${source[0..start]}priv fn o${source[start + 9..end]}@inline(always) $line\n  ${replaced[i].call}\n}\n${source[end..source.len()]}"
+            replaced[i].found += 1
+        }
+        if source.contains(resume) {
+            let split = without_reset(source, place(source, resume, "")?)?
+            source = split.source.clone()
+            reset = split.name.clone()
+        }
+        for (index, kind) in [(parkd, 0u64), (setup, 1), (first, 2)] {
+            let at = source.find("priv fn x$index(") catch { _ => continue }
+            if kind == 0 {
+                source = freezes(source, at, index)?
+                frozen += 1
+            } else {
+                source = if kind == 1 { clears(source, at)? } else { clears_first(source, at)? }
+                cleared += 1
+            }
+        }
+        write_text("$package/$name", source)?
+    }
+    if frozen != 1 || cleared != 2 { fail Failure { message: "kw_parkd_fn, kw_cpu_setup or __wasm_init_memory is not there" } }
+    for r in replaced { if r.found != 1 { fail Failure { message: "function ${r.index} is there ${r.found} times" } } }
+
+    let library = read_text("$package/lib.blood")?
+    let host = read_text("$machine/host.blood")?
+        .replace("FORK", entry(library, "ret_from_fork")?).replace("RESUME", entry(library, "kw_resume")?)
+        .replace("RUN", "o${parts.index("kw_run")?}").replace("RESET", reset).replace("TABLES", "o${parts.index("kw_set_pgd")?}")
+    write_text("$package/host.blood", host)?
+    write_text("$package/kernel_id.h", "#define KERNEL_ID \"${sha256(parts.wasm)}\"\n#define GLOBALS ${globals_size(library)?}\n")?
+    write_text("$package/lib.blood", needs_host(library).replace("pub struct G {", "@repr(C) @derive(Copy)\npub struct G {"))?
+    write_text("$package/imports.blood", imports(read_text("$package/imports.blood")?)?)?
+    // The C functions join it when the program is linked, so that a change there does not mean to compile the kernel again.
+    write_text("$package/package.blood", "Package {\n    name: \"kernel\"\n    version: \"0.1.0\"\n    caps: []\n    ffi: Ffi { symbols: [\"wasm2blood_*\"] }\n}\n")?
+}
+
+/// The function that an export calls.
+priv fn entry(library: str, name: str) -> str fails { Failure } { between(between(library, "pub fn $name(", "\n")?, "{ ", "(")? }
+
+/// The bytes of a string that wasm2blood has written: four characters for three of them.
+priv fn unpack(text: str, size: u64, mut out: Vec<u8>) {
+    let end = out.len() + size
+    let at = 0u64
+    while at < text.len() {
+        let word = 0u32
+        for i in 0u64..4 {
+            let c = text.byte(at + i)
+            word = word | ((if c == '~' { 52u32 } else { c.to_u32() - 40 }) << (6 * i).to_u32())
+        }
+        for i in 0u32..3 { if out.len() < end { out.push((word >> (8 * i) & 255).to_u8()) } }
+        at += 4
+    }
+}
+
+priv fn push_word(mut out: Vec<u8>, value: u64) { for i in 0u64..8 { out.push((value >> (8 * i) & 255).to_u8()) } }
+
+/// Takes the kernel's data out of its source, where it is text that a machine would have to read whenever it boots. The bytes go
+/// into the file `to`, which becomes part of the program: how many pieces there are, the address and the size of each, and all of
+/// them one after the other.
+priv fn take_data(package: str, to: str) needs { std.sys.Fs } fails { Failure } {
+    if exists("$package/data_1.blood") { fail Failure { message: "the kernel has more data than blood-linux knows" } }
+    let path = "$package/data_0.blood"
+    let (pieces, bytes, count): (Vec<u8>, Vec<u8>, u64) = ([], [], 0)
+    for line in read_text(path)?.lines() {
+        if !line.contains("unpack(") { continue }
+        let .Some((at, size)) = cut(between(line, "unpack(mut m, ", "u64, b")?, "u64, ") else { fail Failure { message: "data of another shape" } }
+        let end = bytes.len() + whole(size)?
+        unpack(between(line, "b\"", "\"")?, whole(size)?, mut bytes)
+        if bytes.len() != end { fail Failure { message: "a piece of the kernel's data has another size than it should" } }
+        push_word(mut pieces, whole(at)?)
+        push_word(mut pieces, whole(size)?)
+        count += 1
+    }
+    let all: Vec<u8> = []
+    push_word(mut all, count)
+    all.push_bytes(pieces)
+    all.push_bytes(bytes)
+    write_bytes(to, all)?
+    write_text(path, "namespace kernel\n\npriv fn data_0(mut m: [u8]) needs { Host } { Host.data(mut m) }\n")?
+}
+
+/// Writes the package of the kernel, and its data and its initramfs next to the machine.
+fn Tools.translate(t: Tools) needs { Machine } fails { Failure } {
+    let parts = prepare(read_bytes(t.unkernel("dist/unkernel.wasm"))?, 4096)?
+    let package = t.build("kernel")
+    // The package holds nothing but what this function writes, and old files would be compiled too.
+    remove(package)?
+    make_dir(t.build(""))?
+    write_bytes(t.build("kernel.wasm"), parts.wasm)?
+    let found = false
+    for e in parts.extras {
+        if e.name == "initrd" {
+            write_bytes(t.initramfs(), e.bytes)?
+            found = true
+        }
+    }
+    if !found { fail Failure { message: "the kernel carries no initramfs" } }
+    run(program(t.wasm2blood()?, [t.build("kernel.wasm"), "-o", package.clone(), "--name", "kernel"]))?
+    take_data(package, t.build("data"))?
+    connect(package, t.at("machine"), parts)?
+}
