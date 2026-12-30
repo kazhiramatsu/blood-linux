@@ -93,7 +93,7 @@ jobs:
           before="$RUNNER_TEMP/before"
           build_machine() {
             ./harness.sh build > "$RUNNER_TEMP/build-$1.log" 2>&1 || {
-              grep -aE '^(error:|failed:|training:|build: --pgo|clang: error:|ld.lld: error: undefined symbol: (wasm2blood|kernel_|__|llvm)|warning: no profile)' "$RUNNER_TEMP/build-$1.log" | cut -c1-160 | head
+              grep -aE '^(error:|failed:|training:|build: --pgo|clang: error:|ld.lld: error:|[[:alnum:]./-]+\.c:[0-9]+:[0-9]+: error:|[[]check[]] rejected|[[]package[]]|warning: no profile)' "$RUNNER_TEMP/build-$1.log" | cut -c1-160 | head
               exit 1
             }
           }

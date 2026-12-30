@@ -59,8 +59,19 @@ priv fn Tools.build_kernel(t: Tools) needs { Machine } fails { Failure } {
     if exists(t.library("kernel")) && exists(stamp) && read_text(stamp)? == now { return }
     say("building the kernel, which takes several minutes")
     write_text(t.build("workspace.blood"), "Workspace {\n    members: [\"kernel\"]\n}\n")?
+    let manifest = t.build("kernel/package.blood")
+    let config = read_text(manifest)?
+    let provider = t.build("kernel/vendor/lib")
+    make_dir(provider)?
+    let provider_args = ["-shared", "-fPIC", "-fuse-ld=lld", "-DTRAINING", "-O2", "-I", t.build("kernel"), "-I", t.build(""), "-Wl,--wrap=calloc,--wrap=free", "-lm", "-pthread", "-o", "$provider/libtraininghost.so"]
+    let compile: Vec<str> = []
+    for option in provider_args { compile.push(option.clone()) }
+    for file in ["tasks.c", "host.c", "snapshot.c", "disk.c", "net.c", "loader.c"] { compile.push(t.at("machine/$file")) }
+    run(program("clang", compile))?
+    write_text(manifest, config.replace("symbols: [\"wasm2blood_*\"]", "symbols: [\"wasm2blood_*\"], linux: Link { libs: [\"traininghost\"], lib_dirs: [\"vendor/lib\"] }"))?
     say("training: building a temporary dynamic library")
     run(t.blood(["build", "kernel", "--release", "--symbols", "--emit", "cdylib", "--pgo", "generate", "--rt-prefix", "kernel", "-o", t.build("training.so")]).in_dir(t.build("kernel")) )?
+    write_text(manifest, config)?
     say("training: linking the trial console")
     t.link(true)?
     let input = t.build("train.sh")
@@ -93,7 +104,7 @@ poweroff -f
         say("training: running the shell, JIT=$mode")
         let profile = t.build("train-$mode.profraw")
         let console = program(t.build("training-machine"), []).set("LINUX_INITRD", t.initramfs()).set("LINUX_JIT", mode)
-            .set("LLVM_PROFILE_FILE", profile).set("LD_LIBRARY_PATH", t.build("")).reading(input)
+            .set("LLVM_PROFILE_FILE", profile).set("LD_LIBRARY_PATH", "$provider:${t.build("")}").reading(input)
         let r = finish(console)?
         if !r.ok || !r.out.contains("trained") || !exists(profile) {
             say("training: shell exited cleanly ${r.ok}, received marker ${r.out.contains("trained")}, profile ${exists(profile)}, loader error ${r.err.contains("symbol lookup")}")
