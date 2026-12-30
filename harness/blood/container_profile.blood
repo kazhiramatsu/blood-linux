@@ -525,7 +525,10 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         make_dir("$dir/context")?
         write_text("$dir/context/Dockerfile", image_recipe("alpine:latest"))?
     }
-    if suite == "copy" { return profile_copy(revs, dir)? }
+    if suite == "copy" {
+        profile_direct(revs, dir, "builds")?
+        return profile_copy(revs, dir)?
+    }
     if suite == "direct" || suite == "sessions" || suite == "imports" || suite == "builds" {
         return profile_direct(revs, dir, suite)?
     }

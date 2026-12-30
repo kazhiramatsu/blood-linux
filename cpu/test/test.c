@@ -791,6 +791,36 @@ static int nowhere(void) {
     printf("faults: %d of %d accesses to pages that are not there went wrong\n", bad, done);
     return bad;
 }
+// Force a full jump-table reset, then branch indirectly to address zero.
+// Its bucket has two ways. Neither zero tag can stand for an empty entry.
+static int full_jump_table(void) {
+    u32 *code = (u32 *)(m + CODE);
+    for (int i = 0; i < 600; i++) code[i] = 0xd4000001; // svc #0
+    code[1] = 0xd61f0020; // br x1
+    for (int i = 1; i <= 2; i++) {
+        u32 *body = (u32 *)(m + CODE + i * 4096);
+        body[0] = 0xd2800000 | i << 5; // mov x0,#i
+        body[1] = 0xd4000001;
+    }
+    int bad = 0;
+    unsigned long long before = handed;
+    map_page(0, CODE + 4096, 0x5b);
+    wasm2blood_guest_flush(0, ~0ull);
+    // GUEST and 0 have the same index. Fill both ways before going
+    // past the 512 entries that can be reset individually.
+    for (int i = 0; i < 600; i++) {
+        regs_t r = {.pc = GUEST + i * 4, .sp = STACK};
+        if (guest_run(&r, 10) != 1 || (i == 1 && r.x[0] != 1)) bad++;
+    }
+    map_page(0, CODE + 8192, 0x5b);
+    wasm2blood_guest_flush(0, ~0ull);
+    regs_t r = {.pc = GUEST + 4, .sp = STACK};
+    if (guest_run(&r, 10) != 1 || r.x[0] != 2 || r.pc != 4 || handed != before) bad++;
+    map_page(0, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    printf("full jump table: %d errors after remapping address zero\n", bad);
+    return bad;
+}
 // Functions on pages that go away, come back and hold other code each time. A call has to find what is there now, and one
 // to a page that is not there has to come back as a fault, after which nothing old may be found either.
 static int moved(void) {
@@ -894,6 +924,7 @@ int wasm2blood_test_all(void) {
     if (!only || *only == 'r') bad += registers(pages, host);
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
+    if (!only || *only == 'c') bad += full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
     if (!only || *only == 's') bad += sequences(pages);
