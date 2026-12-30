@@ -274,7 +274,7 @@ fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u3
     if !run.ok { return false }
     let rn = bits(w, 5, 5)
     let va = address(mut c, mut b, rn, run.low)
-    check(mut c, mut p, mut b, va, (run.high - run.low).to_u32(), run.writes)
+    check(mut c, mut p, mut b, va, (run.high - run.low).to_u32(), run.writes, rn == 31 && run.low & 15 == 0)
     let of = PARTS_AT + (b.parts - 1) * PART_WORDS + PART_SIZE
     p[of] = p[of] | 4096
     add(mut c, mut b.o, RUN, va, T2, 0)
@@ -450,11 +450,13 @@ fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
 /// processor need not know the address to get there, and goes on with a guess while it computes one from the other.
 /// The slot may lead to any page, also to the next one, so both ends of the access have to be in it. For one that is a
 /// multiple of its size a single mask tells; others lose their slot.
-fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: bool) {
+fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: bool, stack: bool = false) {
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let busy = b.pc <= b.run_last && b.run_last != 0
-    let masked = size & (size - 1) == 0 && size <= 8 || size == 64 || busy && size & (size - 1) == 0
+    // Translated code keeps SP aligned. For multiples of 16 from SP
+    // the single mask still checks the full page and the low four bits.
+    let masked = size & (size - 1) == 0 && (size <= 8 || size == 64 || busy || stack && size == 16)
     let half: u32 = if writes { 1 } else { 0 }
     if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
         number_of(mut c, mut b.o, T1, va)
@@ -654,7 +656,7 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
     } else {
         va = address(mut c, mut b, rn, if way == 1 { 0 } else { n })
     }
-    check(mut c, mut p, mut b, va, 1u32 << scale, writes)
+    check(mut c, mut p, mut b, va, 1u32 << scale, writes, !indexed && rn == 31 && (way == 1 || n & 15 == 0))
     access(mut c, mut b, w, va, rt)
     if way & 1 == 1 { write_back(mut c, mut p, mut b, rn, n) }
     ON
@@ -673,7 +675,7 @@ fn pair(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let scale = if fp { opc + 2 } else { 2 + (opc >> 1) }
     let n = signed(w, 15, 7) << scale.to_i64()
     let va = address(mut c, mut b, rn, if way == 1 { 0 } else { n })
-    check(mut c, mut p, mut b, va, 2u32 << scale, !loads)
+    check(mut c, mut p, mut b, va, 2u32 << scale, !loads, rn == 31 && (way == 1 || n & 15 == 0))
     add(mut c, mut b.o, T0, va, T2, 0)
     let form = 0x29000000 | w & 0xc4400000 | T0 << 5
     if fp {

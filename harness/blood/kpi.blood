@@ -55,11 +55,12 @@ const FILES: f64 = 0.15
 
 // The two series time different interfaces. A native Docker comparison
 // includes the Docker CLI on both sides. Do not mix the two numerators.
-const CONTAINER_OPS: [(str, str); 10] = [
+const CONTAINER_OPS: [(str, str); 11] = [
     ("build", "Dockerfile build"), ("start", "Alpine to first output"), ("exit", "Alpine through exit"),
     ("exec", "Live exec"), ("load", "OCI import"), ("first", "First start after import"),
     ("total", "Import plus first start"), ("ready", "PostgreSQL TCP ready"),
-    ("query", "First SQL from launch"), ("connect", "New psql connection and SELECT")
+    ("query", "First SQL from launch"), ("connect", "First psql and SELECT"),
+    ("reconnect", "psql reconnect and SELECT")
 ]
 
 fn container_times(r: Results, base: str, op: str) -> Option<(f64, f64)> {
@@ -85,7 +86,8 @@ priv fn container_method(op: str, cli: bool) -> str {
         "total" => "Median of eleven per-trial sums of import and first start to output, excluding image inspection and deletion"
         "ready" => "Five empty PostgreSQL 16 databases, from local image to TCP readiness detected by pg_isready"
         "query" => "From the same five launches through the first authenticated SQL response"
-        _ => "Five new psql clients on running servers, including TCP, SCRAM authentication, SELECT and exit"
+        "connect" => "First psql process on each of five servers, including TCP, SCRAM authentication, SELECT and exit"
+        _ => "After the first SQL response, ${RECONNECTS} more psql processes per database with new TCP connections, SCRAM, SELECT and exit"
     }
 }
 
@@ -157,6 +159,11 @@ fn kpis() -> Vec<Kpi> {
             id: "docker.cli", title: "Failed or skipped Docker CLI tests", kind: .Must, limit: .AtMost(0.0), noise: 0.0
             how: "Selected upstream Docker CLI tests run unchanged against the local Engine socket. A missing or skipped test fails the check"
             value: .Number("docker.cli.failed")
+        }
+        Kpi {
+            id: "docker.example", title: "Failed Dockerfile example checks", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "Build examples/hello through the Docker CLI using the pinned Alpine base, override the message and check the copied file by running the image"
+            value: .Number("docker.example.failed")
         }
         Kpi {
             id: "docker.exec", title: "Failed live container checks", kind: .Must, limit: .AtMost(0.0), noise: 0.0
@@ -467,7 +474,7 @@ priv fn container_details(r: Results) -> str {
     for (prefix, engine, label) in [("image", "golinux", "go-linux"), ("docker", "docker", "Docker Engine")] {
         if r.number("$prefix.start.blood.ms").is_none() { continue }
         if prefix == "image" {
-            out.push("\n**Alpine on two guest engines**. Both use the same Dockerfile builder with different guests for RUN. Imports start from an empty store. Build, start and exec use local images.\n")
+            out.push("\n**Direct guest operations**. Both use the same Dockerfile builder with different guests for RUN. Imports start from an empty store. Build, start and exec use local images.\n")
         } else {
             out.push("\n**Native arm64 Docker comparison**. The same Docker CLI talks to both servers. Docker uses BuildKit. Both builds disable the layer cache.\n")
         }
@@ -486,8 +493,8 @@ priv fn container_details(r: Results) -> str {
     }
     if r.number("postgres.count") is .Some(n) {
         out.push("\n**PostgreSQL 16 Alpine**, medians of ${fixed(n, 0)} fresh initializations from a local image using the blood-linux library\n\n")
-        out.push("| Image to mount, ms | TCP ready, ms | First SQL from launch, ms | New psql connection and SELECT, ms |\n|---:|---:|---:|---:|\n|")
-        for op in ["mount", "ready", "sql", "connect"] { out.push(" ${cell(r.number("postgres.$op.ms"), 2)} |") }
+        out.push("| Image to mount, ms | TCP ready, ms | First SQL from launch, ms | First psql and SELECT, ms | Reconnect and SELECT, ms |\n|---:|---:|---:|---:|---:|\n|")
+        for op in ["mount", "ready", "sql", "connect", "reconnect"] { out.push(" ${cell(r.number("postgres.$op.ms"), 2)} |") }
         out.push("\n")
     }
     out
@@ -519,6 +526,12 @@ test "the all-operations goal needs both series and fails on just one tie or los
     }
     r.set("docker.enabled", 1.0)
     let first = Row.new("first", "", r)
+    assert first.number("native.connect") == .Some(0.25) && first.number("image.reconnect") == .Some(0.25)
+    r.set("docker.reconnect.blood.ms", 6.0)
+    let slower = Row.new("slower", "", r)
+    assert slower.number("native.reconnect") == .Some(1.5) && slower.number("container.worst") == .Some(1.5)
+    assert slower.number("native.connect") == .Some(0.25)
+    r.set("docker.reconnect.blood.ms", 1.0)
     assert first.number("container.worst") == .Some(0.25)
     assert first.number("container.missing") == .Some(0.0)
     for k in kpis() {

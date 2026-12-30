@@ -104,9 +104,13 @@ fn Tools.official(t: Tools, mut results: Results) -> u64 needs { Machine, std.os
     let extra = try { live_exec(dir)?; say("docker-cli: live exec, logs, stop and wait passed"); 0u64 } catch {
         Failure { message } => { warn("failed: live exec: $message"); 1u64 }
     }
+    let demo = try { t.example_build(dir)?; say("docker-cli: examples/hello built and ran"); 0u64 } catch {
+        Failure { message } => { warn("failed: examples/hello: $message"); 1u64 }
+    }
+    results.set("docker.example.failed", demo.to_f64())
     results.set("docker.cli.failed", failed.to_f64())
     results.set("docker.exec.failed", extra.to_f64())
-    failed += extra
+    failed += extra + demo
     failed
 }
 
@@ -119,10 +123,21 @@ test "missing and skipped official tests cannot count as passes" {
 
 priv fn client(dir: str, words: Vec<str>) -> Finished needs { Machine } fails { Failure } {
     let p = program("$dir/bin/docker", words).set("DOCKER_HOST", "unix://$dir/docker.sock")
-        .set("DOCKER_CONTEXT", "").set("DOCKER_CONFIG", "$dir/config").set("DOCKER_TLS_VERIFY", "").set("DOCKER_CERT_PATH", "").set("DOCKER_API_VERSION", "")
+        .set("DOCKER_CONTEXT", "").set("DOCKER_CONFIG", "$dir/config").set("DOCKER_TLS_VERIFY", "").set("DOCKER_CERT_PATH", "").set("DOCKER_API_VERSION", "").set("DOCKER_BUILDKIT", "0")
     let command = p.command()
     command.timeout_ns = 30000000000
     finished(std.sys.Process.run_status(command) catch { e => fail problem(e) })
+}
+
+/// Build the documented example using the same pinned local Alpine as
+/// the upstream tests. Neither stage needs to contact a registry.
+priv fn Tools.example_build(t: Tools, dir: str) needs { Machine } fails { Failure } {
+    let build = client(dir, ["build", "--no-cache", "--network", "none",
+        "--build-arg", "BASE=alpine:latest", "--build-arg", "MESSAGE=welcome",
+        "-t", "hello:test", "${t.root}/examples/hello"])?
+    if !build.ok { fail bad("example build failed: ${build.err.trim()}") }
+    let run = client(dir, ["run", "--rm", "--pull", "never", "--network", "none", "hello:test"])?
+    if !run.ok || run.out != "welcome from Linux\n" { fail bad("unexpected output from the example image") }
 }
 
 /// Project integration test. Deliberately separate from the upstream pass count.

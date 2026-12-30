@@ -66,15 +66,28 @@ fn Store.tag(s: Store, id: str, reference: str) needs { std.sys.Fs } fails { Fai
     atomic(s.tag_path(tag), std.bytes.of_str("$tag\n$id"))?
 }
 
-priv fn Store.put_blob(s: Store, b: linux.Blob) needs { std.sys.Fs } fails { Failure } {
+/// Blob names are content addresses. Compare every byte of a large
+/// existing layer before reusing it. A missing or unreadable layer
+/// takes the usual atomic replacement path.
+priv fn same_blob(path: str, bytes: [u8]) -> bool needs { Machine, std.os.Libc } {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = std.os.open(path, flags, 0) catch { _ => return false }
+    defer std.os.close_quiet(move fd)
+    let prior = map_files(fd) catch { _ => return false }
+    defer { std.ReadMap.close(move prior) catch { _ => () } }
+    prior.len() == bytes.len() && std.bytes.cmp(prior.view_of(), bytes) == .Equal
+}
+
+priv fn Store.put_blob(s: Store, b: linux.Blob) needs { Machine, std.os.Libc } fails { Failure } {
     if !linux.valid_digest(b.info.id) { fail Failure { message: "invalid image digest" } }
     let path = "${s.root}/${b.info.path()}"
+    if b.bytes.len() >= 262144 && same_blob(path, b.bytes) { return }
     // A rename publishes the complete contents in one step, including when
     // replacing a damaged or interrupted download.
     atomic(path, b.bytes)?
 }
 
-fn Store.put(s: Store, image: linux.Image) needs { std.sys.Fs } fails { Failure } {
+fn Store.put(s: Store, image: linux.Image) needs { Machine, std.os.Libc } fails { Failure } {
     let tags: Vec<str> = []
     for tag in image.tags { tags.push(ref_of(tag)?.name()) }
     for dir in ["blobs/sha256", "manifests", "refs"] { make_dir("${s.root}/$dir")? }
@@ -181,5 +194,26 @@ test "creating a container checks its config and starting rechecks the stored la
         atomic("$dir/${image.config.info.path()}", cfg)?
         let bad_config = try { let _ = s.header(id)?; false } catch { _ => true }
         assert bad_config
+    }
+}
+
+test "reuse only byte-identical large layers and replace damaged copies" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let store = Store { root: dir.clone() }
+        let tar = linux.Tar {}
+        tar.file("large", Vec.zeroed_u8(262144), 420)?
+        let image = linux.Image.single(linux.Config {}, tar.finish())
+        let path = "$dir/${image.layers[0].info.path()}"
+        store.put(image)?
+        let first = std.sys.Fs.lstat(path)?.inode
+        store.put(image)?
+        assert std.sys.Fs.lstat(path)?.inode == first
+        let damaged = image.layers[0].bytes.clone()
+        damaged[damaged.len() - 1] ^= 1
+        atomic(path, damaged)?
+        store.put(image)?
+        assert read_bytes(path)? == image.layers[0].bytes
     }
 }

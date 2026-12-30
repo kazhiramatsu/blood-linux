@@ -246,11 +246,11 @@ fn condition(mut c: [u32], mut b: guest.Block, code: u32) -> u32 {
 }
 
 /// Goes to the address of the guest in T0, which may be anywhere.
-fn go_anywhere(mut c: [u32], mut b: guest.Block) {
+fn go_anywhere(mut c: [u32], mut p: [u32], mut b: guest.Block) {
     jump_place(mut c, mut b.o)
     ins(mut c, mut b.o, CMP, true, T0, state_by(T1, 3, guest.JUMPS))
-    // Every entry can reach the common second probe with a single rel32.
-    let _at = jump_if(mut c, mut b.o, NOT_ZERO, b.common.second)
+    let _at = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+    part(mut p, mut b, guest.MISSING, 0, b.done, T0, 0, 0)
     jump_to(mut c, mut b.o, state_by(T1, 3, guest.JUMPS + 8))
 }
 
@@ -258,7 +258,7 @@ fn go_anywhere(mut c: [u32], mut b: guest.Block) {
 fn go(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
         number(mut c, mut b.o, T0, to)
-        go_anywhere(mut c, mut b)
+        go_anywhere(mut c, mut p, mut b)
         return guest.ENDED
     }
     let there = guest.start_of(p, b, to)
@@ -648,7 +648,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
             store(mut c, mut b.o, T1, 30 * 8)
         }
         b.done += 1
-        go_anywhere(mut c, mut b)
+        go_anywhere(mut c, mut p, mut b)
         return guest.ENDED
     }
     let rt = guest.bits(w, 0, 5)
@@ -851,9 +851,10 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
         guest.GO => {
             if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, guest.LOOKUP.to_u64() | (from + 1) << 32) } else {
                 number(mut c, mut b.o, T0, pc)
-                go_anywhere(mut c, mut b)
+                go_anywhere(mut c, mut p, mut b)
             }
         }
+        guest.MISSING => { let _at = jump(mut c, mut b.o, b.common.second) }
         guest.VECTORS_NEEDED => {
             // T2 is where to go on.
             place_of(mut c, mut b.o, T2, from + 4)
