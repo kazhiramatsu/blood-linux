@@ -46,7 +46,7 @@ priv fn official_passed(name: str, lines: Vec<str>) -> bool {
     passed
 }
 
-fn Tools.official(t: Tools) -> u64 needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.official(t: Tools, mut results: Results) -> u64 needs { Machine, std.os.Libc } fails { Failure } {
     t.ready()?
     let dir = temporary()?
     defer discard(dir)
@@ -85,6 +85,12 @@ fn Tools.official(t: Tools) -> u64 needs { Machine, std.os.Libc } fails { Failur
         }
     }
     say("docker-cli: $failed of ${cases.len()} failed or skipped")
+    let extra = try { live_exec(dir)?; say("docker-cli: live exec, logs, stop and wait passed"); 0u64 } catch {
+        Failure { message } => { warn("failed: live exec: $message"); 1u64 }
+    }
+    results.set("docker.cli.failed", failed.to_f64())
+    results.set("docker.exec.failed", extra.to_f64())
+    failed += extra
     failed
 }
 
@@ -93,4 +99,29 @@ test "missing and skipped official tests cannot count as passes" {
     assert !official_passed("TestA", ["--- SKIP: TestA (0.1s)"])
     assert !official_passed("TestA", ["--- PASS: TestA (0.1s)", "    --- SKIP: TestA/sub (0.0s)"])
     assert official_passed("TestA", ["--- PASS: TestA (0.1s)"])
+}
+
+priv fn client(dir: str, words: Vec<str>) -> Finished needs { Machine } fails { Failure } {
+    let p = program("$dir/bin/docker", words).set("DOCKER_HOST", "unix://$dir/docker.sock")
+        .set("DOCKER_CONTEXT", "").set("DOCKER_CONFIG", "$dir/config").set("DOCKER_TLS_VERIFY", "").set("DOCKER_CERT_PATH", "").set("DOCKER_API_VERSION", "")
+    let command = p.command()
+    command.timeout_ns = 30000000000
+    finished(std.sys.Process.run_status(command) catch { e => fail problem(e) })
+}
+
+/// Project integration test. Deliberately separate from the upstream pass count.
+priv fn live_exec(dir: str) needs { Machine } fails { Failure } {
+    let run = client(dir, ["run", "-d", "--name", "live", "alpine", "sh", "-c", "echo ready >/tmp/check; echo started; exec sleep 60"])?
+    if !run.ok { fail bad("detached Alpine start failed: ${run.err.trim()}") }
+    defer { try { let _ = client(dir, ["rm", "-f", "live"])? } catch { _ => () } }
+    let exec = client(dir, ["exec", "-e", "X=two words", "live", "sh", "-c", "cat /tmp/check; echo \"$$X\" >&2; exit 19"])?
+    if exec.code != .Some(19) || exec.out != "ready\n" || exec.err != "two words\n" {
+        fail bad("exec returned ${exec.code}, stdout ${exec.out.len()} bytes, stderr ${exec.err.len()} bytes")
+    }
+    let logs = client(dir, ["logs", "live"])?
+    if !logs.ok || logs.out != "started\n" { fail bad("wrong container log") }
+    let stop = client(dir, ["stop", "-t", "3", "live"])?
+    if !stop.ok { fail bad("container stop failed") }
+    let wait = client(dir, ["wait", "live"])?
+    if !wait.ok || wait.out.trim() != "143" { fail bad("container exit status after SIGTERM was ${wait.out.trim()}") }
 }

@@ -1,0 +1,57 @@
+namespace harness
+
+/// An exec session uses the live machine. It sees files changed after startup
+/// and does not prepend the image entrypoint to the requested arguments.
+fn Engine.prepare_exec(s: Engine, c: Record, q: Request) needs { Machine, std.os.Libc } fails { Failure } {
+    if !c.live() { return api_error(409, "container is not running")? }
+    let config = q.json()?
+    if boolean(config, "Privileged") { return api_error(501, "privileged exec is unsupported")? }
+    let args = linux.strings(config, "Cmd") catch { e => fail runtime_error(e) }
+    if args.is_empty() { fail bad("exec needs a command") }
+    let id = linux.hash_text("${c.id}-${std.perf.now_ns()}-${std.os.current_pid()}")[7..71].clone()
+    let dir = "${s.state}/x-$id"
+    std.os.mkdir(dir, 448) catch { e => fail os_problem(e) }
+    write_bytes("$dir/config", q.body)?
+    write_text("$dir/container", c.id)?
+    reply(201, "{\"Id\":\"$id\"}")?
+}
+
+fn Engine.exec_endpoint(s: Engine, q: Request) needs { Machine, std.os.Libc } fails { Failure } {
+    let path = q.path.split("/")
+    if path.len() != 4 || !linux.valid_digest("sha256:${path[2]}") { return api_error(404, "unknown exec ID")? }
+    let id = path[2].clone()
+    let dir = "${s.state}/x-$id"
+    if !exists("$dir/container") { return api_error(404, "no such exec: $id")? }
+    let parent = read_text("$dir/container")?
+    if q.method == "GET" && path[3] == "json" {
+        let exit = whole(read_text("$dir/exit") ?? "0") ?? 125
+        let running = exists("$dir/started") && !exists("$dir/exit")
+        return reply(200, "{\"ID\":\"$id\",\"Running\":$running,\"ExitCode\":$exit,\"ContainerID\":\"$parent\"}")?
+    }
+    if q.method != "POST" || path[3] != "start" { return api_error(501, "unsupported exec operation")? }
+    let .Some(c) = s.find_container(parent, false)? else { return api_error(404, "no such container")? }
+    if !c.live() { return api_error(409, "container is not running")? }
+    let input = bounded("$dir/config", 8388608)?
+    let config = linux.json(input) catch { e => fail runtime_error(e) }
+    let image = s.store.get(c.image)?
+    let env = container_command(image.spec, c.request)?
+    let base = linux.Config { workdir: env.dir, user: env.user, env: env.env }
+    let cmd = container_command(base, config)?
+    let tree = image.files() catch { e => fail runtime_error(e) }
+    let detached = boolean(q.json()?, "Detach")
+    cmd.interactive = !detached && boolean(config, "AttachStdin")
+    cmd.input = q.extra.clone()
+    cmd.multiplexed = !detached && !cmd.terminal
+    cmd.stream = !detached
+    if detached { cmd.relay = dir.clone() }
+    let enter = tree.enter(cmd) catch { e => fail runtime_error(e) }
+    std.os.mkdir("$dir/started", 448) catch { _ => return api_error(409, "exec already started")? }
+    let code = 125u8
+    defer { atomic("$dir/exit", std.bytes.of_str("$code")) catch { _ => () } }
+    if detached {
+        reply(200, "")?
+        let _ = Kernel.disconnect(0, 2)
+    } else { upgrade(cmd.terminal)? }
+    let guest = linux.Machine { socket: "${c.dir}/vm" }
+    code = try { guest.exec(enter)?.status() } catch { linux.Error { status, .. } => status }
+}

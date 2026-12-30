@@ -121,6 +121,7 @@ fn Engine.container_endpoint(s: Engine, t: Tools, q: Request) needs { Machine, s
     let action = "${q.method} $op"
     match action {
         "GET json" => reply(200, c.inspect())?
+        "POST exec" => s.prepare_exec(c, q)?
         "POST start" => c.start(t, s.store)?
         "POST wait" => c.wait(s.state)?
         "POST attach" => c.attach(s.state, q, false)?

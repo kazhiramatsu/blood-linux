@@ -27,6 +27,10 @@ jobs:
             grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
             exit 1
           }
+      - name: Check the runner Docker Engine
+        run: |
+          docker version --format "{{.Client.Version}} {{.Server.Version}} {{.Server.Arch}}"
+          docker buildx version
       - name: Official Docker CLI tests with an isolated socket
         run: |
           result=0

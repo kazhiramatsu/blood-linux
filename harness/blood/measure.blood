@@ -126,12 +126,25 @@ fn Tools.measure_all(t: Tools, notes: str) -> Results needs { Machine, std.os.Li
     let _ = watch(t.other(if notes.is_empty() { ["processor"] } else { ["processor", "--notes", notes.clone()] })?)?
     r.read(read_text(t.build("processor.tsv"))?)?
     t.boots(mut r)?
-    t.sessions(mut r)?
-    t.images_test(mut r)?
-    t.build_checks(mut r)?
     let others = t.others()?
     t.starts(others, mut r)?
     t.work(others, mut r)?
+    // Images can be larger than the native process benchmarks. Keep them last
+    // so the parent's high-water RSS cannot enter an earlier measurement.
+    t.sessions(mut r)?
+    t.images_test(mut r)?
+    t.build_checks(mut r)?
+    t.image_starts(mut r)?
+    let _ = t.official(mut r) catch {
+        Failure { message } => {
+            warn("failed: Docker CLI: $message")
+            r.set("docker.cli.failed", docker_cases().len().to_f64())
+            r.set("docker.exec.failed", 1.0)
+            docker_cases().len()
+        }
+    }
+    let database = try { t.postgres(1)?; 0.0 } catch { Failure { message } => { warn("failed: PostgreSQL: $message"); 1.0 } }
+    r.set("postgres.failed", database)
     r
 }
 

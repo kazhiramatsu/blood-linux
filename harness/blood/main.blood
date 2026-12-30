@@ -9,6 +9,10 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   network                          test the network, without a kernel
   boots                            boot the machine many times, and try its disks, its network and its snapshots
   docker COMMAND                   load, save, inspect and run Linux images (docker help for options)
+  dockerd [-H unix:///PATH]        serve the local subset of the Docker Engine API
+  docker-tests                     run selected official Docker CLI tests in a private store
+  postgres [--repeat N]            check the official Alpine image with host and guest PostgreSQL clients
+  image-starts                     compare Alpine load, build, startup and live exec with go-linux
   run [OPTIONS] IMAGE [ARG...]     run an image in a fresh machine
   run                              boot to a shell on this terminal
   exec [OPTIONS] PROGRAM [ARG...]  run a command in a fresh machine (-i, -t, -u USER, -w DIR, -e KEY=VALUE)
@@ -70,8 +74,10 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         "exec" => return t.execute(words)?
         "dockerd" => t.daemon(words)?
         "engine-request" => { if words.len() != 2 { return 2 }; t.request(words[1]) }
-        "docker-tests" => return if t.official()? == 0 { 0 } else { 1 }
-        "image-starts" => { let _ = t.image_starts(!words.contains("--only-blood"))? }
+        "docker-tests" => { let r = Results.new(); return if t.official(mut r)? == 0 { 0 } else { 1 } }
+        "image-build" => { if words.len() != 3 { return 2 }; t.image_build(words[1], words[2])? }
+        "image-exec" => t.image_exec()?
+        "image-starts" => { let r = Results.new(); t.image_starts(mut r)? }
         "postgres" => t.postgres(whole(option(words, "--repeat") ?? "1")?)?
         "serve-process" => { if words.len() != 2 { return 2 }; return serve_process(words[1])? }
         "docker" => {
