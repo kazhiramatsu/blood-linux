@@ -100,26 +100,40 @@ fn Store.metadata(s: Store, id: str) -> (str, linux.Manifest) needs { std.sys.Fs
     (linux.text_of(doc, "source"), manifest)
 }
 
+/// Local layers can stay on disk until a build or a cache miss needs their
+/// bytes. A just-pulled image already owns its layers.
+struct ImageSource { image: linux.Image, pending: Vec<linux.Descriptor> = [] }
+
+fn ImageSource.manifest(source: ImageSource) -> str {
+    if source.pending.is_empty() { return source.image.manifest_json() }
+    linux.manifest_json(source.image.config.info, source.pending)
+}
+
+fn ImageSource.materialize(move source: ImageSource, s: Store) -> linux.Image needs { std.sys.Fs } fails { Failure } {
+    let ImageSource { image, pending } = move source
+    for layer in pending { image.layers.push(s.blob(layer)?) }
+    image
+}
+
 /// Creating a container needs the verified configuration only. A start or
 /// export must still read and authenticate each layer, even on a cache hit.
-fn Store.header(s: Store, id: str) -> (linux.Image, Vec<linux.Descriptor>) needs { std.sys.Fs } fails { Failure } {
+fn Store.header(s: Store, id: str) -> ImageSource needs { std.sys.Fs } fails { Failure } {
     let (source, m) = s.metadata(id)?
     let cfg = s.blob(m.config)?
     let image = linux.Image.from_config(move cfg) catch { e => fail runtime_error(e) }
     if image.diffs.len() != m.layers.len() { fail bad("layer count does not match rootfs.diff_ids") }
     image.source = source
-    (image, move m.layers)
+    ImageSource { image, pending: move m.layers }
 }
 
 fn Store.get(s: Store, given: str) -> linux.Image needs { std.sys.Fs } fails { Failure } {
     let .Some(id) = s.resolve(given)? else { fail Failure { message: "no such image: $given" } }
-    let (image, layers) = s.header(id)?
+    let image = s.header(id)?.materialize(s)?
     let refs = s.refs()?
     for tag in refs.keys() {
         if refs.lookup(tag) == .Some(id.clone()) { image.tags.push(tag.clone()) }
     }
     image.tags.sort()
-    for layer in layers { image.layers.push(s.blob(layer)?) }
     image
 }
 
@@ -153,14 +167,15 @@ test "creating a container checks its config and starting rechecks the stored la
         let image = linux.Image.single(linux.Config { user: "1000" }, tar.finish())
         s.put(image)?
         let id = image.config.info.id.clone()
-        let (header, layers) = s.header(id)?
+        let ImageSource { image: header, pending: layers } = s.header(id)?
         assert header.spec.user == "1000" && header.layers.is_empty() && layers.len() == 1
-        Prepared.close(s.for_run(s.get(id)?, "/")?)
+        Prepared.close(s.for_run(s.header(id)?, "/")?)
         let data = image.layers[0].bytes.clone()
         data[0] ^= 1
         atomic("$dir/${layers[0].path()}", data)?
         let damaged = try { let _ = s.get(id)?; false } catch { _ => true }
-        assert damaged
+        let cached = try { Prepared.close(s.for_run(s.header(id)?, "/")?); true } catch { _ => false }
+        assert damaged && !cached
         let cfg = image.config.bytes.clone()
         cfg[1] ^= 1
         atomic("$dir/${image.config.info.path()}", cfg)?

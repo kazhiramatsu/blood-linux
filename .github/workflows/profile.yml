@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations to pair
         type: choice
-        options: [all, direct, cli, postgres, sessions, scale]
+        options: [all, direct, cli, daemon, postgres, large, connections, sessions, scale]
         default: all
       runner:
         description: Linux host
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: a176f12c1ead1669458386f995efa23967f9f617
+          BASELINE: 52c2aa9df5e45bcc2b540a1f19ca7f1bce6e21a3
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -104,13 +104,12 @@ jobs:
             cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
           fi
           (cd "$before" && ./harness.sh setup && build_machine before)
+      - uses: ./.github/actions/postgres
+        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections'
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: sessions
+          SUITE: daemon
         run: |
-          if [[ "$SUITE" == all || "$SUITE" == postgres ]]; then
-            command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
-          fi
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?

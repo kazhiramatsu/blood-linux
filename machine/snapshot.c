@@ -23,6 +23,10 @@
 // LINUX_CODE names a file for the translated code of machines that boot. One that finds none there, or that of another build,
 // writes it when it ends. The others need not translate the same programs again. Each page of code is compared before it is
 // used, as in a machine that goes on.
+//
+// LINUX_BOOT_CODE belongs to a single daemon in its private directory. Save only
+// the translator's work through the mount helper. The guest starts from scratch
+// every time, including its memory, files, devices, entropy and running processes.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -524,9 +528,11 @@ void wasm2blood_clear(uint8_t *m, size_t len, int64_t at, int64_t size) {
 // The code that machines have translated which boot. `code_path`: where this one has to leave its own.
 typedef struct { char magic[16]; uint8_t build[24]; } code_head;
 static const char CODE[16] = "linux code 1";
-static const char *code_path;
+static const char *code_path, *boot_path;
 static void take_code(void) {
     const char *path = getenv("LINUX_CODE");
+    int at_boot = !path;
+    if (at_boot) path = getenv("LINUX_BOOT_CODE");
     if (!path || !*path) return;
     code_head h;
     int f = open(path, O_RDONLY | O_CLOEXEC);
@@ -535,20 +541,29 @@ static void take_code(void) {
         return;
     }
     if (f >= 0) close(f);
-    code_path = path;
+    if (at_boot) boot_path = path;
+    else code_path = path;
 }
 
-void wasm2blood_leave_code(void) {
-    if (!code_path) return;
+static void leave_code(const char *path) {
+    if (!path) return;
     char next[4096];
-    snprintf(next, sizeof next, "%s.%d", code_path, (int)getpid());
+    int n = snprintf(next, sizeof next, "%s.%d", path, (int)getpid());
+    if (n < 0 || (size_t)n >= sizeof next) return;
     int f = open(next, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     code_head h;
     memcpy(h.magic, CODE, sizeof CODE);
     memcpy(h.build, build(), sizeof h.build);
     if (f < 0) { fprintf(stderr, "translated code: %s: %s\n", next, strerror(errno)); return; }
     int done = wasm2blood_guest_save(f, PART) && pwrite(f, &h, sizeof h, 0) == sizeof h;
-    if (close(f) || !done || rename(next, code_path)) unlink(next); // Or nothing was translated.
+    if (close(f) || !done || rename(next, path)) unlink(next); // Or nothing was translated.
+}
+
+void wasm2blood_leave_code(void) { leave_code(code_path); }
+
+void wasm2blood_boot_code(void) {
+    leave_code(boot_path);
+    boot_path = NULL;
 }
 
 static _Noreturn void go_on(void) {
