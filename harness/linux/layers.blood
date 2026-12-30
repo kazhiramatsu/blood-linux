@@ -188,13 +188,10 @@ pub fn Tree.changes(before: Tree, move bytes: Vec<u8>) -> Vec<u8> fails { Error 
     if decompress(bytes, MAX_TAR)? is .Some(plain) { after.apply(move plain)? }
     else { after.apply(move bytes)? }
     let tar = Tar {}
-    // Keep whiteouts in path order. Usually very few old paths vanished.
-    let removed: Vec<str> = []
-    for path in before.files.keys_view() {
-        if !after.has(path) && after.is_dir(directory(path)) { removed.push(path.clone()) }
-    }
-    removed.sort()
-    for path in removed {
+    let old = before.files.keys()
+    old.sort()
+    for path in old {
+        if after.has(path) || !after.is_dir(directory(path)) { continue }
         tar.file(join(directory(path), ".wh.${basename(path)}"), [], 0)?
     }
     let paths = after.files.keys()
@@ -205,8 +202,8 @@ pub fn Tree.changes(before: Tree, move bytes: Vec<u8>) -> Vec<u8> fails { Error 
     let used: Map<u64, bool> = Map.new()
     let links: Map<u64, (str, u64)> = Map.new()
     for path in paths {
-        let e = after.files.get(path) catch { _ => continue() }
-        let old = before.files.lookup(path)
+        let .Some(e) = after.files.get_view_str(path) else { continue }
+        let old = before.files.get_view_str(path)
         if e.kind == FILE && (before.has_links || after.has_links) {
             if links.lookup(e.inode) is .Some((link, kept)) {
                 if old is .Some(prior) && prior.inode == kept { continue }
