@@ -665,6 +665,16 @@ fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
             store(mut c, mut b.o, from, guest.THREAD)
             return guest.ON
         }
+        0xd53b4420 => {
+            // What went wrong with floating point: until now, and what the host has noted since then.
+            need_vectors(mut c, mut p, mut b)
+            ins(mut c, mut b.o, 0x1ae, false, 3, state(CONTROL_NOW))
+            ins(mut c, mut b.o, MOV, false, T0, state(CONTROL_NOW))
+            in_guests_order(mut c, mut b.o)
+            ins(mut c, mut b.o, OR, false, T0, state(guest.FPSR))
+            if rt != 31 { ins(mut c, mut b.o, MOV_TO, true, T0, home(rt)) }
+            return guest.ON
+        }
         // DC CVAU: what is read as code is read from the memory anyway.
         0xd50b7b20 => return guest.ON
         // IC IVAU: the next barrier does what there is to do, once for all lines that the guest names before it.

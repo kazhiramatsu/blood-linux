@@ -378,14 +378,9 @@ fn common(mut c: [u32]) -> guest.Common {
     let skip = jump_if(mut c, mut o, ZERO, 0)
     load(mut c, mut o, T0, guest.VECTORS)
     move_vectors(mut c, mut o, false)
-    // What went wrong with floating point, in the guest's order: invalid, division by 0, overflow, underflow, not exact.
     ins(mut c, mut o, 0x1ae, false, 3, state(CONTROL_NOW))
     ins(mut c, mut o, MOV, false, T0, state(CONTROL_NOW))
-    ins(mut c, mut o, MOV, false, T1, reg(T0))
-    with_number(mut c, mut o, AND, false, reg(T1), 1)
-    shift(mut c, mut o, SHR, false, reg(T0), 1)
-    with_number(mut c, mut o, AND, false, reg(T0), 0x1e)
-    ins(mut c, mut o, OR, false, T0, reg(T1))
+    in_guests_order(mut c, mut o)
     ins(mut c, mut o, 0x09, true, T0, state(guest.FPSR))
     number(mut c, mut o, T0, 0x1f80)
     ins(mut c, mut o, MOV_TO, false, T0, state(CONTROL_NOW))
@@ -408,6 +403,16 @@ fn common(mut c: [u32]) -> guest.Common {
     made.find_write = walk_tables(mut c, mut o, true)
     made.end = o.at
     made
+}
+
+/// What went wrong with floating point as the guest has it in FPSR, from what T0 has of MXCSR: invalid, division by 0, overflow, underflow,
+/// not exact. The host has one more, for the smallest numbers. T1 is lost.
+fn in_guests_order(mut c: [u32], mut o: guest.Out) {
+    ins(mut c, mut o, MOV, false, T1, reg(T0))
+    with_number(mut c, mut o, AND, false, reg(T1), 1)
+    shift(mut c, mut o, SHR, false, reg(T0), 1)
+    with_number(mut c, mut o, AND, false, reg(T0), 0x1e)
+    ins(mut c, mut o, OR, false, T0, reg(T1))
 }
 
 /// The vector registers from where T0 points to where they are used, or back. xmm0 is lost.

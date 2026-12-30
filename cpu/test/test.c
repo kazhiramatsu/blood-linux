@@ -373,7 +373,7 @@ static int flags(int pages) {
                 case 8: case 9: w = 0x54000000 | ahead << 5 | cond; break;
                 case 10: w = sf | (rnd() & 1 ? 0x34000000 : 0x35000000) | ahead << 5 | a; break;
                 case 11: w = (rnd() & 1 ? 0x36000000 : 0x37000000) | sf | (u32)(rnd() % 32) << 19 | ahead << 5 | a; break;
-                case 12: w = rnd() % 4 ? 0x14000000 | ahead : (rnd() & 1 ? 0xd53b4200 : 0xd51b4200) | a; break;
+                case 12: w = rnd() % 4 ? 0x14000000 | ahead : (rnd() & 1 ? 0xd53b4200 : 0xd51b4200) | a; if (w >> 24 == 0xd5 && rnd() % 2) w = (rnd() % 3 ? 0xd53b4420 : 0xd53b4400) | a; break;
                 case 13: w = sf | 0x11000000 | (u32)(rnd() % 9) << 10 | b << 5 | a; break;
                 case 14: w = sf | (rnd() & 1 ? 0x0b000000 : 0x4b000000) | c << 16 | b << 5 | a; break;
                 default: w = rnd() & 1 ? sf | 0x2a0003e0 | c << 16 | a : 0xd2800000 | (u32)(rnd() % 65536) << 5 | a; break;
