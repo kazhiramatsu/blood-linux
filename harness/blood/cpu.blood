@@ -62,13 +62,15 @@ priv fn Tools.batch(t: Tools, programs: Vec<Program>) -> Vec<Finished> needs { s
 fn Tools.check(t: Tools, notes: str) -> Vec<str> needs { Machine } fails { Failure } {
     t.require()?
     let failed: Vec<str> = []
-    for package in ["harness", "cpu/guest", "cpu/plug", "cpu/test", "net/stack", "net/test"] {
+    for package in ["harness", "harness/linux", "cpu/guest", "cpu/plug", "cpu/test", "net/stack", "net/test"] {
         say("== blood check, in $package")
         if !watch(t.blood(["check", "."]).in_dir(t.at(package)))? { failed.push("check of $package") }
     }
-    say("== blood lint, in harness")
-    if !watch(t.blood(["lint", "."]).in_dir(t.at("harness")))? { failed.push("lint") }
-    say("== blood test, in harness")
+    for package in ["harness", "harness/linux"] {
+        say("== blood lint, in $package")
+        if !watch(t.blood(["lint", "."]).in_dir(t.at(package)))? { failed.push("lint of $package") }
+    }
+    say("== blood test, harness workspace")
     if !watch(t.blood(["test"]).in_dir(t.at("harness")))? { failed.push("tests") }
     for name in t.network()? { failed.push(name.clone()) }
     t.translate()?

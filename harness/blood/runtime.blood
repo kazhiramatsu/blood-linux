@@ -1,0 +1,100 @@
+namespace harness
+
+struct Running { child: Child, guest: linux.Machine }
+
+fn temporary() -> str needs { std.os.Libc } fails { Failure } {
+    // Keep the Unix socket below sun_path's limit even with a long TMPDIR.
+    std.os.temp_dir("/tmp", "blood-linux") catch { e => fail Failure { message: "temporary directory: ${e.message()}" } }
+}
+
+fn discard(dir: str) needs { std.os.Libc } { std.os.remove_all(dir) catch { _ => () } }
+
+fn Tools.start(t: Tools, dir: str, initrd: str) -> Running needs { Machine } fails { Failure } {
+    let socket = "$dir/vm"
+    let p = program(t.machine(), []).set("LINUX_INITRD", initrd).set("LINUX_VSOCK", socket)
+    p.isolated = true
+    Running { child: launch(p, false)?, guest: linux.Machine { socket } }
+}
+
+fn Running.close(vm: Running) needs { Machine } {
+    let _ = vm.child.finish(true) catch { _ => return() }
+}
+
+fn Tools.ready(t: Tools) needs { Machine } fails { Failure } {
+    if !exists(t.machine()) || !exists(t.initramfs()) {
+        t.require()?
+        t.build_machine()?
+    }
+}
+
+fn next_word(words: Vec<str>, mut i: u64) -> str fails { Failure } {
+    if i >= words.len() { fail Failure { message: "${words[i - 1]} needs a value" } }
+    i += 1
+    words[i - 1].clone()
+}
+
+fn process_flag(mut cmd: linux.Command, flag: str, words: Vec<str>, mut i: u64) -> bool fails { Failure } {
+    match flag {
+        "-i" | "--interactive" => cmd.interactive = true
+        "-t" | "--tty" => cmd.terminal = true
+        "-it" | "-ti" => { cmd.interactive = true; cmd.terminal = true }
+        "-e" | "--env" => cmd.env.push(next_word(words, mut i)?)
+        "-u" | "--user" => cmd.user = next_word(words, mut i)?
+        "-w" | "--workdir" => cmd.dir = next_word(words, mut i)?
+        "--timeout-ms" => cmd.timeout_ms = whole(next_word(words, mut i)?)?
+        "--max-output" => cmd.max_output = whole(next_word(words, mut i)?)?
+        _ => return false
+    }
+    true
+}
+
+fn process_status(vm: linux.Machine, cmd: linux.Command) -> u8 needs { std.os.Libc, std.sys.Stdio } {
+    try { vm.exec(cmd)?.status() } catch { linux.Error { message, status } => { warn("error: $message"); status } }
+}
+
+fn Tools.execute(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+    let cmd = linux.Command { args: [], stream: true }
+    let i = 1u64
+    while i < words.len() && words[i].starts_with("-") {
+        let flag = next_word(words, mut i)?
+        if flag == "--" { break }
+        if !process_flag(mut cmd, flag, words, mut i)? { fail Failure { message: "unknown exec option: $flag" } }
+    }
+    for j in i..words.len() { cmd.args.push(words[j].clone()) }
+    if cmd.args.is_empty() { fail Failure { message: "exec needs a command" } }
+    t.ready()?
+    let dir = temporary()?
+    defer discard(dir)
+    let vm = t.start(dir, t.initramfs())?
+    defer vm.close()
+    process_status(vm.guest, cmd)
+}
+
+fn runtime_error(e: linux.Error) -> Failure { Failure { message: e.message.clone() } }
+
+fn Tools.sessions(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fails { Failure } {
+    let dir = temporary()?
+    defer discard(dir)
+    let vm = t.start(dir, t.initramfs())?
+    defer vm.close()
+    let failed = 0u64
+    let first = vm.guest.exec(linux.Command {
+        args: ["/bin/sh", "-c", "printf '%s|%s|%s' \"$$PWD\" \"$$CHECK\" \"$$1\"; echo saved >proof; printf err >&2; exit 37", "sh", "$$(false)"]
+        dir: "/tmp", env: ["CHECK=a b"], timeout_ms: 5000
+    }) catch { e => fail runtime_error(e) }
+    if first.stdout != std.bytes.of_str("/tmp|a b|$$(false)") || first.stderr != std.bytes.of_str("err") || first.status() != 37 { failed += 1; warn("failed: command arguments, streams or status") }
+    let second = vm.guest.exec(linux.Command { args: ["cat", "/tmp/proof"], timeout_ms: 5000 }) catch { e => fail runtime_error(e) }
+    if second.stdout != std.bytes.of_str("saved\n") || second.status() != 0 { failed += 1; warn("failed: file across sessions") }
+    let input = Vec.zeroed_u8(131077)
+    for i in 0..input.len() { input[i] = (i % 256).to_u8() }
+    let echo = vm.guest.exec(linux.Command { args: ["cat"], input: input.clone(), timeout_ms: 10000 }) catch { e => fail runtime_error(e) }
+    if echo.stdout != input || !echo.stderr.is_empty() || echo.status() != 0 { failed += 1; warn("failed: binary stdin") }
+    let too_long = try { vm.guest.exec(linux.Command { args: ["sleep", "3"], timeout_ms: 100 })?.status() } catch { linux.Error { status, .. } => status }
+    if too_long != 124 { failed += 1; warn("failed: command timeout") }
+    let limited = try { vm.guest.exec(linux.Command { args: ["cat", "/tmp/proof"], max_output: 5, timeout_ms: 5000 })?.status() } catch { linux.Error { status, .. } => status }
+    if limited != 125 { failed += 1; warn("failed: output limit") }
+    let end = vm.guest.exec(linux.Command { args: ["sh", "-c", "kill -TERM $$$$"], timeout_ms: 5000 }) catch { e => fail runtime_error(e) }
+    if end.signal != 15 || end.status() != 143 { failed += 1; warn("failed: guest signal") }
+    say("sessions: $failed of 6 failed")
+    r.set("sessions.failed", failed.to_f64())
+}

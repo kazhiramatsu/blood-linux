@@ -1,0 +1,6 @@
+Package {
+    name: "linux"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {}
+}

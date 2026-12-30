@@ -2,6 +2,8 @@
 # Runs the harness, which is written in Blood: ./harness.sh COMMAND
 # Before that, it downloads the version of Blood that harness/blood.txt names, and builds the harness, each only if needed.
 set -eu
+HARNESS_CWD=$(pwd)
+export HARNESS_CWD
 cd "$(dirname "$0")"
 HARNESS_ROOT=$(pwd)
 export HARNESS_ROOT

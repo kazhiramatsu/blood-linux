@@ -9,6 +9,7 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   network                          test the network, without a kernel
   boots                            boot the machine many times, and try its disks, its network and its snapshots
   run                              boot to a shell on this terminal
+  exec [OPTIONS] PROGRAM [ARG...]  run a command in a fresh machine (-i, -t, -u USER, -w DIR, -e KEY=VALUE)
   check [--notes DIR]              types, lints, and the guest's processor against the host's. On ARM, DIR gets what the
                                    processor did, and on another host it has to hold that
   measure [--out DIR]              measure the KPIs, judge them, add this commit to the history, draw the charts. Takes
@@ -63,6 +64,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { F
             t.build_machine()?
             return verdict(t.try_out()?)
         }
+        "exec" => return t.execute(words)?
         "run" => {
             t.require()?
             t.build_machine()?

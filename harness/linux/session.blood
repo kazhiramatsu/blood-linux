@@ -1,0 +1,302 @@
+/// The guest's kwtty service. One connection over AF_VSOCK is one process.
+/// A frame has a type, flags and a little-endian length of two bytes.
+namespace linux
+
+@derive(Show)
+pub struct Error { message: str, status: u8 = 125 }
+
+/// Address of the Unix socket given to the machine as LINUX_VSOCK.
+pub struct Machine { socket: str }
+
+/// Arguments and environment go over separate fields. Nothing is interpreted by a shell.
+pub struct Command {
+    args: Vec<str>
+    env: Vec<str> = []
+    dir: str = ""
+    user: str = "root"
+    input: Vec<u8> = []
+    /// Pass the caller's stdin to the process, after input.
+    interactive: bool = false
+    /// Print output as it arrives instead of capturing it.
+    stream: bool = false
+    terminal: bool = false
+    rows: u16 = 24
+    columns: u16 = 80
+    /// Zero for no limit. The output limit includes both streams.
+    timeout_ms: u64 = 0
+    max_output: u64 = 0
+}
+
+pub struct Output {
+    stdout: Vec<u8> = []
+    stderr: Vec<u8> = []
+    pid: u32 = 0
+    code: u8 = 0
+    signal: u8 = 0
+}
+
+pub fn Output.status(o: Output) -> u8 { if o.signal != 0 { 128 + o.signal } else { o.code } }
+
+const OPEN: u8 = 1
+const DATA: u8 = 2
+const EXIT: u8 = 4
+const ERROR: u8 = 5
+const SIGNAL: u8 = 6
+const EOF: u8 = 7
+const STDERR: u8 = 8
+
+priv fn option(mut bytes: std.bytes.Bytes, kind: u8, value: str) fails { Error } {
+    if value.contains("\0") { fail Error { message: "NUL in a process argument or setting" } }
+    if bytes.len() + value.len() + 3 > 65535 { fail Error { message: "arguments and environment exceed the guest's session frame" } }
+    bytes.push_byte(kind | 128)
+    bytes.push_u16_le(value.len().to_u16())
+    bytes.push_str(value)
+}
+
+priv fn frame(kind: u8, payload: [u8]) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(payload.len() + 4)
+    buffer.push_byte(kind)
+    buffer.push_byte(1)
+    buffer.push_u16_le(payload.len().to_u16())
+    buffer.push_bytes(payload)
+    buffer.into_vec()
+}
+
+priv fn Command.open(cmd: Command) -> Vec<u8> fails { Error } {
+    if cmd.args.is_empty() || cmd.args[0].is_empty() { fail Error { message: "missing executable" } }
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(1)
+    b.push_u16_le(cmd.rows)
+    b.push_u16_le(cmd.columns)
+    b.push_u32_le(0)
+    if !cmd.terminal { option(mut b, 5, "")? }
+    option(mut b, 7, cmd.user)?
+    for v in cmd.env {
+        if !v.contains("=") || v.starts_with("=") { fail Error { message: "expected KEY=VALUE" } }
+        option(mut b, 2, v)?
+    }
+    for a in cmd.args { option(mut b, 3, a)? }
+    if !cmd.dir.is_empty() { option(mut b, 4, cmd.dir)? }
+    frame(OPEN, b.view_of())
+}
+
+priv fn io(e: std.os.Errno) -> Error { Error { message: "guest session: ${e.message()}" } }
+
+fn poll(mut fds: std.os.PollBatch, count: u64, ms: i32) -> i32 needs { std.os.Libc } fails { Error } {
+    std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), ms) catch {
+        e => if e.code == std.os.EINTR { 0 } else { fail io(e) }
+    }
+}
+
+fn delay(ms: i32) needs { std.os.Libc } fails { Error } {
+    let wait = std.os.poll_batch(-1, 0)
+    let _ = poll(mut wait, 0, ms)?
+}
+
+fn now() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// Wait for the service to start. Only the initial vsock handshake may be retried.
+/// After the OPEN request the guest may already have changed its files.
+priv fn greeted(fd: std.os.Fd, until: u64) -> bool needs { std.os.Libc } fails { Error } {
+    let request = std.bytes.of_str("CONNECT 1022\n")
+    if (std.os.send(fd, request) ?? 0) != request.len() { return false }
+    let line = ""
+    while line.len() < 32 && now() < until {
+        let p = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
+        if poll(mut p, 1, 10)? == 0 { continue }
+        let one: [u8; 1] = [0]
+        if (std.os.recv(fd, mut one) ?? 0) != 1 { return false }
+        if one[0] == 10 { return line.starts_with("OK ") }
+        line.push(std.text.from_utf8_lossy(one))
+    }
+    false
+}
+
+fn Machine.connect(m: Machine, wait_ms: u64) -> std.os.Fd needs { std.os.Libc } fails { Error } {
+    if m.socket.is_empty() || m.socket.len() >= std.os.UNIX_PATH_MAX { fail Error { message: "invalid session socket path" } }
+    let until = now() + wait_ms
+    while now() < until {
+        let socket = std.os.unix_connect_nonblocking(m.socket) catch {
+            e => {
+                if e.code != std.os.ENOENT && e.code != std.os.ECONNREFUSED && e.code != std.os.EAGAIN { fail io(e) }
+                delay(2)?
+                continue
+            }
+        }
+        if greeted(socket, until) ?? false { return move socket }
+        std.os.close_quiet(move socket)
+        delay(2)?
+    }
+    fail Error { message: "guest session service did not answer at ${m.socket}" }
+}
+
+priv fn write_fd(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    let at = 0u64
+    while at < bytes.len() {
+        let n = std.os.Libc.write(fd, bytes[at..bytes.len()]) catch {
+            e => { if e.code == std.os.EINTR { continue }; fail io(e) }
+        }
+        if n <= 0 { fail Error { message: "short write to output" } }
+        at += n.to_u64()
+    }
+}
+
+struct Receiver {
+    output: Output
+    size: u64 = 0
+    pending: Vec<u8> = []
+}
+
+priv fn Receiver.receive(mut r: Receiver, cmd: Command, kind: u8, flags: u8, body: [u8]) -> bool needs { std.os.Libc } fails { Error } {
+    if kind == ERROR { fail Error { message: "guest: ${std.text.from_utf8_lossy(body)}" } }
+    if r.output.pid == 0 {
+        if kind != OPEN || body.len() < 14 || std.bytes.load_u16_le(body, 0) != 1 {
+            fail Error { message: "invalid guest session greeting" }
+        }
+        let features = std.bytes.load_u32_le(body, 2)
+        r.output.pid = std.bytes.load_u32_le(body, 6)
+        if r.output.pid == 0 || features & 4 == 0 || !cmd.terminal && features & 1 == 0 {
+            fail Error { message: "guest does not support these session options" }
+        }
+        return false
+    }
+    match kind {
+        DATA | STDERR => {
+            if cmd.max_output != 0 && body.len() > cmd.max_output - r.size {
+                fail Error { message: "guest output exceeded ${cmd.max_output} bytes" }
+            }
+            r.size += body.len()
+            if cmd.stream { write_fd(if kind == DATA { 1 } else { 2 }, body)? }
+            else if kind == DATA { r.output.stdout.push_bytes(body) }
+            else { r.output.stderr.push_bytes(body) }
+        }
+        EXIT => {
+            if body.len() < 3 || body[0] > 1 || body[0] == 1 && (body[1] > 127 || body[1] == 0) {
+                fail Error { message: "bad guest exit status" }
+            }
+            if body[0] == 1 { r.output.signal = body[1] } else { r.output.code = body[1] }
+            return true
+        }
+        _ => if flags & 1 != 0 { fail Error { message: "unknown critical session frame $kind" } }
+    }
+    false
+}
+
+priv fn Receiver.feed(mut r: Receiver, cmd: Command, bytes: [u8]) -> bool needs { std.os.Libc } fails { Error } {
+    r.pending.push_bytes(bytes)
+    let at = 0u64
+    while r.pending.len() - at >= 4 {
+        let end = at + 4 + std.bytes.load_u16_le(r.pending, at + 2).to_u64()
+        if end > r.pending.len() { break }
+        let (kind, flags, body) = (r.pending[at], r.pending[at + 1], r.pending.view_of()[at + 4..end].to_vec())
+        if r.receive(cmd, kind, flags, body)? { return true }
+        at = end
+    }
+    if at > 0 { r.pending = r.pending.view_of()[at..r.pending.len()].to_vec() }
+    false
+}
+
+priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>) -> Output needs { std.os.Libc } fails { Error } {
+    let r = Receiver { output: Output {} }
+    let (start, pending, sent, at, eof) = (now(), move opening, 0u64, 0u64, false)
+    let buffer = Vec.zeroed_u8(32768)
+    while true {
+        let elapsed = now() - start
+        if cmd.timeout_ms != 0 && elapsed >= cmd.timeout_ms {
+            if sent == pending.len() { let _ = std.os.send(fd, frame(SIGNAL, std.bytes.of_str("KILL"))) ?? 0 }
+            fail Error { status: 124, message: "guest command timed out after ${cmd.timeout_ms} ms" }
+        }
+        let ms = if cmd.timeout_ms == 0 { -1i32 } else { std.num.min(cmd.timeout_ms - elapsed, 60000).to_i32() }
+        if r.output.pid != 0 && sent == pending.len() && !eof {
+            if at < cmd.input.len() {
+                let end = std.num.min(at + 16384, cmd.input.len())
+                pending = frame(DATA, cmd.input.view_of()[at..end])
+                at = end
+                sent = 0
+            } else if !cmd.interactive {
+                if !cmd.terminal {
+                    pending = frame(EOF, [])
+                    sent = 0
+                }
+                eof = true
+            }
+        }
+        let read_input = r.output.pid != 0 && cmd.interactive && !eof && sent == pending.len()
+        let events = if sent < pending.len() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+        let p = std.os.poll_batch(fd.borrow().raw_fd(), events)
+        if read_input { p.items[1] = std.os.PollFd { fd: 0, events: std.os.POLLIN, revents: 0 } }
+        if poll(mut p, if read_input { 2 } else { 1 }, ms)? == 0 { continue }
+        if p.items[0].revents & (std.os.POLLIN | std.os.POLLERR | std.os.POLLHUP) != 0 {
+            let n = std.os.recv(fd, mut buffer) catch { e => { if e.code == std.os.EAGAIN { continue }; fail io(e) } }
+            if n == 0 { fail Error { message: "connection closed without a guest exit status" } }
+            if r.feed(cmd, buffer.view_of()[0..n])? { return move r.output }
+        }
+        if p.items[0].revents & std.os.POLLOUT != 0 {
+            let n = std.os.send(fd, pending.view_of()[sent..pending.len()]) catch {
+                e => { if e.code == std.os.EAGAIN { continue }; fail io(e) }
+            }
+            if n == 0 { fail Error { message: "cannot send input to the guest" } }
+            sent += n
+        }
+        if read_input && p.items[1].revents != 0 {
+            let n = std.os.Libc.read(0, mut buffer) catch { e => { if e.code == std.os.EINTR { continue }; fail io(e) } }
+            if n == 0 { eof = true }
+            pending = if n > 0 { frame(DATA, buffer.view_of()[0..n.to_u64()]) } else if cmd.terminal { frame(DATA, [4u8]) } else { frame(EOF, []) }
+            sent = 0
+        }
+    }
+    fail Error { message: "guest session ended unexpectedly" }
+}
+
+/// Start a fresh process on a running machine. The service closes the pipes on disconnect.
+pub fn Machine.exec(m: Machine, cmd: Command) -> Output needs { std.os.Libc } fails { Error } {
+    let opening = cmd.open()?
+    let fd = m.connect(10000)?
+    defer std.os.close_quiet(move fd)
+    transfer(fd, cmd, move opening)?
+}
+
+test "opening keeps each argument separate and rejects malformed settings" {
+    let cmd = Command { args: ["a b", ""] }
+    let start = cmd.open()?
+    assert start[0] == OPEN && start[1] == 1 && std.bytes.load_u16_le(start, 2).to_u64() == start.len() - 4
+    assert start.view_of()[start.len() - 9..start.len()].to_vec() == [131u8, 3, 0, 97, 32, 98, 131, 0, 0]
+    cmd.env = ["=value"]
+    assert (cmd.open() ?? []).is_empty()
+    cmd.env = ["K=V"]
+    cmd.args = ["x\0y"]
+    assert (cmd.open() ?? []).is_empty()
+    cmd.args = []
+    assert (cmd.open() ?? []).is_empty()
+}
+
+test "read an entire exchange one byte at a time" {
+    provide { std.os.Libc } {
+        let r = Receiver { output: Output {} }
+        let cmd = Command { args: ["true"], max_output: 3 }
+        let stream = frame(OPEN, [1u8, 0, 5, 0, 0, 0, 11, 0, 0, 0, 255, 255, 255, 255])
+        stream.push_bytes([99u8, 0, 0, 0])
+        stream.push_bytes(frame(DATA, [0u8, 255]))
+        stream.push_bytes(frame(STDERR, [1u8]))
+        stream.push_bytes(frame(EXIT, [1u8, 9, 0]))
+        for i in 0..stream.len() { assert r.feed(cmd, [stream[i]])? == (i == stream.len() - 1) }
+        assert r.output.pid == 11 && r.output.status() == 137
+        assert r.output.stdout == [0u8, 255] && r.output.stderr == [1u8]
+    }
+}
+
+test "reject malformed replies and count both output streams together" {
+    provide { std.os.Libc } {
+        let r = Receiver { output: Output {} }
+        let cmd = Command { args: ["true"], max_output: 2 }
+        assert (r.receive(cmd, EXIT, 1, [0u8, 0, 0]) ?? true)
+        assert (r.receive(cmd, OPEN, 1, []) ?? true)
+        r.output.pid = 1
+        assert (r.receive(cmd, 42, 1, []) ?? true)
+        assert !r.receive(cmd, DATA, 1, [0u8, 1])?
+        assert (r.receive(cmd, STDERR, 1, [2u8]) ?? true)
+        assert r.output.stderr.is_empty()
+        let bad = try { r.receive(cmd, EXIT, 1, [1u8, 255, 0])?; false } catch { _ => true }
+        assert bad
+    }
+}

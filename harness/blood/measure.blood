@@ -103,16 +103,18 @@ fn Tools.other(t: Tools, arguments: Vec<str>) -> Program needs { std.sys.Process
 }
 
 /// Whether the machine works, without measuring anything. Returns what failed.
-fn Tools.try_out(t: Tools) -> Vec<str> needs { Machine } fails { Failure } {
+fn Tools.try_out(t: Tools) -> Vec<str> needs { Machine, std.os.Libc } fails { Failure } {
     let r = Results.new()
     t.boots(mut r)?
+    t.sessions(mut r)?
     let failed: Vec<str> = []
     if r.number("boots.failed") != .Some(0.0) { failed.push("boots") }
+    if r.number("sessions.failed") != .Some(0.0) { failed.push("guest sessions") }
     if t.processes()? != 0 { failed.push("processes in a snapshot") }
     failed
 }
 
-fn Tools.measure_all(t: Tools, notes: str) -> Results needs { Machine } fails { Failure } {
+fn Tools.measure_all(t: Tools, notes: str) -> Results needs { Machine, std.os.Libc } fails { Failure } {
     let r = Results.new()
     identify_processor(mut r, read_text("/proc/cpuinfo") ?? "")
     // In processes of their own: the peak memory of a child is at least that of the process that starts it.
@@ -120,6 +122,7 @@ fn Tools.measure_all(t: Tools, notes: str) -> Results needs { Machine } fails { 
     let _ = watch(t.other(if notes.is_empty() { ["processor"] } else { ["processor", "--notes", notes.clone()] })?)?
     r.read(read_text(t.build("processor.tsv"))?)?
     t.boots(mut r)?
+    t.sessions(mut r)?
     let others = t.others()?
     t.starts(others, mut r)?
     t.work(others, mut r)?

@@ -4,8 +4,9 @@ Package {
     entry: "harness.main"
     src: "blood"
     caps: [.Stdio, .Env, .Fs, .Process, .Scheduler]
+    deps: [Dep { name: "linux", source: .Path { path: "linux" }, caps: [], allow_ffi: true }]
     ffi: Ffi { symbols: [
         "posix_spawnp", "posix_spawn_file_actions_init", "posix_spawn_file_actions_destroy", "posix_spawn_file_actions_adddup2"
-        "posix_spawn_file_actions_addclose", "posix_spawn_file_actions_addchdir_np", "pipe", "read", "write", "close", "poll", "kill", "signal"
+        "posix_spawn_file_actions_addopen", "posix_spawn_file_actions_addclose", "posix_spawn_file_actions_addchdir_np", "pipe", "read", "write", "close", "poll", "kill", "signal"
     ] }
 }

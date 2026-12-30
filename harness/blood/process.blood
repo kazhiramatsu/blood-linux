@@ -24,6 +24,7 @@ extern service Kernel {
     fn begin(mut a: SpawnActions) -> i32 = "posix_spawn_file_actions_init"
     fn end(mut a: SpawnActions) -> i32 = "posix_spawn_file_actions_destroy"
     fn copy(mut a: SpawnActions, from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn redirect(mut a: SpawnActions, fd: i32, path: std.ffi.CStr, flags: i32, mode: u32) -> i32 = "posix_spawn_file_actions_addopen"
     fn drop(mut a: SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose"
     fn enter(mut a: SpawnActions, dir: std.ffi.CStr) -> i32 = "posix_spawn_file_actions_addchdir_np"
     fn spawn(mut pid: i32, path: std.ffi.CStr, actions: SpawnActions, attributes: u64, @ptr arguments: [u64], @ptr variables: [u64]) -> i32 = "posix_spawnp"
@@ -57,7 +58,7 @@ priv fn new_pipe() -> PipeEnds needs { Kernel } fails { Failure } {
 }
 
 /// Starts a program with pipes for its input and output, or on this terminal.
-priv fn launch(p: Program, on_terminal: bool) -> Child needs { std.sys.Env, Kernel } fails { Failure } {
+fn launch(p: Program, on_terminal: bool) -> Child needs { std.sys.Env, Kernel } fails { Failure } {
     provide { std.mem.Arena } {
         let arguments: Vec<str> = [p.path.clone()]
         for a in p.arguments { arguments.push(a.clone()) }
@@ -69,7 +70,17 @@ priv fn launch(p: Program, on_terminal: bool) -> Child needs { std.sys.Env, Kern
         let _ = Kernel.begin(mut actions)
         let _ = Kernel.enter(mut actions, dir)
         let (input, output) = (PipeEnds { read: -1, write: -1 }, PipeEnds { read: -1, write: -1 })
-        if !on_terminal {
+        if p.isolated {
+            // A session owns its own pipes. The kernel console must never fill a pipe,
+            // consume caller stdin, or mix its messages with the command's output.
+            let null = std.ffi.CStr.from_str("/dev/null") catch { _ => fail Failure { message: "invalid console path" } }
+            for fd in 0..3 {
+                if Kernel.redirect(mut actions, fd.to_i32(), null, 2, 0) != 0 {
+                    let _ = Kernel.end(mut actions)
+                    fail Failure { message: "cannot redirect the guest console" }
+                }
+            }
+        } else if !on_terminal {
             input = new_pipe()?
             output = new_pipe()?
             let _ = Kernel.copy(mut actions, input.read, 0)

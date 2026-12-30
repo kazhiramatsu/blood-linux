@@ -73,6 +73,11 @@ fn kpis() -> Vec<Kpi> {
             value: .Number("boots.failed")
         }
         Kpi {
+            id: "sessions", title: "Failed process checks", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "A program in the guest must receive its arguments, directory, environment and binary input, return both streams and its exit status, share files with the next session and respect time and output limits"
+            value: .Number("sessions.failed")
+        }
+        Kpi {
             id: "cpu", title: "Failed processor tests", kind: .Must, limit: .AtMost(0.0), noise: 0.0
             how: "Of 8 tests that compare translated code with the processor itself: every instruction on registers, every load and store, those that fail, code that has moved, random sequences, flags across branches, compiled functions, and whole programs whose pages move while they run"
             value: .Number("cpu.failed")

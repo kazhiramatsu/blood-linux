@@ -67,6 +67,8 @@ pub struct Program {
     dir: str = ""
     /// Each as `NAME=value`.
     environment: Vec<str> = []
+    /// A runtime command controls the machine options itself.
+    isolated: bool = false
 }
 
 fn program(path: str, arguments: Vec<str>) -> Program { Program { path: path.clone(), arguments: arguments.clone() } }
@@ -97,6 +99,7 @@ fn variables(p: Program) -> Vec<str> needs { std.sys.Env } {
     let all: Vec<str> = []
     for entry in std.sys.Env.vars_bytes() {
         let name = entry.key.to_str() catch { _ => continue() }
+        if p.isolated && name.starts_with("LINUX_") { continue }
         let value = entry.value.to_str() catch { _ => continue() }
         let replaced = false
         for own in p.environment { if own.starts_with("$name=") { replaced = true } }
@@ -113,7 +116,7 @@ fn Program.command(p: Program) -> std.sys.Command needs { std.sys.Env } {
     let c = std.sys.command(p.path)
     c.args = p.arguments.clone()
     c.cwd = p.dir.clone()
-    if !p.environment.is_empty() { c.env = .Some(variables(p)) }
+    if p.isolated || !p.environment.is_empty() { c.env = .Some(variables(p)) }
     c
 }
 
