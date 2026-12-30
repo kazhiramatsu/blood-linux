@@ -338,7 +338,15 @@ priv fn simd_immediate(w: u32, quad: bool, size: u32) -> u32 {
 priv fn simd_scalar(w: u32, top: u32, size: u32, host: u32) -> u32 {
     let all = COPIED | VECTOR
     let upper = bits(w, 29, 1)
-    if top == 31 { return 0 }
+    if top == 31 {
+        // Shifts of 64 bits by a number.
+        if bits(w, 10, 1) == 0 || size != 1 { return 0 }
+        return match bits(w, 11, 5) {
+            0 | 2 | 4 | 6 | 10 => all
+            8 => if upper == 1 { all } else { 0 }
+            _ => 0
+        }
+    }
     let low = bits(w, 10, 2)
     if bits(w, 21, 1) == 0 {
         if upper == 1 || size != 0 || bits(w, 15, 1) == 1 { return 0 }
