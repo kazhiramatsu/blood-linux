@@ -63,7 +63,8 @@ priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, m
     if done.status() != 0 { fail Failure { message: "RUN exited with status ${done.status()}" } }
     // Remove guest-only mounts before taking the diff. File names never cross a shell.
     let snapshot = c.vm.guest.exec(linux.Command {
-        args: ["/bin/sh", "-ec", "/bin/umount /image/dev/shm /image/sys /image/proc /image/dev; cd /image; exec /bin/tar -cf - ."]
+        args: ["/blood-enter", "-u", "/image/dev/shm", "/image/sys", "/image/proc", "/image/dev",
+            "/image", "/bin/tar", "-cf", "-", "."]
         timeout_ms: 120000, max_output: 536870912
     }) catch { e => fail runtime_error(e) }
     if snapshot.status() != 0 { fail Failure { message: "cannot collect the RUN filesystem (exit ${snapshot.status()})" } }
