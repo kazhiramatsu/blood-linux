@@ -29,7 +29,7 @@ fn prepared(tree: linux.Tree) -> Prepared {
 priv fn first_part(size: u64) -> u64 {
     if size < 4 * 1048576 { size }
     else if size < 48 * 1048576 { (size / 2) & ~16383u64 }
-    else { (size / 4) & ~16383u64 }
+    else { (size / 3) & ~16383u64 }
 }
 
 priv fn second_end(size: u64) -> u64 {
@@ -73,7 +73,6 @@ priv fn last_digest(move data: std.ReadMap) -> (std.ReadMap, str) {
 
 linear struct ArchiveJobs {
     middle: Option<std.sys.Thread<(std.ReadMap, str)>> = .None
-    third: Option<std.sys.Thread<(std.ReadMap, str)>> = .None
     last: Option<std.sys.Thread<(std.ReadMap, str)>> = .None
 }
 
@@ -91,11 +90,9 @@ priv fn part_worker(fd: std.os.Fd, start: u64, end: u64) -> Option<std.sys.Threa
 
 priv fn tail_workers(fd: std.os.Fd, n: u64) -> ArchiveJobs needs { std.os.Libc, std.sys.Threads } {
     let middle = second_end(n)
-    let third = if middle == n { n } else { first_part(n) * 3 }
     ArchiveJobs {
         middle: part_worker(fd, first_part(n), middle)
-        third: part_worker(fd, middle, third)
-        last: part_worker(fd, third, n)
+        last: part_worker(fd, middle, n)
     }
 }
 
@@ -108,14 +105,12 @@ priv fn Prepared.finish_part(p: Prepared, lo: u64, hi: u64, move worker: Option<
 }
 
 priv fn Prepared.finish_tail(p: Prepared, move jobs: ArchiveJobs) -> str needs { std.os.Libc } {
-    let ArchiveJobs { middle, third, last } = move jobs
+    let ArchiveJobs { middle, last } = move jobs
     let n = p.bytes.len()
     let boundary = second_end(n)
     let mid = p.finish_part(first_part(n), boundary, move middle)
-    let next = if boundary == n { n } else { first_part(n) * 3 }
-    let more = p.finish_part(boundary, next, move third)
-    let end = p.finish_part(next, n, move last)
-    if end.is_empty() { mid } else { "$mid-$more-$end" }
+    let end = p.finish_part(boundary, n, move last)
+    if end.is_empty() { mid } else { "$mid-$end" }
 }
 
 priv fn Store.check_layers(s: Store, layers: [linux.Descriptor]) needs { Machine, std.os.Libc } fails { Failure } {
@@ -226,13 +221,17 @@ fn Store.forget_prepared(s: Store, id: str) needs { std.sys.Fs } {
     for suffix in ["json", "files"] { remove("$path.$suffix") catch { _ => () } }
 }
 
-/// Use the same read-only mapping for verification and expansion.
-priv fn Store.mapped_layer(s: Store, d: linux.Descriptor) -> std.ReadMap needs { Machine, std.os.Libc } fails { Failure } {
+/// All mappings of a layer must come from one regular file.
+priv fn Store.open_layer(s: Store, d: linux.Descriptor) -> std.os.Fd needs { Machine, std.os.Libc } fails { Failure } {
     let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
     let fd = std.os.open("${s.root}/${d.path()}", flags, 0) catch { e => fail os_problem(e) }
-    defer std.os.close_quiet(move fd)
+    errdefer std.os.close_quiet(move fd)
     let stat = fd.fstat() catch { e => fail os_problem(e) }
     if std.sys.stat_meta(stat).kind != .File { fail bad("expected a regular image layer") }
+    fd
+}
+
+priv fn map_layer(fd: std.os.Fd, d: linux.Descriptor) -> std.ReadMap needs { Machine, std.os.Libc } fails { Failure } {
     let bytes = map_files(fd)?
     errdefer { std.ReadMap.close(move bytes) catch { _ => () } }
     if bytes.len() != d.size { fail bad("blob size mismatch for ${d.id}") }
@@ -240,7 +239,9 @@ priv fn Store.mapped_layer(s: Store, d: linux.Descriptor) -> std.ReadMap needs {
 }
 
 priv fn Store.checked_layer(s: Store, d: linux.Descriptor) -> std.ReadMap needs { Machine, std.os.Libc } fails { Failure } {
-    let bytes = s.mapped_layer(d)?
+    let fd = s.open_layer(d)?
+    defer std.os.close_quiet(move fd)
+    let bytes = map_layer(fd, d)?
     errdefer { std.ReadMap.close(move bytes) catch { _ => () } }
     d.check(bytes.view_of()) catch { e => fail runtime_error(e) }
     move bytes
@@ -266,19 +267,25 @@ priv fn Store.expand_source(s: Store, source: ImageSource, dir: str) -> Prepared
         if source.pending[i].size >= 4 * 1048576 && (big == 0 || source.pending[i].size > source.pending[big].size) { big = i }
     }
     if big != 0 {
-        let bytes = s.mapped_layer(source.pending[big])?
-        match std.sys.Thread.spawn(move bytes, last_digest) {
-            .Ok(worker) => {
-                let prior: Option<Failure> = .None
-                s.apply_range(mut tree, source, 0, big) catch { e => prior = .Some(e) }
-                let (data, sum) = std.sys.Thread.join(move worker)
-                defer { std.ReadMap.close(move data) catch { _ => () } }
-                if prior is .Some(e) { fail e }
-                if sum != source.pending[big].id { fail bad("blob digest mismatch for ${source.pending[big].id}") }
-                tree.apply_layer(data.view_of(), source.image.diffs[big]) catch { e => fail runtime_error(e) }
-                first = big + 1
+        let fd = s.open_layer(source.pending[big])?
+        defer std.os.close_quiet(move fd)
+        let bytes = map_layer(fd, source.pending[big])?
+        defer { std.ReadMap.close(move bytes) catch { _ => () } }
+        if move part_worker(fd, 0, bytes.len()) is .Some(worker) {
+            let prior: Option<Failure> = .None
+            s.apply_range(mut tree, source, 0, big) catch { e => prior = .Some(e) }
+            // Decompress within the remaining limit while the worker
+            // checks its input. Parse the tar only after both digests pass.
+            let raw: Vec<u8> = []
+            if prior is .None {
+                raw = tree.expand_layer(bytes.view_of()) catch { e => { prior = .Some(runtime_error(e)); [] } }
             }
-            .Err(failed) => std.ReadMap.close(move failed.arg) catch { _ => () }
+            let (data, sum) = std.sys.Thread.join(move worker)
+            std.ReadMap.close(move data) catch { _ => () }
+            if prior is .Some(e) { fail e }
+            if sum != source.pending[big].id { fail bad("blob digest mismatch for ${source.pending[big].id}") }
+            tree.apply_expanded(move raw, source.image.diffs[big]) catch { e => fail runtime_error(e) }
+            first = big + 1
         }
     }
     s.apply_range(mut tree, source, first, source.pending.len())?
@@ -571,7 +578,7 @@ test "all large archive parts are checked with workers and serial fallback" {
     let mib = 1048576u64
     assert first_part(4 * mib - 1) == 4 * mib - 1
     assert second_end(48 * mib - 1) == 48 * mib - 1
-    assert second_end(48 * mib) == 24 * mib
+    assert second_end(48 * mib) == 32 * mib
     provide { Machine, std.os.Libc } {
         check_archive_parts(4 * mib + 23, 2 * mib)?
         check_archive_parts(32 * mib + 23, 16 * mib)?
