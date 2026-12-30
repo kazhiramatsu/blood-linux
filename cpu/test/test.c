@@ -775,6 +775,49 @@ static int nowhere(void) {
         }
         if (rnd() % 4 == 0) wasm2blood_guest_flush(0, ~0ull);
     }
+    // A hot stack address must not outlive its mapping. The final
+    // 16 bytes of the page include a nonzero displacement from SP.
+    {
+        const u64 stack = 0x5600000;
+        u32 *code = (u32 *)(m + CODE);
+        code[0] = 0xf94007e0; // ldr x0,[sp,#8]
+        code[1] = 0xd4000001;
+        code[2] = 0xf90007e0; // str x0,[sp,#8]
+        code[3] = 0xd4000001;
+        code[4] = 0xa94007e0; // ldp x0,x1,[sp]
+        code[5] = 0xd4000001;
+        code[6] = 0xa90007e0; // stp x0,x1,[sp]
+        code[7] = 0xd4000001;
+        wasm2blood_guest_flush(GUEST, GUEST + 4096);
+        for (int pass = 0; pass < 4; pass++) {
+            u64 physical = DATA + (pass & 1) * 4096;
+            map_page(stack, physical, pass == 1 ? 0x53 : 0xd7);
+            if (pass == 2) wasm2blood_guest_flush(0, ~0ull);
+            else wasm2blood_guest_flush(stack, stack + 4096);
+            for (int pair = 0; pair < 2; pair++) {
+                for (int repeat = 0; repeat < 2; repeat++) {
+                    regs_t r = {.sp = stack + 4080, .pc = GUEST + pair * 16};
+                    u64 a = 41 + pass, b = 67 + pass;
+                    *q(physical + 4080) = a;
+                    *q(physical + 4088) = b;
+                    done++;
+                    if (guest_run(&r, 10) != 1 || r.x[0] != (pair ? a : b) || (pair && r.x[1] != b)) {
+                        puts("faults: wrong page after a stack remap");
+                        return 1;
+                    }
+                    r.pc = GUEST + pair * 16 + 8;
+                    r.x[0] = 77; r.x[1] = 88;
+                    done++;
+                    if (guest_run(&r, 10) != (pass == 1 ? 2u : 1u)
+                        || *q(physical + 4080) != (pass == 1 || !pair ? a : 77)
+                        || *q(physical + 4088) != (pass == 1 ? b : pair ? 88 : 77)) {
+                        puts("faults: wrong page or permission after a stack remap");
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
     // What the entry of a page has to say for a load and for a store: the bits for valid, readable, writable, the user's, accessed and
     // written. Twice each, as the first access leaves something behind for the second one.
     for (int i = 0; i < 64 * 4; i++) {
