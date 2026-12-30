@@ -48,5 +48,5 @@ jobs:
           result=0
           sudo sysctl -w kernel.perf_event_paranoid=2
           ./harness.sh image-starts > "$RUNNER_TEMP/start.log" 2>&1 || result=$?
-          grep -aE '^(container|error|failed):' "$RUNNER_TEMP/start.log" |cut -c1-200 |head -12 || true
+          grep -aE '^(container|error|failed):' "$RUNNER_TEMP/start.log" |cut -c1-200 |head -45 || true
           exit "$result"

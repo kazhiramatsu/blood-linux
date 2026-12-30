@@ -4,6 +4,8 @@ struct BuildOptions {
     tags: Vec<str> = [], args: Vec<str> = []
     target: str = "", file: str = ""
     quiet: bool = false, pull: str = "missing"
+    // Only the benchmark can substitute go-linux for the RUN guest.
+    comparison: Option<Program> = .None
 }
 
 struct Builder {
@@ -33,14 +35,23 @@ priv fn Builder.begin(mut b: Builder, store: Store, step: linux.Instruction) nee
     b.args = []
 }
 
-priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, env: Vec<str>, quiet: bool, mut trace: Vec<str>) -> Vec<u8> needs { Machine, std.os.Libc } fails { Failure } {
+priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, env: Vec<str>, options: BuildOptions, mut trace: Vec<str>) -> Vec<u8> needs { Machine, std.os.Libc } fails { Failure } {
     if step.body.starts_with("--") { fail Failure { message: "BuildKit RUN options are unsupported" } }
     let command = step.command(image.spec) catch { e => fail runtime_error(e) }
     let dir = if image.spec.workdir.is_empty() { "/" } else { image.spec.workdir.clone() }
+    let quiet = options.quiet
     let cmd = linux.Command { args: command, user: image.spec.user.clone(), dir, env: env.clone(), stream: !quiet, max_output: if quiet { 16777216 } else { 0 } }
     t.ready()?
     let tmp = temporary()?
     defer discard(tmp)
+    if options.comparison is .Some(go) {
+        let tree = image.files() catch { e => fail runtime_error(e) }
+        tree.prepare(cmd.dir) catch { e => fail runtime_error(e) }
+        let path = "$tmp/changes.tar"
+        run(go.clone().with([path.clone()]).with(cmd.args))?
+        let snapshot = bounded(path, 536870912)?
+        return tree.changes(snapshot) catch { e => fail runtime_error(e) }
+    }
     let c = t.image_machine(tmp, image, cmd)?
     defer c.close()
     trace.push(" ---> Running in ${linux.hash_text(tmp)[7..19]}")
@@ -82,7 +93,7 @@ priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step
     let n = b.stages.len() - 1
     let env = linux.environment(b.args, b.stages[n].spec.env) catch { e => fail runtime_error(e) }
     let changes = match step.op {
-        "RUN" => t.run_layer(step, b.stages[n], env, b.options.quiet, mut trace)?
+        "RUN" => t.run_layer(step, b.stages[n], env, b.options, mut trace)?
         "ADD" | "COPY" => b.copy_layer(step, env, ctx)?
         _ => {
             step.configure(mut b.stages[n].spec, env, mut b.own_cmd) catch { e => fail runtime_error(e) }

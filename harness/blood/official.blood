@@ -1,0 +1,127 @@
+/// Run selected upstream Docker CLI end-to-end tests unchanged against our
+/// Unix socket. The CLI, tests, Alpine and store exist only on the runner.
+namespace harness
+
+const DOCKER_CLI: str = "0fd480722286da80ac4d4210f56102c5b9100efe"
+const DOCKER_SHA: str = "139cc03a8c04ef7c9cf186e553745dd93c327682e6d1b2bb3bdd677bc5d3c61d"
+
+fn docker_cases() -> Vec<str> {
+    [
+        "TestBuildFromContextDirectoryWithTag"
+        "TestRunAttach"
+        "TestRunInvalidEntrypointWithAutoremove"
+        "TestAttachExitCode"
+        "TestContainerRename"
+        "TestKillContainer"
+        "TestInspectInvalidReference"
+    ]
+}
+
+priv fn Tools.cli_source(t: Tools, dir: str) needs { Machine } fails { Failure } {
+    let archive = "$dir/cli.tgz"
+    let url = "https://codeload.github.com/docker/cli/tar.gz/$DOCKER_CLI"
+    run(program("curl", ["-q", "-fsSL", "--retry", "2", "--max-time", "120", "-o", archive, url]))?
+    if linux.digest(read_bytes("$dir/cli.tgz")?) != "sha256:$DOCKER_SHA" { fail bad("Docker CLI source digest mismatch") }
+    let source = "$dir/src"
+    make_dir(source)?
+    run(program("tar", ["-xzf", "$dir/cli.tgz", "--strip-components=1", "-C", source]))?
+    // docker/cli keeps its module file under this name in the source archive.
+    write_bytes("$dir/src/go.mod", read_bytes("$dir/src/vendor.mod")?)?
+    make_dir("$dir/bin")?
+    run(t.go(["build", "-mod=vendor", "-o", "$dir/bin/docker", "./cmd/docker"]).in_dir("$dir/src"))?
+}
+
+priv fn stop_daemon(child: Child) needs { Machine } {
+    let _ = Kernel.kill(child.pid, std.os.SIGTERM)
+    let _ = child.finish(false) catch { _ => return() }
+}
+
+priv fn official_passed(name: str, lines: Vec<str>) -> bool {
+    let passed = false
+    for raw in lines {
+        let line = raw.trim()
+        if line.starts_with("--- PASS: $name (") { passed = true }
+        if line.starts_with("--- SKIP: $name ") || line.starts_with("--- SKIP: $name/") || line.starts_with("--- FAIL: $name ") || line.starts_with("--- FAIL: $name/") { return false }
+    }
+    passed
+}
+
+fn Tools.official(t: Tools, mut results: Results) -> u64 needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready()?
+    let dir = temporary()?
+    defer discard(dir)
+    t.cli_source(dir)?
+    let socket = "$dir/docker.sock"
+    let store = Store { root: "$dir/store" }
+    let _ = alpine(store)?
+    make_dir("$dir/config")?
+    let daemon = talk(t.other(["dockerd", "-H", "unix://$socket"])?.set("BLOOD_IMAGE_STORE", store.root))?
+    defer stop_daemon(daemon)
+    for _ in 0..500 {
+        if exists(socket) { break }
+        pause_ms(10)
+    }
+    if !exists(socket) { fail bad("test Engine did not publish its socket") }
+    let cases = docker_cases()
+    let pattern = "^(${std.text.join(cases, "|")})$$"
+    let go = t.go(["test", "-mod=vendor", "-v", "-count=1", "-timeout", "120s", "-run", pattern, "./e2e/image", "./e2e/container", "./e2e/system"])
+        .in_dir("$dir/src").set("PATH", "$dir/bin:${std.sys.Env.var("PATH") ?? ""}")
+        .set("TEST_DOCKER_HOST", "unix://$socket").set("DOCKER_HOST", "unix://$socket").set("DOCKER_CONFIG", "$dir/config")
+        .set("DOCKER_CONTEXT", "").set("DOCKER_TLS_VERIFY", "").set("DOCKER_CERT_PATH", "").set("DOCKER_API_VERSION", "")
+    let result = finish(go)?
+    let lines = result.out.lines()
+    let failed = 0u64
+    for name in cases {
+        if official_passed(name, lines) { say("docker-cli: PASS $name") }
+        else { warn("failed: docker-cli $name did not pass"); failed += 1 }
+    }
+    if !result.ok || failed != 0 {
+        if failed == 0 { failed = 1 }
+        for line in result.err.lines() { warn("docker-cli: ${line.trim()}") }
+        for line in lines {
+            if line.starts_with("--- FAIL:") || line.starts_with("--- SKIP:") || line.starts_with("    ") {
+                warn("docker-cli: ${line.trim()}")
+            }
+        }
+    }
+    say("docker-cli: $failed of ${cases.len()} failed or skipped")
+    let extra = try { live_exec(dir)?; say("docker-cli: live exec, logs, stop and wait passed"); 0u64 } catch {
+        Failure { message } => { warn("failed: live exec: $message"); 1u64 }
+    }
+    results.set("docker.cli.failed", failed.to_f64())
+    results.set("docker.exec.failed", extra.to_f64())
+    failed += extra
+    failed
+}
+
+test "missing and skipped official tests cannot count as passes" {
+    assert !official_passed("TestA", ["--- PASS: TestAnother (0.1s)"])
+    assert !official_passed("TestA", ["--- SKIP: TestA (0.1s)"])
+    assert !official_passed("TestA", ["--- PASS: TestA (0.1s)", "    --- SKIP: TestA/sub (0.0s)"])
+    assert official_passed("TestA", ["--- PASS: TestA (0.1s)"])
+}
+
+priv fn client(dir: str, words: Vec<str>) -> Finished needs { Machine } fails { Failure } {
+    let p = program("$dir/bin/docker", words).set("DOCKER_HOST", "unix://$dir/docker.sock")
+        .set("DOCKER_CONTEXT", "").set("DOCKER_CONFIG", "$dir/config").set("DOCKER_TLS_VERIFY", "").set("DOCKER_CERT_PATH", "").set("DOCKER_API_VERSION", "")
+    let command = p.command()
+    command.timeout_ns = 30000000000
+    finished(std.sys.Process.run_status(command) catch { e => fail problem(e) })
+}
+
+/// Project integration test. Deliberately separate from the upstream pass count.
+priv fn live_exec(dir: str) needs { Machine } fails { Failure } {
+    let run = client(dir, ["run", "-d", "--name", "live", "alpine", "sh", "-c", "echo ready >/tmp/check; echo started; exec sleep 60"])?
+    if !run.ok { fail bad("detached Alpine start failed: ${run.err.trim()}") }
+    defer { try { let _ = client(dir, ["rm", "-f", "live"])? } catch { _ => () } }
+    let exec = client(dir, ["exec", "-e", "X=two words", "live", "sh", "-c", "cat /tmp/check; echo \"$$X\" >&2; exit 19"])?
+    if exec.code != .Some(19) || exec.out != "ready\n" || exec.err != "two words\n" {
+        fail bad("exec returned ${exec.code}, stdout ${exec.out.len()} bytes, stderr ${exec.err.len()} bytes")
+    }
+    let logs = client(dir, ["logs", "live"])?
+    if !logs.ok || logs.out != "started\n" { fail bad("wrong container log") }
+    let stop = client(dir, ["stop", "-t", "3", "live"])?
+    if !stop.ok { fail bad("container stop failed") }
+    let wait = client(dir, ["wait", "live"])?
+    if !wait.ok || wait.out.trim() != "143" { fail bad("container exit status after SIGTERM was ${wait.out.trim()}") }
+}

@@ -88,6 +88,26 @@ fn kpis() -> Vec<Kpi> {
             value: .Number("dockerfile.failed")
         }
         Kpi {
+            id: "docker.cli", title: "Failed or skipped Docker CLI tests", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "Selected upstream Docker CLI tests run unchanged against the local Engine socket. A missing or skipped test fails the check"
+            value: .Number("docker.cli.failed")
+        }
+        Kpi {
+            id: "docker.exec", title: "Failed live container checks", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "The Docker CLI starts Alpine detached, runs a second command in the same machine, checks both streams, exit status and logs, then stops the container and waits for its status"
+            value: .Number("docker.exec.failed")
+        }
+        Kpi {
+            id: "postgres", title: "Failed PostgreSQL checks", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "Start the official PostgreSQL 16 Alpine image, connect over TCP from the runner, write and read after reconnecting, read over a guest Unix socket and shut down cleanly"
+            value: .Number("postgres.failed")
+        }
+        Kpi {
+            id: "image.start", title: "Alpine startup vs go-linux", kind: .Record, limit: .Below(1.0), noise: TIME
+            how: "Ratio of median time to the first output of /bin/echo ready from a local arm64 Alpine image. Eleven fresh machines per tool, interleaved on this runner after one warmup each"
+            value: .Ratio { over: "start.image.blood.answer", under: "start.image.golinux.answer" }
+        }
+        Kpi {
             id: "cpu", title: "Failed processor tests", kind: .Must, limit: .AtMost(0.0), noise: 0.0
             how: "Of 8 tests that compare translated code with the processor itself: every instruction on registers, every load and store, those that fail, code that has moved, random sequences, flags across branches, compiled functions, and whole programs whose pages move while they run"
             value: .Number("cpu.failed")
@@ -351,6 +371,14 @@ fn details(r: Results) -> str {
         out.push("| $title |")
         for what in ["answer", "end", "peak_mb"] { out.push(" ${cell(r.number("start.$name.$what"), 2)} |") }
         out.push("\n")
+    }
+    if r.number("start.image.blood.answer") is .Some(_) {
+        out.push("\n**Local Alpine image**, medians of 11 starts\n\n| Engine | First output, ms | Exit, ms | Million instructions |\n|---|---:|---:|---:|\n")
+        for (id, name) in [("blood", "blood-linux"), ("golinux", "go-linux")] {
+            out.push("| $name |")
+            for what in ["answer", "end", "minstr"] { out.push(" ${cell(r.number("start.image.$id.$what"), 2)} |") }
+            out.push("\n")
+        }
     }
     out
 }
