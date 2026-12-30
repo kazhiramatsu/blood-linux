@@ -136,7 +136,7 @@ priv fn profile_copy(revs: [Revision], dir: str) needs { Machine } fails { Failu
     write_text("$dir/context/Dockerfile", "FROM alpine:latest\nCOPY payload /payload\nCMD [\"/bin/busybox\",\"sha256sum\",\"/payload\"]\n")?
     let samples = [ImageTimes {}, ImageTimes {}]
     let expected = ""
-    for i in 0..12 {
+    for i in 0..24 {
         for k in 0..2 {
             let j = (i + k) % 2
             let cmd = revs[j].command().with(["build", "-q", "--no-cache", "-t", "profile-copy", "$dir/context"])
