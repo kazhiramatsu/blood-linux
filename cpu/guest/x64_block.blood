@@ -438,9 +438,15 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
             place = near(RUN, b.run_moved + a.offset() - b.run_low)
         } else {
             let from = base(mut c, mut b, rn, T0)
-            // Transfer may overwrite T0 for a store or the base itself
-            // between the two loads of a pair. Keep their full address.
-            let split = !a.pair && (!a.writes || from != T0)
+            // A split address survives both transfers when the first
+            // destination leaves the base intact. Spilled stores use T0.
+            let split = if a.fp {
+                !a.pair || a.scale >= 2
+            } else if a.writes {
+                from != T0 || (rt == 31 || held(rt)) && (!a.pair || second == 31 || held(second))
+            } else {
+                !a.pair || target(rt, T0) != from
+            }
             check(mut c, mut p, mut b, T2, from, a.offset(), a.bytes(), a.writes, split)
             if split { place = sum(T2, from, 0, a.offset()) }
         }
@@ -463,8 +469,9 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
         if fp { need_vectors(mut c, mut p, mut b) }
         number(mut c, mut b.o, T0, away(w, b.pc))
         let scale: u32 = if fp { opc + 2 } else if opc == 1 { 3 } else { 2 }
-        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, false)
-        if fp { transfer_vector(mut c, mut b, scale, false, rt, near(T2, 0)) } else { transfer(mut c, mut b, scale, if opc == 2 { 2 } else { 1 }, rt, near(T2, 0)) }
+        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, false, true)
+        let place = sum(T2, T0, 0, 0)
+        if fp { transfer_vector(mut c, mut b, scale, false, rt, place) } else { transfer(mut c, mut b, scale, if opc == 2 { 2 } else { 1 }, rt, place) }
         return guest.ON
     }
     if kind == 1 { return if fp { structures(mut c, mut p, mut b, w) } else { exclusive(mut c, mut p, mut b, w) } }
@@ -492,8 +499,9 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
         place = near(RUN, 0)
     } else {
         sum_of(mut c, mut b, w)
-        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, writes, !writes)
-        if !writes { place = sum(T2, T0, 0, 0) }
+        let split = !writes || fp || held(rt) || rt == 31
+        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, writes, split)
+        if split { place = sum(T2, T0, 0, 0) }
     }
     if fp { transfer_vector(mut c, mut b, scale, writes, rt, place) } else { transfer(mut c, mut b, scale, opc, rt, place) }
     guest.ON
