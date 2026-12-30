@@ -168,3 +168,24 @@ test "final build validation checks both the cached base and all added layers" {
     let invalid_diff = try { cache.finish(image)?; false } catch { _ => true }
     assert invalid_diff
 }
+
+test "COPY checks its cached destination and sees directories added by later layers" {
+    let cache = BuildTree {}
+    let base = sample_image()?
+    let src = cache.files(base)?
+    let copy = CopySpec { sources: ["etc/old"], destination: "/target" }
+    let first = cache.copy_to(base, copy, src, Ignore {})?
+    assert Tree.unpack(first)?.text("target") == "old"
+    assert !cache.base.has("target")
+
+    let changed = base.clone()
+    changed.layers[0].bytes[0] ^= 1
+    let rejected = try { let _ = cache.copy_to(changed, copy, src, Ignore {})?; false } catch { _ => true }
+    assert rejected
+
+    let next = base.clone()
+    next.add_layer(src.workdir("/target")?)?
+    let second = cache.copy_to(next, copy, src, Ignore {})?
+    assert Tree.unpack(second)?.text("target/old") == "old"
+    assert !cache.base.has("target")
+}
