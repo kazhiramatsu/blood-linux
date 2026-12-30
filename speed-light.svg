@@ -11,55 +11,55 @@
 <text x="76.0" y="70.0" font-size="12" fill="#666666" text-anchor="start">Run time</text>
 <line x1="76.0" y1="84.0" x2="76.0" y2="240.0" stroke="#e4e4e4" stroke-width="1"/>
 <line x1="348.0" y1="78.0" x2="348.0" y2="240.0" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
-<path d="M76.0 87.0h27.8a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-27.8z" fill="#257de0"><title>loop Run time: 0.12</title></path>
-<text x="396.0" y="99.0" font-size="12" fill="#191919" text-anchor="end">0.12</text>
-<line x1="123.4" y1="85.0" x2="123.4" y2="105.0" stroke="#ffffff" stroke-width="6"/>
-<line x1="123.4" y1="85.0" x2="123.4" y2="105.0" stroke="#191919" stroke-width="2.5"/>
-<path d="M76.0 113.0h28.8a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-28.8z" fill="#257de0"><title>clock Run time: 0.12</title></path>
-<text x="396.0" y="125.0" font-size="12" fill="#191919" text-anchor="end">0.12</text>
-<line x1="128.4" y1="111.0" x2="128.4" y2="131.0" stroke="#ffffff" stroke-width="6"/>
-<line x1="128.4" y1="111.0" x2="128.4" y2="131.0" stroke="#191919" stroke-width="2.5"/>
-<path d="M76.0 139.0h57.8a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-57.8z" fill="#257de0"><title>spawn Run time: 0.23</title></path>
+<path d="M76.0 87.0h25.9a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-25.9z" fill="#257de0"><title>loop Run time: 0.11</title></path>
+<text x="396.0" y="99.0" font-size="12" fill="#191919" text-anchor="end">0.11</text>
+<line x1="121.2" y1="85.0" x2="121.2" y2="105.0" stroke="#ffffff" stroke-width="6"/>
+<line x1="121.2" y1="85.0" x2="121.2" y2="105.0" stroke="#191919" stroke-width="2.5"/>
+<path d="M76.0 113.0h26.7a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-26.7z" fill="#257de0"><title>clock Run time: 0.11</title></path>
+<text x="396.0" y="125.0" font-size="12" fill="#191919" text-anchor="end">0.11</text>
+<line x1="125.2" y1="111.0" x2="125.2" y2="131.0" stroke="#ffffff" stroke-width="6"/>
+<line x1="125.2" y1="111.0" x2="125.2" y2="131.0" stroke="#191919" stroke-width="2.5"/>
+<path d="M76.0 139.0h58.1a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-58.1z" fill="#257de0"><title>spawn Run time: 0.23</title></path>
 <text x="396.0" y="151.0" font-size="12" fill="#191919" text-anchor="end">0.23</text>
-<line x1="323.0" y1="137.0" x2="323.0" y2="157.0" stroke="#ffffff" stroke-width="6"/>
-<line x1="323.0" y1="137.0" x2="323.0" y2="157.0" stroke="#191919" stroke-width="2.5"/>
-<path d="M76.0 165.0h87.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-87.0z" fill="#257de0"><title>file Run time: 0.33</title></path>
-<text x="396.0" y="177.0" font-size="12" fill="#191919" text-anchor="end">0.33</text>
-<line x1="283.3" y1="163.0" x2="283.3" y2="183.0" stroke="#ffffff" stroke-width="6"/>
-<line x1="283.3" y1="163.0" x2="283.3" y2="183.0" stroke="#191919" stroke-width="2.5"/>
-<path d="M76.0 191.0h35.3a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-35.3z" fill="#257de0"><title>sort Run time: 0.14</title></path>
+<line x1="324.2" y1="137.0" x2="324.2" y2="157.0" stroke="#ffffff" stroke-width="6"/>
+<line x1="324.2" y1="137.0" x2="324.2" y2="157.0" stroke="#191919" stroke-width="2.5"/>
+<path d="M76.0 165.0h87.3a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-87.3z" fill="#257de0"><title>file Run time: 0.34</title></path>
+<text x="396.0" y="177.0" font-size="12" fill="#191919" text-anchor="end">0.34</text>
+<line x1="281.4" y1="163.0" x2="281.4" y2="183.0" stroke="#ffffff" stroke-width="6"/>
+<line x1="281.4" y1="163.0" x2="281.4" y2="183.0" stroke="#191919" stroke-width="2.5"/>
+<path d="M76.0 191.0h35.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-35.0z" fill="#257de0"><title>sort Run time: 0.14</title></path>
 <text x="396.0" y="203.0" font-size="12" fill="#191919" text-anchor="end">0.14</text>
-<line x1="137.5" y1="189.0" x2="137.5" y2="209.0" stroke="#ffffff" stroke-width="6"/>
-<line x1="137.5" y1="189.0" x2="137.5" y2="209.0" stroke="#191919" stroke-width="2.5"/>
-<path d="M76.0 217.0h60.9a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-60.9z" fill="#257de0"><title>sha256 Run time: 0.24</title></path>
+<line x1="136.6" y1="189.0" x2="136.6" y2="209.0" stroke="#ffffff" stroke-width="6"/>
+<line x1="136.6" y1="189.0" x2="136.6" y2="209.0" stroke="#191919" stroke-width="2.5"/>
+<path d="M76.0 217.0h60.3a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-60.3z" fill="#257de0"><title>sha256 Run time: 0.24</title></path>
 <text x="396.0" y="229.0" font-size="12" fill="#191919" text-anchor="end">0.24</text>
-<line x1="188.2" y1="215.0" x2="188.2" y2="235.0" stroke="#ffffff" stroke-width="6"/>
-<line x1="188.2" y1="215.0" x2="188.2" y2="235.0" stroke="#191919" stroke-width="2.5"/>
+<line x1="187.7" y1="215.0" x2="187.7" y2="235.0" stroke="#ffffff" stroke-width="6"/>
+<line x1="187.7" y1="215.0" x2="187.7" y2="235.0" stroke="#191919" stroke-width="2.5"/>
 <text x="420.0" y="70.0" font-size="12" fill="#666666" text-anchor="start">Peak memory</text>
 <line x1="420.0" y1="84.0" x2="420.0" y2="240.0" stroke="#e4e4e4" stroke-width="1"/>
 <line x1="692.0" y1="78.0" x2="692.0" y2="240.0" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
-<path d="M420.0 87.0h46.3a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-46.3z" fill="#257de0"><title>loop Peak memory: 0.18</title></path>
-<text x="740.0" y="99.0" font-size="12" fill="#191919" text-anchor="end">0.18</text>
-<line x1="549.4" y1="85.0" x2="549.4" y2="105.0" stroke="#ffffff" stroke-width="6"/>
-<line x1="549.4" y1="85.0" x2="549.4" y2="105.0" stroke="#191919" stroke-width="2.5"/>
-<path d="M420.0 113.0h43.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-43.0z" fill="#257de0"><title>clock Peak memory: 0.17</title></path>
+<path d="M420.0 87.0h47.4a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-47.4z" fill="#257de0"><title>loop Peak memory: 0.19</title></path>
+<text x="740.0" y="99.0" font-size="12" fill="#191919" text-anchor="end">0.19</text>
+<line x1="552.4" y1="85.0" x2="552.4" y2="105.0" stroke="#ffffff" stroke-width="6"/>
+<line x1="552.4" y1="85.0" x2="552.4" y2="105.0" stroke="#191919" stroke-width="2.5"/>
+<path d="M420.0 113.0h43.3a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-43.3z" fill="#257de0"><title>clock Peak memory: 0.17</title></path>
 <text x="740.0" y="125.0" font-size="12" fill="#191919" text-anchor="end">0.17</text>
-<line x1="549.0" y1="111.0" x2="549.0" y2="131.0" stroke="#ffffff" stroke-width="6"/>
-<line x1="549.0" y1="111.0" x2="549.0" y2="131.0" stroke="#191919" stroke-width="2.5"/>
-<path d="M420.0 139.0h42.5a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-42.5z" fill="#257de0"><title>spawn Peak memory: 0.17</title></path>
-<text x="740.0" y="151.0" font-size="12" fill="#191919" text-anchor="end">0.17</text>
-<line x1="549.3" y1="137.0" x2="549.3" y2="157.0" stroke="#ffffff" stroke-width="6"/>
-<line x1="549.3" y1="137.0" x2="549.3" y2="157.0" stroke="#191919" stroke-width="2.5"/>
-<path d="M420.0 165.0h78.2a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-78.2z" fill="#257de0"><title>file Peak memory: 0.30</title></path>
-<text x="740.0" y="177.0" font-size="12" fill="#191919" text-anchor="end">0.30</text>
-<line x1="571.1" y1="163.0" x2="571.1" y2="183.0" stroke="#ffffff" stroke-width="6"/>
-<line x1="571.1" y1="163.0" x2="571.1" y2="183.0" stroke="#191919" stroke-width="2.5"/>
-<path d="M420.0 191.0h49.3a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-49.3z" fill="#257de0"><title>sort Peak memory: 0.20</title></path>
-<text x="740.0" y="203.0" font-size="12" fill="#191919" text-anchor="end">0.20</text>
-<line x1="552.3" y1="189.0" x2="552.3" y2="209.0" stroke="#ffffff" stroke-width="6"/>
-<line x1="552.3" y1="189.0" x2="552.3" y2="209.0" stroke="#191919" stroke-width="2.5"/>
-<path d="M420.0 217.0h41.8a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-41.8z" fill="#257de0"><title>sha256 Peak memory: 0.17</title></path>
+<line x1="551.0" y1="111.0" x2="551.0" y2="131.0" stroke="#ffffff" stroke-width="6"/>
+<line x1="551.0" y1="111.0" x2="551.0" y2="131.0" stroke="#191919" stroke-width="2.5"/>
+<path d="M420.0 139.0h43.8a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-43.8z" fill="#257de0"><title>spawn Peak memory: 0.18</title></path>
+<text x="740.0" y="151.0" font-size="12" fill="#191919" text-anchor="end">0.18</text>
+<line x1="552.3" y1="137.0" x2="552.3" y2="157.0" stroke="#ffffff" stroke-width="6"/>
+<line x1="552.3" y1="137.0" x2="552.3" y2="157.0" stroke="#191919" stroke-width="2.5"/>
+<path d="M420.0 165.0h80.6a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-80.6z" fill="#257de0"><title>file Peak memory: 0.31</title></path>
+<text x="740.0" y="177.0" font-size="12" fill="#191919" text-anchor="end">0.31</text>
+<line x1="575.6" y1="163.0" x2="575.6" y2="183.0" stroke="#ffffff" stroke-width="6"/>
+<line x1="575.6" y1="163.0" x2="575.6" y2="183.0" stroke="#191919" stroke-width="2.5"/>
+<path d="M420.0 191.0h49.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-49.0z" fill="#257de0"><title>sort Peak memory: 0.19</title></path>
+<text x="740.0" y="203.0" font-size="12" fill="#191919" text-anchor="end">0.19</text>
+<line x1="551.6" y1="189.0" x2="551.6" y2="209.0" stroke="#ffffff" stroke-width="6"/>
+<line x1="551.6" y1="189.0" x2="551.6" y2="209.0" stroke="#191919" stroke-width="2.5"/>
+<path d="M420.0 217.0h40.9a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-40.9z" fill="#257de0"><title>sha256 Peak memory: 0.17</title></path>
 <text x="740.0" y="229.0" font-size="12" fill="#191919" text-anchor="end">0.17</text>
-<line x1="545.8" y1="215.0" x2="545.8" y2="235.0" stroke="#ffffff" stroke-width="6"/>
-<line x1="545.8" y1="215.0" x2="545.8" y2="235.0" stroke="#191919" stroke-width="2.5"/>
+<line x1="544.0" y1="215.0" x2="544.0" y2="235.0" stroke="#ffffff" stroke-width="6"/>
+<line x1="544.0" y1="215.0" x2="544.0" y2="235.0" stroke="#191919" stroke-width="2.5"/>
 </svg>
