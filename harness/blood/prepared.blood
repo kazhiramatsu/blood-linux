@@ -3,7 +3,12 @@ namespace harness
 /// The immutable user image alone. Every launch adds a fresh machine prefix
 /// and gets its own writable root. RUN steps and working directory overrides
 /// never change this cache.
-struct Prepared { bytes: Vec<u8>, expanded: u64, accounts: linux.Accounts }
+linear struct Prepared { bytes: std.ReadMap, expanded: u64, accounts: linux.Accounts }
+
+fn Prepared.close(move p: Prepared) {
+    let Prepared { bytes, .. } = move p
+    std.ReadMap.close(move bytes) catch { _ => () }
+}
 
 fn prepare_image(image: linux.Image, dir: str) -> linux.Tree fails { Failure } {
     let tree = image.files() catch { e => fail runtime_error(e) }
@@ -12,30 +17,38 @@ fn prepare_image(image: linux.Image, dir: str) -> linux.Tree fails { Failure } {
 }
 
 fn prepared(tree: linux.Tree) -> Prepared {
-    Prepared { bytes: tree.image_archive(), expanded: tree.bytes, accounts: tree.accounts() }
+    Prepared { bytes: std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(tree.image_archive())), expanded: tree.bytes, accounts: tree.accounts() }
 }
 
 priv fn Prepared.seal(p: Prepared, image: linux.Image) -> str {
     let inputs: Vec<str> = [
-        image.manifest_json(), "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone(), linux.digest(p.bytes)
+        image.manifest_json(), "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone(), linux.digest(p.bytes.view_of())
     ]
     linux.hash_text(std.json.encode(inputs))
 }
 
 priv fn Store.prepared_path(s: Store, id: str) -> str { "${s.root}/prepared-v1/$id" }
 
-priv fn Store.read_prepared(s: Store, image: linux.Image) -> Prepared needs { Machine } fails { Failure } {
+priv fn Store.read_prepared(s: Store, image: linux.Image) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
     let path = s.prepared_path(image.config.info.id)
     let meta = bounded("$path.json", 16777216)?
     let fields: Vec<str> = std.json.decode(std.text.from_utf8_lossy(meta)) catch { _ => fail bad("invalid prepared image") }
     if fields.len() != 4 { fail bad("incomplete prepared image") }
     let size = whole(fields[1])?
     if size > 536870912 { fail bad("invalid expanded size") }
+    // Every writer publishes a new inode by rename. An existing map keeps
+    // referring to the verified bytes when the tag is replaced or deleted.
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = std.os.open("$path.files", flags, 0) catch { e => fail os_problem(e) }
+    defer std.os.close_quiet(move fd)
+    let n = std.sys.Fs.size(fd) catch { e => fail problem(e) }
+    if n == 0 || n > 536870912 { fail bad("invalid image archive size") }
+    let bytes = std.os.mmap_ro_fd(fd.borrow(), n) catch { e => fail os_problem(e) }
     let p = Prepared {
-        bytes: bounded("$path.files", 536870912)?, expanded: size
+        bytes: move bytes, expanded: size
         accounts: linux.Accounts { passwd: fields[2].clone(), groups: fields[3].clone() }
     }
-    if p.seal(image) != fields[0] { fail bad("prepared image mismatch") }
+    if p.seal(image) != fields[0] { Prepared.close(move p); fail bad("prepared image mismatch") }
     p
 }
 
@@ -44,7 +57,7 @@ priv fn Store.remember(s: Store, image: linux.Image, p: Prepared) needs { Machin
     let path = s.prepared_path(image.config.info.id)
     make_dir("${s.root}/prepared-v1")?
     let fields: Vec<str> = [p.seal(image), "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone()]
-    atomic("$path.files", p.bytes)?
+    atomic("$path.files", p.bytes.view_of())?
     atomic("$path.json", std.bytes.of_str(std.json.encode(fields)))?
 }
 
@@ -53,7 +66,7 @@ fn Store.forget_prepared(s: Store, id: str) needs { std.sys.Fs } {
     for suffix in ["json", "files"] { remove("$path.$suffix") catch { _ => () } }
 }
 
-fn Store.for_run(s: Store, image: linux.Image, dir: str) -> Prepared needs { Machine } fails { Failure } {
+fn Store.for_run(s: Store, image: linux.Image, dir: str) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
     let default_dir = if image.spec.workdir.is_empty() { "/" } else { image.spec.workdir.clone() }
     if dir != default_dir { return prepared(prepare_image(image, dir)?) }
     try { return s.read_prepared(image)? } catch { _ => () }
@@ -74,20 +87,64 @@ test "only verified prepared files from the requested image can be reused" {
         image.tags = ["test:latest"]
         store.put(image)?
         let first = store.for_run(image, "/")?
+        defer Prepared.close(move first)
         let hit = store.read_prepared(image)?
-        assert hit.bytes == first.bytes && hit.accounts.passwd == first.accounts.passwd
+        defer Prepared.close(move hit)
+        assert hit.bytes.view_of() == first.bytes.view_of() && hit.accounts.passwd == first.accounts.passwd
         let overridden = store.for_run(image, "/other")?
-        assert overridden.bytes != first.bytes && store.read_prepared(image)?.bytes == first.bytes
+        defer Prepared.close(move overridden)
+        assert overridden.bytes.view_of() != first.bytes.view_of()
+        let untouched = store.read_prepared(image)?
+        defer Prepared.close(move untouched)
+        assert untouched.bytes.view_of() == first.bytes.view_of()
         let path = store.prepared_path(image.config.info.id)
         write_text("$path.files", "damaged")?
-        assert store.for_run(image, "/")?.bytes == first.bytes
+        assert hit.bytes.view_of() == first.bytes.view_of()
+        let repaired = store.for_run(image, "/")?
+        defer Prepared.close(move repaired)
+        assert repaired.bytes.view_of() == first.bytes.view_of()
         write_text("$path.json", "[]")?
-        assert store.for_run(image, "/")?.accounts.passwd == first.accounts.passwd
+        let restored = store.for_run(image, "/")?
+        defer Prepared.close(move restored)
+        assert restored.accounts.passwd == first.accounts.passwd
         let wrong = image.clone()
         wrong.layers[0].info.id = linux.hash_text("different manifest")
-        let rejected = try { let _ = store.read_prepared(wrong)?; false } catch { _ => true }
+        let rejected = try { Prepared.close(store.read_prepared(wrong)?); false } catch { _ => true }
         assert rejected
         store.delete("test")?
         assert !exists("$path.json") && !exists("$path.files")
+    }
+}
+
+/// A single-image import has already expanded and validated the layers.
+/// Prepare from that tree before releasing it. Multiple images, workdirs
+/// that cannot be created, and a full disk use the normal launch path.
+fn Store.import_images(s: Store, raw: [u8]) -> Vec<linux.Image> needs { Machine } fails { Failure } {
+    let (images, tree) = linux.load_with_files(raw) catch { e => fail runtime_error(e) }
+    for image in images { s.put(image)? }
+    if tree is .Some(files) {
+        let image = images[0]
+        let dir = if image.spec.workdir.is_empty() { "/" } else { image.spec.workdir.clone() }
+        files.prepare(dir) catch { _ => return images }
+        let p = prepared(files)
+        defer Prepared.close(move p)
+        s.remember(image, p) catch { _ => () }
+    }
+    images
+}
+
+test "the first run after import can consume the tree verified during load" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let store = Store { root: dir.clone() }
+        let tar = linux.Tar {}
+        tar.file("message", std.bytes.of_str("hello"), 420)?
+        let image = linux.Image.single(linux.Config { workdir: "/work" }, tar.finish())
+        let loaded = store.import_images(image.save()?)?
+        assert loaded.len() == 1 && loaded[0].config.info.id == image.config.info.id
+        let hit = store.read_prepared(image)?
+        defer Prepared.close(move hit)
+        assert hit.bytes.view_of() == prepare_image(image, "/work")?.image_archive().view_of()
     }
 }

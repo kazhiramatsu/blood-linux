@@ -102,6 +102,12 @@ fn container_command(spec: linux.Config, obj: std.json.Value) -> linux.Command f
     } catch { linux.Error { message, .. } => fail bad(message) }
 }
 
+/// Publish each file in the daemon's private, disposable directory in one
+/// rename. The record becomes visible only after the last file is in place.
+fn state_file(path: str, data: [u8]) needs { std.os.Libc } fails { Failure } {
+    std.os.replace_file(path, data, .RenameOnly) catch { e => fail os_problem(e) }
+}
+
 fn Engine.create(s: Engine, q: Request) needs { Machine, std.os.Libc } fails { Failure } {
     if !q.param("platform").is_empty() { check_platform(q.param("platform"))? }
     let request = q.json()?
@@ -118,11 +124,11 @@ fn Engine.create(s: Engine, q: Request) needs { Machine, std.os.Libc } fails { F
     let lock = std.os.lock_file_blocking("${s.state}/names") catch { e => fail os_problem(e) }
     defer std.os.close_quiet(move lock)
     if s.find_container(name, false)? is .Some(_) { return api_error(409, "container name is already in use")? }
-    write_bytes("$dir/request", q.body)?
-    write_text("$dir/name", name)?
-    write_text("$dir/image", image)?
-    write_text("$dir/input", "")?
-    write_text("$dir/log", "")?
+    state_file("$dir/request", q.body)?
+    state_file("$dir/name", std.bytes.of_str(name))?
+    state_file("$dir/image", std.bytes.of_str(image))?
+    state_file("$dir/input", [])?
+    state_file("$dir/log", [])?
     atomic("$dir/id", std.bytes.of_str(id))?
     reply(201, "{\"Id\":\"$id\",\"Warnings\":[]}")?
 }

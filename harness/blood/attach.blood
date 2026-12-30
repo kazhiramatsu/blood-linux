@@ -8,9 +8,11 @@ fn open_stream(kind: str) needs { std.os.Libc } fails { Failure } {
 
 fn Record.wait(c: Record, state: str) needs { Machine, std.os.Libc } fails { Failure } {
     open_stream("application/json")?
+    let watch = changes(c.dir, state)
+    defer Changes.close(move watch)
     while !c.done() {
         if exists("$state/shutdown") || exists("${c.dir}/removed") { return }
-        pause_ms(10)
+        let _ = watch.wait(.Files)
     }
     send_text("{\"StatusCode\":${c.exit_code()}}\n")?
 }
@@ -24,6 +26,8 @@ fn Record.attach(c: Record, state: str, q: Request, logs: bool) needs { Machine,
     defer std.os.close_quiet(move feed)
     let receiving = !logs && q.enabled("stdin") && boolean(c.request, "OpenStdin")
     let follow = if logs { q.enabled("follow") } else { q.enabled("stream") }
+    let watch = if follow { changes(dir, state) } else { Changes {} }
+    defer Changes.close(move watch)
     let offset = if logs || q.enabled("logs") { 0u64 } else { std.sys.Fs.size(log) catch { e => fail problem(e) } }
     if logs {
         open_stream(if tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" })?
@@ -49,15 +53,14 @@ fn Record.attach(c: Record, state: str, q: Request, logs: bool) needs { Machine,
                 }
             }
         } else if finished { break }
-        if receiving {
-            let watch = Awaited { fd: 0, events: READABLE, happened: 0 }
-            if Kernel.poll(mut watch, 1, if got > 0 { 0 } else { 10 }) <= 0 { continue }
+        if receiving || got == 0 {
+            if !watch.wait(if !receiving { .Files } else if got != 0 { .InputNow } else { .FilesOrInput }) { continue }
             let n = Kernel.read(0, mut buf, 65536) catch { _ => 0 }
             if n <= 0 {
                 receiving = false
                 if !tty { write_text("$dir/eof", "")? }
             } else { std.os.write_all(feed, buf.view_of()[0..n.to_u64()]) catch { e => fail os_problem(e) } }
-        } else if got == 0 { pause_ms(10) }
+        }
     }
 }
 
