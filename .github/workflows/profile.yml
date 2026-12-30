@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations to pair
         type: choice
-        options: [all, direct, cli, postgres]
+        options: [all, direct, cli, postgres, connections, sessions, scale]
         default: all
       runner:
         description: Linux host
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 7d545996e20dfe3801cc9e8929b2ef7ba06cbe2e
+          BASELINE: e44fda551a9b4091f4db46ef24e94b728bca1113
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -106,9 +106,9 @@ jobs:
           (cd "$before" && ./harness.sh setup && build_machine before)
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: cli
+          SUITE: connections
         run: |
-          if [[ "$SUITE" == all || "$SUITE" == postgres ]]; then
+          if [[ "$SUITE" == all || "$SUITE" == postgres || "$SUITE" == connections ]]; then
             command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
           fi
           sudo sysctl -w kernel.perf_event_paranoid=2
