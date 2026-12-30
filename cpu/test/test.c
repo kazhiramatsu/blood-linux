@@ -818,6 +818,43 @@ static int nowhere(void) {
             }
         }
     }
+    // A byte at the very end of the page may use a cached read or
+    // write mapping. Change each permission and the physical page.
+    {
+        const u64 va = 0x5700000;
+        u32 *code = (u32 *)(m + CODE);
+        code[0] = 0x39400020; // ldrb w0,[x1]
+        code[1] = 0xd4000001;
+        code[2] = 0x39000020; // strb w0,[x1]
+        code[3] = 0xd4000001;
+        wasm2blood_guest_flush(GUEST, GUEST + 4096);
+        const u64 flags[] = {0xd7, 0x53, 0xd7, 0};
+        for (int pass = 0; pass < 4; pass++) {
+            u64 at = DATA + (pass & 1) * 4096;
+            map_page(va, at, flags[pass]);
+            wasm2blood_guest_flush(va, va + 4096);
+            for (int repeat = 0; repeat < 2; repeat++) {
+                u8 old = 145 + pass + repeat;
+                m[at + 4095] = old;
+                regs_t r = {.x = {[1] = va + 4095}, .pc = GUEST, .sp = STACK};
+                done++;
+                if (guest_run(&r, 10) != (flags[pass] ? 1u : 2u)
+                    || (flags[pass] ? r.x[0] != old : r.pc != GUEST || *q(CPU + 48) != va + 4095)) {
+                    puts("faults: a byte load used an old page");
+                    return 1;
+                }
+                r.pc = GUEST + 8;
+                r.x[0] = 0x16b;
+                int write = flags[pass] == 0xd7;
+                done++;
+                if (guest_run(&r, 10) != (write ? 1u : 2u) || m[at + 4095] != (write ? 0x6b : old)
+                    || (!write && (r.pc != GUEST + 8 || *q(CPU + 48) != va + 4095))) {
+                    puts("faults: a byte store lost the write permission check");
+                    return 1;
+                }
+            }
+        }
+    }
     // A hot stack address must not outlive its mapping. The final
     // 16 bytes of the page include a nonzero displacement from SP.
     {
@@ -1037,6 +1074,10 @@ static int kept_data(int restored) {
     code[1] = 0xd4000001; // svc #0
     code[2] = 0xf9000020; // str x0, [x1]
     code[3] = 0xd4000001; // svc #0
+    code[4] = 0x39400020; // ldrb w0, [x1]
+    code[5] = 0xd4000001;
+    code[6] = 0x39000020; // strb w0, [x1]
+    code[7] = 0xd4000001;
     map_page(pc, CODE + 32768, 0x5b);
     map_page(va, DATA, 0xd7);
     *q(DATA + 8) = 65;
@@ -1050,6 +1091,13 @@ static int kept_data(int restored) {
     r.x[0] = 77;
     r.pc = pc + 8;
     if (guest_run(&r, 10) != 1 || *q(DATA + 8) != 77) { puts("saved store wrote the wrong data"); return 1; }
+    *q(DATA) = 0x1234;
+    r.x[1] = va;
+    r.pc = pc + 16;
+    if (guest_run(&r, 10) != 1 || r.x[0] != 0x34) { puts("saved byte load read the wrong data"); return 1; }
+    r.x[0] = 0x1cd;
+    r.pc = pc + 24;
+    if (guest_run(&r, 10) != 1 || *q(DATA) != 0x12cd) { puts("saved byte store wrote the wrong data"); return 1; }
     return 0;
 }
 // A guard is local to one machine. First translate a page until it has a

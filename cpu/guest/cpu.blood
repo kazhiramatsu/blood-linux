@@ -149,7 +149,8 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
     empty_jumps(mut s)
 }
 
-/// Makes the first `count` slots lead somewhere.
+/// Initialize the pointer slots through `count`. ARM byte entries
+/// start empty on both a new machine and a restored one.
 priv fn ready_slots(mut s: [u64], count: u64) {
     let start = s[SLOTS_READY]
     if unit(s) == 4 && start < DIRECT_WORDS.to_u64() { start = DIRECT_WORDS.to_u64() }
@@ -221,6 +222,8 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
     let count = s[CHANGED]
     if count == 0 { return }
     s[CHANGED] = 0
+    // Direct entries hold a copy of the mapping. A TLB flush alone
+    // cannot invalidate the copy when a guest changes permissions.
     if unit(s) == 4 {
         let start = (SLOTS / 8).to_u64()
         std.slice.fill(mut s[start..start + DIRECT_WORDS.to_u64()], 0u64)
