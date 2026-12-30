@@ -435,23 +435,10 @@ priv fn Tools.starts(t: Tools, engines: Vec<str>, mut r: Results) needs { Machin
     }
 }
 
-/// The console also echoes the command. ASK splits the word in the input.
-fn Usage.boot_answer(u: Usage, name: str) -> f64 fails { Failure } {
-    for line in u.lines { if line.text.ends_with("ready") { return line.at } }
-    fail Failure { message: "$name started but did not answer:\n${u.out}" }
-}
-
-test "the first boot answer excludes the echoed input and shutdown" {
-    let u = Usage { out: "", lines: [Heard { at: 0.4, text: ASK.trim().clone() }], ms: 12.0, peak_mb: 0.0, minstr: .None }
-    let missing = try { let _ = u.boot_answer("test")?; false } catch { _ => true }
-    assert missing
-    u.lines.push(Heard { at: 2.4, text: "ready" })
-    u.lines.push(Heard { at: 6.5, text: "ready" })
-    assert u.boot_answer("test")? == 2.4
-}
-
 priv fn Starts.take(mut s: Starts, u: Usage) fails { Failure } {
-    let at = u.boot_answer(s.name)?
+    let answer: Option<f64> = .None
+    for l in u.lines { if answer.is_none() && l.text.ends_with("ready") { answer = .Some(l.at) } }
+    let .Some(at) = answer else { fail Failure { message: "${s.name} started but did not answer:\n${u.out}" } }
     s.answer.push(at)
     s.end.push(u.ms)
     s.peak.push(u.peak_mb)

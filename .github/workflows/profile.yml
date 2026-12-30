@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
         default: all
       runner:
         description: Linux host
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 0dc1f3eea383cf36248d19d3e134920a875b6781
+          BASELINE: 1ddde925598edd9ef90ab445a9ecc0ade004f035
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -111,13 +111,10 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: imports builds preparation
+          SUITE: memory
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in imports builds preparation; do
-            echo "container: suite $SUITE"
-            result=0
+          result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-            if [ "$result" -ne 0 ]; then exit "$result"; fi
-          done
+          exit "$result"

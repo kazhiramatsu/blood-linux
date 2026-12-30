@@ -5,13 +5,10 @@ namespace linux
 /// Each newc field is exactly eight ASCII hex digits. All tar integers
 /// are checked against the 32-bit limit before they reach the tree.
 priv fn hex_field(mut header: [u8], index: u64, value: u64) {
-    // Spread each nibble over a byte. Adding six sets bit four exactly
-    // for a..f. Those positions need an extra 39 after adding ASCII '0'.
-    let v = (value | value << 16) & 0x0000ffff0000ffff
-    v = (v | v << 8) & 0x00ff00ff00ff00ff
-    v = (v | v << 4) & 0x0f0f0f0f0f0f0f0f
-    let letters = (v + 0x0606060606060606) >> 4 & 0x0101010101010101
-    std.bytes.store_u64_be_slice(mut header, index * 8, v + 0x3030303030303030 + letters * 39)
+    let at = index * 8
+    for digit in 0..8 {
+        header[at + 7 - digit] = "0123456789abcdef".byte(value >> (4 * digit) & 15)
+    }
 }
 
 priv fn newc(mut b: std.bytes.Bytes, name: str, e: Entry, count: u64, data: [u8]) {

@@ -133,8 +133,6 @@ It runs in a thread of its own, which exists only with `LINUX_NET`. TCP ends the
 
 ## Development
 
-The [shared-memory check](cpu/shared/threadmem.wat) runs two instances with separate globals and one shared memory. It covers atomic updates, waiting, notification and a polling loop. `./harness.sh shared` builds its own pinned wasm2blood on first use. This check runs independently of the single-processor Linux guest. Guest applications can already share files and memory through `/dev/shm`.
-
 These conditions must hold in each of the six workload comparisons. CI fails if any is missed.
 
 - blood-linux **is faster than go-linux**, with its JIT.
@@ -148,7 +146,6 @@ A machine restored from a snapshot should answer within 2.5 times the native Bus
 ```sh
 ./harness.sh check            # types, lints, and the guest's processor against the host's; x86-64 needs --notes
 ./harness.sh translator       # build only the translator of the guest's code (seconds)
-./harness.sh shared           # check Wasm shared memory on two workers, with wat2wasm from WABT
 ./harness.sh network          # test the network without a kernel (seconds)
 ./harness.sh boots            # boot many times, try disks, network and snapshots, measure nothing
 ./harness.sh docker-tests     # upstream Docker CLI cases, the example build and live exec
