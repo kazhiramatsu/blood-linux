@@ -201,7 +201,7 @@ pub const KPIS: [Kpi; 22] = [
         kind: Kind::Goal,
         limit: Limit::AtMost(2.5),
         noise: TIME,
-        how: "Time from starting blood-linux until its shell has answered, divided by the same for BusyBox sh as a native process. Medians of 200",
+        how: "Time from starting blood-linux until its shell has answered, divided by the same for BusyBox sh as a native process. Medians of 200, taken by turns",
         value: |r| Some(get(r, "start.snapshot.answer")? / get(r, "start.sh.answer")?),
     },
     Kpi {

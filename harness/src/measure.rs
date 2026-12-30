@@ -290,44 +290,58 @@ fn starts(tools: &Tools, engines: &[&str], results: &mut Results) -> Result<()> 
     let sh = check::busybox(tools)?;
     let script = tools.build().join("start.sh");
     fs::write(&script, ASK)?;
-    for (name, _) in STARTS {
-        let (count, input) = match name {
-            "true" => (200, String::new()),
-            "sh" => (200, format!("{ASK}exit\n")),
-            "snapshot" => (200, format!("{ASK}{POWER_OFF}")),
-            "blood" | "first" => (30, format!("\n{ASK}{POWER_OFF}")),
-            _ if !engines.contains(&name) => continue,
-            "golinux" => (5, String::new()),
-            _ => (5, format!("\n{ASK}{POWER_OFF}")),
-        };
-        let (mut answers, mut ends, mut peaks) = (vec![], vec![], vec![]);
-        for _ in 0..count {
-            let mut c = match name {
-                "true" => Command::new("/bin/true"),
-                "sh" => {
-                    let mut c = Command::new(&sh);
-                    c.arg("sh");
-                    c
-                }
-                "snapshot" => {
-                    let mut c = machine(tools);
-                    c.env("LINUX_SNAPSHOT", &snapshot);
-                    c
-                }
-                _ => command(tools, name, &script),
-            };
-            let usage = process::measure(&mut c, input.as_bytes())?;
-            let answer = usage.lines.iter().find(|l| l.1.ends_with("ready")).map(|l| l.0);
-            if name != "true" && answer.is_none() {
-                return fail(format!("{name} started but did not answer:\n{}", usage.stdout));
-            }
-            answers.push(answer.unwrap_or(usage.wall_ms));
-            ends.push(usage.wall_ms);
-            peaks.push(usage.peak_bytes / 1e6);
+    // To put another environment together for a process takes the harness 0.05 ms, a tenth of a whole start. That is not the
+    // machine's time. So a machine from a snapshot inherits the harness's own variables, as the native processes do that it is
+    // compared with.
+    let mut variables = machine(tools);
+    variables.env("LINUX_SNAPSHOT", &snapshot);
+    let inherit = |all: bool| {
+        for (name, value) in variables.get_envs().filter_map(|(name, value)| Some((name, value?))) {
+            // SAFETY: there is no other thread, as `process::measure` waits for its own.
+            unsafe { if all { std::env::set_var(name, value) } else { std::env::remove_var(name) } };
         }
-        let numbers = [("answer", median(answers)), ("end", median(ends)), ("peak_mb", median(peaks))];
-        println!("start {name}: answers after {:.2} ms, ends after {:.2} ms, {:.1} MB", numbers[0].1, numbers[1].1, numbers[2].1);
-        results.extend(numbers.map(|(what, v)| (format!("start.{name}.{what}"), v)));
+    };
+    // The quick ones take turns, so that the state of the host is the same for all of them.
+    let (quick, slow): (Vec<&str>, Vec<&str>) = STARTS
+        .iter()
+        .map(|s| s.0)
+        .filter(|n| !["unkernel", "golinux"].contains(n) || engines.contains(n))
+        .partition(|n| ["true", "sh", "snapshot"].contains(n));
+    let mut times: BTreeMap<&str, [Vec<f64>; 3]> = BTreeMap::new();
+    let mut start = |name: &'static str| -> Result<()> {
+        let (mut c, input) = match name {
+            "true" => (Command::new("/bin/true"), String::new()),
+            "sh" => {
+                let mut c = Command::new(&sh);
+                c.arg("sh");
+                (c, format!("{ASK}exit\n"))
+            }
+            "snapshot" => (Command::new(tools.machine()), format!("{ASK}{POWER_OFF}")),
+            "golinux" => (command(tools, name, &script), String::new()),
+            _ => (command(tools, name, &script), format!("\n{ASK}{POWER_OFF}")),
+        };
+        let usage = if quick.contains(&name) { process::measure_start(&mut c, input.as_bytes())? } else { process::measure(&mut c, input.as_bytes())? };
+        let answer = usage.lines.iter().find(|l| l.1.ends_with("ready")).map(|l| l.0);
+        if name != "true" && answer.is_none() {
+            return fail(format!("{name} started but did not answer:\n{}", usage.stdout));
+        }
+        let new = [answer.unwrap_or(usage.wall_ms), usage.wall_ms, usage.peak_bytes / 1e6];
+        times.entry(name).or_default().iter_mut().zip(new).for_each(|(all, v)| all.push(v));
+        Ok(())
+    };
+    inherit(true);
+    for _ in 0..200 {
+        quick.iter().try_for_each(|name| start(name))?;
+    }
+    inherit(false);
+    for name in slow {
+        let count = if ["blood", "first"].contains(&name) { 30 } else { 5 };
+        (0..count).try_for_each(|_| start(name))?;
+    }
+    for (name, times) in times {
+        let [answer, end, peak] = times.map(median);
+        println!("start {name}: answers after {answer:.2} ms, ends after {end:.2} ms, {peak:.1} MB");
+        results.extend([("answer", answer), ("end", end), ("peak_mb", peak)].map(|(what, v)| (format!("start.{name}.{what}"), v)));
     }
     Ok(())
 }

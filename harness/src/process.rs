@@ -3,7 +3,8 @@
 use crate::{Result, fail};
 use counter::Counter;
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
+    os::fd::AsRawFd,
     process::{Command, Stdio},
     sync::mpsc,
     thread,
@@ -25,6 +26,16 @@ pub struct Usage {
 
 /// `input` has to fit into a pipe. It stays open until the program ends, as a console does.
 pub fn measure(command: &mut Command, input: &[u8]) -> Result<Usage> {
+    measure_with(command, input, false)
+}
+
+/// The same for a program that answers within a millisecond. This does not sleep until there is output but keeps asking for it.
+/// Otherwise the system may wake it on the processor on which the program goes on running, and it sees some answers much too late.
+pub fn measure_start(command: &mut Command, input: &[u8]) -> Result<Usage> {
+    measure_with(command, input, true)
+}
+
+fn measure_with(command: &mut Command, input: &[u8], asks: bool) -> Result<Usage> {
     let shown = format!("{:?} {:?}", command.get_program(), command.get_args().collect::<Vec<_>>());
     let counter = Counter::start();
     let start = Instant::now();
@@ -46,8 +57,17 @@ pub fn measure(command: &mut Command, input: &[u8]) -> Result<Usage> {
     let (mut all, mut lines, mut seen) = (vec![], vec![], 0);
     let mut stdout = child.stdout.take().unwrap();
     let mut buffer = vec![0; 65536];
+    if asks && unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
+        return fail(format!("{shown}: fcntl failed"));
+    }
     loop {
-        let n = stdout.read(&mut buffer)?;
+        let n = match stdout.read(&mut buffer) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::hint::spin_loop();
+                continue;
+            }
+            n => n?,
+        };
         let now = since();
         if n == 0 {
             break;
