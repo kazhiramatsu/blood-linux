@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations to pair
         type: choice
-        options: [all, direct, cli, postgres, connections, sessions, scale]
+        options: [all, direct, cli, daemon, postgres, large, connections, sessions, scale]
         default: all
       runner:
         description: Linux host
