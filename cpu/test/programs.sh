@@ -8,8 +8,10 @@ S2='awk|BEGIN{for(i=0;i<30;i++){s+=sin(i)*i; a[i%7]=s "x"}; for (k in a) print k
 # The same guard number in two processes must never authorize stale code.
 ONLY=g KEEP=guard.kept "$T" && ONLY=g TAKE=guard.kept "$T" || exit 1
 # A complete header followed by a short file must fall back to translation.
-head -c 1024 guard.kept > short.kept || exit 1
-ONLY=g TAKE=short.kept "$T" || { echo "saved code: short file failed"; exit 1; }
+for bytes in 1024 32768; do
+  head -c "$bytes" guard.kept > short.kept || exit 1
+  ONLY=g TAKE=short.kept "$T" || { echo "saved code: short file ($bytes bytes) failed"; exit 1; }
+done
 rm -f guard.kept short.kept
 seq 300 > in.txt
 limit() { perl -e 'alarm shift; exec @ARGV' "$@"; } # macOS has no `timeout`.
