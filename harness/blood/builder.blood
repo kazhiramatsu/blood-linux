@@ -28,7 +28,7 @@ priv fn Builder.begin(mut b: Builder, store: Store, step: linux.Instruction) nee
     }
     let image = if base == "scratch" { linux.Image.new(linux.Config {}, [], []) }
         else if b.index.lookup(base) is .Some(i) { b.stages[i].clone() }
-        else { store.obtain(base, b.options.pull)? }
+        else { store.obtain(base, b.options.pull, b.stages)? }
     b.index.insert("$n", n)
     if !alias.is_empty() { b.index.insert(alias.clone(), n) }
     b.selected = !b.options.target.is_empty() && (alias == b.options.target || "$n" == b.options.target)

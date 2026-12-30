@@ -291,15 +291,22 @@ fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: 
     let slot: u32 = 0
     let half: u32 = if writes { 1 } else { 0 }
     if from == SP {
-        // Subtract the start of the checked page. The unsigned limit
-        // excludes both negative offsets and spans into the next page.
+        // Within a group of 16 aligned bytes only the page tag
+        // matters. Check both ends of every wider interval.
         let pair = guest.STACK_PAIR + half * 16
         if n == 0 { copy_to(mut c, mut b.o, T1, SP) }
         else { ins(mut c, mut b.o, LEA, true, T1, near(SP, n)) }
-        ins(mut c, mut b.o, SUB, true, T1, state(pair))
-        with_number(mut c, mut b.o, CMP, true, reg(T1), 4096 - size.to_i64())
-        let _miss = jump_if(mut c, mut b.o, ABOVE, 0)
-        part(mut p, mut b, if writes { guest.MISS_WRITE } else { guest.MISS_READ }, b.pc, b.done, from, n, size | (guest.STACK_PAIR / 8) << 16)
+        slot = guest.STACK_PAIR / 8
+        if (n & 15) + size.to_i64() <= 16 {
+            with_number(mut c, mut b.o, AND, true, reg(T1), -4096)
+            ins(mut c, mut b.o, CMP, true, T1, state(pair))
+            let _miss = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+        } else {
+            ins(mut c, mut b.o, SUB, true, T1, state(pair))
+            with_number(mut c, mut b.o, CMP, true, reg(T1), 4096 - size.to_i64())
+            let _miss = jump_if(mut c, mut b.o, ABOVE, 0)
+        }
+        part(mut p, mut b, if writes { guest.MISS_WRITE } else { guest.MISS_READ }, b.pc, b.done, from, n, size | slot << 16)
         load(mut c, mut b.o, to, pair + 8)
         if !split { ins(mut c, mut b.o, LEA, true, to, sum(to, SP, 0, n)) }
         return
