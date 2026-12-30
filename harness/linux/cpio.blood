@@ -5,13 +5,9 @@ namespace linux
 /// Each newc field is exactly eight ASCII hex digits. All tar integers
 /// are checked against the 32-bit limit before they reach the tree.
 priv fn hex_field(mut header: [u8], index: u64, value: u64) {
-    // newc starts each field with eight ASCII zeroes.
-    let end = (index + 1) * 8
-    let v = value & 0xffffffff
-    while v != 0 {
-        end -= 1
-        header[end] = "0123456789abcdef".byte(v & 15)
-        v >>= 4
+    let at = index * 8
+    for digit in 0..8 {
+        header[at + 7 - digit] = "0123456789abcdef".byte(value >> (4 * digit) & 15)
     }
 }
 
