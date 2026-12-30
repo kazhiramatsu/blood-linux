@@ -60,7 +60,7 @@ fn Program.reading(p: Program, path: str) -> Program {
     shell.set("INPUT", path)
 }
 
-priv fn Tools.engine(t: Tools, name: str, script: str) -> Program {
+fn Tools.engine(t: Tools, name: str, script: str) -> Program {
     match name {
         "golinux" => program(t.build("golinux"), [script.clone()])
         "unkernel" => program("node", [t.unkernel("dist/cli.mjs"), "--distro", "none", "--mem", "256"])
@@ -435,10 +435,23 @@ priv fn Tools.starts(t: Tools, engines: Vec<str>, mut r: Results) needs { Machin
     }
 }
 
+/// The console also echoes the command. ASK splits the word in the input.
+fn Usage.boot_answer(u: Usage, name: str) -> f64 fails { Failure } {
+    for line in u.lines { if line.text.ends_with("ready") { return line.at } }
+    fail Failure { message: "$name started but did not answer:\n${u.out}" }
+}
+
+test "the first boot answer excludes the echoed input and shutdown" {
+    let u = Usage { out: "", lines: [Heard { at: 0.4, text: ASK.trim().clone() }], ms: 12.0, peak_mb: 0.0, minstr: .None }
+    let missing = try { let _ = u.boot_answer("test")?; false } catch { _ => true }
+    assert missing
+    u.lines.push(Heard { at: 2.4, text: "ready" })
+    u.lines.push(Heard { at: 6.5, text: "ready" })
+    assert u.boot_answer("test")? == 2.4
+}
+
 priv fn Starts.take(mut s: Starts, u: Usage) fails { Failure } {
-    let answer: Option<f64> = .None
-    for l in u.lines { if answer.is_none() && l.text.ends_with("ready") { answer = .Some(l.at) } }
-    let .Some(at) = answer else { fail Failure { message: "${s.name} started but did not answer:\n${u.out}" } }
+    let at = u.boot_answer(s.name)?
     s.answer.push(at)
     s.end.push(u.ms)
     s.peak.push(u.peak_mb)
@@ -450,6 +463,11 @@ fn checksum(line: str) -> Option<str> {
     if head.is_empty() && !sum.is_empty() && sum.byte(0) >= '0' && sum.byte(0) <= '9' { .Some(sum) } else { .None }
 }
 
+/// Shared by the KPI and the interleaved memory profile.
+fn workload_script(body: str, rounds: u64) -> str {
+    "for r in $$(seq $rounds); do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $$(cksum < /tmp/out)\"; done\n"
+}
+
 /// Every workload in a machine of its own, for its memory and instructions; the time is taken between two marks in the output.
 priv fn Tools.work(t: Tools, engines: Vec<str>, mut r: Results) needs { Machine } fails { Failure } {
     let mismatches = 0u64
@@ -459,7 +477,7 @@ priv fn Tools.work(t: Tools, engines: Vec<str>, mut r: Results) needs { Machine 
         let rounds = if engine.ends_with("0") { 1u64 } else { 3 }
         let empty = t.session(engine, "true\n")?.minstr
         for (name, body) in WORK {
-            let u = t.session(engine, "for r in $$(seq $rounds); do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $$(cksum < /tmp/out)\"; done\n")?
+            let u = t.session(engine, workload_script(body, rounds))?
             let begin: Option<f64> = .None
             let times: Vec<f64> = []
             for l in u.lines {
