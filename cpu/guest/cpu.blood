@@ -110,10 +110,12 @@ priv fn empty_jumps(mut s: [u64]) {
     let used = s[JUMPS_USED]
     s[JUMPS_USED] = 0
     if used > JUMPS_LISTED {
-        for i in 0u64..JUMP_ENTRIES {
-            s[jump_entry(i * 4)] = (i ^ 1) << 2
-            s[jump_entry(i * 4) + 2] = (i ^ 1) << 2
-        }
+        // A zero tag can only match in the first bucket. Give its two
+        // tags another bucket's address, just as on a fresh machine.
+        let start = jump_entry(0)
+        std.slice.fill(mut s[start..start + 4 * JUMP_ENTRIES], 0u64)
+        s[start] = 4
+        s[start + 2] = 4
         return
     }
     for i in 0u64..used {

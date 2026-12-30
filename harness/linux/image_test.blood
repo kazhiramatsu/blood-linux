@@ -8,6 +8,23 @@ fn sample_image() -> Image fails { Error } {
     image
 }
 
+test "generated raw layers keep their diff IDs after compression" {
+    let image = sample_image()?
+    let changes = Tar {}
+    changes.file("answer", std.bytes.of_str("ready"), 420)?
+    image.add_layer(changes.finish())?
+    image.add_layer([])?
+    assert image.diffs.len() == 2 && image.layers.len() == 2
+    for i in 0..image.layers.len() {
+        let raw = image.layers[i].bytes.clone()
+        assert image.diffs[i] == digest(raw) && image.layers[i].info.id == image.diffs[i]
+        image.layers[i] = layer(std.compress.gzip.compress(raw))
+        assert image.layers[i].info.id != image.diffs[i]
+    }
+    BuildTree {}.finish(image)?
+    assert image.files()?.text("answer") == "ready"
+}
+
 test "load and save OCI with tags, entrypoint, arguments and environment" {
     let image = sample_image()?
     let loaded = load(image.save()?)?
@@ -146,6 +163,24 @@ test "build checks the exact compressed bytes and declared size of each reused l
         assert changed
         assert cache.files(image)?.text("etc/old") == "old"
     }
+}
+
+test "final validation reuses a digest only for verified plain tar bytes" {
+    let image = sample_image()?
+    let stale = image.clone()
+    stale.layers[0].bytes[0] ^= 1
+    let changed = try { BuildTree {}.finish(stale)?; false } catch { _ => true }
+    assert changed
+    // The descriptor's media type alone cannot establish that this is raw.
+    image.layers[0] = blob(std.compress.gzip.compress(sample_layer()?), OCI_LAYER)
+    BuildTree {}.finish(image)?
+    image.diffs[0] = image.layers[0].info.id.clone()
+    let compressed = try { BuildTree {}.finish(image)?; false } catch { _ => true }
+    assert compressed
+    // Matching hashes never exempt a layer from archive validation.
+    let damaged = Image.single(Config {}, [1u8, 2u8, 3u8])
+    let truncated = try { BuildTree {}.finish(damaged)?; false } catch { _ => true }
+    assert truncated
 }
 
 test "final build validation checks both the cached base and all added layers" {
