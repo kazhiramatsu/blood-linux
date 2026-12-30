@@ -235,6 +235,16 @@ priv fn scalar(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
     let rm = guest.bits(w, 16, 5)
     if guest.bits(w, 21, 1) == 0 { return if kind > 1 { guest.NOT_DONE } else { convert_fixed(mut c, mut p, mut b, w, wide, double) } }
     if guest.bits(w, 10, 6) == 0 { return convert(mut c, mut p, mut b, w, wide, kind) }
+    if kind == 3 && guest.bits(w, 10, 5) == 16 {
+        // Of 16 bits. Only the lowest number counts, also for what the guest is told.
+        let all = vector_value(mut c, mut b, rn, X1)
+        let half = lowest(mut c, mut b, 1, all)
+        op3(mut c, mut b, FROM_HALVES, X0, 0, reg(half))
+        let larger = guest.bits(w, 15, 1) == 1
+        if larger { op3(mut c, mut b, 0x15a | OF3, X0, X0, reg(X0)) }
+        scalar_give(mut c, mut b, rd, X0, larger)
+        return guest.ON
+    }
     if kind > 1 { return guest.NOT_DONE }
     let low = guest.bits(w, 10, 2)
     if guest.bits(w, 10, 5) == 16 {
@@ -258,6 +268,12 @@ priv fn scalar(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
                 if code == 4 { need_no_border(mut c, mut p, mut b, X0, false, false) }
                 scalar_give(mut c, mut b, rd, X0, code == 5)
                 return guest.ON
+            }
+            7 => {
+                // Not from doubles: the host would round twice.
+                if double { return guest.NOT_DONE }
+                let one = lowest(mut c, mut b, 2, n)
+                to_halves(mut c, mut p, mut b, X0, one)
             }
             8 | 9 | 10 | 11 | 12 => rounded(mut c, mut b, n, double, false, code - 8)
             // As the control word says, telling whether that changed the number, or not.
@@ -697,13 +713,7 @@ priv fn two_vectors(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, code
             op3(mut c, mut b, PSHUFB, X0, n, reg(X2))
         }
         2 | 6 => {
-            if upper == 0 && size == 2 { return guest.NOT_DONE }
-            let right = if upper == 1 { SHIFT_RIGHT } else { SHIFT_SIGNED }
-            let half = 8u32 << size
-            shift_lanes(mut c, mut b, SHIFT_LEFT, size + 1, X0, n, half)
-            shift_lanes(mut c, mut b, right, size + 1, X0, X0, half)
-            shift_lanes(mut c, mut b, right, size + 1, X2, n, half)
-            op3(mut c, mut b, PADD[(size + 1)], X0, X0, reg(X2))
+            sums_of_neighbours(mut c, mut b, size, upper == 0, X0, n)
             if code == 6 { op3(mut c, mut b, PADD[(size + 1)], X0, X0, vector_home(rd)) }
         }
         5 => {
@@ -771,10 +781,12 @@ priv fn two_vectors(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, code
             return guest.ON
         }
         22 => {
-            // Doubles to floats and back. The host puts the two into the lower half.
-            if upper == 1 || size != 1 { return guest.NOT_DONE }
-            op3(mut c, mut b, 0x55a, X0, 0, reg(n))
-            need_no_border(mut c, mut p, mut b, X0, false, true)
+            // Doubles to floats and back, and those to numbers of half their size. The host puts the results into the lower half.
+            if upper == 1 { return guest.NOT_DONE }
+            if size == 0 { to_halves(mut c, mut p, mut b, X0, n) } else {
+                op3(mut c, mut b, 0x55a, X0, 0, reg(n))
+                need_no_border(mut c, mut p, mut b, X0, false, true)
+            }
             if quad {
                 let old = vector_value(mut c, mut b, rd, X2)
                 op3(mut c, mut b, UNPACK_LOW[3], X0, old, reg(X0))
@@ -783,12 +795,11 @@ priv fn two_vectors(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, code
             return guest.ON
         }
         23 => {
-            if size != 1 { return guest.NOT_DONE }
             if quad {
                 shift_down(mut c, mut b, X2, n, 8)
                 n = X2
             }
-            op3(mut c, mut b, 0x15a, X0, 0, reg(n))
+            op3(mut c, mut b, if size == 0 { FROM_HALVES } else { 0x15a }, X0, 0, reg(n))
             vector_give(mut c, mut b, rd, X0, true)
             return guest.ON
         }

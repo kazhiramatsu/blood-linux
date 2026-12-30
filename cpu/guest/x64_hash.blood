@@ -1,4 +1,4 @@
-/// The guest's instructions for SHA-1 and SHA-256, for an x86-64 processor that has some of its own.
+/// The guest's instructions for hashes, for an x86-64 processor: SHA-1 and SHA-256 if it has some of its own, and SHA-512 and SHA-3.
 namespace guest.x64
 
 const PSHUFD: u32 = 0x570

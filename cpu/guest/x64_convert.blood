@@ -296,3 +296,18 @@ fn as_javascript(mut c: [u32], mut p: [u32], mut b: guest.Block, rd: u32, rn: u3
     b.flags = 0
     guest.ON
 }
+
+/// Floats from numbers of 16 bits.
+const FROM_HALVES: u32 = 0x613
+
+/// The lower half of d = the floats in x as numbers of 16 bits. The smallest one with all its digits is left to the emulator, as in
+/// need_no_border. T0, X4 and X5 are lost.
+fn to_halves(mut c: [u32], mut p: [u32], mut b: guest.Block, d: u32, x: u32) {
+    op3_with(mut c, mut b, 0x71d, false, x, 0, reg(d), 4)
+    op3(mut c, mut b, PADD[1], X4, d, reg(d))
+    splat(mut c, mut b, X5, each(1, 0x0800))
+    op3(mut c, mut b, PCMPEQ[1], X4, X4, reg(X5))
+    op3(mut c, mut b, 0x5d7, T0, 0, reg(X4))
+    ins(mut c, mut b.o, TEST, false, T0, reg(T0))
+    need(mut c, mut p, mut b, ZERO)
+}

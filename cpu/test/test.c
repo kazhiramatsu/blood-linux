@@ -134,7 +134,8 @@ static u64 value(void) {
 // largest ones, infinity, and what is no number.
 static const u64 doubles[] = {0, 0x3ff0000000000000, 0x3fefffffffffffff, 0x3ff0000000000001, 0x0010000000000000, 0x0010000000000001, 0x000fffffffffffff, 1, 0x7fefffffffffffff, 0x7ff0000000000000, 0x7ff8000000000000, 0x43e0000000000000, 0x41dfffffffc00000, 0x3fe0000000000000,
     0x43f0000000000000, 0x43efffffffffffff, 0x41f0000000000000, 0x41efffffffe00000, 0x41e0000000000000};
-static const u32 floats[] = {0, 0x3f800000, 0x3f7fffff, 0x3f800001, 0x00800000, 0x00800001, 0x007fffff, 1, 0x7f7fffff, 0x7f800000, 0x7fc00000, 0x5f000000, 0x4f000000, 0x3f000000, 0x5f800000, 0x5f7fffff, 0x4f800000, 0x4f7fffff, 0x4effffff};
+static const u32 floats[] = {0, 0x3f800000, 0x3f7fffff, 0x3f800001, 0x00800000, 0x00800001, 0x007fffff, 1, 0x7f7fffff, 0x7f800000, 0x7fc00000, 0x5f000000, 0x4f000000, 0x3f000000, 0x5f800000, 0x5f7fffff, 0x4f800000, 0x4f7fffff, 0x4effffff,
+    0x38800000, 0x387fffff, 0x387fe000, 0x387ff000, 0x477fefff, 0x477ff000, 0x33000000, 0x33000001}; // The borders of 16 bits.
 static void randomise(regs_t *r) {
     for (int i = 0; i < 31; i++) r->x[i] = value();
     r->sp = value() & ~15ull;
@@ -142,7 +143,7 @@ static void randomise(regs_t *r) {
     for (int i = 0; i < 32; i++) for (int j = 0; j < 2; j++) {
         u64 a = rnd() % 7; double d = (double)(int64_t)(rnd() % 2000) / 8 - 100; float f[2] = {(float)d, (float)(rnd() % 99)};
         if (a == 0) memcpy(&r->v[i][j], &d, 8); else if (a == 1) memcpy(&r->v[i][j], f, 8); else if (a == 5) r->v[i][j] = doubles[rnd() % 19] | rnd() << 63;
-        else if (a == 6) r->v[i][j] = (u64)(floats[rnd() % 19] | (u32)rnd() << 31) << 32 | floats[rnd() % 19] | (u32)rnd() << 31; else r->v[i][j] = value();
+        else if (a == 6) r->v[i][j] = (u64)(floats[rnd() % 27] | (u32)rnd() << 31) << 32 | floats[rnd() % 27] | (u32)rnd() << 31; else r->v[i][j] = value();
     }
 }
 static int differ(regs_t *a, regs_t *b, const char *what, u32 w) {
@@ -191,6 +192,9 @@ static int registers(int pages, u32 host) {
                 {0x5e21a800, 0x20c013ff}, {0x5e21c800, 0x20c013ff}, {0x0f00e400, 0x607f1bff}, {0x5f00e400, 0x207f1bff}};
             if (rnd() % 8 == 0) { u32 k = rnd() % 9; w = turned[k].word | (w & turned[k].open); }
             if (rnd() % 64 == 0) w = 0x1e7e0000 | (w & 0x3ff);
+            // Numbers of 16 bits: from them and to them.
+            static const u32 halves[] = {0x1ee24000, 0x1ee2c000, 0x1e23c000, 0x0e217800, 0x4e217800, 0x0e216800, 0x4e216800};
+            if (rnd() % 32 == 0) w = halves[rnd() % 7] | (w & 0x3ff);
             // One number to another register, which must not change where it came from.
             if (rnd() % 32 == 0) w = 0x1e204000 | (w & 0x4003ff);
             if (rnd() % 8 == 0) w |= 31; if (rnd() % 8 == 0) w |= 31 << 5;
