@@ -52,7 +52,7 @@
 #define MAP_NORESERVE 0
 #endif
 
-enum { PAGE = 4096, PART = 16384, HEAD = 65536, RUNS = 1000, NEAR = 512, SPANS = 2000, STACKS = 500 };
+enum { PAGE = 4096, PART = 16384, HEAD = 65536, RUNS = 1000, NEAR = 32, SPANS = 2000, STACKS = 500 };
 enum { IRQ_SNAPSHOT = 8, IRQ_DROP_CACHES = 11 };
 
 typedef struct { uint64_t at, size, from; } run;
