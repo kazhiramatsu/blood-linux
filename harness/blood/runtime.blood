@@ -21,6 +21,7 @@ fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image
         let target = p.image_target()
         p = p.set("LINUX_IMAGE_FD", "$target:$size")
     }
+    p = p.set("LINUX_SMALL", "1")
     p.isolated = true
     Running { child: launch(p, false)?, guest: linux.Machine { socket } }
 }

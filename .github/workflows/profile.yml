@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: e44fda551a9b4091f4db46ef24e94b728bca1113
+          BASELINE: 76612814d92e223f1a5d8317e8e4c54fcde8a0ab
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -104,13 +104,12 @@ jobs:
             cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
           fi
           (cd "$before" && ./harness.sh setup && build_machine before)
+      - uses: ./.github/actions/postgres
+        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections'
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: connections
+          SUITE: all
         run: |
-          if [[ "$SUITE" == all || "$SUITE" == postgres || "$SUITE" == connections ]]; then
-            command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
-          fi
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
