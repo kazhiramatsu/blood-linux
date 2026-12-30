@@ -290,6 +290,20 @@ fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: 
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let half: u32 = if writes { 1 } else { 0 }
+    if from == SP && (n & 15) + size.to_i64() <= 16 {
+        // SP stays aligned. A span inside one group of 16 bytes cannot
+        // cross a page, even when the displacement is negative.
+        let pair = guest.STACK_PAIR + half * 16
+        if n == 0 { copy_to(mut c, mut b.o, T1, SP) }
+        else { ins(mut c, mut b.o, LEA, true, T1, near(SP, n)) }
+        with_number(mut c, mut b.o, AND, true, reg(T1), -4096)
+        ins(mut c, mut b.o, CMP, true, T1, state(pair))
+        let _miss = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+        part(mut p, mut b, if writes { guest.MISS_WRITE } else { guest.MISS_READ }, b.pc, b.done, from, n, size | (guest.STACK_PAIR / 8) << 16)
+        load(mut c, mut b.o, to, pair + 8)
+        if !split { ins(mut c, mut b.o, LEA, true, to, sum(to, SP, 0, n)) }
+        return
+    }
     if n == 0 { copy_to(mut c, mut b.o, to, from) } else { ins(mut c, mut b.o, LEA, true, to, near(from, n)) }
     if p[guest.WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 {
         place(mut c, mut b.o, T1, to)
@@ -874,9 +888,23 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
                 ins(mut c, mut b.o, LEA, true, T0, near(va, offset))
                 va = T0
             }
+            let slot = p[at + guest.PART_SIZE] >> 16
+            if slot == guest.STACK_PAIR / 8 {
+                let half: u32 = if why == guest.MISS_WRITE { 16 } else { 0 }
+                place(mut c, mut b.o, T1, va)
+                copy_to(mut c, mut b.o, T2, va)
+                with_number(mut c, mut b.o, AND, true, reg(T2), -4096)
+                ins(mut c, mut b.o, CMP, true, T2, state_by(T1, 0, guest.TLB + half))
+                let miss = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+                store(mut c, mut b.o, T2, guest.STACK_PAIR + half)
+                ins(mut c, mut b.o, MOV, true, T2, state_by(T1, 0, guest.TLB + half + 8))
+                store(mut c, mut b.o, T2, guest.STACK_PAIR + half + 8)
+                let _again = jump(mut c, mut b.o, back)
+                aim(mut c, miss, b.o.at)
+                slot = 0
+            }
             store(mut c, mut b.o, va, guest.ADDRESS)
             place_of(mut c, mut b.o, T2, back)
-            let slot = p[at + guest.PART_SIZE] >> 16
             let m = b.common
             if slot != 0 { number(mut c, mut b.o, T1, slot.to_u64() * 8) }
             // Its page may be known to the kernel already. If not, on behind the jump.
