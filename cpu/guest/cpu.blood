@@ -2,6 +2,7 @@ namespace guest
 
 /// What the host does for the guest's processor, in C.
 pub extern service Machine {
+    fn labels(first: u64, end: u64, id: u32) = "wasm2blood_cpu_labels"
     /// Goes to the code at the word `at`, with the word `then` as an address in T2.
     fn enter(mut m: [u8], mut s: [u64], mut c: [u32], at: u64, then: u64) = "wasm2blood_cpu_enter"
     /// The kernel's own emulator.
@@ -63,7 +64,7 @@ priv fn tlb_entry(page: u64) -> u64 { (TLB / 8).to_u64() + tlb_number(page) * 4 
 @inline
 priv fn tlb_number(page: u64) -> u64 { (page ^ page >> 12) & (TLB_ENTRIES - 1) }
 @inline
-fn jump_entry(pc: u64) -> u64 { (JUMPS / 8).to_u64() + (pc >> 2 & (JUMP_ENTRIES - 1)) * 4 }
+priv fn jump_entry(pc: u64) -> u64 { (JUMPS / 8).to_u64() + (pc >> 2 & (JUMP_ENTRIES - 1)) * 4 }
 
 /// The page of an empty entry of the TLB. No address of a guest is that high, so nothing is there: a slot may lead any
 /// address to any entry. Should a program try, it gets a page that is nobody's, and does no harm.

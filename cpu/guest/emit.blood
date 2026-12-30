@@ -185,7 +185,7 @@ struct Common { enter: u64 = 0, second: u64 = 0, walk_read: u64 = 0, walk_write:
 priv const PAIRS: [u32; 11] = [0, 2, 4, 6, 8, 10, 12, 19, 21, 23, 29]
 
 /// The code to get in and out. It is the same for all blocks.
-fn common(mut c: [u32]) -> Common {
+fn common(mut c: [u32]) -> Common needs { Machine } {
     let o = Out { at: 0 }
     let made = Common { enter: 0 }
     // enter(state, where to go, what T2 is there)
@@ -257,6 +257,10 @@ fn common(mut c: [u32]) -> Common {
     made.walk_write = o.at
     made.find_write = walk_tables(mut c, mut o, true)
     made.end = o.at
+    labels(0, made.second, 10)
+    labels(made.second, made.leave, 11)
+    labels(made.leave, made.walk_read, 10)
+    labels(made.walk_read, made.end, 12)
     made
 }
 

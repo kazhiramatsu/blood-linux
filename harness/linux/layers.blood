@@ -131,12 +131,8 @@ priv fn same_file(before: Tree, a: Entry, after: Tree, b: Entry) -> bool {
 
 /// Record the guest's changes as additions and whiteouts. Deleted directories
 /// need just one whiteout, however many files they held.
-pub fn Tree.changes(before: Tree, move bytes: Vec<u8>) -> Vec<u8> fails { Error } {
-    let after = Tree.empty()
-    // Both builders send a plain tar. Transfer its bytes directly to the
-    // tree so even a large RUN needs only one copy of the snapshot.
-    if decompress(bytes, MAX_TAR)? is .Some(plain) { after.apply(move plain)? }
-    else { after.apply(move bytes)? }
+pub fn Tree.changes(before: Tree, bytes: [u8]) -> Vec<u8> fails { Error } {
+    let after = Tree.unpack(bytes)?
     let tar = Tar {}
     let old = before.files.keys()
     old.sort()

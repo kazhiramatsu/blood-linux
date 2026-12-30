@@ -51,7 +51,7 @@ priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, m
         let path = "$tmp/changes.tar"
         run(go.clone().with([path.clone()]).with(cmd.args))?
         let snapshot = bounded(path, 536870912)?
-        return tree.changes(move snapshot) catch { e => fail runtime_error(e) }
+        return tree.changes(snapshot) catch { e => fail runtime_error(e) }
     }
     let c = t.image_tree(tmp, tree, Resources {})?
     defer c.close()
@@ -67,7 +67,7 @@ priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, m
         timeout_ms: 120000, max_output: 536870912
     }) catch { e => fail runtime_error(e) }
     if snapshot.status() != 0 { fail Failure { message: "cannot collect the RUN filesystem (exit ${snapshot.status()})" } }
-    tree.changes(move snapshot.stdout) catch { e => fail runtime_error(e) }
+    tree.changes(snapshot.stdout) catch { e => fail runtime_error(e) }
 }
 
 priv fn Builder.copy_layer(mut b: Builder, step: linux.Instruction, vars: Vec<str>, ctx: Context) -> Vec<u8> fails { Failure } {

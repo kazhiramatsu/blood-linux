@@ -89,6 +89,13 @@ fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgT
 
 priv fn query_database(c: Container, dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine, std.os.Libc } fails { Failure } {
     probe_database(dir, port, password, began, mut times)?
+    let controller = std.os.open(std.sys.Env.var("PERF_FIFO") ?? "/no-controller", std.os.O_WRONLY, 0) catch { e => fail os_problem(e) }
+    defer std.os.close_quiet(move controller)
+    std.os.write_all(controller, std.bytes.of_str("enable\n")) catch { e => fail os_problem(e) }
+    let at = std.perf.now_ns()
+    for _ in 0..301 { verify_identity(password, port)? }
+    std.os.write_all(controller, std.bytes.of_str("disable\n")) catch { e => fail os_problem(e) }
+    say("postgres: sampled 301 authenticated connections in ${fixed(elapsed_ms(at), 2)} ms")
     say("postgres: pg_isready on 127.0.0.1:$port accepted")
     say("postgres: TCP session matched database, user, PostgreSQL 16 and guest port 5432")
     let written = host_query(password, port, "CREATE TABLE probe (id integer PRIMARY KEY, value text NOT NULL); INSERT INTO probe VALUES (1,'blood-linux') RETURNING id;")?
