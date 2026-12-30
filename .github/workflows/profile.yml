@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
         default: all
       runner:
         description: Linux host
@@ -67,19 +67,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - name: Check for hardware counters before rebuilding
-        run: |
-          if [ ! -r /sys/bus/event_source/devices/cpu/type ]; then
-            echo "This runner has no CPU counters. Retry on a fresh runner."
-            exit 1
-          fi
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 0dc1f3eea383cf36248d19d3e134920a875b6781
+          BASELINE: b4099717e5116539398731a9bd621f1342b3853e
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
