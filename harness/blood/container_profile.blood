@@ -165,6 +165,21 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
     // The counter must precede the daemons so it also includes their workers.
     let hw = std.perf.HwCounters.open_inherited()
     defer hw.close()
+    make_dir("$dir/config")?
+    let cold = [ImageTimes {}, ImageTimes {}]
+    for i in 0..14 {
+        for k in 0..2 {
+            let j = (i + k) % 2
+            let d = revs[j].daemon()?
+            defer stop_daemon(d)
+            let cli = docker_client(dir, revs[j].socket, "0")
+            let start = hw.read().instructions
+            let u = cli_sample(cli, "start", dir)?
+            u.minstr = delta(start, hw.read().instructions)
+            if i > 0 { cold[j].record(u, u.ms) }
+        }
+    }
+    paired_report("first run on a fresh daemon through exit", cold[0], cold[1])?
     let prior = revs[0].daemon()?
     defer stop_daemon(prior)
     let next = revs[1].daemon()?

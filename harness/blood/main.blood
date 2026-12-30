@@ -66,11 +66,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
             say("ready: ${t.machine()}")
         }
         "translate" => t.translate()?
-        "translator" => {
-            t.build_cpu_test()?
-            run(program(t.cpu_test(), []).set("ONLY", "g").set("KEEP", t.build("guard.kept")))?
-            run(program(t.cpu_test(), []).set("ONLY", "g").set("TAKE", t.build("guard.kept")))?
-        }
+        "translator" => t.build_translator()?
         "network" => return verdict(t.network()?)
         "boots" => {
             t.require()?

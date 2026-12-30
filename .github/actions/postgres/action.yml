@@ -1,0 +1,20 @@
+name: PostgreSQL clients
+description: Use the same PostgreSQL binaries for all timed connections
+
+runs:
+  using: composite
+  steps:
+    - name: Select the installed PostgreSQL client version
+      shell: bash
+      run: |
+        command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
+        # Ubuntu's pg_wrapper starts Perl and selects a cluster for every
+        # probe. Resolve its choice once, before any engine is measured.
+        version=$(psql --version)
+        major=$(awk '{print $3}' <<< "$version" | cut -d. -f1)
+        [[ "$major" =~ ^[0-9]+$ ]]
+        bin="/usr/lib/postgresql/$major/bin"
+        test "$("$bin/psql" --version)" = "$version"
+        test "$("$bin/pg_isready" --version)" = "$(pg_isready --version)"
+        echo "$bin" >> "$GITHUB_PATH"
+        echo "Using $version from $bin"
