@@ -792,6 +792,9 @@ static int nowhere(void) {
         code[9] = 0xd4000001;
         code[10] = 0xf85fc3e0; // ldur x0,[sp,#-4]
         code[11] = 0xd4000001;
+        code[12] = 0xa94007e0; // ldp x0,x1,[sp]
+        code[13] = 0xa9410fe2; // ldp x2,x3,[sp,#16]
+        code[14] = 0xd4000001;
         wasm2blood_guest_flush(GUEST, GUEST + 4096);
         for (int pass = 0; pass < 4; pass++) {
             u64 physical = DATA + (pass & 1) * 4096;
@@ -836,6 +839,35 @@ static int nowhere(void) {
                     }
                 }
             }
+        }
+        // Run both pairs on one page first. Move the second onto an
+        // absent page, then supply a physically nonadjacent mapping.
+        map_page(stack, DATA, 0xd7);
+        map_page(stack + 4096, 0, 0);
+        wasm2blood_guest_flush(stack, stack + 8192);
+        for (int i = 0; i < 4; i++) *q(DATA + 4064 + 8 * i) = 11 + i;
+        regs_t span = {.sp = stack + 4064, .pc = GUEST + 48};
+        done++;
+        if (guest_run(&span, 10) != 1 || span.pc != GUEST + 56
+            || span.x[0] != 11 || span.x[1] != 12 || span.x[2] != 13 || span.x[3] != 14) {
+            puts("faults: wrong data at the end of a stack page");
+            return 1;
+        }
+        span = (regs_t){.sp = stack + 4080, .pc = GUEST + 48};
+        done++;
+        if (guest_run(&span, 10) != 2 || span.pc != GUEST + 52 || *q(CPU + 48) != stack + 4096
+            || span.x[0] != 13 || span.x[1] != 14 || span.x[2] || span.x[3]) {
+            puts("faults: a stack run missed a fault or lost its first pair");
+            return 1;
+        }
+        map_page(stack + 4096, DATA + 8192, 0x53);
+        wasm2blood_guest_flush(stack + 4096, stack + 8192);
+        *q(DATA + 8192) = 15;
+        *q(DATA + 8200) = 16;
+        done++;
+        if (guest_run(&span, 10) != 1 || span.pc != GUEST + 56 || span.x[2] != 15 || span.x[3] != 16) {
+            puts("faults: a stack run resumed at the wrong address");
+            return 1;
         }
     }
     // What the entry of a page has to say for a load and for a store: the bits for valid, readable, writable, the user's, accessed and
