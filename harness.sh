@@ -33,5 +33,5 @@ if [ "$(cat .tools/blood/version.txt 2>/dev/null)" != "$version" ]; then
 fi
 
 mkdir -p target
-(cd harness && ../.tools/bin/blood build --release -o ../target/harness.exe >../target/harness.log 2>&1) || { cat target/harness.log >&2; exit 1; }
+(cd harness && ../.tools/bin/blood build --release --symbols -o ../target/harness.exe >../target/harness.log 2>&1) || { cat target/harness.log >&2; exit 1; }
 exec target/harness.exe "$@"
