@@ -88,6 +88,21 @@ fn kpis() -> Vec<Kpi> {
             value: .Number("dockerfile.failed")
         }
         Kpi {
+            id: "docker.cli", title: "Failed or skipped Docker CLI tests", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "Selected upstream Docker CLI tests run unchanged against the local Engine socket. A missing or skipped test fails the check"
+            value: .Number("docker.cli.failed")
+        }
+        Kpi {
+            id: "docker.exec", title: "Failed live container checks", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "The Docker CLI starts Alpine detached, runs a second command in the same machine, checks both streams, exit status and logs, then stops the container and waits for its status"
+            value: .Number("docker.exec.failed")
+        }
+        Kpi {
+            id: "postgres", title: "Failed PostgreSQL checks", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "Start the official PostgreSQL 16 Alpine image, connect over TCP from the runner, write and read after reconnecting, read over a guest Unix socket and shut down cleanly"
+            value: .Number("postgres.failed")
+        }
+        Kpi {
             id: "cpu", title: "Failed processor tests", kind: .Must, limit: .AtMost(0.0), noise: 0.0
             how: "Of 8 tests that compare translated code with the processor itself: every instruction on registers, every load and store, those that fail, code that has moved, random sequences, flags across branches, compiled functions, and whole programs whose pages move while they run"
             value: .Number("cpu.failed")

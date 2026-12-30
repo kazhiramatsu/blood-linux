@@ -31,3 +31,9 @@ These are used to build, test or compare, and are not part of the machine:
 - [wasm2blood](https://github.com/kazhiramatsu/wasm2blood), which translates WebAssembly to Blood.
 - [go-linux](https://github.com/goccy/go-linux) v0.4.1 (MIT) with [linuxwasm2go](https://github.com/goccy/linuxwasm2go) (GPL-2.0-only), only for measuring.
 - [Node.js](https://nodejs.org), only for measuring.
+
+## Container tests
+
+The harness downloads [docker/cli at the pinned commit](https://github.com/docker/cli/tree/0fd480722286da80ac4d4210f56102c5b9100efe) and verifies its SHA-256 before building the client and running selected upstream tests. Its source and binaries stay in a temporary directory on the runner.
+
+The [Alpine](https://hub.docker.com/_/alpine) and [PostgreSQL](https://hub.docker.com/_/postgres) Docker Official Images are pinned by digest in the harness. The runner downloads these images for the tests and removes them afterwards. No test image, layer, guest program, database or snapshot is published. Images pulled or built by a user stay in the local image store, outside Git.

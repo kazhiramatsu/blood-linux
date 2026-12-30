@@ -10,6 +10,8 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   boots                            boot the machine many times, and try its disks, its network and its snapshots
   docker COMMAND                   load, save, inspect and run Linux images (docker help for options)
   dockerd [-H unix:///PATH]        serve the local subset of the Docker Engine API
+  docker-tests                     run selected official Docker CLI tests in a private store
+  postgres [--repeat N]            check the official Alpine image with host and guest PostgreSQL clients
   run [OPTIONS] IMAGE [ARG...]     run an image in a fresh machine
   run                              boot to a shell on this terminal
   exec [OPTIONS] PROGRAM [ARG...]  run a command in a fresh machine (-i, -t, -u USER, -w DIR, -e KEY=VALUE)
@@ -71,6 +73,9 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         "exec" => return t.execute(words)?
         "dockerd" => t.daemon(words)?
         "engine-request" => { if words.len() != 2 { return 2 }; t.request(words[1]) }
+        "docker-tests" => { let r = Results.new(); return if t.official(mut r)? == 0 { 0 } else { 1 } }
+        "postgres" => { let r = Results.new(); t.postgres(whole(option(words, "--repeat") ?? "1")?, mut r)? }
+        "serve-process" => { if words.len() != 2 { return 2 }; return serve_process(words[1])? }
         "docker" => {
             let args: Vec<str> = []
             for i in 1..words.len() { args.push(words[i].clone()) }

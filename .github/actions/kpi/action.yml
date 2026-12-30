@@ -22,12 +22,14 @@ runs:
         if git cat-file -e "origin/kpi:${prefix}history.tsv" 2>/dev/null; then
           git show "origin/kpi:${prefix}history.tsv" > "$out/history.tsv"
         fi
+        command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
         sudo sysctl -w kernel.perf_event_paranoid=2
         # A compiler diagnostic can quote the translated kernel.
         ./harness.sh measure "${notes[@]}" --out "$out" > "$RUNNER_TEMP/measure.log" 2>&1 || {
           grep -aE '^(error|failed):' "$RUNNER_TEMP/measure.log" | cut -c1-160 | head
           exit 1
         }
+        grep -aE '^(sessions|images|dockerfile|docker-cli|postgres|container):' "$RUNNER_TEMP/measure.log" | cut -c1-180
 
     - name: Show the result
       if: always()
