@@ -50,7 +50,7 @@ priv fn cli_postgres(cli: Program, name: str, port: u64, image: str, mut times: 
     let password = linux.hash_text("$name-${std.perf.now_ns()}")[7..39].clone()
     let start = cli.clone().set("POSTGRES_PASSWORD", password).with([
         "run", "--pull", "never", "-d", "--name", name.clone(), "-m", "1g", "-p", "127.0.0.1:$port:5432",
-        "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale=C", image.clone()
+        "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_INITDB_ARGS=$PG_INIT", image.clone()
     ]).with(pg_command())
     defer clean_docker(cli, ["rm", "-fv", name.clone()])
     let began = std.perf.now_ns()
@@ -67,9 +67,7 @@ priv fn database_trials(blood: Program, native: Program, name: str, image: str, 
         cli_postgres(blood, name, 26442 + i, image, mut a)?
         if i % 2 == 1 { cli_postgres(native, name, 26432 + i, image, mut b)? }
     }
-    image_pair(ImageTimes { ms: a.ready }, ImageTimes { ms: b.ready }, "docker.ready", "PostgreSQL TCP ready", "docker", mut r)
-    image_pair(ImageTimes { ms: a.sql }, ImageTimes { ms: b.sql }, "docker.query", "PostgreSQL first query", "docker", mut r)
-    image_pair(ImageTimes { ms: a.connect }, ImageTimes { ms: b.connect }, "docker.connect", "psql connect and query", "docker", mut r)
+    compare_databases(a, b, "docker", "docker", mut r)
 }
 
 fn Tools.docker_times(t: Tools, mut results: Results) needs { Machine, std.os.Libc } fails { Failure } {

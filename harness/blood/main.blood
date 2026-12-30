@@ -12,7 +12,7 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   dockerd [-H unix:///PATH]        serve the local subset of the Docker Engine API
   docker-tests                     run selected official Docker CLI tests in a private store
   docker-times                     compare both Engine sockets on an arm64 GitHub runner
-  postgres [--repeat N]            check the official Alpine image with host and guest PostgreSQL clients
+  postgres [--repeat N]            verify PostgreSQL 16 Alpine with psql, add --with-go-linux to compare
   image-starts                     compare Alpine load, build, startup and live exec with go-linux
   run [OPTIONS] IMAGE [ARG...]     run an image in a fresh machine
   run                              boot to a shell on this terminal
@@ -80,7 +80,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         "image-build" => { if words.len() != 3 { return 2 }; t.image_build(words[1], words[2])? }
         "image-exec" => t.image_exec()?
         "image-starts" => { let r = Results.new(); t.image_starts(mut r)? }
-        "postgres" => { let r = Results.new(); t.postgres(whole(option(words, "--repeat") ?? "1")?, mut r)? }
+        "postgres" => { let r = Results.new(); t.postgres(whole(option(words, "--repeat") ?? "1")?, words.contains("--with-go-linux"), mut r)? }
         "serve-process" => { if words.len() != 2 { return 2 }; return serve_process(words[1])? }
         "docker" => {
             let args: Vec<str> = []

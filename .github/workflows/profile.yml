@@ -36,8 +36,8 @@ jobs:
         continue-on-error: true
         run: |
           result=0
-          ./harness.sh postgres --repeat 1 > "$RUNNER_TEMP/postgres.log" 2>&1 || result=$?
-          grep -aE '^(postgres|error|failed):' "$RUNNER_TEMP/postgres.log" | cut -c1-200 | tail -65 || true
+          ./harness.sh postgres --repeat 3 --with-go-linux > "$RUNNER_TEMP/postgres.log" 2>&1 || result=$?
+          grep -aE '^((postgres|container|error|failed):|[0-9]{4}/)' "$RUNNER_TEMP/postgres.log" | cut -c1-200 | tail -65 || true
           exit "$result"
       - name: Require a successful round trip
         if: steps.postgres.outcome != 'success'
