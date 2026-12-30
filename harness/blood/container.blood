@@ -29,7 +29,8 @@ priv fn Tools.write_initrd(t: Tools, path: str, dir: str, payload: [u8]) needs {
 
 priv fn Tools.boot_image(t: Tools, dir: str, move p: Prepared, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
     let initrd = "$dir/initrd"
-    t.write_initrd(initrd, dir, p.bytes)?
+    defer Prepared.close(move p)
+    t.write_initrd(initrd, dir, p.bytes.view_of())?
     let resources = limits.clone()
     if resources.memory_mib == 0 && p.expanded > 64 * 1048576 {
         resources.memory_mib = 256 + 2 * ((p.expanded + 1048575) / 1048576)
@@ -43,7 +44,7 @@ priv fn Tools.boot_image(t: Tools, dir: str, move p: Prepared, limits: Resources
     let done = vm.guest.exec(setup) catch { e => { vm.close(); fail runtime_error(e) } }
     if done.status() != 0 { vm.close(); fail Failure { message: "cannot mount dev, proc or sys in image (exit ${done.status()})" } }
     let _ = std.os.unlink(initrd) catch { _ => () }
-    Container { vm, accounts: move p.accounts }
+    Container { vm, accounts: p.accounts.clone() }
 }
 
 fn Container.exec(c: Container, cmd: linux.Command) -> linux.Output needs { std.os.Libc } fails { Failure } {
