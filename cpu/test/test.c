@@ -775,6 +775,38 @@ static int nowhere(void) {
         }
         if (rnd() % 4 == 0) wasm2blood_guest_flush(0, ~0ull);
     }
+    // A host memory operand can use both the translation offset and
+    // the guest's base. A pair needs the original base for both halves,
+    // even when the first load overwrites it or spills to a temporary.
+    {
+        const u64 va = 0xffffffffe000;
+        u32 *code = (u32 *)(m + CODE);
+        code[0] = 0xf9400421; // ldr x1,[x1,#8]
+        code[2] = 0xa9408821; // ldp x1,x2,[x1,#8]
+        code[4] = 0xa940ce30; // ldp x16,x19,[x17,#8]
+        code[6] = 0xf8626821; // ldr x1,[x1,x2]
+        code[8] = 0xf9000630; // str x16,[x17,#8]
+        for (int i = 1; i < 10; i += 2) code[i] = 0xd4000001;
+        wasm2blood_guest_flush(GUEST, GUEST + 4096);
+        for (int pass = 0; pass < 4; pass++) {
+            u64 page = DATA + (pass & 1) * 4096, a = 111 + pass, b = 191 + pass;
+            map_page(va, page, 0xd7);
+            wasm2blood_guest_flush(va, va + 4096);
+            *q(page + 8) = a;
+            *q(page + 16) = b;
+            for (int i = 0; i < 5; i++) {
+                regs_t r = {.x = {[1] = va, [2] = 8, [16] = b, [17] = va}, .sp = STACK, .pc = GUEST + i * 8};
+                done++;
+                if (guest_run(&r, 10) != 1 || r.pc != GUEST + i * 8 + 4
+                    || ((i == 0 || i == 1 || i == 3) && r.x[1] != a)
+                    || (i == 1 && r.x[2] != b) || (i == 2 && (r.x[16] != a || r.x[19] != b))
+                    || *q(page + 8) != (i == 4 ? b : a) || *q(page + 16) != b) {
+                    printf("faults: wrong address for %08x on pass %d\n", code[i * 2], pass);
+                    return 1;
+                }
+            }
+        }
+    }
     // A hot stack address must not outlive its mapping. The final
     // 16 bytes of the page include a nonzero displacement from SP.
     {
@@ -792,6 +824,9 @@ static int nowhere(void) {
         code[9] = 0xd4000001;
         code[10] = 0xf85fc3e0; // ldur x0,[sp,#-4]
         code[11] = 0xd4000001;
+        code[12] = 0xa94007e0; // ldp x0,x1,[sp]
+        code[13] = 0xa9410fe2; // ldp x2,x3,[sp,#16]
+        code[14] = 0xd4000001;
         wasm2blood_guest_flush(GUEST, GUEST + 4096);
         for (int pass = 0; pass < 4; pass++) {
             u64 physical = DATA + (pass & 1) * 4096;
@@ -836,6 +871,35 @@ static int nowhere(void) {
                     }
                 }
             }
+        }
+        // Run both pairs on one page first. Move the second onto an
+        // absent page, then supply a physically nonadjacent mapping.
+        map_page(stack, DATA, 0xd7);
+        map_page(stack + 4096, 0, 0);
+        wasm2blood_guest_flush(stack, stack + 8192);
+        for (int i = 0; i < 4; i++) *q(DATA + 4064 + 8 * i) = 11 + i;
+        regs_t span = {.sp = stack + 4064, .pc = GUEST + 48};
+        done++;
+        if (guest_run(&span, 10) != 1 || span.pc != GUEST + 56
+            || span.x[0] != 11 || span.x[1] != 12 || span.x[2] != 13 || span.x[3] != 14) {
+            puts("faults: wrong data at the end of a stack page");
+            return 1;
+        }
+        span = (regs_t){.sp = stack + 4080, .pc = GUEST + 48};
+        done++;
+        if (guest_run(&span, 10) != 2 || span.pc != GUEST + 52 || *q(CPU + 48) != stack + 4096
+            || span.x[0] != 13 || span.x[1] != 14 || span.x[2] || span.x[3]) {
+            puts("faults: a stack run missed a fault or lost its first pair");
+            return 1;
+        }
+        map_page(stack + 4096, DATA + 8192, 0x53);
+        wasm2blood_guest_flush(stack + 4096, stack + 8192);
+        *q(DATA + 8192) = 15;
+        *q(DATA + 8200) = 16;
+        done++;
+        if (guest_run(&span, 10) != 1 || span.pc != GUEST + 56 || span.x[2] != 15 || span.x[3] != 16) {
+            puts("faults: a stack run resumed at the wrong address");
+            return 1;
         }
     }
     // What the entry of a page has to say for a load and for a store: the bits for valid, readable, writable, the user's, accessed and

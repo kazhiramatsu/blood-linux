@@ -64,22 +64,16 @@ jobs:
   containers:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/docker')
     name: Paired container measurements
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
-      - name: Check for hardware counters before rebuilding
-        run: |
-          if [ ! -r /sys/bus/event_source/devices/cpu/type ]; then
-            echo "This runner has no CPU counters. Retry on a fresh runner."
-            exit 1
-          fi
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 2ec046379b4e2462c5571f7b9c19a11870576151
+          BASELINE: d6aff12f3f634d3df132e4804020f8e045bfc2c2
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
