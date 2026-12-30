@@ -25,7 +25,8 @@ enum { UNIT = 1 };
 #endif
 
 enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 327680 + PAGES * 1024 };
-enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, NOBODYS = 63, COUNTS = 53248, NEXT_SLOT = COUNTS + 9, SLOTS_READY = COUNTS + 11 };
+// Words 46 to 49 hold stack mappings within reach of LDP. The build metadata follows the slots.
+enum { MEMORY = 4064, CODE = 4065, HOST = 4066, NEXT_WORD = 4067, NEXT_PAGE = 50, ROUND = 51, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, NOBODYS = 63, COUNTS = 53248, NEXT_SLOT = COUNTS + 9, SLOTS_READY = COUNTS + 11 };
 enum { GUARDS_AT = 303104, STARTS_AT = 327680 }; // Of the tables, as in block.blood. All that is before it has the same size however many pages there are.
 
 void wasm2blood_cpu_slots(uint64_t *s, size_t sn, uint64_t count);
@@ -64,7 +65,7 @@ static void *map_at(uint64_t place, size_t by, size_t size, int prot) {
 // the last page starts and the copies of the pages. Each is one mapping. The file has to be
 // from this build, which whoever names it sees to: then the code that all blocks share is what this one would make.
 enum { PART = 16384, SLOT_COUNT = 4000 }; // SLOT_COUNT as in emit.blood.
-#define TRANSLATED "translated 11"
+#define TRANSLATED "translated 15"
 typedef struct {
     char magic[16];
     uint64_t host, next_word, next_page, round, next_slot, slots, common, walks, finds;

@@ -122,9 +122,20 @@ fn ImageSource.manifest(source: ImageSource) -> str {
     linux.manifest_json(source.image.config.info, source.pending)
 }
 
-fn ImageSource.materialize(move source: ImageSource, s: Store) -> linux.Image needs { std.sys.Fs } fails { Failure } {
+/// An earlier stage can already own these verified bytes. Each new
+/// FROM resolves its own descriptor, even when two tags share a layer.
+priv fn Store.stage_blob(s: Store, d: linux.Descriptor, earlier: [linux.Image], i: u64) -> linux.Blob needs { std.sys.Fs } fails { Failure } {
+    for image in earlier {
+        if i < image.layers.len() && image.layers[i].info.id == d.id && image.layers[i].bytes.len() == d.size {
+            return linux.Blob { info: d.clone(), bytes: image.layers[i].bytes.clone() }
+        }
+    }
+    s.blob(d)?
+}
+
+fn ImageSource.materialize(move source: ImageSource, s: Store, earlier: [linux.Image] = []) -> linux.Image needs { std.sys.Fs } fails { Failure } {
     let ImageSource { image, pending } = move source
-    for layer in pending { image.layers.push(s.blob(layer)?) }
+    for i in 0..pending.len() { image.layers.push(s.stage_blob(pending[i], earlier, i)?) }
     image
 }
 
