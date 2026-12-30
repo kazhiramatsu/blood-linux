@@ -519,29 +519,71 @@ priv fn profile_snapshots(t: Tools, base: str) needs { Machine } fails { Failure
     paired_report("restored shell", all[0], all[1])?
 }
 
+/// Keep individual process peaks as well as the median. A changing
+/// reference can move a ratio even if the two machines use the same RAM.
+priv fn peak_summary(samples: [f64]) -> str fails { Failure } {
+    if samples.is_empty() { fail bad("missing peak RSS") }
+    let low = samples[0]
+    let high = low
+    let values: Vec<f64> = []
+    for v in samples {
+        if !(v > 0.0 && std.f64.is_finite(v)) { fail bad("invalid peak RSS") }
+        low = std.f64.min(low, v)
+        high = std.f64.max(high, v)
+        values.push(v)
+    }
+    "${fixed(median(values), 2)} MB (${fixed(low, 2)} to ${fixed(high, 2)})"
+}
+
+test "peak RSS reports the median and both extremes in MB" {
+    assert peak_summary([243.0, 201.0, 216.0])? == "216.00 MB (201.00 to 243.00)"
+    for invalid in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY] {
+        let refused = try { let _ = peak_summary([1.0, invalid])?; false } catch { _ => true }
+        assert refused
+    }
+    let missing = try { let _ = peak_summary([])?; false } catch { _ => true }
+    assert missing
+}
+
+priv fn report_peaks(name: str, samples: [Vec<f64>], reference: bool) needs { std.sys.Stdio } fails { Failure } {
+    let a = peak_summary(samples[0])?
+    let b = peak_summary(samples[1])?
+    let change = paired_times(samples[0], samples[1], name)?
+    say("container: $name peak RSS before $a, after $b, median after/before ${fixed(change.middle, 4)}")
+    if reference {
+        let c = peak_summary(samples[2])?
+        let before = paired_times(samples[2], samples[0], name)?
+        let after = paired_times(samples[2], samples[1], name)?
+        say("container: $name unkernel peak RSS $c, median before/unkernel ${fixed(before.middle, 4)}, after/unkernel ${fixed(after.middle, 4)}")
+    }
+}
+
 /// Check a translator change against all six regular workloads without
 /// relying on historical times. Use the same number of rounds per
 /// machine as Tools.work and report the fastest complete round.
-priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool) needs { Machine } fails { Failure } {
+priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool, memory: bool = false) needs { Machine } fails { Failure } {
     let before = Tools { root: host_path(base), width: t.width }
-    let pair = [before.fresh_machine().set("LINUX_CODE", "$dir/before"), t.fresh_machine().set("LINUX_CODE", "$dir/after"), program("node", [t.unkernel("dist/cli.mjs"), "--distro", "none", "--mem", "256"])]
+    let machines: Vec<Program> = [before.fresh_machine().set("LINUX_CODE", "$dir/before"), t.fresh_machine().set("LINUX_CODE", "$dir/after")]
+    if memory { machines.push(t.engine("unkernel", "")) }
     let runs = if interpret { "1" } else { "1 2 3" }
     let required = if interpret { 1u64 } else { 3 }
-    if interpret { for p in mut pair { p = p.set("LINUX_JIT", "0") } }
-    for p in pair {
+    if interpret { for p in mut machines { p = p.set("LINUX_JIT", "0") } }
+    for p in machines {
         let check = measure(p, "\n$ASK$POWER_OFF")?
         if check.line("ready").is_none() { fail bad("comparison machine did not boot") }
     }
     say("container: best of $required rounds per VM. Instructions include startup and every round.")
     for (name, body) in WORK {
-        if name != "file" { continue }
-        let samples = [ImageTimes {}, ImageTimes {}, ImageTimes {}]
+        let samples = [ImageTimes {}, ImageTimes {}]
+        let peaks: [Vec<f64>; 3] = [[], [], []]
         let expected = ""
-        let script = "\nfor r in $$(seq 3); do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $$(cksum < /tmp/out)\"; done\n$POWER_OFF"
-        for i in 0..15 {
-            for k in 0..3 {
-                let j = (i + k) % 3
-                let u = measure(pair[j], script)?
+        let script = "\nfor r in $runs; do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $(cksum < /tmp/out)\"; done\n$POWER_OFF"
+        if memory { script = "\n${workload_script(body, required)}$POWER_OFF" }
+        let trials = if memory { 15u64 } else { 7 }
+        for i in 0..trials {
+            for k in 0..machines.len() {
+                let j = (i + k) % machines.len()
+                let u = measure(machines[j], script)?
                 let best = u.ms
                 let rounds = 0u64
                 let mark: Option<f64> = .None
@@ -557,17 +599,19 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool) needs 
                     }
                 }
                 if rounds != required || mark.is_some() || best <= 0.0 { fail bad("incomplete timed output for $name") }
-                say("container: file peak $i $j ${fixed(u.peak_mb, 3)} MB, ${fixed(best, 3)} ms")
+                peaks[j].push(u.peak_mb)
+                if j == 2 { continue }
                 samples[j].ms.push(best)
                 if u.minstr is .Some(n) { samples[j].instructions.push(n) }
             }
         }
         paired_report("workload $name", samples[0], samples[1])?
+        if memory || peaks[0][0] > 0.0 && peaks[1][0] > 0.0 { report_peaks(name, peaks, memory)? }
     }
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "boots", "imports", "builds", "copy", "initdb", "jit"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "boots", "imports", "builds", "copy", "initdb", "jit"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
@@ -576,6 +620,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     if suite == "jit" { profile_workloads(t, base, dir, false)? }
     if suite == "boots" { return profile_boots(t, base, dir)? }
     if suite == "snapshots" { return profile_snapshots(t, base)? }
+    if suite == "memory" { return profile_workloads(t, base, dir, false, true)? }
     if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
     let initdb = suite == "initdb" || suite == "jit"

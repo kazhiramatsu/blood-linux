@@ -179,6 +179,8 @@ static void large_code(void) {
 #if defined(__linux__)
     const char *small = getenv("LINUX_SMALL");
     size_t files = loaded ? up(head.next_word * UNIT) : 0; // This much is the file's.
+    // A short program may leave the first anonymous huge page mostly empty.
+    if (files < (4ul << 20)) files = 4ul << 20;
     if (!small || !*small) madvise((uint8_t *)code + files, CODE_WORDS * 4ul - files, MADV_HUGEPAGE);
 #endif
 }

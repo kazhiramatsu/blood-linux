@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
         default: all
       runner:
         description: Linux host
@@ -64,7 +64,7 @@ jobs:
   containers:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/containers/memory')
     name: Paired container measurements
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 1ddde925598edd9ef90ab445a9ecc0ade004f035
+          BASELINE: b4099717e5116539398731a9bd621f1342b3853e
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -111,10 +111,13 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: workloads
+          SUITE: boots jit
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          result=0
+          for SUITE in boots jit; do
+            echo "container: suite $SUITE"
+            result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-          exit "$result"
+            if [ "$result" -ne 0 ]; then exit "$result"; fi
+          done
