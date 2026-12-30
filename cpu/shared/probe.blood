@@ -1,0 +1,46 @@
+namespace probe
+
+pub fn main() {
+    let memory = threadmem.shared_memory(1, 1)
+    defer memory.release()
+    let control = threadmem.new_in(memory)
+    defer threadmem.close_instance(move control)
+    assert threadmem.bump_half(mut control, 32, 65535) == 0
+    assert threadmem.bump_half(mut control, 32, 8) == 65535
+    assert threadmem.load_word(mut control, 32) == 7 << 16
+    assert threadmem.set_flags(mut control, 40, 1i64 << 40) == 0
+    assert threadmem.set_flags(mut control, 40, 1) == 1i64 << 40
+    assert threadmem.compare_word(mut control, 48, 0, 5) == 0
+    assert threadmem.compare_word(mut control, 48, 0, 6) == 5
+    assert threadmem.load_word(mut control, 48) == 5
+    assert threadmem.park(mut control, 80, 1, -1) == 1
+    assert threadmem.park(mut control, 80, 0, 1000000) == 2
+    assert threadmem.wake(mut control, 80, 1) == 0
+    provide { std.tasks.PoolTasks } {
+        let results = std.tasks.run_workers(2) { index =>
+            let cpu = threadmem.new_in(memory)
+            // Both instances may initialize from their own passive segment.
+            assert threadmem.place_data(mut cpu, if index == 0 { 16 } else { 20 }) == 1
+            for _ in 0..16384 { let _ = threadmem.fetch_add(mut cpu, 0, 1) }
+            let observed = 0i32
+            if index == 0 {
+                observed = threadmem.watch_value(mut cpu, 64)
+                assert threadmem.park(mut cpu, 80, 0, 5000000000) == 0
+            } else {
+                let start = std.sync.wait_clock_ns()
+                while threadmem.load_word(mut cpu, 72) == 0 {
+                    assert std.sync.wait_clock_ns() - start < 5000000000u64
+                }
+                threadmem.send_value(mut cpu, 64, 42)
+                while threadmem.wake(mut cpu, 80, 1) == 0 {
+                    assert std.sync.wait_clock_ns() - start < 5000000000u64
+                }
+            }
+            threadmem.close_instance(move cpu)
+            observed
+        }
+        assert results[0] == 42
+    }
+    assert threadmem.load_word(mut control, 0) == 32768
+    for at in [16i32, 20] { assert threadmem.load_word(mut control, at) == 0x04030201 }
+}

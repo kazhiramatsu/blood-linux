@@ -38,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         with:
           path: |
             target/machine/libkernel.a
@@ -64,22 +64,16 @@ jobs:
   containers:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/native')
     name: Paired container measurements
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 65
     steps:
-      - name: Check for hardware counters before rebuilding
-        run: |
-          if [ ! -r /sys/bus/event_source/devices/cpu/type ]; then
-            echo "This runner has no CPU counters. Retry on a fresh runner."
-            exit 1
-          fi
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 552dc8e3c6dae778344c5ce949d0cc04af9d74b2
+          BASELINE: 0dc1f3eea383cf36248d19d3e134920a875b6781
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -110,17 +104,21 @@ jobs:
             cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
           fi
           (cd "$before" && ./harness.sh setup && build_machine before)
+          size -B "$before/target/machine/blood-linux" target/machine/blood-linux | awk 'NR==1{print "size: text data bss"} NR>1{print "size:",$1,$2,$3}'
       - uses: ./.github/actions/postgres
         if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'initdb' || inputs.suite == 'jit'
       - name: Native shell for x86-64 snapshot measurements
-        if: runner.arch == 'X64' && inputs.suite == 'snapshots'
+        if: runner.arch == 'X64'
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: boots
+          SUITE: snapshots boots jit
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          result=0
+          for SUITE in snapshots boots jit; do
+            echo "container: suite $SUITE"
+            result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-          exit "$result"
+            if [ "$result" -ne 0 ]; then exit "$result"; fi
+          done
