@@ -1,22 +1,17 @@
-name: Profile
-
-# Where the time goes, for a branch whose name begins with "profile/". The numbers are in the log.
+name: Docker CLI tests
 on:
   push:
-    branches: ['profile/**']
-
+    branches: ['profile/docker']
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
+  group: blood-linux-docker
+  cancel-in-progress: false
 permissions:
   contents: read
-
 jobs:
-  profile:
-    name: Profile
+  test:
+    name: Docker CLI upstream E2E (linux/arm64)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
@@ -26,19 +21,15 @@ jobs:
             target/machine/libkernel.a
             target/machine/kernel.stamp
           key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - name: Install perf
+      - name: Build the guest machine
         run: |
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
-          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-      - run: ./harness.sh build
-      - run: ./harness.sh profile starts
-      # These take their time. The message of the commit asks for them.
-      - name: Each workload
-        if: contains(github.event.head_commit.message, 'workloads')
-        run: for name in loop clock spawn file; do echo "Run ./harness.sh profile $name"; ./harness.sh profile $name; done
-      - name: The order of functions
-        if: contains(github.event.head_commit.message, 'order')
-        timeout-minutes: 3
+          ./harness.sh build > "$RUNNER_TEMP/build.log" 2>&1 || {
+            grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
+            exit 1
+          }
+      - name: Official Docker CLI tests with an isolated socket
         run: |
-          time ./harness.sh profile order
-          echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
+          result=0
+          BLOOD_ENGINE_TRACE=1 ./harness.sh docker-tests > "$RUNNER_TEMP/docker.log" 2>&1 || result=$?
+          grep -aE '^(docker-cli|engine|failed|error):' "$RUNNER_TEMP/docker.log" |cut -c1-230 |tail -180 || true
+          exit "$result"

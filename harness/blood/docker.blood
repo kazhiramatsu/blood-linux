@@ -2,6 +2,7 @@ namespace harness
 
 const DOCKER_USAGE: str = "usage: ./harness.sh docker COMMAND
   build [-t NAME] [-f FILE] DIR    build a Dockerfile (supports --build-arg and --target)
+  pull IMAGE[:TAG|@DIGEST]         fetch a Linux ARM64 image from an HTTPS registry
   load [-i FILE]                   import a docker save or OCI tar archive
   save [-o FILE] IMAGE             export an image to a tar archive
   images                           list local images
@@ -61,6 +62,8 @@ fn Tools.archive_io(t: Tools, words: Vec<str>) needs { Machine, std.os.Libc } fa
 
 fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
     let i = 1u64
+    let policy = "missing"
+    let resources = Resources {}
     let options = linux.Command { args: [], user: "", stream: true }
     let entry: Option<Vec<str>> = .None
     while i < words.len() && words[i].starts_with("-") {
@@ -69,6 +72,9 @@ fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.
         if process_flag(mut options, word, words, mut i)? { continue }
         match word {
             "--rm" => ()
+            "-m" | "--memory" => resources.memory_mib = memory_size(next_word(words, mut i)?)?
+            "-p" | "--publish" => resources.publish(next_word(words, mut i)?)?
+            "--pull" => policy = next_word(words, mut i)?
             "--platform" => check_platform(next_word(words, mut i)?)?
             "--entrypoint" => {
                 let value = next_word(words, mut i)?
@@ -80,15 +86,23 @@ fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.
     if i >= words.len() { fail Failure { message: "run needs an image name" } }
     let reference = next_word(words, mut i)?
     for j in i..words.len() { options.args.push(words[j].clone()) }
-    let image = t.store().get(reference)?
+    let image = t.store().obtain(reference, policy)?
     let cmd = image.spec.command(options, entry) catch { e => fail runtime_error(e) }
-    t.run_image(image, cmd)?
+    t.run_image(image, cmd, resources)?
 }
 
 fn Tools.docker(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
     if words.is_empty() || words[0] == "help" || words[0] == "--help" { say(DOCKER_USAGE); return 0 }
     let store = t.store()
     match words[0] {
+        "pull" => {
+            let i = 1u64
+            if i < words.len() && words[i] == "--platform" { i += 1; check_platform(next_word(words, mut i)?)? }
+            if i + 1 != words.len() { fail Failure { message: "pull needs one image" } }
+            let image = store.pull(words[i])?
+            say("Digest: ${image.source}")
+            say("${image.tags[0]} (linux/arm64, ${image.size()} bytes)")
+        }
         "build" => return t.build_dockerfile(words)?
         "load" | "save" => t.archive_io(words)?
         "images" => {

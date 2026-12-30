@@ -20,6 +20,9 @@ pub struct Command {
     /// Print output as it arrives instead of capturing it.
     stream: bool = false
     terminal: bool = false
+    /// The local Engine keeps logs and accepts input while a client is detached.
+    relay: str = ""
+    multiplexed: bool = false
     rows: u16 = 24
     columns: u16 = 80
     /// Zero for no limit. The output limit includes both streams.
@@ -80,7 +83,7 @@ priv fn Command.open(cmd: Command) -> Vec<u8> fails { Error } {
     frame(OPEN, b.view_of())
 }
 
-priv fn io(e: std.os.Errno) -> Error { Error { message: "guest session: ${e.message()}" } }
+fn io(e: std.os.Errno) -> Error { Error { message: "guest session: ${e.message()}" } }
 
 fn poll(mut fds: std.os.PollBatch, count: u64, ms: i32) -> i32 needs { std.os.Libc } fails { Error } {
     std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(count), ms) catch {
@@ -158,6 +161,7 @@ priv fn Receiver.receive(mut r: Receiver, cmd: Command, kind: u8, flags: u8, bod
         if r.output.pid == 0 || features & 4 == 0 || !cmd.terminal && features & 1 == 0 {
             fail Error { message: "guest does not support these session options" }
         }
+        if !cmd.relay.is_empty() { relay_pid(cmd.relay, r.output.pid)? }
         return false
     }
     match kind {
@@ -166,7 +170,11 @@ priv fn Receiver.receive(mut r: Receiver, cmd: Command, kind: u8, flags: u8, bod
                 fail Error { message: "guest output exceeded ${cmd.max_output} bytes" }
             }
             r.size += body.len()
-            if cmd.stream { write_fd(if kind == DATA { 1 } else { 2 }, body)? }
+            if !cmd.relay.is_empty() {
+                if cmd.terminal { relay_log(cmd.relay, body)? }
+                else { relay_log(cmd.relay, multiplex(body, kind == STDERR))? }
+            } else if cmd.multiplexed { write_fd(1, multiplex(body, kind == STDERR))? }
+            else if cmd.stream { write_fd(if kind == DATA { 1 } else { 2 }, body)? }
             else if kind == DATA { r.output.stdout.push_bytes(body) }
             else { r.output.stderr.push_bytes(body) }
         }
@@ -200,6 +208,7 @@ priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>) -> Output n
     let r = Receiver { output: Output {} }
     let (start, pending, sent, at, eof) = (now(), move opening, 0u64, 0u64, false)
     let buffer = Vec.zeroed_u8(32768)
+    let offset = 0u64
     while true {
         let elapsed = now() - start
         if cmd.timeout_ms != 0 && elapsed >= cmd.timeout_ms {
@@ -221,7 +230,23 @@ priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>) -> Output n
                 eof = true
             }
         }
-        let read_input = r.output.pid != 0 && cmd.interactive && !eof && sent == pending.len()
+        if !cmd.relay.is_empty() {
+            if ms < 0 || ms > 20 { ms = 20 }
+            if r.output.pid != 0 && sent == pending.len() {
+                if relay_signal(cmd.relay)? is .Some(signal) {
+                    pending = frame(SIGNAL, std.bytes.of_str(signal))
+                    sent = 0
+                } else if cmd.interactive && !eof {
+                    if relay_input(cmd.relay, offset, mut buffer)? is .Some(n) {
+                        offset += n
+                        eof = n == 0
+                        pending = if !eof { frame(DATA, buffer.view_of()[0..n]) } else if cmd.terminal { frame(DATA, [4u8]) } else { frame(EOF, []) }
+                        sent = 0
+                    }
+                }
+            }
+        }
+        let read_input = cmd.relay.is_empty() && r.output.pid != 0 && cmd.interactive && !eof && sent == pending.len()
         let events = if sent < pending.len() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
         let p = std.os.poll_batch(fd.borrow().raw_fd(), events)
         if read_input { p.items[1] = std.os.PollFd { fd: 0, events: std.os.POLLIN, revents: 0 } }

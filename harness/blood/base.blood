@@ -69,6 +69,8 @@ pub struct Program {
     environment: Vec<str> = []
     /// A runtime command controls the machine options itself.
     isolated: bool = false
+    /// A Unix socket passed as stdin and stdout to a single request handler.
+    connection: i32 = -1
 }
 
 fn program(path: str, arguments: Vec<str>) -> Program { Program { path: path.clone(), arguments: arguments.clone() } }

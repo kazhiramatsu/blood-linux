@@ -1,0 +1,60 @@
+namespace harness
+
+// The Alpine reference pinned by docker/cli's scripts/test/e2e/load-image.
+const ALPINE: str = "sha256:69665d02cb32192e52e07644d76bc6f25abeb5410edc1c7a81a10ba3f0efb90a"
+
+fn alpine(store: Store) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
+    let image = store.pull("mirror.gcr.io/library/alpine@$ALPINE") catch { _ => store.pull("alpine@$ALPINE")? }
+    store.tag(image.config.info.id, "alpine:latest")?
+    store.tag(image.config.info.id, "registry:5000/alpine:frozen")?
+    image.tags = ["alpine:latest"]
+    image
+}
+
+struct ImageTimes { answer: Vec<f64> = [], end: Vec<f64> = [], instructions: Vec<f64> = [] }
+
+fn ImageTimes.start(mut times: ImageTimes, p: Program) needs { Machine } fails { Failure } {
+    let usage = measure(p, "")?
+    let .Some(line) = usage.line("ready") else { fail bad("container did not print ready") }
+    if usage.out != "ready\n" { fail bad("unexpected container output") }
+    times.answer.push(line.at)
+    times.end.push(usage.ms)
+    if usage.minstr is .Some(count) { times.instructions.push(count) }
+}
+
+fn ImageTimes.report(times: ImageTimes, name: str) needs { std.sys.Stdio } {
+    let count = if times.instructions.is_empty() { "unavailable" } else { "${fixed(median(times.instructions), 1)} million" }
+    say("container: $name median of ${times.answer.len()} to first output ${fixed(median(times.answer), 2)} ms, exit ${fixed(median(times.end), 2)} ms, instructions $count")
+}
+
+fn Tools.image_starts(t: Tools, compare: bool) -> f64 needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready()?
+    let dir = temporary()?
+    defer discard(dir)
+    let store = Store { root: "$dir/store" }
+    let image = alpine(store)?
+    let blood = t.other(["run", "--pull", "never", "alpine", "/bin/echo", "ready"])?.set("BLOOD_IMAGE_STORE", store.root)
+    let go = program(t.build("golinux-oci"), ["--image", "$dir/alpine.tar", "$dir/converted"])
+    if compare {
+        let archive = image.save() catch { e => fail runtime_error(e) }
+        write_bytes("$dir/alpine.tar", archive)?
+        run(t.go(["build", "-o", go.path.clone(), "."]).in_dir(t.at("harness/programs/golinux")) )?
+    }
+    // The guest always starts fresh. Both tools begin with a local image.
+    let first = ImageTimes {}
+    first.start(blood)?
+    first.report("blood-linux first local start")
+    if compare { let _ = measure(go, "")? }
+    let (a, b) = (ImageTimes {}, ImageTimes {})
+    for i in 0..11 {
+        if compare && i % 2 == 1 { b.start(go)? }
+        a.start(blood)?
+        if compare && i % 2 == 0 { b.start(go)? }
+    }
+    a.report("blood-linux")
+    if !compare { return 0.0 }
+    b.report("go-linux")
+    let ratio = median(a.answer) / median(b.answer)
+    say("container: ratio of median time to first output ${fixed(ratio, 3)}")
+    ratio
+}
