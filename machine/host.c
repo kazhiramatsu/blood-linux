@@ -22,8 +22,8 @@
 enum { OK = 0, AGAIN = 6, BADF = 8, INVAL = 28, NOENT = 44, NOTDIR = 54, ROFS = 69 };
 enum { PREOPEN = 3, INITRD = 4 };
 
-static const uint8_t *initrd;
-static size_t initrd_size, initrd_at;
+static const uint8_t *initrd, *image;
+static size_t initrd_size, initrd_at, prefix_size;
 static int initrd_open, input_ended;
 // The initramfs of unkernel turns random addresses off, so that programs find the code again that was translated for earlier ones.
 // `norandmaps` does that for the program that turns them off, too. `kw.aslr=1` in place of it turns them on.
@@ -87,6 +87,21 @@ __attribute__((constructor)) static void begin(void) {
         if (p != MAP_FAILED) { initrd = p; initrd_size = (size_t)s.st_size; }
     }
     close(f);
+    prefix_size = initrd_size;
+    // The harness has already checked this exact open file. Its name may
+    // have been replaced in the store since then. Never reopen it by name.
+    const char *part = getenv("LINUX_IMAGE_FD");
+    if (!part || !*part) return;
+    if ((part[0] != '3' && part[0] != '4') || part[1] != ':' || !initrd) exit(2);
+    f = part[0] - '0';
+    char *end;
+    unsigned long size = strtoul(part + 2, &end, 10);
+    if (*end || !size || size > (512u << 20) || size > SIZE_MAX - prefix_size ||
+        fstat(f, &s) || !S_ISREG(s.st_mode) || s.st_size != (off_t)size) exit(2);
+    image = mmap(NULL, size, PROT_READ, MAP_PRIVATE | ALL_AT_ONCE, f, 0);
+    close(f);
+    if (image == MAP_FAILED) exit(2);
+    initrd_size += size;
 }
 
 // The kernel's data, as the harness has written it: how many pieces there are, the address and the size of each, and then all of
@@ -211,7 +226,12 @@ int32_t wasm2blood_fd_read(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, ui
             }
         } else {
             got = initrd_size - initrd_at < size ? (uint32_t)(initrd_size - initrd_at) : size;
-            memcpy(to, initrd + initrd_at, got);
+            // The guest sees a single archive even if a read straddles
+            // the boundary between the fresh prefix and the user image.
+            size_t first = initrd_at < prefix_size ? prefix_size - initrd_at : 0;
+            if (first > got) first = got;
+            if (first) memcpy(to, initrd + initrd_at, first);
+            if (first < got) memcpy(to + first, image + (initrd_at + first - prefix_size), got - first);
             initrd_at += got;
         }
         total += got;
@@ -225,7 +245,8 @@ int32_t wasm2blood_fd_read(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, ui
 int32_t wasm2blood_fd_close(int32_t fd) {
     if (fd != INITRD || !initrd_open) return BADF;
     initrd_open = 0;
-    drop(initrd, initrd + initrd_size);
+    drop(initrd, initrd + prefix_size);
+    if (image) drop(image, image + (initrd_size - prefix_size));
     return OK;
 }
 

@@ -25,11 +25,14 @@ runs:
         command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
         sudo sysctl -w kernel.perf_event_paranoid=2
         # A compiler diagnostic can quote the translated kernel.
-        ./harness.sh measure "${notes[@]}" --out "$out" > "$RUNNER_TEMP/measure.log" 2>&1 || {
-          grep -aE '^(error|failed):' "$RUNNER_TEMP/measure.log" | cut -c1-160 | head
-          exit 1
-        }
-        grep -aE '^(sessions|images|dockerfile|docker-cli|postgres|container):' "$RUNNER_TEMP/measure.log" | cut -c1-180
+        result=0
+        ./harness.sh measure "${notes[@]}" --out "$out" > "$RUNNER_TEMP/measure.log" 2>&1 || result=$?
+        # Keep completed comparisons visible if a later check fails.
+        grep -aE '^(sessions|images|dockerfile|docker-cli|postgres|container):' "$RUNNER_TEMP/measure.log" | cut -c1-180 || true
+        if test "$result" != 0; then
+          grep -aE '^(error|failed):' "$RUNNER_TEMP/measure.log" | cut -c1-160 | head || true
+          exit "$result"
+        fi
 
     - name: Show the result
       if: always()

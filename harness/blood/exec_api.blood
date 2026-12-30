@@ -28,8 +28,8 @@ fn Engine.prepare_exec(s: Engine, c: Record, q: Request) needs { Machine, std.os
     let id = linux.hash_text("${c.id}-${std.perf.now_ns()}-${std.os.current_pid()}")[7..71].clone()
     let dir = "${s.state}/x-$id"
     std.os.mkdir(dir, 448) catch { e => fail os_problem(e) }
-    write_bytes("$dir/config", q.body)?
-    write_text("$dir/container", c.id)?
+    state_file("$dir/config", q.body)?
+    state_file("$dir/container", std.bytes.of_str(c.id))?
     reply(201, "{\"Id\":\"$id\"}")?
 }
 

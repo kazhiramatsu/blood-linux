@@ -87,7 +87,7 @@ priv fn profile_direct(revs: [Revision], dir: str) needs { Machine, std.os.Libc 
     paired_report("direct load", samples[0].load, samples[1].load)?
     paired_report("first local start", samples[0].first, samples[1].first)?
     paired_report("load plus first start", samples[0].total, samples[1].total)?
-    for (op, count) in [("start", 21u64), ("exec", 5u64), ("build", 9u64)] {
+    for (op, count) in [("start", 21u64), ("exec", 21u64), ("build", 9u64)] {
         let samples = [ImageTimes {}, ImageTimes {}]
         let wanted = ""
         for i in 0..count+1 {

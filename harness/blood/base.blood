@@ -73,7 +73,11 @@ pub struct Program {
     isolated: bool = false
     /// A Unix socket passed as stdin and stdout to a single request handler.
     connection: i32 = -1
+    /// The verified image remains open in the caller until spawn returns.
+    image_fd: i32 = -1
 }
+
+fn Program.image_target(p: Program) -> i32 { if p.image_fd == 3 { 4 } else { 3 } }
 
 fn program(path: str, arguments: Vec<str>) -> Program { Program { path: path.clone(), arguments: arguments.clone() } }
 
