@@ -211,10 +211,11 @@ priv fn Svg.panel(mut s: Svg, t: Theme, rows: Vec<Row>, left: f64, p: Panel) {
 /// pair within its row and show both medians alongside the ratio.
 fn containers(t: Theme, r: Results) -> Option<str> {
     let native = r.number("docker.enabled") == .Some(1.0)
-    let svg = Svg.new(t, if native { 744.0 } else { 400.0 }, "Alpine and PostgreSQL containers (shorter is better)",
+    let height = 72.0 + 34.0 * CONTAINER_OPS.len().to_f64()
+    let svg = Svg.new(t, 56.0 + if native { height * 2.0 } else { height }, "Alpine and PostgreSQL containers (shorter is better)",
         "Median times on one runner. The reference line marks equal time. A ratio below 1 means blood-linux is faster.")
     if !svg.container_panel(t, r, "golinux", 68.0) { return .None }
-    if native && !svg.container_panel(t, r, "docker", 412.0) { return .None }
+    if native && !svg.container_panel(t, r, "docker", 68.0 + height) { return .None }
     .Some(Svg.finish(move svg))
 }
 

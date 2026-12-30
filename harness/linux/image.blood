@@ -118,8 +118,11 @@ pub fn Image.from_config(move config: Blob) -> Image fails { Error } {
 
 pub fn Image.files(image: Image) -> Tree fails { Error } {
     if image.diffs.len() != image.layers.len() { fail invalid("layer count does not match rootfs.diff_ids") }
-    let tree = Tree.empty()
-    for i in 0..image.layers.len() {
+    image.extend(Tree.empty())?
+}
+
+priv fn Image.extend(image: Image, move tree: Tree) -> Tree fails { Error } {
+    for i in tree.layers.len()..image.layers.len() {
         let raw = expand(image.layers[i].bytes, MAX_TAR - tree.bytes)?
         if digest(raw) != image.diffs[i] { fail invalid("uncompressed layer digest mismatch at layer $i") }
         tree.apply(move raw)?
@@ -146,4 +149,41 @@ pub fn layer(move bytes: Vec<u8>) -> Blob {
 pub fn Image.single(spec: Config, move tar: Vec<u8>) -> Image {
     let id = digest(tar)
     Image.new(spec, [layer(move tar)], [id])
+}
+
+/// One immutable base per build. A stage may add layers or runtime mount points
+/// to its own copy. Neither can enter the base shared with a later stage.
+pub struct BuildTree {
+    base: Tree = Tree.empty()
+    blobs: Vec<str> = []
+    diffs: Vec<str> = []
+}
+
+priv fn BuildTree.matches(cache: BuildTree, image: Image) -> bool {
+    if cache.diffs.is_empty() || cache.diffs.len() > image.layers.len() { return false }
+    for i in 0..cache.diffs.len() {
+        if image.diffs[i] != cache.diffs[i] || image.layers[i].info.id != cache.blobs[i] { return false }
+    }
+    true
+}
+
+pub fn BuildTree.files(mut cache: BuildTree, image: Image) -> Tree fails { Error } {
+    if image.diffs.len() != image.layers.len() { fail invalid("layer count does not match rootfs.diff_ids") }
+    if cache.matches(image) {
+        for i in 0..cache.diffs.len() { image.layers[i].info.check(image.layers[i].bytes)? }
+        return image.extend(cache.base.clone())?
+    }
+    let tree = image.files()?
+    // Keep retained layer data bounded even for long multi-stage builds.
+    if !image.layers.is_empty() && tree.bytes <= 64 * 1048576 {
+        let ids: Vec<str> = []
+        for layer in image.layers {
+            layer.info.check(layer.bytes)?
+            ids.push(layer.info.id.clone())
+        }
+        cache.base = tree.clone()
+        cache.blobs = move ids
+        cache.diffs = image.diffs.clone()
+    }
+    tree
 }
