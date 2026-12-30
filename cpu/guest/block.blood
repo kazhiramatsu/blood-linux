@@ -208,7 +208,13 @@ fn effect(w: u32, host: u32, r: u32) -> Effect {
         if index_of(w) != 0 { return Effect { last: bits(w, 26, 1) == 0 && bits(w, 22, 2) != 0 && rd == r && r != 31 } }
         return Effect { stop: true }
     }
-    if !a.fp && !a.writes && r != 31 && (rd == r || a.pair && bits(w, 10, 5) == r) { return Effect { last: true } }
+    access_effect(w, a, r)
+}
+
+/// The lookahead for a run has already decoded its loads and stores.
+@inline
+priv fn access_effect(w: u32, a: Access, r: u32) -> Effect {
+    if !a.fp && !a.writes && r != 31 && (bits(w, 0, 5) == r || a.pair && bits(w, 10, 5) == r) { return Effect { last: true } }
     if a.changes() && bits(w, 5, 5) == r { return Effect { by: a.n } }
     Effect {}
 }
@@ -238,12 +244,14 @@ fn run_of(m: [u8], page: u64, mut p: [u32], b: Block, w: u32, a: Access) -> Run 
     let low = a.offset()
     let high = low + a.bytes().to_i64()
     let writes = a.writes
-    let moved: i64 = 0
-    let count: u32 = 0
+    let first = access_effect(w, a, rn)
+    if first.last { return Run {} }
+    let moved = first.by
+    let count: u32 = 1
     let last = b.pc
-    let pc = b.pc
+    let pc = b.pc + 4
     let left = MOST_IN_BLOCK - b.done
-    while left > 0 {
+    while left > 1 && pc & 4095 != 0 {
         let v = read(m, page, mut p, b, pc)
         let one = access_of(v)
         if one.ok && bits(v, 5, 5) == rn {
@@ -258,11 +266,10 @@ fn run_of(m: [u8], page: u64, mut p: [u32], b: Block, w: u32, a: Access) -> Run 
             count += 1
             last = pc
         }
-        let e = effect(v, b.host, rn)
+        let e = if one.ok { access_effect(v, one, rn) } else { effect(v, b.host, rn) }
         if e.stop || e.last { break }
         moved += e.by
         pc += 4
-        if pc & 4095 == 0 { break }
         left -= 1
     }
     Run { ok: count >= 2, low, high, writes, last }
