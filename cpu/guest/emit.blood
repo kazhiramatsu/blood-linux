@@ -56,7 +56,7 @@ const SLOTS: u32 = 512
 const SLOT_COUNT: u32 = 4000
 /// Two checked mappings for aligned stack accesses, one for each direction.
 /// Each holds a guest page number and its host displacement.
-const STACK_PAIR: u32 = SLOTS + SLOT_COUNT * 8
+const STACK_PAIR: u32 = 368
 /// Pairs for reading and pairs for writing: the page, and what to add to get an address of the host.
 const TLB: u32 = 32768
 const TLB_ENTRIES: u64 = 4096
