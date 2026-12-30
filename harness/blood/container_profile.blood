@@ -55,15 +55,50 @@ priv fn Revision.direct(rev: Revision, dir: str, op: str, mut samples: ImageTime
     ""
 }
 
+/// Keep the trial order. The median of pairwise ratios can differ from
+/// the ratio of medians when the runner changes speed during a job.
+@derive(Copy)
+priv struct PairedTimes { faster: u64 = 0, tied: u64 = 0, slower: u64 = 0, middle: f64 = 0.0 }
+
+priv fn paired_times(a: [f64], b: [f64], label: str) -> PairedTimes fails { Failure } {
+    if a.len() == 0 || a.len() != b.len() { fail bad("incomplete pair for $label") }
+    let times = PairedTimes {}
+    let ratios: Vec<f64> = []
+    for i in 0..a.len() {
+        if !(a[i] > 0.0 && b[i] > 0.0 && std.f64.is_finite(a[i]) && std.f64.is_finite(b[i])) {
+            fail bad("invalid time in pair ${i + 1} for $label")
+        }
+        if b[i] < a[i] { times.faster += 1 } else if b[i] == a[i] { times.tied += 1 } else { times.slower += 1 }
+        ratios.push(b[i] / a[i])
+    }
+    times.middle = median(ratios)
+    times
+}
+
+test "paired profiles preserve sample order, count ties and reject invalid times" {
+    let a: Vec<f64> = [10.0, 2.0, 20.0, 3.0, 40.0]
+    let b: Vec<f64> = [5.0, 1.0, 10.0, 33.0, 40.0]
+    let p = paired_times(a, b, "test")?
+    assert p.faster == 3 && p.tied == 1 && p.slower == 1 && p.middle == 0.5
+    assert median(a) == median(b)
+    for wrong in [0.0f64, -1.0, std.f64.INFINITY, std.f64.NAN] {
+        let invalid = try { let _ = paired_times([1.0], [wrong], "test")?; false } catch { _ => true }
+        assert invalid
+    }
+    let missing = try { let _ = paired_times([1.0], [1.0, 2.0], "test")?; false } catch { _ => true }
+    assert missing
+}
+
 priv fn paired_report(label: str, a: ImageTimes, b: ImageTimes) needs { std.sys.Stdio } fails { Failure } {
-    if a.ms.len() != b.ms.len() || a.ms.is_empty() { fail bad("incomplete pair for $label") }
+    let pairs = paired_times(a.ms, b.ms, label)?
     let r = Results.new()
     a.report("before", "before $label", mut r)
     b.report("after", "after $label", mut r)
     let ratio = median(b.ms) / median(a.ms)
-    let count = if a.instructions.is_empty() || b.instructions.is_empty() { "unavailable" }
+    let count = if a.instructions.is_empty() || a.instructions.len() != b.instructions.len() { "unavailable" }
         else { fixed(median(b.instructions) / median(a.instructions), 4) }
     say("container: $label after/before time ${fixed(ratio, 4)}, instructions $count")
+    say("container: $label paired time median ${fixed(pairs.middle, 4)}, faster ${pairs.faster}, tied ${pairs.tied}, slower ${pairs.slower}")
 }
 
 priv fn profile_imports(revs: [Revision], dir: str, count: u64) needs { Machine, std.os.Libc } fails { Failure } {
@@ -330,7 +365,7 @@ priv fn profile_initdb(t: Tools, base: str, revs: [Revision]) needs { Machine, s
     defer hw.close()
     let pg = [PgTimes {}, PgTimes {}]
     let whole = [ImageTimes {}, ImageTimes {}]
-    for i in 0..5 {
+    for i in 0..11 {
         for k in 0..2 {
             let j = (i + k) % 2
             let machine = if j == 0 { before } else { t }
