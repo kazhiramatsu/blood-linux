@@ -290,16 +290,23 @@ fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: 
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let half: u32 = if writes { 1 } else { 0 }
-    if from == SP && (n & 15) + size.to_i64() <= 16 {
-        // SP stays aligned. A span inside one group of 16 bytes cannot
-        // cross a page, even when the displacement is negative.
+    if from == SP {
+        // Within a group of 16 aligned bytes only the page tag
+        // matters. Check both ends of every wider interval.
         let pair = guest.STACK_PAIR + half * 16
         if n == 0 { copy_to(mut c, mut b.o, T1, SP) }
         else { ins(mut c, mut b.o, LEA, true, T1, near(SP, n)) }
-        with_number(mut c, mut b.o, AND, true, reg(T1), -4096)
-        ins(mut c, mut b.o, CMP, true, T1, state(pair))
-        let _miss = jump_if(mut c, mut b.o, NOT_ZERO, 0)
-        part(mut p, mut b, if writes { guest.MISS_WRITE } else { guest.MISS_READ }, b.pc, b.done, from, n, size | (guest.STACK_PAIR / 8) << 16)
+        slot = guest.STACK_PAIR / 8
+        if (n & 15) + size.to_i64() <= 16 {
+            with_number(mut c, mut b.o, AND, true, reg(T1), -4096)
+            ins(mut c, mut b.o, CMP, true, T1, state(pair))
+            let _miss = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+        } else {
+            ins(mut c, mut b.o, SUB, true, T1, state(pair))
+            with_number(mut c, mut b.o, CMP, true, reg(T1), 4096 - size.to_i64())
+            let _miss = jump_if(mut c, mut b.o, ABOVE, 0)
+        }
+        part(mut p, mut b, if writes { guest.MISS_WRITE } else { guest.MISS_READ }, b.pc, b.done, from, n, size | slot << 16)
         load(mut c, mut b.o, to, pair + 8)
         if !split { ins(mut c, mut b.o, LEA, true, to, sum(to, SP, 0, n)) }
         return
@@ -893,9 +900,11 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
                 let half: u32 = if why == guest.MISS_WRITE { 16 } else { 0 }
                 place(mut c, mut b.o, T1, va)
                 copy_to(mut c, mut b.o, T2, va)
-                with_number(mut c, mut b.o, AND, true, reg(T2), -4096)
-                ins(mut c, mut b.o, CMP, true, T2, state_by(T1, 0, guest.TLB + half))
-                let miss = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+                let size = p[at + guest.PART_SIZE] & 4095
+                ins(mut c, mut b.o, SUB, true, T2, state_by(T1, 0, guest.TLB + half))
+                with_number(mut c, mut b.o, CMP, true, reg(T2), 4096 - size.to_i64())
+                let miss = jump_if(mut c, mut b.o, ABOVE, 0)
+                ins(mut c, mut b.o, MOV, true, T2, state_by(T1, 0, guest.TLB + half))
                 store(mut c, mut b.o, T2, guest.STACK_PAIR + half)
                 ins(mut c, mut b.o, MOV, true, T2, state_by(T1, 0, guest.TLB + half + 8))
                 store(mut c, mut b.o, T2, guest.STACK_PAIR + half + 8)

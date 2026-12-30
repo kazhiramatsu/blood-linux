@@ -54,6 +54,7 @@ const NOBODYS: u32 = 504
 /// For each access in the code, as long as there are enough: the address of the TLB's pair that it needed last.
 const SLOTS: u32 = 512
 const SLOT_COUNT: u32 = 4000
+const DIRECT_WORDS: u32 = 256
 /// Two checked mappings for aligned stack accesses, one for each direction.
 /// Each holds a guest page number and its host displacement.
 const STACK_PAIR: u32 = 368
@@ -510,12 +511,31 @@ priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u
         found[i] = o.at
         put(mut c, mut o, 0xb4000000 | T2)
     }
-    // Nowhere yet. The walk fills the first place.
+    // A direct pair will be filled by the next miss after a walk.
+    let end = (SLOTS + DIRECT_WORDS * 8).to_i64()
+    add_number(mut c, mut o, T2, T1, -end)
+    put(mut c, mut o, 0xb7f80000 | T2) // tbnz T2, #63
+    let _direct = aim(mut c, o.at - 1, inside)
     place(mut c, mut o, b, a, false)
     if writes { add_number(mut c, mut o, b, b, 16) }
     put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b) // str b, [ST, T1]
     jump(mut c, mut o, inside)
     for i in 0u64..2u64 { let _found = aim(mut c, found[i], o.at) }
+    add_number(mut c, mut o, T2, T1, -end)
+    let pointer = o.at
+    put(mut c, mut o, 0xb6f80000 | T2)
+    // The first page was in the pair when the check failed. Let the
+    // ordinary miss path handle the second page.
+    put(mut c, mut o, 0xca600000 | a << 16 | 12 << 10 | T0 << 5 | T2)
+    put(mut c, mut o, 0xb4000000 | T2)
+    let _crossing = aim(mut c, o.at - 1, failed)
+    put(mut c, mut o, 0xaa6003e0 | a << 16 | 12 << 10 | T2)
+    put(mut c, mut o, 0xf9400400 | b << 5 | T0)
+    add(mut c, mut o, b, ST, T1, 0)
+    put(mut c, mut o, 0xa9000000 | T0 << 10 | b << 5 | T2)
+    let retry = o.at
+    put(mut c, mut o, 0x14000000)
+    let _pointer = aim(mut c, pointer, o.at)
     put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b)
     sub(mut c, mut o, T0, T0, b)
     // The slot was right: the access goes on into the next page or is not a multiple of its size.
@@ -534,6 +554,7 @@ priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u
     let limit = o.at
     put(mut c, mut o, 0xb5000000 | T0)
     let _near = aim(mut c, next, o.at)
+    let _retry = aim(mut c, retry, o.at)
     load(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)

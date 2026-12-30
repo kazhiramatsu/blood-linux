@@ -474,10 +474,9 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
             slot += 1
         }
     } else if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
-        // The table base can be formed independently of the address hash.
-        put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | ST << 5 | T2)
         number_of(mut c, mut b.o, T1, va)
-        add(mut c, mut b.o, T1, T2, T1, 5)
+        add(mut c, mut b.o, T1, ST, T1, 5)
+        put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
         put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
         sub(mut c, mut b.o, T1, va, T1)
         if size > 1 {
@@ -489,10 +488,23 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
             add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64())
         }
         put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
+    } else if !busy && (!masked || size == 1) {
+        // Direct pairs cache an inverted page number, making zero an
+        // invalid tag even before the first invalidation.
+        let key = ((b.pc >> 2 ^ b.pc >> 12) & (DIRECT_WORDS / 4 - 1).to_u64()).to_u32()
+        slot = SLOTS / 8 + key * 4 + half * 2
+        load(mut c, mut b.o, T1, slot * 8)
+        load(mut c, mut b.o, T2, slot * 8 + 8)
+        if size > 1 {
+            add_number(mut c, mut b.o, RUN, va, (size - 1).to_i64())
+            put(mut c, mut b.o, 0xca600000 | RUN << 16 | 12 << 10 | T1 << 5 | RUN)
+        }
+        put(mut c, mut b.o, 0xca600000 | va << 16 | 12 << 10 | T1 << 5 | T1)
+        if size > 1 { put(mut c, mut b.o, 0xaa000000 | RUN << 16 | T1 << 5 | T1) }
     } else {
         // Those of the two halves of the TLB are never mixed: what may be read may not always be written.
         let n = b.slot + ((b.slot ^ half) & 1)
-        if n >= SLOT_COUNT { n = half }
+        if n < DIRECT_WORDS || n >= SLOT_COUNT { n = DIRECT_WORDS + half }
         b.slot = n + 1
         slot = SLOTS / 8 + n
         load(mut c, mut b.o, T1, slot * 8)
