@@ -2,6 +2,7 @@
 namespace harness
 
 // Docker Official Image postgres:16-alpine, Linux arm64 manifest.
+const PG_INIT: str = "--encoding=UTF8 --locale=C --auth-local=trust --auth-host=scram-sha-256"
 const POSTGRES: str = "sha256:0c39272ad29a6727398a3544a91ccdcc54752fd9224c56c9554638a8c02b8fac"
 
 /// An independent session keeps the server running while probes use other
@@ -72,6 +73,14 @@ fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgT
     if result != "postgres|postgres|16|5432" { fail bad("unexpected PostgreSQL server identity") }
     times.connect.push(elapsed_ms(connected))
     times.sql.push(elapsed_ms(began))
+    // A local relay must not silently bypass password authentication.
+    let accepted = try { let _ = host_query("wrong-$password", port, "SELECT 1")?; true } catch {
+        Failure { message } => {
+            if !message.contains("password authentication failed") { fail bad("could not verify PostgreSQL authentication") }
+            false
+        }
+    }
+    if accepted { fail bad("PostgreSQL accepted a wrong password") }
 }
 
 priv fn query_database(c: Container, dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine, std.os.Libc } fails { Failure } {
@@ -95,7 +104,7 @@ priv fn query_database(c: Container, dir: str, port: u64, password: str, began: 
     say("postgres: clean shutdown")
 }
 
-fn Tools.postgres(t: Tools, count: u64, mut r: Results) needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.postgres(t: Tools, count: u64, compare: bool, mut r: Results) needs { Machine, std.os.Libc } fails { Failure } {
     if count == 0 || count > 30 { fail bad("repeat must be between 1 and 30") }
     t.ready()?
     let dir = temporary()?
@@ -103,11 +112,22 @@ fn Tools.postgres(t: Tools, count: u64, mut r: Results) needs { Machine, std.os.
     let store = Store { root: "$dir/images" }
     say("postgres: loading postgres:16-alpine for linux/arm64 at $POSTGRES")
     let fetch = std.perf.now_ns()
-    let name = database_image(store)?.tags[0].clone()
+    let image = database_image(store)?
+    let name = image.tags[0].clone()
     say("postgres: pull and verify ${fixed(elapsed_ms(fetch), 1)} ms (excluded from starts)")
     let times = PgTimes {}
+    let other = PgTimes {}
+    let archive = "$dir/postgres.tar"
+    let cache = "$dir/converted"
+    if compare {
+        t.build_go_image()?
+        write_bytes(archive, image.save() catch { e => fail runtime_error(e) })?
+        run(program(t.build("golinux-oci"), ["load", archive.clone(), cache.clone()]))?
+    }
     for i in 0..count {
+        if compare && i % 2 == 0 { t.go_database(archive, cache, 25532 + i, mut other)? }
         t.database_once(store, name, 25432 + i, mut times)?
+        if compare && i % 2 == 1 { t.go_database(archive, cache, 25532 + i, mut other)? }
         say("postgres: trial ${i+1}: mounted ${fixed(times.mounted[i], 1)} ms, accepting ${fixed(times.ready[i], 1)} ms, first SQL ${fixed(times.sql[i], 1)} ms")
     }
     say("postgres: median of $count: image to mount ${fixed(median(times.mounted), 1)} ms, from server launch to ready ${fixed(median(times.init), 1)} ms")
@@ -118,6 +138,7 @@ fn Tools.postgres(t: Tools, count: u64, mut r: Results) needs { Machine, std.os.
     r.set("postgres.ready.ms", median(times.ready))
     r.set("postgres.sql.ms", median(times.sql))
     r.set("postgres.connect.ms", median(times.connect))
+    if compare { compare_databases(times, other, "image", "golinux", mut r) }
 }
 
 fn pg_command() -> Vec<str> {
@@ -132,7 +153,7 @@ priv fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut ti
     let password = linux.hash_text("$dir-${std.perf.now_ns()}")[7..39].clone()
     let cmd = image.spec.command(linux.Command {
         args: pg_command()
-        env: ["POSTGRES_PASSWORD=$password", "POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale=C"]
+        env: ["POSTGRES_PASSWORD=$password", "POSTGRES_INITDB_ARGS=$PG_INIT"]
         user: ""
     }, .None) catch { e => fail runtime_error(e) }
     let resources = Resources { memory_mib: 1024 }
@@ -146,4 +167,26 @@ priv fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut ti
     defer reap_process(child)
     say("postgres: started the image entrypoint in blood-linux")
     query_database(c, dir, port, password, began, mut times) catch { Failure { message } => { pg_diagnostics(dir); fail bad(message) } }
+}
+
+fn compare_databases(a: PgTimes, b: PgTimes, key: str, other: str, mut r: Results) needs { std.sys.Stdio } {
+    image_pair(ImageTimes { ms: a.ready.clone() }, ImageTimes { ms: b.ready.clone() }, "$key.ready", "PostgreSQL TCP ready", other, mut r)
+    image_pair(ImageTimes { ms: a.sql.clone() }, ImageTimes { ms: b.sql.clone() }, "$key.query", "PostgreSQL first query", other, mut r)
+    image_pair(ImageTimes { ms: a.connect.clone() }, ImageTimes { ms: b.connect.clone() }, "$key.connect", "psql connect and query", other, mut r)
+}
+
+priv fn Tools.go_database(t: Tools, archive: str, cache: str, port: u64, mut times: PgTimes) needs { Machine, std.os.Libc } fails { Failure } {
+    let dir = temporary()?
+    defer discard(dir)
+    let password = linux.hash_text("$dir-${std.perf.now_ns()}")[7..39].clone()
+    let p = program(t.build("golinux-oci"), ["postgres", archive.clone(), cache.clone(), dir.clone(), "$port"])
+        .with(pg_command()).set("POSTGRES_PASSWORD", password).set("POSTGRES_INITDB_ARGS", PG_INIT)
+    let began = std.perf.now_ns()
+    let child = talk(p)?
+    probe_database(dir, port, password, began, mut times) catch {
+        Failure { message } => { reap_process(child); fail bad("go-linux: $message") }
+    }
+    child.type_in("x")
+    let (exit, _) = child.finish(false)?
+    if exit != .Code(0) { fail bad("go-linux PostgreSQL did not shut down cleanly") }
 }

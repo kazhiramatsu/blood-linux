@@ -54,14 +54,18 @@ fn ImageTimes.record(mut times: ImageTimes, usage: Usage, ms: f64) {
     if usage.minstr is .Some(count) { times.instructions.push(count) }
 }
 
-fn ImageTimes.start(mut times: ImageTimes, p: Program) needs { Machine } fails { Failure } {
-    let usage = measure(p, "")?
+priv fn Usage.ready_at(usage: Usage) -> f64 fails { Failure } {
     let .Some(line) = usage.line("ready") else { fail bad("container did not print ready") }
     if usage.out != "ready\n" { fail bad("unexpected container output") }
-    times.record(usage, line.at)
+    line.at
 }
 
-priv fn exec_times(output: str) -> Vec<f64> fails { Failure } {
+fn ImageTimes.start(mut times: ImageTimes, p: Program) needs { Machine } fails { Failure } {
+    let usage = measure(p, "")?
+    times.record(usage, usage.ready_at()?)
+}
+
+fn exec_times(output: str) -> Vec<f64> fails { Failure } {
     let values: Vec<f64> = []
     for line in output.lines() {
         if !line.starts_with("exec ") { fail bad("unexpected exec timing output") }
@@ -94,25 +98,66 @@ fn image_pair(a: ImageTimes, b: ImageTimes, key: str, label: str, other: str, mu
     say("container: $label time ratio blood-linux/$other ${fixed(median(a.ms) / median(b.ms), 4)}")
 }
 
-priv fn Tools.image_trial(t: Tools, dir: str, op: str, engine: str, round: u64, mut times: ImageTimes) -> str needs { Machine, std.os.Libc } fails { Failure } {
+/// The cost of preparing an image can fall in either load or run. Keep the
+/// individual medians and the median of their sums on the same trials.
+struct Imports { load: ImageTimes = ImageTimes {}, first: ImageTimes = ImageTimes {}, total: ImageTimes = ImageTimes {} }
+
+fn Imports.record(mut t: Imports, load: Usage, run: Program) needs { Machine } fails { Failure } {
+    t.append(load, measure(run, "")?)?
+}
+
+priv fn Imports.append(mut t: Imports, load: Usage, first: Usage) fails { Failure } {
+    let ready = first.ready_at()?
+    t.load.record(load, load.ms)
+    t.first.record(first, ready)
+    t.total.ms.push(load.ms + ready)
+    t.total.end.push(load.ms + first.ms)
+    if load.minstr is .Some(a) && first.minstr is .Some(b) { t.total.instructions.push(a + b) }
+}
+
+fn Imports.clients_only(mut t: Imports) {
+    t.load.instructions = []
+    t.first.instructions = []
+    t.total.instructions = []
+}
+
+fn report_imports(a: Imports, b: Imports, key: str, other: str, mut r: Results) needs { std.sys.Stdio } {
+    image_pair(a.load, b.load, "$key.load", "OCI import", other, mut r)
+    image_pair(a.first, b.first, "$key.first", "first start after import", other, mut r)
+    image_pair(a.total, b.total, "$key.total", "import plus first start", other, mut r)
+}
+
+priv fn Tools.imports(t: Tools, dir: str, store: Store, mut r: Results) needs { Machine, std.os.Libc } fails { Failure } {
+    let results = [Imports {}, Imports {}]
+    for i in 0..12 {
+        for k in 0..2 {
+            let j = (i + k) % 2
+            let empty = "$dir/import-$j-$i"
+            defer discard(empty)
+            let load = if j == 0 {
+                t.other(["load", "-i", "$dir/alpine.tar"])?.set("BLOOD_IMAGE_STORE", empty)
+            } else { t.go_image("load", dir, empty) }
+            let start = if j == 0 {
+                t.other(["run", "--pull", "never", "alpine", "/bin/echo", "ready"])?.set("BLOOD_IMAGE_STORE", empty)
+            } else { t.go_image("start", dir, empty) }
+            let u = measure(load, "")?
+            let ignored = Imports {}
+            if i == 0 { ignored.record(u, start)? } else { results[j].record(u, start)? }
+            if j == 0 {
+                let loaded = Store { root: empty.clone() }
+                if loaded.resolve("alpine")? != store.resolve("alpine")? { fail bad("import changed the image ID") }
+            }
+        }
+    }
+    report_imports(results[0], results[1], "image", "golinux", mut r)
+}
+
+priv fn Tools.image_trial(t: Tools, dir: str, op: str, engine: str, mut times: ImageTimes) -> str needs { Machine, std.os.Libc } fails { Failure } {
     let blood = engine == "blood"
     let store = Store { root: "$dir/store" }
     let cli = t.other([])?.set("BLOOD_IMAGE_STORE", store.root)
     let go = t.go_image(op, dir, "$dir/converted")
     match op {
-        "load" => {
-            let empty = "$dir/import-$engine-$round"
-            defer discard(empty)
-            let p = if blood {
-                t.other(["load", "-i", "$dir/alpine.tar"])?.set("BLOOD_IMAGE_STORE", empty)
-            } else { t.go_image("load", dir, empty) }
-            let u = measure(p, "")?
-            if blood {
-                let loaded = Store { root: empty.clone() }
-                if loaded.resolve("alpine")? != store.resolve("alpine")? { fail bad("import changed the image ID") }
-            }
-            times.record(u, u.ms)
-        }
         "build" => {
             let u = measure(cli.with(["image-build", dir.clone(), engine.clone()]), "")?
             let id = u.out.trim().clone()
@@ -134,6 +179,10 @@ priv fn Tools.image_trial(t: Tools, dir: str, op: str, engine: str, round: u64, 
     ""
 }
 
+fn Tools.build_go_image(t: Tools) needs { Machine } fails { Failure } {
+    run(t.go(["build", "-o", t.build("golinux-oci"), "./image"]).in_dir(t.at("harness/programs/golinux")))?
+}
+
 fn Tools.image_starts(t: Tools, mut results: Results) needs { Machine, std.os.Libc } fails { Failure } {
     t.ready()?
     let dir = temporary()?
@@ -143,20 +192,21 @@ fn Tools.image_starts(t: Tools, mut results: Results) needs { Machine, std.os.Li
     write_bytes("$dir/alpine.tar", image.save() catch { e => fail runtime_error(e) })?
     make_dir("$dir/context")?
     write_text("$dir/context/Dockerfile", image_recipe("alpine:latest"))?
-    run(t.go(["build", "-o", t.build("golinux-oci"), "./image"]).in_dir(t.at("harness/programs/golinux")))?
+    t.build_go_image()?
     // Both engines start with the same local image. For the load comparison
     // every trial gets a new empty directory, even after warmup.
     run(t.go_image("load", dir, "$dir/converted"))?
-    for (op, count) in [("load", 11u64), ("start", 11u64), ("exec", 5u64), ("build", 7u64)] {
+    t.imports(dir, store, mut results)?
+    for (op, count) in [("start", 11u64), ("exec", 5u64), ("build", 7u64)] {
         let (a, b) = (ImageTimes {}, ImageTimes {})
         let id = ""
         for i in 0..count+1 {
             let order = if i % 2 == 0 { ["blood", "golinux"] } else { ["golinux", "blood"] }
             for engine in order {
                 let warmup = ImageTimes {}
-                let got = if i == 0 { t.image_trial(dir, op, engine, i, mut warmup)? }
-                    else if engine == "blood" { t.image_trial(dir, op, engine, i, mut a)? }
-                    else { t.image_trial(dir, op, engine, i, mut b)? }
+                let got = if i == 0 { t.image_trial(dir, op, engine, mut warmup)? }
+                    else if engine == "blood" { t.image_trial(dir, op, engine, mut a)? }
+                    else { t.image_trial(dir, op, engine, mut b)? }
                 if id.is_empty() { id = got.clone() }
                 if got != id { fail bad("the build guests produced different images") }
             }
@@ -179,4 +229,18 @@ test "exec samples require every verified command and a positive elapsed time" {
     for wrong in ["", "exec 0\n", "${report}exec 1\n", "${report}unexpected\n"] {
         assert (exec_times(wrong) ?? []).is_empty()
     }
+}
+
+test "charge preparation to the same import and run, before taking medians" {
+    let times = Imports {}
+    for (load, ready) in [(1.0f64, 12.0f64), (2.0f64, 2.0f64), (11.0f64, 1.0f64)] {
+        let a = Usage { ms: load, peak_mb: 0.0, out: "", lines: [], minstr: .Some(5.0) }
+        let b = Usage { ms: ready + 1.0, peak_mb: 0.0, out: "ready\n", lines: [Heard { at: ready, text: "ready" }], minstr: .Some(7.0) }
+        times.append(a, b)?
+    }
+    assert median(times.load.ms) == 2.0 && median(times.first.ms) == 2.0
+    assert median(times.total.ms) == 12.0 && median(times.total.end) == 13.0
+    assert median(times.total.instructions) == 12.0
+    times.clients_only()
+    assert times.total.instructions.is_empty() && times.first.instructions.is_empty()
 }

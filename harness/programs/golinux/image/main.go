@@ -15,6 +15,9 @@ import (
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
+		if len(os.Args) >= 5 && os.Args[1] == "postgres" {
+			_ = os.WriteFile(os.Args[4]+"/exit", []byte("1"), 0600)
+		}
 		log.Fatal(err)
 	}
 }
@@ -31,13 +34,23 @@ func run(args []string) error {
 	if args[0] == "load" {
 		return nil
 	}
-	vm, err := linux.New(linux.Config{Image: image, CPU: linux.CPUConfig{JIT: linux.BasicBlockJIT}})
+	cfg := linux.Config{Image: image, CPU: linux.CPUConfig{JIT: linux.BasicBlockJIT}}
+	if args[0] == "postgres" {
+		cfg.Limits.MemoryBytes = 1 << 30
+		cfg.Process.Env = []string{"POSTGRES_PASSWORD=" + os.Getenv("POSTGRES_PASSWORD"), "POSTGRES_INITDB_ARGS=" + os.Getenv("POSTGRES_INITDB_ARGS")}
+	}
+	vm, err := linux.New(cfg)
 	if err != nil {
 		return err
 	}
 	defer vm.Close()
 	ctx := context.Background()
 	switch args[0] {
+	case "postgres":
+		if len(args) < 6 {
+			return fmt.Errorf("expected private directory, port and server arguments")
+		}
+		return postgres(vm, args[4], args[5:])
 	case "start":
 		cmd := vm.Command("/bin/echo", "ready")
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
@@ -86,5 +99,45 @@ func run(args []string) error {
 		return tar.Run(ctx)
 	default:
 		return fmt.Errorf("unknown operation %q", args[0])
+	}
+}
+
+// The Blood harness probes the published TCP port with the same host clients
+// on both engines, then writes to stdin to request a clean shutdown.
+func postgres(vm *linux.Machine, port string, args []string) error {
+	listener, err := vm.Publish("tcp", "127.0.0.1:"+port, "127.0.0.1:5432")
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	cmd := vm.Entrypoint(args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	if err := cmd.Start(ctx); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	stop := make(chan struct{})
+	go func() {
+		var b [1]byte
+		_, _ = os.Stdin.Read(b[:])
+		close(stop)
+	}()
+	select {
+	case <-done:
+		return fmt.Errorf("guest PostgreSQL exited before the host finished")
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-stop:
+	}
+	if err := cmd.Signal(linux.SIGINT); err != nil {
+		return err
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(30 * time.Second):
+		return fmt.Errorf("guest PostgreSQL did not shut down")
 	}
 }

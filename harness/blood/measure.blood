@@ -143,7 +143,7 @@ fn Tools.measure_all(t: Tools, notes: str, native_docker: bool) -> Results needs
             docker_cases().len()
         }
     }
-    let database = try { t.postgres(5, mut r)?; 0.0 } catch { Failure { message } => { warn("failed: PostgreSQL: $message"); 1.0 } }
+    let database = try { t.postgres(5, true, mut r)?; 0.0 } catch { Failure { message } => { warn("failed: PostgreSQL: $message"); 1.0 } }
     r.set("postgres.failed", database)
     if native_docker { t.docker_times(mut r)? }
     r

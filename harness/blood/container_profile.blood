@@ -1,0 +1,213 @@
+/// Paired experiments on two prepared checkouts in one Actions job.
+/// Each revision uses its own executable, kernel, helper and image store.
+/// No output from this experiment enters the KPI history.
+namespace harness
+
+priv struct Revision { runner: Program, store: Store, socket: str }
+
+priv fn revision(root: str, dir: str) -> Revision needs { Machine } fails { Failure } {
+    let store = Store { root: "$dir/images" }
+    if !exists("$root/target/harness.exe") || !exists("$root/target/machine/blood-linux") {
+        fail bad("build both revisions before comparing them")
+    }
+    let runner = program("$root/target/harness.exe", []).in_dir(root)
+        .set("HARNESS_ROOT", root).set("HARNESS_CWD", root)
+    make_dir(dir)?
+    Revision { runner, store, socket: "$dir/docker.sock" }
+}
+
+priv fn Revision.command(rev: Revision) -> Program {
+    rev.runner.clone().set("BLOOD_IMAGE_STORE", rev.store.root)
+}
+
+priv fn Revision.daemon(rev: Revision) -> Child needs { Machine } fails { Failure } {
+    let child = talk(rev.command().with(["dockerd", "-H", "unix://${rev.socket}"]))?
+    for _ in 0..500 {
+        if exists(rev.socket) { return child }
+        pause_ms(10)
+    }
+    stop_daemon(child)
+    fail bad("comparison daemon failed to start")
+}
+
+priv fn Revision.direct(rev: Revision, dir: str, op: str, mut samples: ImageTimes) -> str needs { Machine, std.os.Libc } fails { Failure } {
+    let p = rev.command()
+    if op == "start" {
+        samples.start(p.with(["run", "--pull", "never", "alpine", "/bin/echo", "ready"]))?
+        return ""
+    }
+    let u = match op {
+        "build" => measure(p.with(["image-build", dir.clone(), "blood"]), "")?
+        "exec" => measure(p.with(["image-exec"]), "")?
+        _ => fail bad("invalid paired operation")
+    }
+    if op == "exec" {
+        for value in exec_times(u.out)? { samples.ms.push(value) }
+        if u.minstr is .Some(n) { samples.instructions.push(n) }
+        return ""
+    }
+    samples.record(u, u.ms)
+    if op == "build" {
+        let id = u.out.trim().clone()
+        if !linux.valid_digest(id) || rev.store.resolve("built-blood")? != .Some(id.clone()) { fail bad("missing paired build result") }
+        return id
+    }
+    ""
+}
+
+priv fn paired_report(label: str, a: ImageTimes, b: ImageTimes) needs { std.sys.Stdio } fails { Failure } {
+    if a.ms.len() != b.ms.len() || a.ms.is_empty() { fail bad("incomplete pair for $label") }
+    let r = Results.new()
+    a.report("before", "before $label", mut r)
+    b.report("after", "after $label", mut r)
+    let ratio = median(b.ms) / median(a.ms)
+    let count = if a.instructions.is_empty() || b.instructions.is_empty() { "unavailable" }
+        else { fixed(median(b.instructions) / median(a.instructions), 4) }
+    say("container: $label after/before time ${fixed(ratio, 4)}, instructions $count")
+}
+
+priv fn profile_direct(revs: [Revision], dir: str) needs { Machine, std.os.Libc } fails { Failure } {
+    let samples = [Imports {}, Imports {}]
+    for i in 0..14 {
+        for k in 0..2 {
+            let j = (i + k) % 2
+            let destination = temporary()?
+            defer discard(destination)
+            let rev = revs[j]
+            let loader = rev.runner.clone().with(["load", "-i", "$dir/alpine.tar"])
+            let start = rev.runner.clone().with(["run", "--pull", "never", "alpine", "/bin/echo", "ready"])
+                .set("BLOOD_IMAGE_STORE", destination)
+            let usage = measure(loader.set("BLOOD_IMAGE_STORE", destination), "")?
+            let ignored = Imports {}
+            if i == 0 { ignored.record(usage, start)? } else { samples[j].record(usage, start)? }
+            let loaded = Store { root: destination.clone() }
+            if loaded.resolve("alpine")? != rev.store.resolve("alpine")? { fail bad("paired import changed the image ID") }
+        }
+    }
+    paired_report("direct load", samples[0].load, samples[1].load)?
+    paired_report("first local start", samples[0].first, samples[1].first)?
+    paired_report("load plus first start", samples[0].total, samples[1].total)?
+    for (op, count) in [("start", 21u64), ("exec", 5u64), ("build", 9u64)] {
+        let samples = [ImageTimes {}, ImageTimes {}]
+        let wanted = ""
+        for i in 0..count+1 {
+            for k in 0..2 {
+                let j = (i + k) % 2
+                let warm = ImageTimes {}
+                let id = if i == 0 { revs[j].direct(dir, op, mut warm)? }
+                    else { revs[j].direct(dir, op, mut samples[j])? }
+                if wanted.is_empty() { wanted = id.clone() }
+                if id != wanted { fail bad("the revisions built different images") }
+            }
+        }
+        if op == "build" {
+            for rev in revs {
+                let p = rev.command().with(["run", "--pull", "never", "built-blood"])
+                if output(p)? != "ready\n" { fail bad("incorrect output from paired build") }
+            }
+        }
+        if op == "exec" { say("container: direct exec instructions cover the complete batch including startup and warmup") }
+        paired_report("direct $op", samples[0], samples[1])?
+    }
+}
+
+priv fn cli_sample(cli: Program, op: str, dir: str) -> Usage needs { Machine } fails { Failure } {
+    let p = cli.clone()
+    let command = match op {
+        "exec" => p.with(["exec", "probe", "/bin/echo", "ready"])
+        "start" => p.with(["run", "--rm", "--pull", "never", "--network", "none", "alpine", "/bin/echo", "ready"])
+        "build" => p.with(["build", "-q", "--no-cache", "--network", "none", "-t", "profile-built", "$dir/context"])
+        _ => fail bad("invalid paired CLI operation")
+    }
+    let u = measure(command, "")?
+    if op == "build" {
+        if !linux.valid_digest(u.out.trim()) { fail bad("paired CLI build did not return an image ID") }
+    } else if u.out != "ready\n" { fail bad("incorrect CLI output") }
+    u
+}
+
+priv fn delta(a: Option<u64>, b: Option<u64>) -> Option<f64> {
+    let (before, after) = (a?, b?)
+    if after <= before { return .None }
+    .Some((after - before).to_f64() / 1e6)
+}
+
+priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
+    // The counter must precede the daemons so it also includes their workers.
+    let hw = std.perf.HwCounters.open_inherited()
+    defer hw.close()
+    let prior = revs[0].daemon()?
+    defer stop_daemon(prior)
+    let next = revs[1].daemon()?
+    defer stop_daemon(next)
+    make_dir("$dir/config")?
+    let clients = [docker_client(dir, revs[0].socket, "0"), docker_client(dir, revs[1].socket, "0")]
+    say("container: socket counters include the clients, daemons, guest processes and idle peer")
+    if suite != "postgres" {
+        for cli in clients { run(cli.clone().with(["run", "-d", "--name", "probe", "alpine", "sleep", "300"]))? }
+        for (op, count) in [("exec", 51u64), ("start", 21u64), ("build", 9u64)] {
+            let samples = [ImageTimes {}, ImageTimes {}]
+            let id = ""
+            for i in 0..count+1 {
+                for k in 0..2 {
+                    let j = (i + k) % 2
+                    let start = hw.read().instructions
+                    let u = cli_sample(clients[j], op, dir)?
+                    u.minstr = delta(start, hw.read().instructions)
+                    if op == "build" {
+                        if id.is_empty() { id = u.out.clone() }
+                        if id != u.out { fail bad("CLI image ID changed across builds") }
+                    }
+                    if i == 0 { continue }
+                    let ms = if op == "start" && u.line("ready") is .Some(line) { line.at } else { u.ms }
+                    samples[j].record(u, ms)
+                }
+            }
+            paired_report("CLI $op", samples[0], samples[1])?
+        }
+        for cli in clients {
+            if output(cli.clone().with(["run", "--rm", "profile-built"]))? != "ready\n" { fail bad("wrong CLI build output") }
+            run(cli.clone().with(["rm", "-f", "probe"]))?
+        }
+    }
+    if suite == "cli" { return }
+    let pg = [PgTimes {}, PgTimes {}]
+    let whole = [ImageTimes {}, ImageTimes {}]
+    for i in 0..5 {
+        for k in 0..2 {
+            let j = (i + k) % 2
+            let start = hw.read().instructions
+            let began = std.perf.now_ns()
+            cli_postgres(clients[j], "database-$i", 27432 + 2*i + j, "profile-postgres", mut pg[j])?
+            whole[j].ms.push(elapsed_ms(began))
+            if delta(start, hw.read().instructions) is .Some(n) { whole[j].instructions.push(n) }
+        }
+    }
+    say("container: first PostgreSQL TCP ready before ${fixed(pg[0].ready[0], 1)} ms, after ${fixed(pg[1].ready[0], 1)} ms")
+    paired_report("PostgreSQL CLI through cleanup", whole[0], whole[1])?
+    paired_report("TCP ready", ImageTimes { ms: pg[0].ready.clone() }, ImageTimes { ms: pg[1].ready.clone() })?
+    paired_report("first query", ImageTimes { ms: pg[0].sql.clone() }, ImageTimes { ms: pg[1].sql.clone() })?
+    paired_report("new connection", ImageTimes { ms: pg[0].connect.clone() }, ImageTimes { ms: pg[1].connect.clone() })?
+}
+
+fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
+    if suite != "all" && suite != "direct" && suite != "cli" && suite != "postgres" { fail bad("choose all, direct, cli or postgres") }
+    let dir = temporary()?
+    defer discard(dir)
+    let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
+    if suite != "postgres" {
+        let image = alpine(revs[0].store)?
+        revs[1].store.put(image)?
+        write_bytes("$dir/alpine.tar", image.save() catch { e => fail runtime_error(e) })?
+        make_dir("$dir/context")?
+        write_text("$dir/context/Dockerfile", image_recipe("alpine:latest"))?
+    }
+    if suite == "direct" || suite == "all" { profile_direct(revs, dir)? }
+    if suite == "direct" { return }
+    if suite != "cli" {
+        let pg = database_image(revs[0].store)?
+        pg.tags = ["profile-postgres:latest"]
+        for rev in revs { rev.store.put(pg)? }
+    }
+    profile_sockets(revs, dir, suite)?
+}
