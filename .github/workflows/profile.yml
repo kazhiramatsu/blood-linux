@@ -1,17 +1,40 @@
-name: Compare Docker Engine and blood-linux
+name: Profile
+
+# Where the time goes, for a branch whose name begins with "profile/". The numbers are in the log.
 on:
   push:
-    branches: ['profile/native']
+    branches: ['profile/**']
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Earlier commit to build on the same runner
+        type: string
+        required: true
+        default: HEAD^
+      suite:
+        description: Container operations to pair
+        type: choice
+        options: [all, direct, cli, postgres, connections, sessions, scale]
+        default: all
+      runner:
+        description: Linux host
+        type: choice
+        options: [ubuntu-24.04-arm, ubuntu-24.04]
+        default: ubuntu-24.04-arm
+
 concurrency:
-  group: blood-linux-native
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
+
 jobs:
-  test:
-    name: Native Docker Engine (linux/arm64)
+  profile:
+    if: github.event_name == 'push' && !startsWith(github.ref_name, 'profile/native')
+    name: Profile
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
@@ -21,31 +44,75 @@ jobs:
             target/machine/libkernel.a
             target/machine/kernel.stamp
           key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - name: Build the guest machine
+      - name: Install perf
         run: |
-          ./harness.sh build > "$RUNNER_TEMP/build.log" 2>&1 || {
-            grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
-            exit 1
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - run: ./harness.sh build
+      - run: ./harness.sh profile starts
+      # These take their time. The message of the commit asks for them.
+      - name: Each workload
+        if: contains(github.event.head_commit.message, 'workloads')
+        run: for name in loop clock spawn file; do echo "Run ./harness.sh profile $name"; ./harness.sh profile $name; done
+      - name: The order of functions
+        if: contains(github.event.head_commit.message, 'order')
+        timeout-minutes: 3
+        run: |
+          time ./harness.sh profile order
+          echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
+
+  containers:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/native')
+    name: Paired container measurements
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve both revisions
+        env:
+          BASELINE: 3a90c5345abfd899e5c4e21bd7aa1ea6277f64d1
+        run: |
+          before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
+          git merge-base --is-ancestor "$before" HEAD
+          echo "Before $before"
+          echo "After  $GITHUB_SHA"
+          git worktree add --detach "$RUNNER_TEMP/before" "$before"
+      - uses: ./.github/actions/tools
+      - uses: actions/cache@v6
+        with:
+          path: |
+            target/machine/libkernel.a
+            target/machine/kernel.stamp
+          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
+      - name: Build both machines on this runner
+        run: |
+          before="$RUNNER_TEMP/before"
+          build_machine() {
+            ./harness.sh build > "$RUNNER_TEMP/build-$1.log" 2>&1 || {
+              grep -aE '^(error|failed):' "$RUNNER_TEMP/build-$1.log" | cut -c1-160 | head
+              exit 1
+            }
           }
-      - name: PostgreSQL client on the host
-        run: |
-          command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
-          psql --version
-      - name: Compare builds, first output, exec and SQL with the same client
-        run: |
-          sudo sysctl -w kernel.perf_event_paranoid=2
-          readlink -f "$(command -v pg_isready)"
-          readlink -f "$(command -v psql)"
-          version=$(psql -V |awk '{ print $3 }'|cut -d. -f1)
-          export PG_BIN_DIR=/usr/lib/postgresql/$version/bin
-          "$PG_BIN_DIR/psql" -V
-          "$PG_BIN_DIR/pg_isready" -V
-          docker version
-          docker buildx version
-          result=0
-          BLOOD_ENGINE_TRACE=1 ./harness.sh docker-times > "$RUNNER_TEMP/compare.log" 2>&1 || result=$?
-          grep -aE '^(container|postgres|failed|error|engine: request failed|ERROR|#.+ERROR|Error response|docker:)' "$RUNNER_TEMP/compare.log" | cut -c1-200 | tail -85 || true
-          if test "$result" != 0; then
-            grep -aE '^engine:' "$RUNNER_TEMP/compare.log" | cut -c1-150 | tail -15 || true
+          build_machine after
+          # Only identical inputs can share the translated library. All files
+          # stay on this runner. Each checkout links its own machine.
+          if git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/host.blood harness/blood/kernel.blood harness/blood/tools.blood; then
+            mkdir -p "$before/target/machine"
+            cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
           fi
+          (cd "$before" && ./harness.sh setup && build_machine before)
+      - name: Measure interleaved trials and check outputs
+        env:
+          SUITE: all
+        run: |
+          if [[ "$SUITE" == all || "$SUITE" == postgres || "$SUITE" == connections ]]; then
+            command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          result=0
+          ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
+          grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$result"
