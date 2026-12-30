@@ -55,15 +55,50 @@ priv fn Revision.direct(rev: Revision, dir: str, op: str, mut samples: ImageTime
     ""
 }
 
+/// Keep the trial order. The median of pairwise ratios can differ from
+/// the ratio of medians when the runner changes speed during a job.
+@derive(Copy)
+priv struct PairedTimes { faster: u64 = 0, tied: u64 = 0, slower: u64 = 0, middle: f64 = 0.0 }
+
+priv fn paired_times(a: [f64], b: [f64], label: str) -> PairedTimes fails { Failure } {
+    if a.len() == 0 || a.len() != b.len() { fail bad("incomplete pair for $label") }
+    let times = PairedTimes {}
+    let ratios: Vec<f64> = []
+    for i in 0..a.len() {
+        if !(a[i] > 0.0 && b[i] > 0.0 && std.f64.is_finite(a[i]) && std.f64.is_finite(b[i])) {
+            fail bad("invalid time in pair ${i + 1} for $label")
+        }
+        if b[i] < a[i] { times.faster += 1 } else if b[i] == a[i] { times.tied += 1 } else { times.slower += 1 }
+        ratios.push(b[i] / a[i])
+    }
+    times.middle = median(ratios)
+    times
+}
+
+test "paired profiles preserve sample order, count ties and reject invalid times" {
+    let a: Vec<f64> = [10.0, 2.0, 20.0, 3.0, 40.0]
+    let b: Vec<f64> = [5.0, 1.0, 10.0, 33.0, 40.0]
+    let p = paired_times(a, b, "test")?
+    assert p.faster == 3 && p.tied == 1 && p.slower == 1 && p.middle == 0.5
+    assert median(a) == median(b)
+    for wrong in [0.0f64, -1.0, std.f64.INFINITY, std.f64.NAN] {
+        let invalid = try { let _ = paired_times([1.0], [wrong], "test")?; false } catch { _ => true }
+        assert invalid
+    }
+    let missing = try { let _ = paired_times([1.0], [1.0, 2.0], "test")?; false } catch { _ => true }
+    assert missing
+}
+
 priv fn paired_report(label: str, a: ImageTimes, b: ImageTimes) needs { std.sys.Stdio } fails { Failure } {
-    if a.ms.len() != b.ms.len() || a.ms.is_empty() { fail bad("incomplete pair for $label") }
+    let pairs = paired_times(a.ms, b.ms, label)?
     let r = Results.new()
     a.report("before", "before $label", mut r)
     b.report("after", "after $label", mut r)
     let ratio = median(b.ms) / median(a.ms)
-    let count = if a.instructions.is_empty() || b.instructions.is_empty() { "unavailable" }
+    let count = if a.instructions.is_empty() || a.instructions.len() != b.instructions.len() { "unavailable" }
         else { fixed(median(b.instructions) / median(a.instructions), 4) }
     say("container: $label after/before time ${fixed(ratio, 4)}, instructions $count")
+    say("container: $label paired time median ${fixed(pairs.middle, 4)}, faster ${pairs.faster}, tied ${pairs.tied}, slower ${pairs.slower}")
 }
 
 priv fn profile_imports(revs: [Revision], dir: str, count: u64) needs { Machine, std.os.Libc } fails { Failure } {
@@ -255,20 +290,31 @@ priv fn report_database(pg: [PgTimes]) needs { std.sys.Stdio } fails { Failure }
 
 /// Isolate image verification, mounting and guest startup from PostgreSQL
 /// initialization. Both revisions start a fresh machine for every sample.
-priv fn profile_large(revs: [Revision]) needs { Machine } fails { Failure } {
+priv fn profile_large(revs: [Revision], cold: bool) needs { Machine } fails { Failure } {
     let samples = [ImageTimes {}, ImageTimes {}]
-    for i in 0..16 {
+    let count: u64 = if cold { 11 } else { 16 }
+    for i in 0..count {
         for k in 0..2 {
             let j = (i + k) % 2
             let p = revs[j].command().with(["run", "--pull", "never", "-m", "1g", "--entrypoint", "/bin/echo", "profile-postgres", "ready"])
-            if i == 0 {
-                let cold = ImageTimes {}
-                cold.start(p)?
-                say("container: revision $j initial start from unprepared PostgreSQL image ${fixed(cold.ms[0], 2)} ms")
+            if cold {
+                // Clear only derived files in this private profile store.
+                // Leave the original layer blobs in place on both sides.
+                let store = revs[j].store
+                let .Some(id) = store.resolve("profile-postgres")? else { fail bad("missing PostgreSQL image") }
+                store.forget_prepared(id)
+                if store.has_prepared(id) { fail bad("cannot clear prepared archive") }
+                samples[j].start(p)?
+                if !store.has_prepared(id) { fail bad("missing freshly prepared archive") }
+            } else if i == 0 {
+                let first = ImageTimes {}
+                first.start(p)?
+                say("container: revision $j initial start from unprepared PostgreSQL image ${fixed(first.ms[0], 2)} ms")
             } else { samples[j].start(p)? }
         }
     }
-    paired_report("start echo in the PostgreSQL image", samples[0], samples[1])?
+    let label = if cold { "prepare PostgreSQL image and start echo" } else { "start echo in the PostgreSQL image" }
+    paired_report(label, samples[0], samples[1])?
 }
 
 /// Parse only the three fixed progress messages of a fresh initdb with
@@ -330,7 +376,7 @@ priv fn profile_initdb(t: Tools, base: str, revs: [Revision]) needs { Machine, s
     defer hw.close()
     let pg = [PgTimes {}, PgTimes {}]
     let whole = [ImageTimes {}, ImageTimes {}]
-    for i in 0..5 {
+    for i in 0..11 {
         for k in 0..2 {
             let j = (i + k) % 2
             let machine = if j == 0 { before } else { t }
@@ -429,7 +475,7 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool) needs 
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "imports", "builds", "initdb"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "imports", "builds", "initdb"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
@@ -438,7 +484,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     if suite == "snapshots" { return profile_snapshots(t, base)? }
     if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
-    let database_only = suite == "initdb" || suite == "postgres" || suite == "connections" || suite == "large"
+    let database_only = suite == "initdb" || suite == "postgres" || suite == "connections" || suite == "large" || suite == "preparation"
     if !database_only {
         let image = alpine(revs[0].store)?
         revs[1].store.put(image)?
@@ -456,6 +502,6 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         for rev in revs { rev.store.put(pg)? }
     }
     if suite == "initdb" { return profile_initdb(t, base, revs)? }
-    if suite == "large" { return profile_large(revs)? }
+    if suite == "large" || suite == "preparation" { return profile_large(revs, suite == "preparation")? }
     profile_sockets(revs, dir, suite)?
 }

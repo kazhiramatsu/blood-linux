@@ -53,6 +53,8 @@ The harness alternates which engine goes first. Network retrieval and test setup
 
 Use [Profile](.github/workflows/profile.yml) to build two checkouts on the same runner. Both revisions need a compatible `./harness.sh` command interface. Choose an ancestor as the baseline. The job checks ancestry and shares the kernel library only for matching build inputs. Each revision has its own machine, helper and private image store. Profiles never publish KPI history.
 
+Profile logs show the after/before ratio of medians, followed by the median of the individual time ratios and counts of faster, tied and slower trials. Check both. Equal medians can hide a change that wins most pairs. A single trial can dominate a small sample. For exec batches and database reconnects, samples in the same process or on the same server share state. The counts describe the observations and do not establish statistical significance.
+
 For a single optimization, push a test branch with the candidate at its tip. The parent is the baseline. Keep performance experiments on GitHub Actions.
 
 ```sh
@@ -79,8 +81,9 @@ gh run view RUN_ID --log | grep 'container:'
 | `builds` | 23 two-stage builds per revision. Check the image ID on every build and run both outputs. |
 | `sessions` | 41 batches of 31 direct command connections. Time covers a single exec. Instructions cover the whole batch including VM startup and warmup. |
 | `large` | Start `/bin/echo` in the PostgreSQL image. Check the unprepared launch separately, then compare 15 fresh VMs to isolate image work from database initialization. |
+| `preparation` | For each of 11 pairs, remove the prepared archive from both private stores, keep the OCI blobs and run `/bin/echo` in the PostgreSQL image. Check that the launch recreates the archive. This measures preparation and VM startup without running the database. |
 | `postgres` | Five fresh databases per revision. Inspect detached start, TCP readiness, first SQL, first login, 25 fresh reconnects and cleanup separately. |
-| `initdb` | Use the same instrumented harness with both machines. Alternate five fresh databases each. Check mount, bootstrap, post-bootstrap, TCP, SQL and full cleanup including instruction counts. |
+| `initdb` | Use the same instrumented harness with both machines. Alternate eleven fresh databases each. Check mount, bootstrap, post-bootstrap, TCP, SQL and full cleanup including instruction counts. |
 | `connections` | Alternate 51 fresh authenticated clients per revision after two independent servers have started. No pooling. |
 | `workloads` | Compare the six standard machine workloads on seven independent machines per revision. Verify all three rounds in each VM and compare the fastest round. Instruction counts cover the full machine lifetime. |
 | `interpreter` | Run the same six workloads with the guest JIT disabled. Check one round per VM, seven VMs per workload. |
@@ -138,8 +141,9 @@ Each row compares one change against its own baseline on an arm64 Actions runner
 | `fb68fe6` Consume the base tree on the last stage | [23 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52829201736/job/163534259697) | 91.12 → 89.62 | 366.35 → 365.12 |
 | `b39329b` Reuse the machine prefix for RUN | [23 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52831269462/job/163541324195) | 93.22 → 91.65 | 364.92 → 364.29 |
 | `cfdbb32` Verify large prepared archives in two ordered parts | [11 PostgreSQL runs through cleanup](https://github.com/kazhiramatsu/blood-linux/actions/runs/52831360867/job/163541639430) | 3795.96 → 3723.40 | 17178.82 → 17161.62 |
+| `83212ee` Borrow the verified COPY destination | [23 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52833805317/job/163549971589) | 89.68 → 86.96 | 365.01 → 363.85 |
 
-In the last experiment TCP readiness improved in all 11 pairs, with medians of 3601.37 → 3527.88 ms. Reconnect stayed close at 17.82 → 17.87 ms. The private archive check uses the same open file throughout. OCI digests still cover the original bytes.
+With `cfdbb32` TCP readiness improved in all 11 pairs, with medians of 3601.37 → 3527.88 ms. Reconnect stayed close at 17.82 → 17.87 ms. The private archive check uses the same open file throughout. OCI digests still cover the original bytes.
 
 There are costs to check on the next change. In the import experiment, import itself rose from 22.50 to 32.18 ms while the first launch fell from 50.68 to 34.47 ms. In the boot code experiment, the first launch on a new daemon took 51.01 and 52.27 ms. Keep the first sample visible. The private daemon saves code only up to the first reply from the trusted mount helper. Loaders must forget guards from the previous process, verify the pages and fall back safely when executable mapping fails.
 
