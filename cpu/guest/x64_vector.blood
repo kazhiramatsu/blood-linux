@@ -160,6 +160,7 @@ fn need_no_border(mut c: [u32], mut p: [u32], mut b: guest.Block, x: u32, double
 fn vector(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
     need_vectors(mut c, mut p, mut b)
     let top = guest.bits(w, 24, 5)
+    if w >> 24 == 0xce { return hash_large(mut c, mut b, w) }
     if top == 31 && w >> 29 == 0 { return multiply_add(mut c, mut p, mut b, w) }
     if top == 30 && guest.bits(w, 29, 2) == 0 { return scalar(mut c, mut p, mut b, w) }
     let quad = guest.bits(w, 30, 1) == 1

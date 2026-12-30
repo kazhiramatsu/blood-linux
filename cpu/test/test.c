@@ -182,8 +182,10 @@ static int registers(int pages, u32 host) {
             if (rnd() % 8 == 0) { u32 k = rnd() % 18; w = single[k].word | (w & single[k].open) | (k < 4 ? rnd() % 32 << 16 : 0); }
             // Integers in all lanes and in one: three registers, lanes that become larger or smaller, two registers, sums of all, by a lane, by a number.
             static const struct { u32 word, open; } whole[] = {{0x0e200400, 0x60df7bff}, {0x0e208400, 0x60df3bff}, {0x0e200000, 0x60dff3ff}, {0x0e200800, 0x60c1f3ff}, {0x0e300800, 0x60c1f3ff},
-                {0x0f000000, 0x60fffbff}, {0x0f000400, 0x607ffbff}, {0x5e200400, 0x20df7bff}, {0x5e208400, 0x20df3bff}, {0x5e200800, 0x20c1f3ff}, {0x5f000400, 0x207ffbff}};
-            if (rnd() % 6 == 0) { u32 k = rnd() % 11; w = whole[k].word | (w & whole[k].open); }
+                {0x0f000000, 0x60fffbff}, {0x0f000400, 0x607ffbff}, {0x5e200400, 0x20df7bff}, {0x5e208400, 0x20df3bff}, {0x5e200800, 0x20c1f3ff}, {0x5f000400, 0x207ffbff},
+                // What SHA-512 and SHA-3 have.
+                {0xce608000, 0x001f0fff}, {0xcec08000, 0x3ff}, {0xce000000, 0x003f7fff}, {0xce800000, 0x001fffff}};
+            if (rnd() % 6 == 0) { u32 k = rnd() % 15; w = whole[k].word | (w & whole[k].open); }
             // Rounding, and integers from numbers and the other way round: general registers, bits behind the point, all lanes and one.
             static const struct { u32 word, open; } turned[] = {{0x1e200000, 0x805f03ff}, {0x1e000000, 0x805fffff}, {0x1e244000, 0x004383ff}, {0x0e218800, 0x60c053ff}, {0x0e21a800, 0x60c013ff},
                 {0x5e21a800, 0x20c013ff}, {0x5e21c800, 0x20c013ff}, {0x0f00e400, 0x607f1bff}, {0x5f00e400, 0x207f1bff}};
@@ -814,9 +816,9 @@ int wasm2blood_test_all(void) {
     m = mmap(there, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (there && m != there) { printf("the memory of the record is in use\n"); return 1; }
 #if defined(__APPLE__)
-    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0); u32 host = 63;
+    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0); u32 host = 255;
 #else
-    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0); u32 host = 63;
+    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0); u32 host = 255;
 #endif
     stack_t alt = {.ss_sp = malloc(65536), .ss_size = 65536}; sigaltstack(&alt, NULL);
     struct sigaction a = {.sa_sigaction = on_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK}; sigaction(SIGILL, &a, NULL); sigaction(SIGBUS, &a, NULL); sigaction(SIGSEGV, &a, NULL);

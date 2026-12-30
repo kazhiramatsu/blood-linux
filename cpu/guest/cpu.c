@@ -229,10 +229,11 @@ void wasm2blood_guest_memory(void *at[4], uint64_t size[4]) {
 // What the processor can do, as `HOST`.
 static uint64_t features(void) {
 #if defined(__APPLE__)
-    return 1 | 2 | 4 | 8 | 16 | 32;
+    return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128;
 #else
     unsigned long has = getauxval(AT_HWCAP);
-    return (has >> 7 & 1) | (has >> 8 & 1) << 1 | (has >> 3 & 1) << 2 | (has >> 6 & has >> 5 & 1) << 3 | (has >> 20 & 1) << 4 | (has >> 4 & 1) << 5;
+    return (has >> 7 & 1) | (has >> 8 & 1) << 1 | (has >> 3 & 1) << 2 | (has >> 6 & has >> 5 & 1) << 3 | (has >> 20 & 1) << 4 | (has >> 4 & 1) << 5
+        | (has >> 21 & 1) << 6 | (has >> 17 & 1) << 7;
 #endif
 }
 #elif defined(__x86_64__)
@@ -246,7 +247,7 @@ static uint64_t features(void) {
     int fits = (c >> 28 & c >> 20 & c >> 12 & 1) && (more >> 3 & more >> 5 & more >> 8 & 1) && (own & own >> 5 & 1) && (saves & 6) == 6; // AVX, SSE4.2, FMA; BMI1, AVX2, BMI2; LAHF, LZCNT.
     const char *trust = getenv("LINUX_X64"); // Rosetta runs all this, but does not say so.
     // PCLMULQDQ and SHA are not part of that. Without the second, the guest's instructions for hashes are the emulator's.
-    return fits || (trust && *trust == '1') ? 1 | 2 | 4 | (more >> 29 & 1) << 3 | 16 | (c >> 1 & 1) << 5 | 256 : 0;
+    return fits || (trust && *trust == '1') ? 1 | 2 | 4 | (more >> 29 & 1) << 3 | 16 | (c >> 1 & 1) << 5 | 64 | 128 | 256 : 0;
 }
 #else
 static uint64_t features(void) { return 0; }

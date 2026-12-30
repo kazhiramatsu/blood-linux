@@ -88,3 +88,104 @@ fn hash_two(mut c: [u32], mut b: guest.Block, w: u32) -> u32 {
     vector_give(mut c, mut b, rd, X0, true)
     guest.ON
 }
+
+/// d = the lanes of 64 bits of x turned to the right by three numbers, and the three together; the last one only shifts if `shifts` says so.
+/// X4 is lost, and d is not x.
+priv fn mixed(mut c: [u32], mut b: guest.Block, d: u32, x: u32, by: [u32; 3], shifts: bool) {
+    for i in 0u64..3u64 {
+        shift_lanes(mut c, mut b, SHIFT_RIGHT, 3, if i == 0 { d } else { X4 }, x, by[i])
+        if i > 0 { op3(mut c, mut b, PXOR, d, d, reg(X4)) }
+        if i == 2 && shifts { return }
+        shift_lanes(mut c, mut b, SHIFT_LEFT, 3, X4, x, 64 - by[i])
+        op3(mut c, mut b, PXOR, d, d, reg(X4))
+    }
+}
+
+/// SHA-512, for which few hosts have anything, and EOR3, BCAX, RAX1 and XAR.
+fn hash_large(mut c: [u32], mut b: guest.Block, w: u32) -> u32 {
+    let rd = guest.bits(w, 0, 5)
+    let kind = guest.bits(w, 21, 3)
+    let code = guest.bits(w, 10, 2)
+    let n = vector_value(mut c, mut b, guest.bits(w, 5, 5), X1)
+    if kind == 6 {
+        // SHA512SU0: of each word what the next one gives.
+        let d = vector_value(mut c, mut b, rd, X2)
+        op3_with(mut c, mut b, PALIGNR, false, X3, n, reg(d), 8)
+        mixed(mut c, mut b, X0, X3, [1, 8, 7], true)
+        op3(mut c, mut b, PADD[3], X0, X0, reg(d))
+        vector_give(mut c, mut b, rd, X0, true)
+        return guest.ON
+    }
+    let m = vector_value(mut c, mut b, guest.bits(w, 16, 5), X2)
+    if kind < 2 {
+        let a = vector_home(guest.bits(w, 10, 5))
+        if kind == 0 { op3(mut c, mut b, PXOR, X0, m, a) } else {
+            // What is in m and not in a.
+            let other = vector_value(mut c, mut b, guest.bits(w, 10, 5), X3)
+            op3(mut c, mut b, PANDN, X0, other, reg(m))
+        }
+        op3(mut c, mut b, PXOR, X0, X0, reg(n))
+    } else if kind == 4 {
+        op3(mut c, mut b, PXOR, X3, n, reg(m))
+        let by = guest.bits(w, 10, 6)
+        if by == 0 { move_vector(mut c, mut b, X0, reg(X3)) } else {
+            shift_lanes(mut c, mut b, SHIFT_RIGHT, 3, X0, X3, by)
+            shift_lanes(mut c, mut b, SHIFT_LEFT, 3, X4, X3, 64 - by)
+            op3(mut c, mut b, POR, X0, X0, reg(X4))
+        }
+    } else if code == 3 {
+        shift_lanes(mut c, mut b, SHIFT_LEFT, 3, X0, m, 1)
+        shift_lanes(mut c, mut b, SHIFT_RIGHT, 3, X3, m, 63)
+        op3(mut c, mut b, POR, X0, X0, reg(X3))
+        op3(mut c, mut b, PXOR, X0, X0, reg(n))
+    } else if code == 2 {
+        mixed(mut c, mut b, X0, n, [19, 61, 6], true)
+        op3(mut c, mut b, PADD[3], X0, X0, reg(m))
+        op3(mut c, mut b, PADD[3], X0, X0, vector_home(rd))
+    } else if code == 0 {
+        // Two rounds, one after the other, first for the upper halves: X5 = the upper half of m, X6 = the new word with its lower half, X7 = d.
+        move_vector(mut c, mut b, X7, vector_home(rd))
+        op3(mut c, mut b, UNPACK_HIGH[3], X5, m, reg(m))
+        mixed(mut c, mut b, X0, X5, [14, 18, 41], false)
+        op3(mut c, mut b, PAND, X3, X5, reg(n))
+        shift_down(mut c, mut b, X4, n, 8)
+        op3(mut c, mut b, PANDN, X4, X5, reg(X4))
+        op3(mut c, mut b, POR, X3, X3, reg(X4))
+        op3(mut c, mut b, PADD[3], X0, X0, reg(X3))
+        shift_down(mut c, mut b, X3, X7, 8)
+        op3(mut c, mut b, PADD[3], X0, X0, reg(X3))
+        op3(mut c, mut b, PADD[3], X6, X0, reg(m))
+        mixed(mut c, mut b, X3, X6, [14, 18, 41], false)
+        op3(mut c, mut b, PADD[3], X3, X3, reg(X7))
+        op3(mut c, mut b, PAND, X5, X6, reg(X5))
+        op3(mut c, mut b, PANDN, X4, X6, reg(n))
+        op3(mut c, mut b, POR, X4, X4, reg(X5))
+        op3(mut c, mut b, PADD[3], X3, X3, reg(X4))
+        op3(mut c, mut b, UNPACK_LOW[3], X0, X3, reg(X0))
+    } else {
+        // The other half of the state, with the lower and the upper half of m in X5 and X6 and d in X7.
+        move_vector(mut c, mut b, X7, vector_home(rd))
+        move_vector(mut c, mut b, X5, reg(m))
+        op3(mut c, mut b, UNPACK_HIGH[3], X6, m, reg(m))
+        mixed(mut c, mut b, X0, X5, [28, 34, 39], false)
+        majority(mut c, mut b, X3, n, X6, X5)
+        op3(mut c, mut b, PADD[3], X0, X0, reg(X3))
+        shift_down(mut c, mut b, X3, X7, 8)
+        op3(mut c, mut b, PADD[3], X0, X0, reg(X3))
+        mixed(mut c, mut b, X1, X0, [28, 34, 39], false)
+        majority(mut c, mut b, X3, X0, X5, X6)
+        op3(mut c, mut b, PADD[3], X1, X1, reg(X3))
+        op3(mut c, mut b, PADD[3], X1, X1, reg(X7))
+        op3(mut c, mut b, UNPACK_LOW[3], X0, X1, reg(X0))
+    }
+    vector_give(mut c, mut b, rd, X0, true)
+    guest.ON
+}
+
+/// d = the bits that at least two of the three have. X4 is lost.
+priv fn majority(mut c: [u32], mut b: guest.Block, d: u32, x: u32, y: u32, z: u32) {
+    op3(mut c, mut b, POR, d, y, reg(z))
+    op3(mut c, mut b, PAND, d, d, reg(x))
+    op3(mut c, mut b, PAND, X4, y, reg(z))
+    op3(mut c, mut b, POR, d, d, reg(X4))
+}
