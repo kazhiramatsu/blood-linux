@@ -22,6 +22,8 @@ pub struct Command {
     terminal: bool = false
     /// The local Engine keeps logs and accepts input while a client is detached.
     relay: str = ""
+    /// The Actions profiler can correlate output frames with guest milestones.
+    time_frames: bool = false
     multiplexed: bool = false
     rows: u16 = 24
     columns: u16 = 80
@@ -31,6 +33,7 @@ pub struct Command {
 }
 
 pub struct Output {
+    frame_ns: Vec<u64> = []
     stdout: Vec<u8> = []
     stderr: Vec<u8> = []
     pid: u32 = 0
@@ -180,6 +183,9 @@ priv fn Receiver.receive(mut r: Receiver, cmd: Command, kind: u8, flags: u8, bod
                 fail Error { message: "guest output exceeded ${cmd.max_output} bytes" }
             }
             r.size += body.len()
+            if cmd.time_frames && r.output.frame_ns.len() < 65536 {
+                r.output.frame_ns.push(std.perf.now_ns())
+            }
             if !cmd.relay.is_empty() {
                 if cmd.terminal { relay_log(cmd.relay, body)? }
                 else { relay_log(cmd.relay, multiplex(body, kind == STDERR))? }
@@ -335,7 +341,7 @@ test "opening keeps each argument separate and rejects malformed settings" {
 
 test "read the same exchange at every chunk size from one byte to all frames" {
     provide { std.os.Libc } {
-        let cmd = Command { args: ["true"], max_output: 3 }
+        let cmd = Command { args: ["true"], max_output: 3, time_frames: true }
         let stream = frame(OPEN, [1u8, 0, 5, 0, 0, 0, 11, 0, 0, 0, 255, 255, 255, 255])
         stream.push_bytes([99u8, 0, 0, 0])
         stream.push_bytes(frame(DATA, [0u8, 255]))
@@ -352,6 +358,7 @@ test "read the same exchange at every chunk size from one byte to all frames" {
             }
             assert partial.is_empty()
             assert r.output.pid == 11 && r.output.status() == 137
+            assert r.output.frame_ns.len() == 2 && r.output.frame_ns[1] >= r.output.frame_ns[0]
             assert r.output.stdout == [0u8, 255] && r.output.stderr == [1u8]
         }
     }
@@ -367,7 +374,7 @@ test "reject malformed replies and count both output streams together" {
         assert (r.receive(cmd, 42, 1, []) ?? true)
         assert !r.receive(cmd, DATA, 1, [0u8, 1])?
         assert (r.receive(cmd, STDERR, 1, [2u8]) ?? true)
-        assert r.output.stderr.is_empty()
+        assert r.output.stderr.is_empty() && r.output.frame_ns.is_empty()
         let bad = try { r.receive(cmd, EXIT, 1, [1u8, 255, 0])?; false } catch { _ => true }
         assert bad
     }

@@ -39,13 +39,7 @@ fn expand(src: [u8], limit: u64) -> Vec<u8> fails { Error } {
 fn relative(path: str) -> str fails { Error } {
     if path.starts_with("/") || path.contains("\0") || path.len() > 4000 { fail invalid("unsafe archive path") }
     let result = ""
-    // The ASCII separators always fall on UTF-8 character boundaries.
-    // Borrow each component while validating it, including the final one.
-    let start = 0u64
-    for end in 0..path.len()+1 {
-        if end != path.len() && path.byte(end) != '/' { continue }
-        let part = path[start..end]
-        start = end + 1
+    for part in path.split("/") {
         if part.is_empty() || part == "." { continue }
         if part == ".." || part.len() > 255 { fail invalid("unsafe archive path component") }
         if !result.is_empty() { result.push("/") }
