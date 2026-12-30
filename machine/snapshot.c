@@ -24,9 +24,9 @@
 // writes it when it ends. The others need not translate the same programs again. Each page of code is compared before it is
 // used, as in a machine that goes on.
 //
-// LINUX_BOOT_CODE belongs to a single daemon in its private directory. Save only
-// the translator's work through the mount helper. The guest starts from scratch
-// every time, including its memory, files, devices, entropy and running processes.
+// LINUX_BOOT_CODE lives in the daemon's private directory or beside a trusted
+// machine build. Save only the translator's work through the mount helper. Each
+// guest boots with fresh memory, files, devices, entropy and running processes.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -535,7 +535,15 @@ static void take_code(void) {
     if (at_boot) path = getenv("LINUX_BOOT_CODE");
     if (!path || !*path) return;
     code_head h;
-    int f = open(path, O_RDONLY | O_CLOEXEC);
+    int f = open(path, O_RDONLY | O_CLOEXEC | (at_boot ? O_NOFOLLOW | O_NONBLOCK : 0));
+    if (at_boot) {
+        if (f < 0 && errno != ENOENT) return;
+        struct stat s;
+        if (f >= 0 && (fstat(f, &s) || !S_ISREG(s.st_mode) || s.st_uid != geteuid() || (s.st_mode & 077))) {
+            close(f);
+            return;
+        }
+    }
     if (f >= 0 && pread(f, &h, sizeof h, 0) == sizeof h && !memcmp(h.magic, CODE, sizeof CODE) && !memcmp(h.build, build(), sizeof h.build)) {
         wasm2blood_guest_load(f, PART);
         return;
@@ -548,13 +556,17 @@ static void take_code(void) {
 static void leave_code(const char *path) {
     if (!path) return;
     char next[4096];
-    int n = snprintf(next, sizeof next, "%s.%d", path, (int)getpid());
+    int n = snprintf(next, sizeof next, "%s.XXXXXX", path);
     if (n < 0 || (size_t)n >= sizeof next) return;
-    int f = open(next, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int f = mkstemp(next);
+    if (f < 0) {
+        if (path != boot_path) fprintf(stderr, "translated code: %s: %s\n", next, strerror(errno));
+        return;
+    }
+    if (fcntl(f, F_SETFD, FD_CLOEXEC)) { close(f); unlink(next); return; }
     code_head h;
     memcpy(h.magic, CODE, sizeof CODE);
     memcpy(h.build, build(), sizeof h.build);
-    if (f < 0) { fprintf(stderr, "translated code: %s: %s\n", next, strerror(errno)); return; }
     int done = wasm2blood_guest_save(f, PART) && pwrite(f, &h, sizeof h, 0) == sizeof h;
     if (close(f) || !done || rename(next, path)) unlink(next); // Or nothing was translated.
 }

@@ -56,7 +56,9 @@ A single-image import prepares the image files while the verified layer tree is 
 
 Each launch verifies the configuration and layer digests, checks the prepared data and passes the checked file descriptor to a fresh machine. A damaged cache is rebuilt from verified layers. A different working directory bypasses the cache. Deleting the last image reference removes its prepared files. This detects accidental corruption. Only the trusted owner of the store should have write access.
 
-The Docker daemon can reuse translations made during boot up to the mount helper's first reply. They live in a private temporary directory for the daemon's lifetime. Each guest still boots independently with its own files, memory, credentials and processes.
+Each guest boots independently with fresh files, memory, credentials and processes. The machine can reuse native code translated during boot through the mount helper's first reply, before the image command runs. The Docker daemon keeps this file in a private temporary directory. Direct runs and Dockerfile RUN steps use `target/machine/image-boot-code` beside the executable.
+
+Keep the build directory private. The translations are executable and belong to this machine build. Never import them from images or share them as artifacts. The file is optional. Removing it costs one cold start. The machine ignores symlinks, files owned by other users and files with group or other permissions. It checks the build ID and saved format, starts with fresh page mappings and verifies guest code before reuse.
 
 ## Use the Docker CLI
 
