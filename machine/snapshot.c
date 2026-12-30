@@ -38,6 +38,10 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #endif
+#if defined(__APPLE__)
+#include <mach-o/ldsyms.h>
+#include <mach-o/loader.h>
+#endif
 #include "kernel_id.h" // KERNEL_ID, GLOBALS
 
 #ifndef MAP_NORESERVE
@@ -139,7 +143,14 @@ static const uint8_t *build(void) {
             if (n->n_type == NT_GNU_BUILD_ID && n->n_descsz < sizeof id) { id[0] = (uint8_t)n->n_descsz; memcpy(id + 1, text, n->n_descsz); }
             at = (uint64_t)text + ((n->n_descsz + 3) & ~3u);
         }
+#elif defined(__APPLE__)
+    const uint8_t *at = (const uint8_t *)(&_mh_execute_header + 1);
+    for (uint32_t i = 0; i < _mh_execute_header.ncmds && !id[0]; i++, at += ((const struct load_command *)at)->cmdsize) {
+        const struct uuid_command *c = (const struct uuid_command *)at;
+        if (c->cmd == LC_UUID) { id[0] = sizeof c->uuid; memcpy(id + 1, c->uuid, sizeof c->uuid); }
+    }
 #endif
+    if (!id[0]) { fprintf(stderr, "this program does not say which build it is\n"); exit(5); }
     return id;
 }
 
