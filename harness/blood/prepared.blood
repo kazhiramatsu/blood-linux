@@ -217,9 +217,8 @@ fn Store.forget_prepared(s: Store, id: str) needs { std.sys.Fs } {
     for suffix in ["json", "files"] { remove("$path.$suffix") catch { _ => () } }
 }
 
-/// Map and check one layer at a time. Keep the mapped bytes available
-/// for decompression when the prepared archive is missing.
-priv fn Store.checked_layer(s: Store, d: linux.Descriptor) -> std.ReadMap needs { Machine, std.os.Libc } fails { Failure } {
+/// Use the same read-only mapping for verification and expansion.
+priv fn Store.mapped_layer(s: Store, d: linux.Descriptor) -> std.ReadMap needs { Machine, std.os.Libc } fails { Failure } {
     let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
     let fd = std.os.open("${s.root}/${d.path()}", flags, 0) catch { e => fail os_problem(e) }
     defer std.os.close_quiet(move fd)
@@ -227,19 +226,53 @@ priv fn Store.checked_layer(s: Store, d: linux.Descriptor) -> std.ReadMap needs 
     if std.sys.stat_meta(stat).kind != .File { fail bad("expected a regular image layer") }
     let bytes = map_files(fd)?
     errdefer { std.ReadMap.close(move bytes) catch { _ => () } }
+    if bytes.len() != d.size { fail bad("blob size mismatch for ${d.id}") }
+    move bytes
+}
+
+priv fn Store.checked_layer(s: Store, d: linux.Descriptor) -> std.ReadMap needs { Machine, std.os.Libc } fails { Failure } {
+    let bytes = s.mapped_layer(d)?
+    errdefer { std.ReadMap.close(move bytes) catch { _ => () } }
     d.check(bytes.view_of()) catch { e => fail runtime_error(e) }
     move bytes
+}
+
+priv fn Store.apply_range(s: Store, mut tree: linux.Tree, source: ImageSource, lo: u64, hi: u64) needs { Machine, std.os.Libc } fails { Failure } {
+    for i in lo..hi {
+        let bytes = s.checked_layer(source.pending[i])?
+        defer { std.ReadMap.close(move bytes) catch { _ => () } }
+        tree.apply_layer(bytes.view_of(), source.image.diffs[i]) catch { e => fail runtime_error(e) }
+    }
 }
 
 priv fn Store.expand_source(s: Store, source: ImageSource, dir: str) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
     if source.pending.is_empty() { return prepared(prepare_image(source.image, dir)?) }
     if source.pending.len() != source.image.diffs.len() { fail bad("layer count does not match rootfs.diff_ids") }
     let tree = linux.Tree.empty()
-    for i in 0..source.pending.len() {
-        let bytes = s.checked_layer(source.pending[i])?
-        defer { std.ReadMap.close(move bytes) catch { _ => () } }
-        tree.apply_layer(bytes.view_of(), source.image.diffs[i]) catch { e => fail runtime_error(e) }
+    // The largest remaining layer can be checked while the prefix
+    // expands. Every layer still has to pass both checks in order.
+    let first = 0u64
+    let big = 0u64
+    for i in 1..source.pending.len() {
+        if source.pending[i].size >= 4 * 1048576 && (big == 0 || source.pending[i].size > source.pending[big].size) { big = i }
     }
+    if big != 0 {
+        let bytes = s.mapped_layer(source.pending[big])?
+        match std.sys.Thread.spawn(move bytes, last_digest) {
+            .Ok(worker) => {
+                let prior: Option<Failure> = .None
+                s.apply_range(mut tree, source, 0, big) catch { e => prior = .Some(e) }
+                let (data, sum) = std.sys.Thread.join(move worker)
+                defer { std.ReadMap.close(move data) catch { _ => () } }
+                if prior is .Some(e) { fail e }
+                if sum != source.pending[big].id { fail bad("blob digest mismatch for ${source.pending[big].id}") }
+                tree.apply_layer(data.view_of(), source.image.diffs[big]) catch { e => fail runtime_error(e) }
+                first = big + 1
+            }
+            .Err(failed) => std.ReadMap.close(move failed.arg) catch { _ => () }
+        }
+    }
+    s.apply_range(mut tree, source, first, source.pending.len())?
     tree.prepare(dir) catch { e => fail runtime_error(e) }
     prepared(tree)
 }
@@ -313,6 +346,61 @@ test "local mapped layers require stored bytes and expanded diff IDs before cach
         run(program("ln", ["-s", "$dir/replacement", path]))?
         let linked = try { Prepared.close(store.for_run(store.header(id)?, "/")?); false } catch { _ => true }
         assert linked && !store.has_prepared(id)
+    }
+}
+
+test "checking a large layer early preserves order and fails closed without workers too" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let store = Store { root: dir.clone() }
+        let first = linux.Tar {}
+        first.file("marker", std.bytes.of_str("first"), 420)?
+        let image = linux.Image.single(linux.Config {}, first.finish())
+        let large = linux.Tar {}
+        large.file("pad", Vec.zeroed_u8(4 * 1048576), 420)?
+        large.file("marker", std.bytes.of_str("middle"), 420)?
+        image.add_layer(large.finish())?
+        let last = linux.Tar {}
+        last.file(".wh.pad", [], 0)?
+        last.file("marker", std.bytes.of_str("last"), 420)?
+        image.add_layer(last.finish())?
+        let complete = image.built([])
+        let id = complete.config.info.id.clone()
+        store.put(complete)?
+        let expected = prepare_image(complete, "/")?.image_archive()
+        let source = store.header(id)?
+        let big = source.pending[1].clone()
+        let path = "$dir/${big.path()}"
+        let parallel = store.expand_source(source, "/")?
+        defer Prepared.close(move parallel)
+        assert parallel.bytes.view_of() == expected.view_of()
+        provide { std.sys.Threads.Denied } {
+            let serial = store.expand_source(source, "/")?
+            defer Prepared.close(move serial)
+            assert serial.bytes.view_of() == expected.view_of()
+        }
+        // A prefix error must still join the worker and discard its result.
+        let prefix = store.header(id)?
+        prefix.pending[0].size -= 1
+        let rejected = try { Prepared.close(store.for_run(move prefix, "/")?); false } catch { _ => true }
+        assert rejected && !store.has_prepared(id)
+        let diff = store.header(id)?
+        diff.image.diffs[1] = diff.image.diffs[0].clone()
+        let wrong = try { Prepared.close(store.for_run(move diff, "/")?); false } catch { _ => true }
+        assert wrong && !store.has_prepared(id)
+        // Make the expanded digest agree with the altered bytes. Only
+        // checking the original descriptor can detect this substitution.
+        let tampered = complete.layers[1].bytes.clone()
+        tampered[513] = 42
+        atomic(path, tampered)?
+        source.image.diffs[1] = linux.digest(tampered)
+        let corrupt = try { Prepared.close(store.expand_source(source, "/")?); false } catch { _ => true }
+        assert corrupt
+        provide { std.sys.Threads.Denied } {
+            let refused = try { Prepared.close(store.expand_source(source, "/")?); false } catch { _ => true }
+            assert refused
+        }
     }
 }
 
