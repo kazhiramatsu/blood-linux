@@ -59,7 +59,8 @@ test "user and group selection uses only the image's files" {
 }
 
 test "containerd needs the full image name and the tag in different annotations" {
-    let archive = Archive.read(sample_image()?.save()?)?
+    let raw = sample_image()?.save()?
+    let archive = Archive.read(raw)?
     let index = json(archive.get("index.json")?)?
     let notes = field_of(at(field_of(index, "manifests"), 0), "annotations")
     assert text_of(notes, "io.containerd.image.name") == "docker.io/library/test:latest"

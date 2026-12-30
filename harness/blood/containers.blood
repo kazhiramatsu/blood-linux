@@ -147,8 +147,8 @@ fn Engine.create(s: Engine, q: Request) needs { Machine, std.os.Libc } fails { F
     let source = linux.text_of(request, "Image")
     let .Some(image) = (s.store.resolve(source) ?? .None) else { return api_error(404, "No such image: $source")? }
     let _ = resources_for(linux.field_of(request, "HostConfig"))?
-    let (stored, _) = s.store.header(image)?
-    let _ = container_command(stored.spec, request)?
+    let stored = s.store.header(image)?
+    let _ = container_command(stored.image.spec, request)?
     let dir = std.os.temp_dir(s.state, "new-") catch { e => fail os_problem(e) }
     let published = false
     defer { if !published { discard(dir) } }

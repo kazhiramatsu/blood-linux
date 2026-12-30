@@ -13,28 +13,32 @@ fn Tools.image_tree(t: Tools, dir: str, tree: linux.Tree, limits: Resources) -> 
     t.boot_image(dir, prepared(tree), limits)?
 }
 
-fn Tools.image_with(t: Tools, dir: str, store: Store, image: linux.Image, cmd: linux.Command, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
-    t.boot_image(dir, store.for_run(image, cmd.dir)?, limits)?
+fn Tools.image_with(t: Tools, dir: str, store: Store, move source: ImageSource, cmd: linux.Command, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
+    t.boot_image(dir, store.for_run(move source, cmd.dir)?, limits)?
 }
 
+fn Tools.image_prefix(t: Tools) -> str { t.build("image-initrd-v3") }
+
 priv fn Tools.write_initrd(t: Tools, path: str, dir: str, payload: [u8]) needs { Machine, std.os.Libc } fails { Failure } {
-    let base = read_bytes(t.initramfs())?
-    let helper = t.build("blood-enter-v3")
-    let enter = if exists(helper) { read_bytes(helper)? } else { t.enter_program(dir)? }
+    let prefix = if exists(t.image_prefix()) { read_bytes(t.image_prefix())? } else {
+        // A machine built by an earlier checkout can still use one file.
+        let helper = t.build("blood-enter-v3")
+        let enter = if exists(helper) { read_bytes(helper)? } else { t.enter_program(dir)? }
+        linux.initrd_prefix(read_bytes(t.initramfs())?, enter)
+    }
     let fd = std.os.open(path, std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY, 384) catch { e => fail os_problem(e) }
     defer std.os.close_quiet(move fd)
-    std.os.write_all(fd, linux.initrd_prefix(base, enter)) catch { e => fail os_problem(e) }
+    std.os.write_all(fd, prefix) catch { e => fail os_problem(e) }
     std.os.write_all(fd, payload) catch { e => fail os_problem(e) }
 }
 
 priv fn Tools.boot_image(t: Tools, dir: str, move p: Prepared, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
-    let initrd = "$dir/initrd"
     defer Prepared.close(move p)
-    // Older machine binaries expect a single file. A fresh build writes
-    // the matching version of the guest helper after linking the machine.
-    let fd = if exists(t.build("blood-enter-v3")) { p.descriptor() } else { -1 }
-    if fd >= 0 { t.write_initrd(initrd, dir, [])? }
-    else { t.write_initrd(initrd, dir, p.bytes.view_of())? }
+    // With an inherited image descriptor the machine reads the original
+    // prefix in place. Only the combined fallback file belongs to this VM.
+    let fd = if exists(t.image_prefix()) { p.descriptor() } else { -1 }
+    let initrd = if fd >= 0 { t.image_prefix() } else { "$dir/initrd" }
+    if fd < 0 { t.write_initrd(initrd, dir, p.bytes.view_of())? }
     let resources = limits.clone()
     if resources.memory_mib == 0 && p.expanded > 64 * 1048576 {
         resources.memory_mib = 256 + 2 * ((p.expanded + 1048575) / 1048576)
@@ -47,7 +51,7 @@ priv fn Tools.boot_image(t: Tools, dir: str, move p: Prepared, limits: Resources
     }
     let done = vm.guest.exec(setup) catch { e => { vm.close(); fail runtime_error(e) } }
     if done.status() != 0 { vm.close(); fail Failure { message: "cannot mount dev, proc or sys in image (exit ${done.status()})" } }
-    let _ = std.os.unlink(initrd) catch { _ => () }
+    if fd < 0 { let _ = std.os.unlink(initrd) catch { _ => () } }
     Container { vm, accounts: p.accounts.clone() }
 }
 
@@ -56,11 +60,11 @@ fn Container.exec(c: Container, cmd: linux.Command) -> linux.Output needs { std.
     c.vm.guest.exec(enter) catch { e => fail runtime_error(e) }
 }
 
-fn Tools.run_image(t: Tools, image: linux.Image, cmd: linux.Command, resources: Resources) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.run_image(t: Tools, move source: ImageSource, cmd: linux.Command, resources: Resources) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
     t.ready()?
     let dir = temporary()?
     defer discard(dir)
-    let container = t.image_with(dir, t.store(), image, cmd, resources)?
+    let container = t.image_with(dir, t.store(), move source, cmd, resources)?
     defer container.close()
     let enter = container.accounts.enter(cmd) catch { e => fail runtime_error(e) }
     process_status(container.vm.guest, enter)
@@ -99,7 +103,7 @@ fn Tools.images_test(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fa
     let cmd = spec.command(linux.Command { args: [], user: "", timeout_ms: 5000 }, .None) catch { e => fail runtime_error(e) }
     // Pin the checked inode, then drop its last tag and cache files before
     // spawning the machine. A path-based reopen would now fail.
-    let p = store.for_run(loaded[0], cmd.dir)?
+    let p = store.for_run(store.header(loaded[0].config.info.id)?, cmd.dir)?
     if p.descriptor() < 0 { Prepared.close(move p); fail bad("image import did not prepare a file") }
     store.delete("blood-test") catch { e => { Prepared.close(move p); fail e } }
     let c = t.boot_image(dir, move p, Resources {})?
