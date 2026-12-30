@@ -1,0 +1,59 @@
+namespace harness
+
+/// Each listener watches its own record before it looks for output or exit.
+/// The files stay authoritative, including after queue overflow. On hosts
+/// without inotify, or when its quota runs out, keep the portable poll.
+struct Changes { fd: i32 = -1, ep: i32 = -1 }
+
+fn changes(dir: str, state: str) -> Changes needs { std.sys.Fs } {
+    let h = std.sys.pal_watch_linux_open() catch { _ => return Changes {} }
+    // IN_CREATE for removal and shutdown, IN_MOVED_TO for atomic exit,
+    // IN_MODIFY for output written to the append-only log.
+    if std.sys.pal_watch_linux_add_watch(h.ifd, std.bytes.of_str(dir), 0x182) < 0 ||
+        std.sys.pal_watch_linux_add_watch(h.ifd, std.bytes.of_str(state), 0x180) < 0 {
+        std.sys.pal_watch_linux_close(h.ifd, h.ep)
+        return Changes {}
+    }
+    Changes { fd: h.ifd, ep: h.ep }
+}
+
+fn Changes.close(c: Changes) needs { std.sys.Fs } {
+    if c.fd >= 0 { std.sys.pal_watch_linux_close(c.fd, c.ep) }
+}
+
+/// Return true when the client has input or disconnected. Recheck the
+/// record periodically even if the underlying filesystem loses events.
+fn Changes.wait(c: Changes, input: bool, immediate: bool) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let fds = std.os.poll_batch(c.fd, std.os.POLLIN)
+    fds.items[1] = std.os.PollFd { fd: if input { 0 } else { -1 }, events: std.os.POLLIN, revents: 0 }
+    let ms = if immediate { 0i32 } else if c.fd >= 0 { 250i32 } else { 10i32 }
+    if (std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), ms) ?? 0) <= 0 { return false }
+    if c.fd >= 0 && fds.items[0].revents != 0 {
+        let events: [u8; 4096] = [0u8; 4096]
+        let _ = std.sys.pal_watch_linux_read(c.fd, mut events)
+    }
+    input && fds.items[1].revents != 0
+}
+
+test "observe both appended output and the atomic exit status without polling files" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        make_dir("$dir/record")?
+        write_text("$dir/record/log", "")?
+        let c = changes("$dir/record", dir)
+        defer c.close()
+        if c.fd >= 0 {
+            let b: [u8; 4096] = [0u8; 4096]
+            let log = std.os.open("$dir/record/log", std.os.O_WRONLY | std.os.O_APPEND, 0)?
+            defer std.os.close_quiet(move log)
+            std.os.write_all(log, std.bytes.of_str("ready"))?
+            assert std.sys.pal_watch_linux_wait(c.ep, 1000)?
+            assert std.sys.pal_watch_linux_read(c.fd, mut b) > 0
+            atomic("$dir/record/exit", std.bytes.of_str("0"))?
+            assert std.sys.pal_watch_linux_wait(c.ep, 1000)?
+            assert std.sys.pal_watch_linux_read(c.fd, mut b) > 0
+        }
+        assert !Changes {}.wait(false, true)
+    }
+}

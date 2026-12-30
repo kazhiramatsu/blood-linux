@@ -12,6 +12,7 @@ struct Builder {
     options: BuildOptions
     stages: Vec<linux.Image> = []
     index: Map<str, u64>
+    cache: linux.BuildTree = linux.BuildTree {}
     global: Vec<str> = ["BUILDPLATFORM=linux/arm64", "TARGETPLATFORM=linux/arm64", "TARGETOS=linux", "TARGETARCH=arm64"]
     args: Vec<str> = []
     own_cmd: bool = false
@@ -35,7 +36,7 @@ priv fn Builder.begin(mut b: Builder, store: Store, step: linux.Instruction) nee
     b.args = []
 }
 
-priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, env: Vec<str>, options: BuildOptions, mut trace: Vec<str>) -> Vec<u8> needs { Machine, std.os.Libc } fails { Failure } {
+priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, mut cache: linux.BuildTree, env: Vec<str>, options: BuildOptions, mut trace: Vec<str>) -> Vec<u8> needs { Machine, std.os.Libc } fails { Failure } {
     if step.body.starts_with("--") { fail Failure { message: "BuildKit RUN options are unsupported" } }
     let command = step.command(image.spec) catch { e => fail runtime_error(e) }
     let dir = if image.spec.workdir.is_empty() { "/" } else { image.spec.workdir.clone() }
@@ -44,15 +45,15 @@ priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, e
     t.ready()?
     let tmp = temporary()?
     defer discard(tmp)
+    let tree = cache.files(image) catch { e => fail runtime_error(e) }
+    tree.prepare(cmd.dir) catch { e => fail runtime_error(e) }
     if options.comparison is .Some(go) {
-        let tree = image.files() catch { e => fail runtime_error(e) }
-        tree.prepare(cmd.dir) catch { e => fail runtime_error(e) }
         let path = "$tmp/changes.tar"
         run(go.clone().with([path.clone()]).with(cmd.args))?
         let snapshot = bounded(path, 536870912)?
         return tree.changes(snapshot) catch { e => fail runtime_error(e) }
     }
-    let c = t.image_machine(tmp, image, cmd)?
+    let c = t.image_tree(tmp, tree, Resources {})?
     defer c.close()
     trace.push(" ---> Running in ${linux.hash_text(tmp)[7..19]}")
     let done = c.exec(cmd)?
@@ -66,18 +67,18 @@ priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, e
         timeout_ms: 120000, max_output: 536870912
     }) catch { e => fail runtime_error(e) }
     if snapshot.status() != 0 { fail Failure { message: "cannot collect the RUN filesystem (exit ${snapshot.status()})" } }
-    c.tree.changes(snapshot.stdout) catch { e => fail runtime_error(e) }
+    tree.changes(snapshot.stdout) catch { e => fail runtime_error(e) }
 }
 
-priv fn Builder.copy_layer(b: Builder, step: linux.Instruction, vars: Vec<str>, ctx: Context) -> Vec<u8> fails { Failure } {
+priv fn Builder.copy_layer(mut b: Builder, step: linux.Instruction, vars: Vec<str>, ctx: Context) -> Vec<u8> fails { Failure } {
     let n = b.stages.len() - 1
     try {
         let spec = step.copy_spec(b.stages[n].spec.workdir, vars)?
-        let target = b.stages[n].files()?
+        let target = b.cache.files(b.stages[n])?
         if spec.stage.is_empty() { return spec.layer_from(ctx.files, target, ctx.ignore)? }
         let .Some(index) = b.index.lookup(spec.stage) else { fail Failure { message: "unknown COPY stage: ${spec.stage}" } }
         if index >= n { fail Failure { message: "COPY --from may reference only a previous stage" } }
-        let src = b.stages[index].files()?
+        let src = b.cache.files(b.stages[index])?
         spec.layer_from(src, target, linux.Ignore {})?
     } catch { linux.Error { message, .. } => fail Failure { message }, _ => ? }
 }
@@ -93,12 +94,12 @@ priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step
     let n = b.stages.len() - 1
     let env = linux.environment(b.args, b.stages[n].spec.env) catch { e => fail runtime_error(e) }
     let changes = match step.op {
-        "RUN" => t.run_layer(step, b.stages[n], env, b.options, mut trace)?
+        "RUN" => t.run_layer(step, b.stages[n], mut b.cache, env, b.options, mut trace)?
         "ADD" | "COPY" => b.copy_layer(step, env, ctx)?
         _ => {
             step.configure(mut b.stages[n].spec, env, mut b.own_cmd) catch { e => fail runtime_error(e) }
             if step.op != "WORKDIR" { return }
-            let tree = b.stages[n].files() catch { e => fail runtime_error(e) }
+            let tree = b.cache.files(b.stages[n]) catch { e => fail runtime_error(e) }
             tree.workdir(b.stages[n].spec.workdir) catch { e => fail runtime_error(e) }
         }
     }
@@ -129,7 +130,7 @@ fn Tools.build_trace(t: Tools, store: Store, ctx: Context, options: BuildOptions
     let final = b.stages.pop() catch { _ => fail Failure { message: "no final image" } }
     let image = final.built(options.tags)
     // Only publish tags after all steps and the complete layer chain validate.
-    let _ = image.files() catch { e => fail runtime_error(e) }
+    let _ = b.cache.files(image) catch { e => fail runtime_error(e) }
     store.put(image)?
     image
 }

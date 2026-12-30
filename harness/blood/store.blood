@@ -125,7 +125,10 @@ fn Store.delete(s: Store, given: str) needs { std.sys.Fs } fails { Failure } {
         if name == tag || !refs.contains(tag) { remove(s.tag_path(name))? }
         else { other_tags = true }
     }
-    if !other_tags { remove("${s.root}/manifests/$id")? }
+    if !other_tags {
+        remove("${s.root}/manifests/$id")?
+        s.forget_prepared(id)
+    }
 }
 
 fn describe(image: linux.Image) -> str {
