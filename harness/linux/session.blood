@@ -158,7 +158,6 @@ pub fn write_fd(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { Error } {
 struct Receiver {
     output: Output
     size: u64 = 0
-    pending: Vec<u8> = []
 }
 
 priv fn Receiver.receive(mut r: Receiver, cmd: Command, kind: u8, flags: u8, body: [u8]) -> bool needs { std.os.Libc } fails { Error } {
@@ -201,18 +200,29 @@ priv fn Receiver.receive(mut r: Receiver, cmd: Command, kind: u8, flags: u8, bod
     false
 }
 
-priv fn Receiver.feed(mut r: Receiver, cmd: Command, bytes: [u8]) -> bool needs { std.os.Libc } fails { Error } {
-    r.pending.push_bytes(bytes)
+/// Deliver complete frames straight from the socket buffer. Only a
+/// split header or payload has to survive the next read.
+priv fn Receiver.frames(mut r: Receiver, cmd: Command, bytes: [u8]) -> (u64, bool) needs { std.os.Libc } fails { Error } {
     let at = 0u64
-    while r.pending.len() - at >= 4 {
-        let end = at + 4 + std.bytes.load_u16_le(r.pending, at + 2).to_u64()
-        if end > r.pending.len() { break }
-        let (kind, flags, body) = (r.pending[at], r.pending[at + 1], r.pending.view_of()[at + 4..end].to_vec())
-        if r.receive(cmd, kind, flags, body)? { return true }
+    while bytes.len() - at >= 4 {
+        let end = at + 4 + std.bytes.load_u16_le(bytes, at + 2).to_u64()
+        if end > bytes.len() { break }
+        if r.receive(cmd, bytes[at], bytes[at + 1], bytes[at + 4..end])? { return (end, true) }
         at = end
     }
-    if at > 0 { r.pending = r.pending.view_of()[at..r.pending.len()].to_vec() }
-    false
+    (at, false)
+}
+
+priv fn Receiver.feed(mut r: Receiver, cmd: Command, mut partial: Vec<u8>, bytes: [u8]) -> bool needs { std.os.Libc } fails { Error } {
+    if partial.is_empty() {
+        let (used, done) = r.frames(cmd, bytes)?
+        if !done && used < bytes.len() { partial.push_bytes(bytes[used..bytes.len()]) }
+        return done
+    }
+    partial.push_bytes(bytes)
+    let (used, done) = r.frames(cmd, partial)?
+    partial.consume(used)
+    done
 }
 
 /// A short program can exit between poll and a write to stdin. Its output
@@ -231,6 +241,7 @@ priv fn send_pending(fd: std.os.Fd, bytes: [u8], opened: bool) -> Option<u64> ne
 
 priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>) -> Output needs { std.os.Libc } fails { Error } {
     let r = Receiver { output: Output {} }
+    let partial: Vec<u8> = []
     let (start, pending, sent, at, eof) = (now(), move opening, 0u64, 0u64, false)
     let buffer = Vec.zeroed_u8(32768)
     let offset = 0u64
@@ -280,7 +291,7 @@ priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>) -> Output n
         if p.items[0].revents & (std.os.POLLIN | std.os.POLLERR | std.os.POLLHUP) != 0 {
             let n = std.os.recv(fd, mut buffer) catch { e => { if e.code == std.os.EAGAIN { continue }; fail io(e) } }
             if n == 0 { fail Error { message: "connection closed without a guest exit status" } }
-            if r.feed(cmd, buffer.view_of()[0..n])? { return move r.output }
+            if r.feed(cmd, mut partial, buffer.view_of()[0..n])? { return move r.output }
         }
         if p.items[0].revents & std.os.POLLOUT != 0 {
             if send_pending(fd, pending.view_of()[sent..pending.len()], r.output.pid != 0)? is .Some(n) { sent += n }
@@ -322,18 +333,27 @@ test "opening keeps each argument separate and rejects malformed settings" {
     assert (cmd.open() ?? []).is_empty()
 }
 
-test "read an entire exchange one byte at a time" {
+test "read the same exchange at every chunk size from one byte to all frames" {
     provide { std.os.Libc } {
-        let r = Receiver { output: Output {} }
         let cmd = Command { args: ["true"], max_output: 3 }
         let stream = frame(OPEN, [1u8, 0, 5, 0, 0, 0, 11, 0, 0, 0, 255, 255, 255, 255])
         stream.push_bytes([99u8, 0, 0, 0])
         stream.push_bytes(frame(DATA, [0u8, 255]))
         stream.push_bytes(frame(STDERR, [1u8]))
         stream.push_bytes(frame(EXIT, [1u8, 9, 0]))
-        for i in 0..stream.len() { assert r.feed(cmd, [stream[i]])? == (i == stream.len() - 1) }
-        assert r.output.pid == 11 && r.output.status() == 137
-        assert r.output.stdout == [0u8, 255] && r.output.stderr == [1u8]
+        for width in 1..stream.len()+1 {
+            let r = Receiver { output: Output {} }
+            let partial: Vec<u8> = []
+            let i = 0u64
+            while i < stream.len() {
+                let end = if i + width > stream.len() { stream.len() } else { i + width }
+                assert r.feed(cmd, mut partial, stream.view_of()[i..end])? == (end == stream.len())
+                i = end
+            }
+            assert partial.is_empty()
+            assert r.output.pid == 11 && r.output.status() == 137
+            assert r.output.stdout == [0u8, 255] && r.output.stderr == [1u8]
+        }
     }
 }
 
