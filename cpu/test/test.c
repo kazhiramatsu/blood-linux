@@ -813,6 +813,36 @@ static int rewritten(void) {
     if (bad) printf("written code: event %u at %llx, %llu rounds were left, %llu calls got something else, %llu hand-overs\n", e, (unsigned long long)r.pc, (unsigned long long)r.x[1], (unsigned long long)r.x[3], (unsigned long long)(handed - before));
     return bad;
 }
+// A guard is local to one machine. First translate a page until it has a
+// guard and save it. In the next machine give a different page the same
+// guard number through an alias, then execute it at the old address.
+static int kept_guard(const char *save, const char *load) {
+    if (load) {
+        int f = open(load, O_RDONLY);
+        if (f < 0) { perror("TAKE"); return 1; }
+        wasm2blood_guest_load(f, 0);
+    }
+    u32 *code = (u32 *)(m + CODE);
+    u32 want = load ? 2 : 1;
+    code[0] = 0xd2800000 | want << 5; // mov x0,#want
+    code[1] = 0xd4000001;             // svc #0
+    u64 alias = GUEST + 4096;
+    map_page(alias, CODE, 0x5b);
+    for (int i = 0; i <= 16; i++) {
+        u64 pc = load && i < 16 ? alias : GUEST;
+        wasm2blood_guest_flush(pc, pc + 4096);
+        regs_t r = {.pc = pc, .sp = STACK};
+        if (guest_run(&r, 10) != 1 || r.x[0] != want) {
+            printf("saved code returned %llu instead of %u on call %d\n", (unsigned long long)r.x[0], want, i);
+            return 1;
+        }
+    }
+    if (save) {
+        int f = open(save, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (f < 0 || !wasm2blood_guest_save(f, 0) || close(f)) { perror("KEEP"); return 1; }
+    }
+    return 0;
+}
 int wasm2blood_test_all(void) {
     if (getenv("RECORD") && !(record = fopen(getenv("RECORD"), "wb"))) { perror("RECORD"); return 1; }
     if (getenv("REPLAY") && !(replay = fopen(getenv("REPLAY"), "rb"))) { perror("REPLAY"); return 1; }
@@ -832,6 +862,7 @@ int wasm2blood_test_all(void) {
     for (int i = 0; i < 1024; i++) map_page((u64)m + STACK + i * 4096, STACK + i * 4096, 0xd7);
     map_page(0x3003000, DATA, 0x53);
     int pages = getenv("PAGES") ? atoi(getenv("PAGES")) : 40, bad = 0; const char *only = getenv("ONLY");
+    if (only && *only == 'g') return kept_guard(getenv("KEEP"), getenv("TAKE"));
     if (only && *only == 'p') { char *argv[20], *t = strdup(getenv("RUN")); int n = 0; for (char *a = strtok(t, "|"); a; a = strtok(NULL, "|")) argv[n++] = a; argv[n] = NULL; double t0 = now();
         // TAKE=file: with the translated code that another run has left there, KEEP=file: leaves it there.
         if (getenv("TAKE")) { int f = open(getenv("TAKE"), O_RDONLY); if (f < 0) { perror("TAKE"); return 1; } wasm2blood_guest_load(f, 0); }

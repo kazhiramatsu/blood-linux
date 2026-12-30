@@ -5,6 +5,9 @@ T=$1; B=$2; bad=0; n=0; record=$RECORD; replay=$REPLAY; unset RECORD REPLAY; [ -
 jobs=$(($(getconf _NPROCESSORS_ONLN) * 3 / 4)); [ $jobs -ge 4 ] || jobs=4
 S1='sh|-c|i=0; while [ $i -lt 9 ]; do i=$((i+1)); x="$x$i"; done; echo $x; f() { echo "$1$2"; }; f a b; case abc in a*) echo star;; esac; printf "%s-%d\n" x 42; set -- a b c; echo $# ${x#1} ${x%9}'
 S2='awk|BEGIN{for(i=0;i<30;i++){s+=sin(i)*i; a[i%7]=s "x"}; for (k in a) print k, a[k]; print length(a), sprintf("%5.2f/%-5s/", 3.14159, "ab"), substr("hello",2,3), toupper("abc")}'
+# The same guard number in two processes must never authorize stale code.
+ONLY=g KEEP=guard.kept "$T" && ONLY=g TAKE=guard.kept "$T" || exit 1
+rm -f guard.kept
 seq 300 > in.txt
 limit() { perl -e 'alarm shift; exec @ARGV' "$@"; } # macOS has no `timeout`.
 for P in "$S1" "$S2" 'sort|-r' 'sha256sum' 'cksum'; do

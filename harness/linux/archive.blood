@@ -1,20 +1,20 @@
 namespace linux
 
-struct Archive { bytes: Vec<u8>, files: Map<str, Entry> }
+struct Archive { bytes: [u8], files: Map<str, Entry> }
 
-fn Archive.read(move data: Vec<u8>) -> Archive fails { Error } {
+fn Archive.read(data: [u8]) -> Archive from { data } fails { Error } {
     let files: Map<str, Entry> = Map.new()
     for e in entries(data)? {
         if e.kind == DIRECTORY { continue }
         if e.kind != FILE || files.contains(e.name) { fail invalid("invalid or duplicate file in image archive") }
         files.insert(e.name.clone(), e.clone())
     }
-    Archive { bytes: move data, files }
+    Archive { bytes: data, files }
 }
 
 fn Archive.get(a: Archive, name: str) -> [u8] from { a } fails { Error } {
     let .Some(e) = a.files.lookup(relative(name)?) else { fail invalid("image archive lacks $name") }
-    a.bytes.view_of()[e.start..e.start + e.size]
+    a.bytes[e.start..e.start + e.size]
 }
 
 priv fn Archive.read_blob(a: Archive, d: Descriptor) -> Blob fails { Error } {
@@ -110,7 +110,13 @@ pub fn load(archive: [u8]) -> Vec<Image> fails { Error } {
 /// Give the importer the tree already checked against every diff ID.
 /// Keeping all expanded files for a multi-image archive would be unbounded.
 pub fn load_with_files(archive: [u8]) -> (Vec<Image>, Option<Tree>) fails { Error } {
-    let a = Archive.read(expand(archive, MAX_TAR)?)?
+    if decompress(archive, MAX_TAR)? is .Some(bytes) { return read_images(bytes)? }
+    read_images(archive)?
+}
+
+/// Borrow plain tar input. Each returned blob still owns its bytes.
+priv fn read_images(bytes: [u8]) -> (Vec<Image>, Option<Tree>) fails { Error } {
+    let a = Archive.read(bytes)?
     let result: Vec<Image> = []
     if a.files.contains("index.json") {
         let layout = json(a.get("oci-layout")?)?

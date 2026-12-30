@@ -91,12 +91,18 @@ fn Tools.test_image(t: Tools) -> linux.Image needs { Machine } fails { Failure }
 fn Tools.images_test(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fails { Failure } {
     let original = t.test_image()?
     let bytes = original.save() catch { e => fail runtime_error(e) }
-    let loaded = linux.load(bytes) catch { e => fail runtime_error(e) }
-    let spec = loaded[0].spec.clone()
-    let cmd = spec.command(linux.Command { args: [], user: "", timeout_ms: 5000 }, .None) catch { e => fail runtime_error(e) }
     let dir = temporary()?
     defer discard(dir)
-    let c = t.image_machine(dir, loaded[0], cmd)?
+    let store = Store { root: "$dir/images" }
+    let loaded = store.import_images(bytes)?
+    let spec = loaded[0].spec.clone()
+    let cmd = spec.command(linux.Command { args: [], user: "", timeout_ms: 5000 }, .None) catch { e => fail runtime_error(e) }
+    // Pin the checked inode, then drop its last tag and cache files before
+    // spawning the machine. A path-based reopen would now fail.
+    let p = store.for_run(loaded[0], cmd.dir)?
+    if p.descriptor() < 0 { Prepared.close(move p); fail bad("image import did not prepare a file") }
+    store.delete("blood-test") catch { e => { Prepared.close(move p); fail e } }
+    let c = t.boot_image(dir, move p, Resources {})?
     defer c.close()
     let failed = 0u64
     let first = c.exec(cmd)?

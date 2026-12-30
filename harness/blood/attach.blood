@@ -138,6 +138,7 @@ fn Engine.container_endpoint(s: Engine, t: Tools, q: Request) needs { Machine, s
             let lock = std.os.lock_file_blocking("${s.state}/names") catch { e => fail os_problem(e) }
             defer std.os.close_quiet(move lock)
             if s.find_container(name, false)? is .Some(_) { return api_error(409, "container name is already in use")? }
+            s.index_name(name, c.id)?
             atomic("${c.dir}/name", std.bytes.of_str(name))?
             reply(204, "")?
         }
