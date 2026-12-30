@@ -367,9 +367,24 @@ priv fn Kpi.worse(k: Kpi, value: f64, before: f64) -> bool {
     if k.limit is .AtLeast(_) { now < before * (1.0 - k.noise) - 1e-9 } else { now > before * (1.0 + k.noise) + 1e-9 }
 }
 
-priv fn shown(value: Option<f64>) -> str {
+/// Keep a close win or loss visible when ordinary rounding would
+/// print both numbers alike. The verdict always uses the full value.
+priv fn compared(v: f64, other: f64, places: u64) -> str {
+    let digits = places
+    let text = fixed(v, digits)
+    while v != other && text == fixed(other, digits) {
+        if digits >= 8 { return if v < other { "<$text" } else { ">$text" } }
+        digits += 1
+        text = fixed(v, digits)
+    }
+    text
+}
+
+priv fn shown(value: Option<f64>, threshold: Option<f64> = .None) -> str {
     let .Some(v) = value else { return "—" }
-    fixed(v, if v == std.f64.trunc(v) || std.f64.abs(v) >= 100.0 { 0 } else { 2 })
+    if v == std.f64.trunc(v) { return fixed(v, 0) }
+    let places: u64 = if std.f64.abs(v) >= 100.0 { 0 } else { 2 }
+    if threshold is .Some(edge) { compared(v, edge, places) } else { fixed(v, places) }
 }
 
 pub struct Verdict { markdown: str, failures: Vec<str> }
@@ -383,11 +398,12 @@ fn judge(r: Results, earlier: [Row]) -> Verdict {
             out.push("| record | ${k.title} | — | — | ${r.model.replace("|", "\\|")} | — |\n")
             continue
         }
-        let limit = match k.limit {
-            .Below(l) => "below ${shown(.Some(l))}"
-            .AtMost(l) => "at most ${shown(.Some(l))}"
-            .AtLeast(l) => "at least ${shown(.Some(l))}"
+        let (rule, edge) = match k.limit {
+            .Below(l) => ("below", l)
+            .AtMost(l) => ("at most", l)
+            .AtLeast(l) => ("at least", l)
         }
+        let limit = "$rule ${shown(.Some(edge))}"
         let kind = match k.kind { .Must => "**must**", .Goal => "goal", .Record => "record" }
         let value = k.of(r)
         let before: Option<f64> = .None
@@ -409,10 +425,12 @@ fn judge(r: Results, earlier: [Row]) -> Verdict {
                 else if !k.met(v) { "⚠️ not reached yet" }
                 else { "✅" }
         }
+        let prior = shown(before, .Some(edge))
+        let current = shown(value, .Some(edge))
         if state.starts_with("❌") {
-            failures.push("${k.title}: ${shown(value)} ($state, limit: $limit, before: ${shown(before)})")
+            failures.push("${k.title}: $current ($state, limit: $limit, before: $prior)")
         }
-        out.push("| $kind | ${k.title} | $limit | ${shown(before)} | ${shown(value)} | $state |\n")
+        out.push("| $kind | ${k.title} | $limit | $prior | $current | $state |\n")
     }
     Verdict { markdown: out, failures }
 }
@@ -443,7 +461,7 @@ fn details(r: Results) -> str {
         out.push("| $title |")
         for (name, _) in WORK {
             match r.ratio("blood", base, name, "ms") {
-                .Some(v) => out.push(if v < 1.0 { " ${fixed(v, 2)} |" } else { " **${fixed(v, 2)}** ❌ |" })
+                .Some(v) => out.push(if v < 1.0 { " ${compared(v, 1.0, 2)} |" } else { " **${compared(v, 1.0, 2)}** ❌ |" })
                 .None => out.push(" — |")
             }
         }
@@ -482,7 +500,7 @@ priv fn container_details(r: Results) -> str {
         for (op, what) in CONTAINER_OPS {
             let .Some((a, b)) = container_times(r, engine, op) else { continue }
             let digits = if op == "exec" { 4u64 } else { 2u64 }
-            out.push("| $what | ${fixed(a, digits)} | ${fixed(b, digits)} | ${fixed(a / b, 3)} |\n")
+            out.push("| $what | ${compared(a, b, digits)} | ${compared(b, a, digits)} | ${compared(a / b, 1.0, 3)} |\n")
         }
         if prefix == "image" {
             out.push("\n| Million user instructions through exit | blood-linux | go-linux |\n|---|---:|---:|\n")
@@ -550,6 +568,9 @@ test "the all-operations goal needs both series and fails on just one tie or los
 }
 
 test "rounded KPI values still show which side of a limit won" {
+    assert compared(1.0, 1.0, 3) == "1.000"
+    assert compared(1.0000000001, 1.0, 2) == ">1.00000000"
+    assert compared(0.9999999999, 1.0, 2) == "<1.00000000"
     let r = Results.new()
     r.set("start.sh.answer", 0.4)
     r.set("start.snapshot.answer", 1.0004)
