@@ -43,7 +43,34 @@ priv fn map_files(fd: std.os.Fd) -> std.ReadMap needs { Machine, std.os.Libc } f
     std.os.mmap_ro_fd(fd.borrow(), n) catch { e => fail os_problem(e) }
 }
 
-priv fn Store.read_prepared(s: Store, id: str, manifest: str) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
+/// The worker owns the archive until join. The caller checks source
+/// layers concurrently. Neither can publish a partially verified image.
+priv fn sealed(move input: (Prepared, str)) -> (Prepared, str) {
+    let (p, manifest) = move input
+    let seal = p.seal(manifest)
+    (move p, move seal)
+}
+
+priv fn Store.check_layers(s: Store, layers: [linux.Descriptor]) needs { Machine, std.os.Libc } fails { Failure } {
+    for d in layers { s.check_layer(d)? }
+}
+
+priv fn Store.check_prepared(s: Store, move p: Prepared, manifest: str, expected: str, layers: [linux.Descriptor]) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
+    let error: Option<Failure> = .None
+    let (ready, seal) = if layers.is_empty() { sealed((move p, manifest.clone())) } else {
+        let pending = std.sys.Thread.spawn((move p, manifest.clone()), sealed)
+        s.check_layers(layers) catch { e => error = .Some(e) }
+        match move pending {
+            .Ok(worker) => std.sys.Thread.join(move worker)
+            .Err(failed) => sealed(move failed.arg)
+        }
+    }
+    if error is .Some(e) { Prepared.close(move ready); fail e }
+    if seal != expected { Prepared.close(move ready); fail bad("prepared image mismatch") }
+    ready
+}
+
+priv fn Store.read_prepared(s: Store, id: str, manifest: str, layers: [linux.Descriptor] = []) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
     let path = s.prepared_path(id)
     let meta = bounded("$path.json", 16777216)?
     let fields: Vec<str> = std.json.decode(std.text.from_utf8_lossy(meta)) catch { _ => fail bad("invalid prepared image") }
@@ -59,8 +86,7 @@ priv fn Store.read_prepared(s: Store, id: str, manifest: str) -> Prepared needs 
         bytes: move bytes, expanded: size, file: .Some(move fd)
         accounts: linux.Accounts { passwd: fields[2].clone(), groups: fields[3].clone() }
     }
-    if p.seal(manifest) != fields[0] { Prepared.close(move p); fail bad("prepared image mismatch") }
-    p
+    s.check_prepared(move p, manifest, fields[0], layers)?
 }
 
 priv fn Store.remember(s: Store, image: linux.Image, p: Prepared) needs { Machine } fails { Failure } {
@@ -91,13 +117,8 @@ priv fn Store.check_layer(s: Store, d: linux.Descriptor) needs { Machine, std.os
 fn Store.for_run(s: Store, move source: ImageSource, dir: str) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
     let default_dir = if source.image.spec.workdir.is_empty() { "/" } else { source.image.spec.workdir.clone() }
     if dir != default_dir { return prepared(prepare_image(source.materialize(s)?, dir)?) }
-    let cached: Option<Prepared> = try { .Some(s.read_prepared(source.image.config.info.id, source.manifest())?) } catch { _ => .None }
-    if move cached is .Some(p) {
-        for layer in source.pending {
-            s.check_layer(layer) catch { e => { Prepared.close(move p); fail e } }
-        }
-        return p
-    }
+    let cached: Option<Prepared> = try { .Some(s.read_prepared(source.image.config.info.id, source.manifest(), source.pending)?) } catch { _ => .None }
+    if move cached is .Some(p) { return p }
     let image = source.materialize(s)?
     let p = prepared(prepare_image(image, dir)?)
     // Failure to cache on a read-only or full disk cannot change the result.
@@ -140,6 +161,22 @@ test "only verified prepared files from the requested image can be reused" {
         wrong.layers[0].info.id = linux.hash_text("different manifest")
         let rejected = try { Prepared.close(store.read_prepared(wrong.config.info.id, wrong.manifest_json())?); false } catch { _ => true }
         assert rejected
+        provide { std.sys.Threads.Denied } {
+            let one = store.read_prepared(image.config.info.id, image.manifest_json(), [image.layers[0].info.clone()])?
+            defer Prepared.close(move one)
+            assert one.bytes.view_of() == first.bytes.view_of()
+        }
+        let blob = "$dir/${image.layers[0].info.path()}"
+        atomic(blob, Vec.zeroed_u8(image.layers[0].info.size))?
+        let reject_layer = try {
+            Prepared.close(store.read_prepared(image.config.info.id, image.manifest_json(), [image.layers[0].info.clone()])?)
+            false
+        } catch { _ => true }
+        assert reject_layer
+        provide { std.sys.Threads.Denied } {
+            let damaged = try { Prepared.close(store.for_run(store.header(image.config.info.id)?, "/")?); false } catch { _ => true }
+            assert damaged
+        }
         store.delete("test")?
         assert !exists("$path.json") && !exists("$path.files")
     }
