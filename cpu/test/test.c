@@ -1,7 +1,5 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
-#include <pthread.h>
-#include <sched.h>
 #include <unistd.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -15,24 +13,22 @@
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include <pthread.h>
 #else
 #include <link.h>
 #endif
 typedef uint64_t u64; typedef uint32_t u32; typedef uint8_t u8;
 typedef struct { u64 x[31], sp, pc; u32 nzcv, fpcr, fpsr, pad; u64 tpidr; u64 v[32][2]; } regs_t;
-enum { SIZE = 64 << 20, CPU = 4096, REGS = 8192, PGD = 0x10000, CODE = 0x200000, SEVERAL_AT = 0x300000, IRQS_AT = 0x320000, DATA = 0x400000, STACK = 0x800000, IMAGE = 0x1000000 };
+enum { SIZE = 64 << 20, CPU = 4096, REGS = 8192, PGD = 0x10000, CODE = 0x200000, DATA = 0x400000, STACK = 0x800000, IMAGE = 0x1000000 };
 u32 wasm2blood_guest_run(u8 *m, size_t mn, void *g, u64 cpu, u64 regs);
 int wasm2blood_guest_flush(u64 from, u64 to);
-void wasm2blood_guest_begin(u8 *m);
 u32 wasm2blood_test_plan(u32 w, u32 host);
 static u8 *m; static u64 tables_at = PGD + 4096; static u64 handed;
 static int program; // a whole program runs
 static int moving; // code may be missing
-static int parallel; // several processors run
 static u32 one_instruction(u64 cpu, regs_t *r);
 u64 wasm2blood_guest_save(int f, u64 at); void wasm2blood_guest_load(int f, u64 at);
-static u32 cache_only(u64 cpu, regs_t *r);
-u32 wasm2blood_kw_run(u8 *mm, size_t mn, void *g, u64 cpu, u64 regs) { if (parallel) return cache_only(cpu, (regs_t *)(mm + regs)); handed++; return program ? one_instruction(cpu, (regs_t *)(mm + regs)) : 1; }
+u32 wasm2blood_kw_run(u8 *mm, size_t mn, void *g, u64 cpu, u64 regs) { handed++; return program ? one_instruction(cpu, (regs_t *)(mm + regs)) : 1; }
 static u64 *q(u64 at) { return (u64 *)(m + at); }
 static void map_page(u64 va, u64 pa, u64 flags) {
     u64 t = PGD;
@@ -665,13 +661,6 @@ static int run_program(char **argv) {
         x[0] = (u64)v;
     }
 }
-// While several processors run, only what they do to their caches comes here: DC CVAU and IC IVAU. Then translated code goes on.
-static u32 cache_only(u64 cpu, regs_t *r) {
-    if (*q(cpu + 16) && *q(*q(cpu + 16))) return 0; // An interrupt waits.
-    u64 at = place(r->pc); u32 w = at ? *(u32 *)(m + at) & ~31u : 0;
-    if ((w != 0xd50b7b20 && w != 0xd50b7520) || *q(cpu + 24) != 1) { printf("%08x at %llx: handed over\n", w, (unsigned long long)r->pc); return 5; }
-    *q(cpu + 24) = 0; r->pc += 4; return 0;
-}
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 // The guest runs functions of this program at their own addresses, so it gets a copy of what they read: code and constants.
 static u64 image_used;
@@ -797,21 +786,32 @@ static int nowhere(void) {
         code[4] = 0xa940ce30; // ldp x16,x19,[x17,#8]
         code[6] = 0xf8626821; // ldr x1,[x1,x2]
         code[8] = 0xf9000630; // str x16,[x17,#8]
-        for (int i = 1; i < 10; i += 2) code[i] = 0xd4000001;
+        code[10] = 0xa940c621; // ldp x1,x17,[x17,#8]
+        code[12] = 0xa900c221; // stp x1,x16,[x17,#8]
+        code[14] = 0xa9008620; // stp x0,x1,[x17,#8]
+        code[16] = 0xad408620; // ldp q0,q1,[x17,#16]
+        code[18] = 0xfc226a20; // str d0,[x17,x2]
+        for (int i = 1; i < 20; i += 2) code[i] = 0xd4000001;
         wasm2blood_guest_flush(GUEST, GUEST + 4096);
         for (int pass = 0; pass < 4; pass++) {
             u64 page = DATA + (pass & 1) * 4096, a = 111 + pass, b = 191 + pass;
             map_page(va, page, 0xd7);
             wasm2blood_guest_flush(va, va + 4096);
-            *q(page + 8) = a;
-            *q(page + 16) = b;
-            for (int i = 0; i < 5; i++) {
-                regs_t r = {.x = {[1] = va, [2] = 8, [16] = b, [17] = va}, .sp = STACK, .pc = GUEST + i * 8};
+            *q(page + 24) = 13; *q(page + 32) = 17; *q(page + 40) = 23;
+            const u64 first[]  = {a, a, a, a, 37, a, va, b,  a, 29};
+            const u64 second[] = {b, b, b, b, b,  b, 37, va, b, b};
+            for (int i = 0; i < 10; i++) {
+                *q(page + 8) = a;
+                *q(page + 16) = b;
+                regs_t r = {.x = {[0] = b, [1] = va, [2] = 8, [16] = 37, [17] = va}, .sp = STACK, .pc = GUEST + i * 8};
+                r.v[0][0] = 29;
                 done++;
                 if (guest_run(&r, 10) != 1 || r.pc != GUEST + i * 8 + 4
                     || ((i == 0 || i == 1 || i == 3) && r.x[1] != a)
                     || (i == 1 && r.x[2] != b) || (i == 2 && (r.x[16] != a || r.x[19] != b))
-                    || *q(page + 8) != (i == 4 ? b : a) || *q(page + 16) != b) {
+                    || (i == 5 && (r.x[1] != a || r.x[17] != b))
+                    || (i == 8 && (r.v[0][0] != b || r.v[0][1] != 13 || r.v[1][0] != 17 || r.v[1][1] != 23))
+                    || *q(page + 8) != first[i] || *q(page + 16) != second[i]) {
                     printf("faults: wrong address for %08x on pass %d\n", code[i * 2], pass);
                     return 1;
                 }
@@ -991,14 +991,14 @@ static int moved(void) {
 }
 // A program that writes a function again and again, and calls it each time, as a JIT compiler does. x0: where the function can be written,
 // x9: where it runs, x1: how often, x2: what it returns, x3: how often it returned something else.
-static const u32 rewriting[] = {
+static int rewritten(void) {
+    static const u32 words[] = {
         // mov x10,x0; 1: movz w4,#0x5280,lsl #16; orr w4,w4,w2,lsl #5; str w4,[x10]; dc cvau,x9; dsb ish; ic ivau,x9; dsb ish; isb; blr x9; cmp w0,w2; cinc x3,x3,ne; add w2,w2,#1; and w2,w2,#0xffff; subs x1,x1,#1; b.ne 1b; svc #0
         0xaa0003ea, 0x52aa5004, 0x2a021484, 0xb9000144, 0xd50b7b29, 0xd5033b9f, 0xd50b7529, 0xd5033b9f, 0xd5033fdf, 0xd63f0120, 0x6b02001f, 0x9a830463, 0x11000442, 0x12003c42, 0xf1000421, 0x54fffe41, 0xd4000001};
-static int rewritten(void) {
-    enum { TIMES = 100000 }; u32 *code = (u32 *)(m + CODE); memcpy(code, rewriting, sizeof rewriting); code[1024] = 0x52800000; code[1025] = 0xd65f03c0; // mov w0,#0; ret
+    enum { TIMES = 100000 }; u32 *code = (u32 *)(m + CODE); memcpy(code, words, sizeof words); code[1024] = 0x52800000; code[1025] = 0xd65f03c0; // mov w0,#0; ret
     map_page(0x6000000, CODE + 4096, 0x5b); map_page(0x6100000, CODE + 4096, 0xd7); wasm2blood_guest_flush(0, ~0ull);
     regs_t r; memset(&r, 0, sizeof r); r.pc = GUEST; r.sp = STACK; r.x[0] = 0x6100000; r.x[9] = 0x6000000; r.x[1] = TIMES; r.x[2] = 1;
-    u64 before = handed; double t = now(); u32 e = guest_run(&r, 1ull << 40); int bad = e != 1 || handed != before || r.pc != GUEST + sizeof rewriting - 4 || r.x[3] || r.x[1];
+    u64 before = handed; double t = now(); u32 e = guest_run(&r, 1ull << 40); int bad = e != 1 || handed != before || r.pc != GUEST + sizeof words - 4 || r.x[3] || r.x[1];
     printf("written code: %d times, %.2f us each%s\n", TIMES, (now() - t) * 1e3 / TIMES, bad ? "  WRONG" : "");
     if (bad) printf("written code: event %u at %llx, %llu rounds were left, %llu calls got something else, %llu hand-overs\n", e, (unsigned long long)r.pc, (unsigned long long)r.x[1], (unsigned long long)r.x[3], (unsigned long long)(handed - before));
     return bad;
@@ -1083,214 +1083,6 @@ static int kept_guard(const char *save, const char *load) {
     }
     return 0;
 }
-// Several processors. Each is a thread that runs a small program in the same memory at the same time as the others: what is atomic has to
-// be that, what is ordered may not be seen in another order, and code that one of them writes has to be what the others run.
-typedef struct { const char *name; int how; u32 code[32]; } small;
-// x0: what they share, x1: how often, x2: what this one adds. `how`: how many bytes the sum has.
-static const small sums[] = {
-        // 1: ldaxr w4,[x0]; add w4,w4,w2; stlxr w5,w4,[x0]; cbnz w5,1b; subs x1,x1,#1; b.ne 1b; svc #0
-        {"exclusive, 32 bits", 4, {0x885ffc04, 0x0b020084, 0x8805fc04, 0x35ffffa5, 0xf1000421, 0x54ffff61, 0xd4000001}},
-        // 1: ldxr x4,[x0]; add x4,x4,x2; stxr w5,x4,[x0]; cbnz w5,1b; subs x1,x1,#1; b.ne 1b; svc #0
-        {"exclusive, 64 bits", 8, {0xc85f7c04, 0x8b020084, 0xc8057c04, 0x35ffffa5, 0xf1000421, 0x54ffff61, 0xd4000001}},
-        // 1: ldaxrh w4,[x0]; add w4,w4,w2; stlxrh w5,w4,[x0]; cbnz w5,1b; subs x1,x1,#1; b.ne 1b; svc #0
-        {"exclusive, 16 bits", 2, {0x485ffc04, 0x0b020084, 0x4805fc04, 0x35ffffa5, 0xf1000421, 0x54ffff61, 0xd4000001}},
-        // 1: ldaxrb w4,[x0]; add w4,w4,w2; stlxrb w5,w4,[x0]; cbnz w5,1b; subs x1,x1,#1; b.ne 1b; svc #0
-        {"exclusive, 8 bits", 1, {0x085ffc04, 0x0b020084, 0x0805fc04, 0x35ffffa5, 0xf1000421, 0x54ffff61, 0xd4000001}},
-        // 1: ldaddal w2,w4,[x0]; subs x1,x1,#1; b.ne 1b; svc #0
-        {"add, 32 bits", 4, {0xb8e20004, 0xf1000421, 0x54ffffc1, 0xd4000001}},
-        // 1: ldadd x2,x4,[x0]; subs x1,x1,#1; b.ne 1b; svc #0
-        {"add, 64 bits", 8, {0xf8220004, 0xf1000421, 0x54ffffc1, 0xd4000001}},
-        // 1: ldaddalh w2,w4,[x0]; subs x1,x1,#1; b.ne 1b; svc #0
-        {"add, 16 bits", 2, {0x78e20004, 0xf1000421, 0x54ffffc1, 0xd4000001}},
-        // 1: ldaddb w2,wzr,[x0]; subs x1,x1,#1; b.ne 1b; svc #0
-        {"add, 8 bits, no result", 1, {0x3822001f, 0xf1000421, 0x54ffffc1, 0xd4000001}},
-        // ldr w4,[x0]; 1: mov w6,w4; add w5,w4,w2; casal w4,w5,[x0]; cmp w4,w6; b.ne 1b; mov w4,w5; subs x1,x1,#1; b.ne 1b; svc #0
-        {"compare and swap, 32 bits", 4, {0xb9400004, 0x2a0403e6, 0x0b020085, 0x88e4fc05, 0x6b06009f, 0x54ffff81, 0x2a0503e4, 0xf1000421, 0x54ffff21, 0xd4000001}},
-        // ldr x4,[x0]; 1: mov x6,x4; add x5,x4,x2; cas x4,x5,[x0]; cmp x4,x6; b.ne 1b; mov x4,x5; subs x1,x1,#1; b.ne 1b; svc #0
-        {"compare and swap, 64 bits", 8, {0xf9400004, 0xaa0403e6, 0x8b020085, 0xc8a47c05, 0xeb06009f, 0x54ffff81, 0xaa0503e4, 0xf1000421, 0x54ffff21, 0xd4000001}},
-        // ldrh w4,[x0]; 1: mov w6,w4; add w5,w4,w2; and w5,w5,#0xffff; casalh w4,w5,[x0]; cmp w4,w6; b.ne 1b; mov w4,w5; subs x1,x1,#1; b.ne 1b; svc #0
-        {"compare and swap, 16 bits", 2, {0x79400004, 0x2a0403e6, 0x0b020085, 0x12003ca5, 0x48e4fc05, 0x6b06009f, 0x54ffff61, 0x2a0503e4, 0xf1000421, 0x54ffff01, 0xd4000001}},
-};
-// x3: what went wrong. `how`: 1: nothing is left at the end, 2: a lock, under which two words are counted with plain stores.
-static const small checks[] = {
-        // 1: ldsetal x2,x4,[x0]; tst x4,x2; cinc x3,x3,ne; ldclral x2,x4,[x0]; tst x4,x2; cinc x3,x3,eq; subs x1,x1,#1; b.ne 1b; svc #0
-        {"set and clear", 1, {0xf8e23004, 0xea02009f, 0x9a830463, 0xf8e21004, 0xea02009f, 0x9a831463, 0xf1000421, 0x54ffff21, 0xd4000001}},
-        // mov x6,xzr; 1: ldeoral x2,x4,[x0]; and x4,x4,x2; cmp x4,x6; cinc x3,x3,ne; eor x6,x6,x2; subs x1,x1,#1; b.ne 1b; svc #0
-        {"toggle", 1, {0xaa1f03e6, 0xf8e22004, 0x8a020084, 0xeb06009f, 0x9a830463, 0xca0200c6, 0xf1000421, 0x54ffff41, 0xd4000001}},
-        // add x0,x0,#64; mov x6,xzr; 1: ldumaxal x2,x4,[x0]; cmp x4,x6; cinc x3,x3,lo; mov x6,x2; add x2,x2,#5; subs x1,x1,#1; b.ne 1b; svc #0
-        {"largest", 0, {0x91010000, 0xaa1f03e6, 0xf8e26004, 0xeb06009f, 0x9a832463, 0xaa0203e6, 0x91001442, 0xf1000421, 0x54ffff41, 0xd4000001}},
-        // add x0,x0,#128; ldr w6,[x0]; 1: ldsmaxal w2,w4,[x0]; cmp w4,w6; cinc x3,x3,lt; mov w6,w2; add w2,w2,#5; subs x1,x1,#1; b.ne 1b; svc #0
-        {"largest with a sign", 0, {0x91020000, 0xb9400006, 0xb8e24004, 0x6b06009f, 0x9a83a463, 0x2a0203e6, 0x11001442, 0xf1000421, 0x54ffff41, 0xd4000001}},
-        // add x0,x0,#192; mov x6,#-1; neg x2,x2; 1: lduminal x2,x4,[x0]; cmp x4,x6; cinc x3,x3,hi; mov x6,x2; sub x2,x2,#5; subs x1,x1,#1; b.ne 1b; svc #0
-        {"smallest", 0, {0x91030000, 0x92800006, 0xcb0203e2, 0xf8e27004, 0xeb06009f, 0x9a839463, 0xaa0203e6, 0xd1001442, 0xf1000421, 0x54ffff41, 0xd4000001}},
-        // add x0,x0,#256; mov w6,wzr; neg w2,w2; 1: ldsminal w2,w4,[x0]; cmp w4,w6; cinc x3,x3,gt; mov w6,w2; sub w2,w2,#5; subs x1,x1,#1; b.ne 1b; svc #0
-        {"smallest with a sign", 0, {0x91040000, 0x2a1f03e6, 0x4b0203e2, 0xb8e25004, 0x6b06009f, 0x9a83d463, 0x2a0203e6, 0x51001442, 0xf1000421, 0x54ffff41, 0xd4000001}},
-        // mov w7,#1; add x8,x0,#64; 1: swpa w7,w4,[x0]; cbnz w4,1b; ldp x5,x6,[x8]; cmp x5,x6; cinc x3,x3,ne; add x5,x5,#1; str x5,[x8]; add x6,x6,#1; str x6,[x8,#8]; stlr wzr,[x0]; subs x1,x1,#1; b.ne 1b; svc #0
-        {"lock by a swap", 2, {0x52800027, 0x91010008, 0xb8a78004, 0x35ffffe4, 0xa9401905, 0xeb0600bf, 0x9a830463, 0x910004a5, 0xf9000105, 0x910004c6, 0xf9000506, 0x889ffc1f, 0xf1000421, 0x54fffea1, 0xd4000001}},
-        // mov w7,#1; add x8,x0,#64; 1: ldadda w7,w4,[x0]; 2: ldar w5,[x0]; ldapr w5,[x9]; cmp w4,w5; b.ne 2b; ldp x5,x6,[x8]; cmp x5,x6; cinc x3,x3,ne; add x5,x5,#1; str x5,[x8]; add x6,x6,#1; str x6,[x8,#8]; add w4,w4,#1; stlr w4,[x9]; subs x1,x1,#1; b.ne 1b; svc #0
-        {"lock by a ticket", 2, {0x52800027, 0x91010008, 0xb8a70004, 0x88dffc05, 0xb8bfc125, 0x6b05009f, 0x54ffffa1, 0xa9401905, 0xeb0600bf, 0x9a830463, 0x910004a5, 0xf9000105, 0x910004c6, 0xf9000506, 0x11000484, 0x889ffd24, 0xf1000421, 0x54fffe21, 0xd4000001}},
-        // mov w7,#1; add x8,x0,#64; 1: ldxr w4,[x0]; cbnz w4,1b; stxr w5,w7,[x0]; cbnz w5,1b; dmb ish; ldp x5,x6,[x8]; cmp x5,x6; cinc x3,x3,ne; add x5,x5,#1; str x5,[x8]; add x6,x6,#1; str x6,[x8,#8]; dmb ish; str wzr,[x0]; subs x1,x1,#1; b.ne 1b; svc #0
-        {"lock by an exclusive store and barriers", 2, {0x52800027, 0x91010008, 0x885f7c04, 0x35ffffe4, 0x88057c07, 0x35ffffa5, 0xd5033bbf, 0xa9401905, 0xeb0600bf, 0x9a830463, 0x910004a5, 0xf9000105, 0x910004c6, 0xf9000506, 0xd5033bbf, 0xb900001f, 0xf1000421, 0x54fffe21, 0xd4000001}},
-};
-// Two threads store to a word each, x0, and load the other's, x9, after they have met at x8. `how`: they may not both miss the other's store.
-static const small orders[] = {
-        // mov w7,#1; mov w6,#2; 1: ldaddal w7,w4,[x8]; 2: ldar w4,[x8]; cmp w4,w6; b.lo 2b; add w6,w6,#2; str w2,[x0]; ldr w5,[x9]; str w5,[x10],#4; add x2,x2,#1; subs x1,x1,#1; b.ne 1b; svc #0
-        {"no order", 0, {0x52800027, 0x52800046, 0xb8e70104, 0x88dffd04, 0x6b06009f, 0x54ffffc3, 0x110008c6, 0xb9000002, 0xb9400125, 0xb8004545, 0x91000442, 0xf1000421, 0x54fffec1, 0xd4000001}},
-        // mov w7,#1; mov w6,#2; 1: ldaddal w7,w4,[x8]; 2: ldar w4,[x8]; cmp w4,w6; b.lo 2b; add w6,w6,#2; str w2,[x0]; dmb ish; ldr w5,[x9]; str w5,[x10],#4; add x2,x2,#1; subs x1,x1,#1; b.ne 1b; svc #0
-        {"DMB ISH", 1, {0x52800027, 0x52800046, 0xb8e70104, 0x88dffd04, 0x6b06009f, 0x54ffffc3, 0x110008c6, 0xb9000002, 0xd5033bbf, 0xb9400125, 0xb8004545, 0x91000442, 0xf1000421, 0x54fffea1, 0xd4000001}},
-        // mov w7,#1; mov w6,#2; 1: ldaddal w7,w4,[x8]; 2: ldar w4,[x8]; cmp w4,w6; b.lo 2b; add w6,w6,#2; str w2,[x0]; dsb sy; ldr w5,[x9]; str w5,[x10],#4; add x2,x2,#1; subs x1,x1,#1; b.ne 1b; svc #0
-        {"DSB SY", 1, {0x52800027, 0x52800046, 0xb8e70104, 0x88dffd04, 0x6b06009f, 0x54ffffc3, 0x110008c6, 0xb9000002, 0xd5033f9f, 0xb9400125, 0xb8004545, 0x91000442, 0xf1000421, 0x54fffea1, 0xd4000001}},
-        // mov w7,#1; mov w6,#2; 1: ldaddal w7,w4,[x8]; 2: ldar w4,[x8]; cmp w4,w6; b.lo 2b; add w6,w6,#2; stlr w2,[x0]; ldar w5,[x9]; str w5,[x10],#4; add x2,x2,#1; subs x1,x1,#1; b.ne 1b; svc #0
-        {"STLR and LDAR", 1, {0x52800027, 0x52800046, 0xb8e70104, 0x88dffd04, 0x6b06009f, 0x54ffffc3, 0x110008c6, 0x889ffc02, 0x88dffd25, 0xb8004545, 0x91000442, 0xf1000421, 0x54fffec1, 0xd4000001}},
-        // mov w7,#1; mov w6,#2; 1: ldaddal w7,w4,[x8]; 2: ldar w4,[x8]; cmp w4,w6; b.lo 2b; add w6,w6,#2; swpal w2,w12,[x0]; ldr w5,[x9]; str w5,[x10],#4; add x2,x2,#1; subs x1,x1,#1; b.ne 1b; svc #0
-        {"SWPAL", 1, {0x52800027, 0x52800046, 0xb8e70104, 0x88dffd04, 0x6b06009f, 0x54ffffc3, 0x110008c6, 0xb8e2800c, 0xb9400125, 0xb8004545, 0x91000442, 0xf1000421, 0x54fffec1, 0xd4000001}},
-        // mov w7,#1; mov w6,#2; 1: ldaddal w7,w4,[x8]; 2: ldar w4,[x8]; cmp w4,w6; b.lo 2b; add w6,w6,#2; ldr w11,[x0]; casal w11,w2,[x0]; ldar w5,[x9]; str w5,[x10],#4; add x2,x2,#1; subs x1,x1,#1; b.ne 1b; svc #0
-        {"CASAL", 1, {0x52800027, 0x52800046, 0xb8e70104, 0x88dffd04, 0x6b06009f, 0x54ffffc3, 0x110008c6, 0xb940000b, 0x88ebfc02, 0x88dffd25, 0xb8004545, 0x91000442, 0xf1000421, 0x54fffea1, 0xd4000001}},
-};
-// x0: where the code can be written, x9: where it runs, x8: which version it is, x10: which one was run. The second writer does not wait. The third one writes twice, and the
-// second time comes while the other processor is about to translate what the first time has left.
-static const small writers[] = {
-        // 1: movz w4,#0x5280,lsl #16; orr w4,w4,w2,lsl #5; str w4,[x0]; dc cvau,x9; dsb ish; ic ivau,x9; dsb ish; stlr w2,[x8]; 2: ldar w5,[x10]; cmp w5,w2; b.lo 2b; add w2,w2,#1; subs x1,x1,#1; b.ne 1b; svc #0
-        {"code from another processor", 0, {0x52aa5004, 0x2a021484, 0xb9000004, 0xd50b7b29, 0xd5033b9f, 0xd50b7529, 0xd5033b9f, 0x889ffd02, 0x88dffd45, 0x6b0200bf, 0x54ffffc3, 0x11000442, 0xf1000421, 0x54fffe61, 0xd4000001}},
-        // 1: movz w4,#0x5280,lsl #16; orr w4,w4,w2,lsl #5; str w4,[x0]; dc cvau,x9; dsb ish; ic ivau,x9; dsb ish; stlr w2,[x8]; add w2,w2,#1; subs x1,x1,#1; b.ne 1b; svc #0
-        {"code that changes all the time", 0, {0x52aa5004, 0x2a021484, 0xb9000004, 0xd50b7b29, 0xd5033b9f, 0xd50b7529, 0xd5033b9f, 0x889ffd02, 0x11000442, 0xf1000421, 0x54fffec1, 0xd4000001}},
-        // 1: movz w4,#0x5280,lsl #16; orr w4,w4,w2,lsl #5; str w4,[x0]; dc cvau,x9; dsb ish; ic ivau,x9; dsb ish; and w7,w2,#0x3ffe; 3: subs w7,w7,#1; b.pl 3b; add w2,w2,#1; movz w4,#0x5280,lsl #16; orr w4,w4,w2,lsl #5; str w4,[x0]; dc cvau,x9; dsb ish; ic ivau,x9; dsb ish; stlr w2,[x8]; 2: ldar w5,[x10]; cmp w5,w2; b.lo 2b; add w2,w2,#1; subs x1,x1,#1; b.ne 1b; svc #0
-        {"code that changes while it is translated", 0, {0x52aa5004, 0x2a021484, 0xb9000004, 0xd50b7b29, 0xd5033b9f, 0xd50b7529, 0xd5033b9f, 0x121f3047, 0x710004e7, 0x54ffffe5, 0x11000442, 0x52aa5004, 0x2a021484, 0xb9000004, 0xd50b7b29, 0xd5033b9f, 0xd50b7529, 0xd5033b9f, 0x889ffd02, 0x88dffd45, 0x6b0200bf, 0x54ffffc3, 0x11000442, 0xf1000421, 0x54fffd01, 0xd4000001}},
-};
-static const small runners[] = {
-        // 1: ldar w4,[x8]; cmp w4,w2; b.lo 1b; isb; blr x9; cmp w0,w4; cinc x3,x3,lo; stlr w2,[x10]; add w2,w2,#1; subs x1,x1,#1; b.ne 1b; svc #0
-        {"it is run once it is known", 0, {0x88dffd04, 0x6b02009f, 0x54ffffc3, 0xd5033fdf, 0xd63f0120, 0x6b04001f, 0x9a832463, 0x889ffd42, 0x11000442, 0xf1000421, 0x54fffec1, 0xd4000001}},
-        // 1: ldar w4,[x8]; isb; blr x9; cmp w0,w4; cinc x3,x3,lo; stlr w4,[x10]; cmp w4,w1,lsl #1; b.lo 1b; svc #0
-        {"it is run again and again", 0, {0x88dffd04, 0xd5033fdf, 0xd63f0120, 0x6b04001f, 0x9a832463, 0x889ffd44, 0x6b01049f, 0x54ffff23, 0xd4000001}},
-};
-// They never end. x0: 1024 pages, x1: how many rounds they have begun, `how`: how many instructions a round has. The second one leaves
-// the translated code all the time.
-static const small endless[] = {
-        // 1: ldr x4,[x0,x5]; add x1,x1,#1; add x5,x5,#4096; and x5,x5,#0x3ff000; fmov d0,x1; bl 2f; fadd d1,d0,d0; str x5,[x0,#8]; b 1b; 2: ret
-        {"a program that never ends is stopped", 10, {0xf8656804, 0x91000421, 0x914004a5, 0x927424a5, 0x9e670020, 0x94000004, 0x1e602801, 0xf9000405, 0x17fffff8, 0xd65f03c0}},
-        // 1: isb; add x1,x1,#1; b 1b
-        {"one that comes and goes is stopped", 3, {0xd5033fdf, 0x91000421, 0x17fffffe}},
-};
-void wasm2blood_guest_several(void), wasm2blood_guest_processor(u8 *m), wasm2blood_guest_kick(pthread_t t);
-enum { MANY = 8, APART = 1024, EACH = 1 << 20 };
-static struct { regs_t r; u32 event; u64 irq; } workers[MANY]; static int threads, rounds_done, all_kicked; static u32 arrived, turn_of; static pthread_t their[MANY];
-static void together(void) { // All threads wait here for each other.
-    u32 mine = __atomic_load_n(&turn_of, __ATOMIC_SEQ_CST);
-    if (__atomic_add_fetch(&arrived, 1, __ATOMIC_SEQ_CST) == (u32)threads) { arrived = 0; __atomic_add_fetch(&turn_of, 1, __ATOMIC_SEQ_CST); return; }
-    while (__atomic_load_n(&turn_of, __ATOMIC_SEQ_CST) == mine) sched_yield();
-}
-static void work(int i) {
-    u64 cpu = SEVERAL_AT + (u64)i * 8192, regs = cpu + 4096;
-    memcpy(m + regs, &workers[i].r, sizeof(regs_t)); memset(m + cpu, 0, 64); *q(cpu + 8) = PGD; *q(cpu + 16) = workers[i].irq; *q(cpu + 24) = 1ull << 40;
-    wasm2blood_guest_flush(0, ~0ull); together();
-    u32 e; do e = workers[i].r.pc ? wasm2blood_guest_run(m, SIZE, NULL, cpu, regs) : 1; while (e == 0 && *q(cpu + 24) && !workers[i].irq);
-    memcpy(&workers[i].r, m + regs, sizeof(regs_t)); workers[i].event = e; together();
-}
-static void *worker(void *i) { wasm2blood_guest_processor(m); for (;;) { together(); if (rounds_done) return NULL; work((int)(size_t)i); } }
-// Stops the processors again and again, without an interrupt that they would find. They have to go on as if nothing had happened.
-static void *kicker(void *none) {
-    u64 kicks = 0, x = 88172645463325252ull;
-    while (!__atomic_load_n(&all_kicked, __ATOMIC_ACQUIRE)) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; wasm2blood_guest_kick(their[x % (u64)threads]); kicks++; for (volatile u64 i = x >> 32 & 8191; i; i--) ; }
-    return (void *)kicks;
-}
-// Everybody runs what is in `workers`. Returns how many did not end as they should.
-static int all_run(void) { int bad = 0; together(); work(0); for (int i = 0; i < threads; i++) if (workers[i].event != 1) { if (bad++ < 3) printf("processor %d: event %u at %llx\n", i, workers[i].event, (unsigned long long)workers[i].r.pc); } return bad; }
-static int chosen(const char *name) { const char *part = getenv("NAME"); return !part || strstr(name, part); }
-static void prepare(const small *p) {
-    memcpy(m + CODE, p->code, sizeof p->code); memset(m + DATA, 0, 4096); memset(workers, 0, sizeof workers);
-    for (int i = 0; i < threads; i++) { regs_t *r = &workers[i].r; r->pc = GUEST; r->sp = STACK; r->x[0] = (u64)m + DATA; r->x[1] = 1; }
-}
-// The first processor stops the others with an interrupt, at any time. Each of them has to come back soon, with the registers and the
-// count of instructions of the place where it was. And if it comes back because of the interrupt, that must be there.
-static int stopped(const small *p, int rounds) {
-    u64 wrong = 0; double t0 = now(), longest = 0;
-    for (int round = 0; round < rounds; round++) {
-        prepare(p); for (int i = 0; i < threads; i++) { workers[i].r.x[0] = (u64)m + STACK; workers[i].r.x[1] = 0; if (!i) workers[i].r.pc = 0; *q(IRQS_AT + (u64)i * 64) = 0; }
-        for (int i = 1; i < threads; i++) workers[i].irq = IRQS_AT + (u64)i * 64;
-        together(); wasm2blood_guest_flush(0, ~0ull); together(); // As in `work`.
-        for (volatile u64 i = rnd() % (round % 2 ? 300 : 30000); i; i--) ;
-        double t1 = now();
-        for (int i = 1; i < threads; i++) { __atomic_store_n(q(IRQS_AT + (u64)i * 64), 1, __ATOMIC_SEQ_CST); wasm2blood_guest_kick(their[i]); }
-        together(); double took = now() - t1; if (took > longest) longest = took;
-        for (int i = 1; i < threads; i++) {
-            u64 cpu = SEVERAL_AT + (u64)i * 8192, ran = *q(cpu + 32), left = *q(cpu + 24); regs_t *r = &workers[i].r; u64 at = (r->pc - GUEST) / 4;
-            // How many instructions of a round come before each one. The function of the first program is behind it.
-            static const u8 before[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 6}; u64 begun = r->x[1] - (at > 1);
-            if (workers[i].event != 0 || at >= (u64)p->how || ran + left != 1ull << 40 || ran != begun * (u64)p->how + before[at]) { if (wrong++ < 5) printf("stopped: round %d, event %u at %llx: %llu instructions, x1 %llu\n", round, workers[i].event, (unsigned long long)r->pc, (unsigned long long)ran, (unsigned long long)r->x[1]); }
-        }
-    }
-    printf("%-40s %6.1f ms, %d times, %.2f ms at most%s\n", p->name, now() - t0, rounds, longest, wrong ? "  WRONG" : "");
-    return wrong != 0;
-}
-static int processors(int pages) {
-    int bad = 0; u64 n = (u64)pages * 1000; pthread_t *t = their, k0;
-    long cores = sysconf(_SC_NPROCESSORS_ONLN); threads = getenv("THREADS") ? atoi(getenv("THREADS")) : cores < 4 ? (int)cores : 4;
-    if (threads < 2) threads = 2;
-    if (threads > MANY) threads = MANY;
-    parallel = 1; wasm2blood_guest_several(); wasm2blood_guest_begin(m);
-    for (int i = 1; i < threads; i++) if (pthread_create(&t[i], NULL, worker, (void *)(size_t)i)) { perror("a thread"); return 1; }
-    t[0] = pthread_self();
-    // All of it twice, the second time while somebody keeps stopping them.
-    for (int again = 0; again < 2; again++) {
-    if (again) { printf("The same, stopped all the time:\n"); if (pthread_create(&k0, NULL, kicker, NULL)) { perror("a thread"); return 1; } }
-    for (unsigned k = 0; k < sizeof sums / sizeof *sums; k++) {
-        if (!chosen(sums[k].name)) continue;
-        prepare(&sums[k]); u64 want = 0;
-        for (int i = 0; i < threads; i++) { workers[i].r.x[1] = n; want += n * (workers[i].r.x[2] = 3 + (u64)i * 14); }
-        double t0 = now(); int wrong = all_run(); u64 got = 0; memcpy(&got, m + DATA, sums[k].how); if (sums[k].how < 8) want &= (1ull << sums[k].how * 8) - 1;
-        if (got != want || *q(DATA + 8)) wrong++;
-        // ADD takes three instructions a round. None may be counted twice, or not at all.
-        for (int i = 0; i < threads && !strncmp(sums[k].name, "add", 3); i++) wrong += *q(SEVERAL_AT + (u64)i * 8192 + 32) != 3 * n + 1;
-        printf("%-40s %6.1f ms%s\n", sums[k].name, now() - t0, wrong ? "  WRONG" : ""); bad += wrong != 0;
-    }
-    for (unsigned k = 0; k < sizeof checks / sizeof *checks; k++) {
-        if (!chosen(checks[k].name)) continue;
-        prepare(&checks[k]); u64 wrong = 0;
-        for (int i = 0; i < threads; i++) { workers[i].r.x[1] = n; workers[i].r.x[2] = 1ull << i; workers[i].r.x[9] = (u64)m + DATA + 320; }
-        *q(DATA + 128) = 0x80000000; if (!checks[k].how) *q(DATA + 192) = ~0ull;
-        double t0 = now(); wrong += all_run(); for (int i = 0; i < threads; i++) wrong += workers[i].r.x[3];
-        if (checks[k].how == 1) wrong += *q(DATA) != 0;
-        if (checks[k].how == 2) wrong += *q(DATA + 64) != n * threads;
-        printf("%-40s %6.1f ms%s\n", checks[k].name, now() - t0, wrong ? "  WRONG" : ""); bad += wrong != 0;
-    }
-    u64 few = n > EACH / 4 ? EACH / 4 : n;
-    for (unsigned k = 0; k < sizeof orders / sizeof *orders; k++) {
-        if (!chosen(orders[k].name)) continue;
-        prepare(&orders[k]); u64 missed = 0, wrong;
-        for (int i = 0; i < threads; i++) { regs_t *r = &workers[i].r; if (i > 1) { r->pc = 0; continue; }
-            r->x[0] = (u64)m + DATA + i * APART; r->x[9] = (u64)m + DATA + (1 - i) * APART; r->x[8] = (u64)m + DATA + 2 * APART; r->x[10] = (u64)m + STACK + i * EACH; r->x[1] = few; r->x[2] = 1; }
-        double t0 = now(); wrong = all_run(); u32 *a = (u32 *)(m + STACK), *b = (u32 *)(m + STACK + EACH);
-        for (u64 i = 0; i < few; i++) { missed += a[i] == i && b[i] == i; wrong += (a[i] != i && a[i] != i + 1) || (b[i] != i && b[i] != i + 1); }
-        if (orders[k].how) wrong += missed;
-        printf("%-40s %6.1f ms, both missed the other's store %llu times of %llu%s\n", orders[k].name, now() - t0, (unsigned long long)missed, (unsigned long long)few, wrong ? "  WRONG" : ""); bad += wrong != 0;
-    }
-    map_page(0x6000000, CODE + 4096, 0x5b); map_page(0x6100000, CODE + 4096, 0xd7);
-    few = n / 10 > 30000 ? 30000 : n / 10; // The number of the version has to fit into 16 bits, twice for the last one.
-    for (unsigned k = 0; k < sizeof writers / sizeof *writers; k++) {
-        if (!chosen(writers[k].name)) continue;
-        prepare(&writers[k]); memcpy(m + CODE + 2048, runners[k / 2].code, sizeof runners[0].code); u64 wrong;
-        ((u32 *)(m + CODE + 4096))[0] = 0x52800000; ((u32 *)(m + CODE + 4096))[1] = 0xd65f03c0; // mov w0,#0; ret
-        for (int i = 0; i < threads; i++) { regs_t *r = &workers[i].r; if (i > 1) { r->pc = 0; continue; }
-            r->x[0] = 0x6100000; r->x[9] = 0x6000000; r->x[8] = (u64)m + DATA; r->x[10] = (u64)m + DATA + APART; r->x[1] = few; r->x[2] = 1; if (i) r->pc = GUEST + 2048; }
-        double t0 = now(); wrong = all_run() + workers[1].r.x[3];
-        printf("%-40s %6.1f ms%s\n", writers[k].name, now() - t0, wrong ? "  WRONG" : ""); bad += wrong != 0;
-    }
-    if (chosen("everybody writes its own code")) {
-        prepare(&sums[0]); memcpy(m + CODE, rewriting, sizeof rewriting); u64 wrong;
-        for (int i = 0; i < threads; i++) {
-            u64 place = CODE + 8192 + (u64)i * 4096, at = 0x6010000 + (u64)i * 4096; regs_t *r = &workers[i].r;
-            map_page(at, place, 0x5b); map_page(at + 0x100000, place, 0xd7); ((u32 *)(m + place))[0] = 0x52800000; ((u32 *)(m + place))[1] = 0xd65f03c0;
-            r->x[0] = at + 0x100000; r->x[9] = at; r->x[1] = few; r->x[2] = 1; }
-        double t0 = now(); wrong = all_run(); for (int i = 0; i < threads; i++) wrong += workers[i].r.x[3];
-        printf("%-40s %6.1f ms%s\n", "everybody writes its own code", now() - t0, wrong ? "  WRONG" : ""); bad += wrong != 0;
-    }
-    if (again) { __atomic_store_n(&all_kicked, 1, __ATOMIC_RELEASE); void *kicks; pthread_join(k0, &kicks); printf("%llu times\n", (unsigned long long)(size_t)kicks); }
-    }
-    for (int i = 0; i < 2; i++) if (chosen(endless[i].name)) bad += stopped(&endless[i], pages * (i ? 200 : 20));
-    rounds_done = 1; together(); for (int i = 1; i < threads; i++) pthread_join(t[i], NULL);
-    parallel = 0; printf("several processors: %d threads, %d tests went wrong\n", threads, bad);
-    return bad;
-}
 int wasm2blood_test_all(void) {
     if (getenv("RECORD") && !(record = fopen(getenv("RECORD"), "wb"))) { perror("RECORD"); return 1; }
     if (getenv("REPLAY") && !(replay = fopen(getenv("REPLAY"), "rb"))) { perror("REPLAY"); return 1; }
@@ -1319,7 +1111,6 @@ int wasm2blood_test_all(void) {
         if (getenv("KEEP")) { int f = open(getenv("KEEP"), O_RDWR | O_CREAT | O_TRUNC, 0600); if (f < 0 || !wasm2blood_guest_save(f, 0) || close(f)) { perror("KEEP"); return 1; } }
         fprintf(stderr, "exit %d after %.1f ms, %llu left to the emulator, %.1f million instructions\n", e, now() - t0, (unsigned long long)handed, (double)*q(CPU + 32) / 1e6); return e; }
     if (!only || *only == 'r') bad += registers(pages, host);
-    if (only && *only == 'a') bad += processors(pages);
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += full_jump_table();

@@ -962,7 +962,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
         leave(mut c, mut b, b.pc, SYSCALL.to_u64())
         return ENDED
     }
-    // Hints do nothing. With a single processor, neither do barriers, but for the monitor.
+    // Hints do nothing. With a single processor, neither do barriers.
     if w & 0xfffff01f == 0xd503201f { return ON }
     if w & 0xfffff01f == 0xd503301f {
         let code = bits(w, 5, 3)
@@ -972,15 +972,6 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
             return ON
         }
         if code < 4 || code > 6 { return NOT_DONE }
-        if b.host & SEVERAL != 0 {
-            put(mut c, mut b.o, w)
-            if code == 6 {
-                // ISB: from here on, the code that another processor has written has to be seen.
-                b.done += 1
-                leave(mut c, mut b, next, LOOKUP.to_u64())
-                return ENDED
-            }
-        }
         if code != 5 {
             // DSB, which has to follow IC IVAU, and ISB, which has to follow that.
             put(mut c, mut b.o, 0x91400000 | COUNTERS_AT / 4096 << 10 | ST << 5 | T0)

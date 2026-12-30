@@ -459,9 +459,15 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
             place = near(RUN, b.run_moved + a.offset() - b.run_low)
         } else {
             let from = base(mut c, mut b, rn, T0)
-            // Transfer may overwrite T0 for a store or the base itself
-            // between the two loads of a pair. Keep their full address.
-            let split = !a.pair && (!a.writes || from != T0)
+            // A split address survives both transfers when the first
+            // destination leaves the base intact. Spilled stores use T0.
+            let split = if a.fp {
+                !a.pair || a.scale >= 2
+            } else if a.writes {
+                from != T0 || (rt == 31 || held(rt)) && (!a.pair || second == 31 || held(second))
+            } else {
+                !a.pair || target(rt, T0) != from
+            }
             check(mut c, mut p, mut b, T2, from, a.offset(), a.bytes(), a.writes, split)
             if split { place = sum(T2, from, 0, a.offset()) }
         }
@@ -484,8 +490,9 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
         if fp { need_vectors(mut c, mut p, mut b) }
         number(mut c, mut b.o, T0, away(w, b.pc))
         let scale: u32 = if fp { opc + 2 } else if opc == 1 { 3 } else { 2 }
-        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, false)
-        if fp { transfer_vector(mut c, mut b, scale, false, rt, near(T2, 0)) } else { transfer(mut c, mut b, scale, if opc == 2 { 2 } else { 1 }, rt, near(T2, 0)) }
+        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, false, true)
+        let place = sum(T2, T0, 0, 0)
+        if fp { transfer_vector(mut c, mut b, scale, false, rt, place) } else { transfer(mut c, mut b, scale, if opc == 2 { 2 } else { 1 }, rt, place) }
         return guest.ON
     }
     if kind == 1 { return if fp { structures(mut c, mut p, mut b, w) } else { exclusive(mut c, mut p, mut b, w) } }
@@ -513,23 +520,12 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
         place = near(RUN, 0)
     } else {
         sum_of(mut c, mut b, w)
-        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, writes, !writes)
-        if !writes { place = sum(T2, T0, 0, 0) }
+        let split = !writes || fp || held(rt) || rt == 31
+        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, writes, split)
+        if split { place = sum(T2, T0, 0, 0) }
     }
     if fp { transfer_vector(mut c, mut b, scale, writes, rt, place) } else { transfer(mut c, mut b, scale, opc, rt, place) }
     guest.ON
-}
-
-/// One of XCHG, XADD and CMPXCHG with 1, 2, 4 or 8 bytes at `m` and the register `r`, as one step for all processors.
-priv fn at_once(mut c: [u32], mut b: guest.Block, op: u32, scale: u32, r: u32, m: Rm) {
-    if op != XCHG { bytes(mut c, mut b.o, LOCK, 1) }
-    ins(mut c, mut b.o, match scale { 0 => op - 1 | BYTE, 1 => op | O66, _ => op }, scale == 3, r, m)
-}
-
-/// Waits until the other processors can see all that was stored. The host keeps every other order by itself.
-priv fn fence(mut c: [u32], mut b: guest.Block) {
-    bytes(mut c, mut b.o, LOCK, 1)
-    with_number(mut c, mut b.o, ADD, false, state(guest.MONITORED), 0)
 }
 
 /// Load and store exclusive, and loads and stores with an order. With a single processor there is nothing to wait for or to lock:
@@ -549,15 +545,6 @@ priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32
         let from = base(mut c, mut b, rn, T0)
         check_aligned(mut c, mut p, mut b, from, scale)
         check(mut c, mut p, mut b, T2, from, 0, size, true)
-        if b.host & guest.SEVERAL != 0 {
-            // What is there now comes to T0, which holds zeros above it.
-            let wanted = value(mut c, mut b, rs, T0)
-            cut(mut c, mut b, scale, T0, wanted)
-            let stored = value(mut c, mut b, rt, T1)
-            at_once(mut c, mut b, CMPXCHG, scale, stored, near(T2, 0))
-            if rs != 31 { ins(mut c, mut b.o, MOV_TO, true, T0, home(rs)) }
-            return guest.ON
-        }
         load_to(mut c, mut b, scale, T1, near(T2, 0))
         let wanted = value(mut c, mut b, rs, T0)
         cut(mut c, mut b, scale, T0, wanted)
@@ -574,13 +561,6 @@ priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32
         let from = base(mut c, mut b, rn, T0)
         check_aligned(mut c, mut p, mut b, from, scale)
         check(mut c, mut p, mut b, T2, from, 0, size, !loads)
-        if b.host & guest.SEVERAL != 0 && !loads {
-            // A later load with an order must not come before this.
-            let stored = value(mut c, mut b, rt, T1)
-            copy_to(mut c, mut b.o, T1, stored)
-            at_once(mut c, mut b, XCHG, scale, T1, near(T2, 0))
-            return guest.ON
-        }
         transfer(mut c, mut b, scale, if loads { 1 } else { 0 }, rt, near(T2, 0))
         return guest.ON
     }
@@ -598,19 +578,13 @@ priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32
     let rs = guest.bits(w, 16, 5)
     ins(mut c, mut b.o, CMP, true, from, state(guest.MONITOR))
     let other = skip_if(mut c, mut b.o, NOT_ZERO)
-    if b.host & guest.SEVERAL != 0 {
-        load(mut c, mut b.o, T0, guest.MONITORED)
-        let stored = value(mut c, mut b, rt, T1)
-        at_once(mut c, mut b, CMPXCHG, scale, stored, near(T2, 0))
-    } else {
-        load_to(mut c, mut b, scale, T1, near(T2, 0))
-        ins(mut c, mut b.o, CMP, true, T1, state(guest.MONITORED))
-        let changed = skip_if(mut c, mut b.o, NOT_ZERO)
-        let stored = if rt == 31 { 16 } else { value(mut c, mut b, rt, T0) }
-        store_from(mut c, mut b, scale, stored, near(T2, 0))
-        land(mut c, b.o, changed)
-    }
+    load_to(mut c, mut b, scale, T1, near(T2, 0))
+    ins(mut c, mut b.o, CMP, true, T1, state(guest.MONITORED))
+    let changed = skip_if(mut c, mut b.o, NOT_ZERO)
+    let stored = if rt == 31 { 16 } else { value(mut c, mut b, rt, T0) }
+    store_from(mut c, mut b, scale, stored, near(T2, 0))
     land(mut c, b.o, other)
+    land(mut c, b.o, changed)
     // The flags still say whether it was done.
     long(mut c, mut b.o, 0xc7, true, 0, state(guest.MONITOR), 4)
     bytes(mut c, mut b.o, 0xffffffff, 4)
@@ -642,11 +616,6 @@ priv fn atomic(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
         transfer(mut c, mut b, scale, 1, rt, near(T2, 0))
         return guest.ON
     }
-    if b.host & guest.SEVERAL != 0 {
-        modify(mut c, mut b, code, scale, rs)
-        if rt != 31 { ins(mut c, mut b.o, MOV_TO, true, T0, home(rt)) }
-        return guest.ON
-    }
     load_to(mut c, mut b, scale, T1, near(T2, 0))
     let wide = scale == 3
     let with = value(mut c, mut b, rs, T0)
@@ -667,35 +636,6 @@ priv fn atomic(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
     store_from(mut c, mut b, scale, T0, near(T2, 0))
     if rt != 31 { ins(mut c, mut b.o, MOV_TO, true, T1, home(rt)) }
     guest.ON
-}
-
-/// What `atomic` does, as one step for all processors: T0 gets what was at T2, with zeros above it.
-priv fn modify(mut c: [u32], mut b: guest.Block, code: u32, scale: u32, rs: u32) {
-    let there = near(T2, 0)
-    if code == 0 || code == 8 {
-        let with = value(mut c, mut b, rs, T0)
-        copy_to(mut c, mut b.o, T0, with)
-        at_once(mut c, mut b, if code == 0 { XADD } else { XCHG }, scale, T0, there)
-        if scale < 2 { cut(mut c, mut b, scale, T0, T0) }
-        return
-    }
-    let wide = scale == 3
-    load_to(mut c, mut b, scale, T0, there)
-    let again = b.o.at
-    let with = value(mut c, mut b, rs, T1)
-    copy_to(mut c, mut b.o, T1, with)
-    match code {
-        1 => vex(mut c, mut b.o, ANDN, wide, false, T1, T1, reg(T0), 0)
-        2 => ins(mut c, mut b.o, XOR, wide, T1, reg(T0))
-        3 => ins(mut c, mut b.o, OR, wide, T1, reg(T0))
-        _ => {
-            ins(mut c, mut b.o, CMP, wide, T1, reg(T0))
-            let old_wins: u32 = match code { 4 => 12, 5 => 15, 6 => BELOW, _ => ABOVE }
-            ins(mut c, mut b.o, CMOV | old_wins, wide, T1, reg(T0))
-        }
-    }
-    at_once(mut c, mut b, CMPXCHG, scale, T1, there)
-    let _at = jump_if(mut c, mut b.o, NOT_ZERO, again)
 }
 
 /// Branches, and what else is in their part of the instructions.
@@ -823,7 +763,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
         leave(mut c, mut b, b.pc, guest.SYSCALL.to_u64())
         return guest.ENDED
     }
-    // Hints do nothing. With a single processor, neither do barriers, but for the monitor.
+    // Hints do nothing. With a single processor, neither do barriers.
     if w & 0xfffff01f == 0xd503201f { return guest.ON }
     if w & 0xfffff01f == 0xd503301f {
         let code = guest.bits(w, 5, 3)
@@ -833,17 +773,6 @@ fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
             return guest.ON
         }
         if code < 4 || code > 6 { return guest.NOT_DONE }
-        if b.host & guest.SEVERAL != 0 {
-            if code == 6 {
-                // ISB: from here on, the code that another processor has written has to be seen.
-                b.done += 1
-                leave(mut c, mut b, next, guest.LOOKUP.to_u64())
-                return guest.ENDED
-            }
-            // Those only for loads, or only for stores, are what the host does anyway.
-            let which = guest.bits(w, 8, 2)
-            if which == 0 || which == 3 { fence(mut c, mut b) }
-        }
         if code != 5 {
             // DSB, which has to follow IC IVAU, and ISB, which has to follow that.
             with_number(mut c, mut b.o, CMP, true, state(guest.STALE * 8), 0)
@@ -894,8 +823,7 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block)
         b.known_until = 0
         // How many instructions this is gets known below. The number is the fourth byte.
         with_number(mut c, mut b.o, SUB, true, reg(LEFT), 1)
-        // Whoever wants one of several processors to stop makes the number negative.
-        let _at = jump_if(mut c, mut b.o, if b.host & guest.SEVERAL != 0 { NEGATIVE } else { BELOW }, 0)
+        let _at = jump_if(mut c, mut b.o, BELOW, 0)
         part(mut p, mut b, guest.SPENT, first, 0, 0, 0, 0)
         let how = guest.ON
         while how == guest.ON {
