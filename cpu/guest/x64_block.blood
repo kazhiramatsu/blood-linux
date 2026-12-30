@@ -315,11 +315,13 @@ fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: 
     let pair = near(T1, 0)
     if p[guest.WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 {
         place(mut c, mut b.o, T1, to)
-        ins(mut c, mut b.o, LEA, true, T1, state_by(T1, 0, guest.TLB + half * 16))
+        pair = state_by(T1, 0, guest.TLB + half * 16)
     } else {
-        let k = ((b.pc >> 2 ^ b.pc >> 12) & (DIRECT - 1).to_u64()).to_u32()
-        slot = guest.SLOTS / 8 + k * 4 + half * 2
-        pair = state(slot * 8)
+        let k = b.slot + ((b.slot ^ half) & 1)
+        if k >= guest.SLOT_COUNT { k = half }
+        b.slot = k + 1
+        slot = guest.SLOTS / 8 + k
+        load(mut c, mut b.o, T1, slot * 8)
     }
     ins(mut c, mut b.o, SUB, true, to, pair)
     with_number(mut c, mut b.o, CMP, true, reg(to), 4096 - size.to_i64())

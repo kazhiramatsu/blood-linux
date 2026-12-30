@@ -19,7 +19,6 @@ const LEFT: u32 = 15
 /// The last one is the stack pointer.
 const HOME: [u32; 32] = [3, 6, 7, 8, 9, 10, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 11, 12, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 13]
 const SP: u32 = 13
-const DIRECT: u32 = 128
 
 /// The bit of `HOST` that says that the host is an x86-64 processor.
 const HERE: u32 = 256
@@ -661,18 +660,19 @@ priv fn find_pair(mut c: [u32], mut o: guest.Out, mine: u32, inside: u64, failed
         ins(mut c, mut o, CMP, true, T2, near(pair, 0))
         found[i] = jump_if(mut c, mut o, ZERO, 0)
     }
-    // Walk first. The next miss copies the checked page into the slot.
+    // Nowhere yet. The walk fills the first place.
+    place(mut c, mut o, pair, va)
+    ins(mut c, mut o, LEA, true, pair, state_by(pair, 0, guest.TLB + mine))
+    ins(mut c, mut o, MOV_TO, true, pair, state_by(T1, 0, 0))
     let _walk = jump(mut c, mut o, inside)
     for i in 0u64..2u64 { aim(mut c, found[i], o.at) }
     ins(mut c, mut o, MOV, true, T0, state_by(T1, 0, 0))
-    ins(mut c, mut o, MOV, true, pair, near(pair, 8))
-    ins(mut c, mut o, MOV_TO, true, T2, state_by(T1, 0, 0))
-    ins(mut c, mut o, MOV_TO, true, pair, state_by(T1, 0, 8))
-    ins(mut c, mut o, SUB, true, T0, reg(T2))
+    ins(mut c, mut o, MOV_TO, true, pair, state_by(T1, 0, 0))
+    ins(mut c, mut o, SUB, true, T0, reg(pair))
     // The slot was right: the access goes on into the next page.
     let right = jump_if(mut c, mut o, ZERO, 0)
     // From one page to the next is how it should be. Anything else counts.
-    with_number(mut c, mut o, CMP, true, reg(T0), -4096)
+    with_number(mut c, mut o, CMP, true, reg(T0), -32)
     let next = jump_if(mut c, mut o, ZERO, 0)
     ins(mut c, mut o, MOV, false, pair, reg(T1))
     shift(mut c, mut o, SHR, false, reg(pair), 2)
