@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, connections, sessions, scale, workloads]
+        options: [all, direct, cli, daemon, postgres, large, connections, sessions, scale, workloads, interpreter, snapshots, imports, builds]
         default: all
       runner:
         description: Linux host
@@ -106,6 +106,9 @@ jobs:
           (cd "$before" && ./harness.sh setup && build_machine before)
       - uses: ./.github/actions/postgres
         if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections'
+      - name: Native shell for x86-64 snapshot measurements
+        if: runner.arch == 'X64' && inputs.suite == 'snapshots'
+        run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
           SUITE: ${{ inputs.suite || 'all' }}
