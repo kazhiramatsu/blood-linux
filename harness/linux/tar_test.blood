@@ -35,7 +35,8 @@ test "whiteouts precede additions even when they follow them in tar order" {
     assert tree.text("etc/sub/upper") == "new" && !tree.files.contains("etc/.wh.old")
     assert tree.files.get("other")?.inode == tree.files.get("usr/bin/keep")?.inode
     tree.prepare("/a/b")?
-    let archive = tree.initrd([], [])
+    let archive = initrd_prefix([], [])
+    archive.push_bytes(tree.image_archive())
     assert archive.len() % 4 == 0 && std.text.from_utf8_lossy(archive).starts_with("070701")
 }
 
