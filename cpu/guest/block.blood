@@ -859,19 +859,6 @@ fn modify(mut c: [u32], mut p: [u32], mut b: Block, w: u32, scale: u32, swaps: b
     ON
 }
 
-/// Keep the common fall-through of a forward conditional in the
-/// current block. A taken branch refunds the part it skipped.
-fn conditional(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
-    let next = b.pc + 4
-    if to >= b.pc + 32 && next & 4095 != 0 && start_of(p, b, next) == 0 {
-        part(mut p, mut b, GO, to, b.done + 1, 0, 0)
-        return ON
-    }
-    b.done += 1
-    taken(mut c, mut p, mut b, to)
-    go(mut c, mut p, mut b, next)
-}
-
 /// Branches, and what else is in their part of the instructions.
 fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let top = w >> 24
@@ -886,17 +873,23 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     if top == 0x54 {
         if bits(w, 4, 1) == 1 { return NOT_DONE }
         put(mut c, mut b.o, 0x54000000 | w & 15)
-        return conditional(mut c, mut p, mut b, near)
+        b.done += 1
+        taken(mut c, mut p, mut b, near)
+        return go(mut c, mut p, mut b, next)
     }
     if top & 0x7e == 0x34 {
         let from = value(mut c, mut b.o, bits(w, 0, 5), T0)
         put(mut c, mut b.o, w & 0xff000000 | from)
-        return conditional(mut c, mut p, mut b, near)
+        b.done += 1
+        taken(mut c, mut p, mut b, near)
+        return go(mut c, mut p, mut b, next)
     }
     if top & 0x7e == 0x36 {
         let from = value(mut c, mut b.o, bits(w, 0, 5), T0)
         put(mut c, mut b.o, w & 0xfff80000 | from)
-        return conditional(mut c, mut p, mut b, (b.pc.to_i64() + signed(w, 5, 14) * 4).to_u64())
+        b.done += 1
+        taken(mut c, mut p, mut b, (b.pc.to_i64() + signed(w, 5, 14) * 4).to_u64())
+        return go(mut c, mut p, mut b, next)
     }
     if w & 0xff9ffc1f == 0xd61f0000 && bits(w, 21, 2) != 3 {
         let from = value(mut c, mut b.o, bits(w, 5, 5), T0)
@@ -1084,14 +1077,6 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         put(mut c, mut b.o, p[at + PART_LOW])
         put(mut c, mut b.o, p[at + PART_HIGH])
         return
-    }
-    if why == GO && left != 0 {
-        let _near = aim(mut c, from, b.o.at)
-        add_number(mut c, mut b.o, LEFT, LEFT, left.to_i64())
-        // Link the unconditional branch. A later patch must never
-        // bypass the refund or change the condition of the guest.
-        from = b.o.at
-        put(mut c, mut b.o, 0x14000000)
     }
     if why == GO && pc >> 12 == b.pc >> 12 {
         let there = start_of(p, b, pc)

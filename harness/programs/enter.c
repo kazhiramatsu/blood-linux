@@ -1,7 +1,7 @@
 // A freestanding Linux arm64 program. Enter an image even when it has no shell,
 // chroot utility or libc. All strings and numbers come from the host as argv.
 typedef unsigned long word;
-enum { MKDIRAT = 34, MOUNT = 40, CHDIR = 49, CHROOT = 51, EXIT = 93, SETGID = 144, SETUID = 146, SETGROUPS = 159, EXECVE = 221 };
+enum { MKDIRAT = 34, UMOUNT2 = 39, MOUNT = 40, CHDIR = 49, CHROOT = 51, EXIT = 93, SETGID = 144, SETUID = 146, SETGROUPS = 159, EXECVE = 221 };
 
 static long call5(long number, long a, long b, long c, long d, long e) {
     register long x8 __asm__("x8") = number, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c;
@@ -30,11 +30,19 @@ __attribute__((used)) static void run(word *stack) {
     word count = stack[0];
     if (count < 10) end(126);
     char **a = (char **)(stack + 1), **last = a + count;
-    // Setup runs once before any image command. Ordinary sessions always
-    // supply an absolute directory as their first argument.
+    // The host supplies mount points and the archive command. Ordinary
+    // sessions always supply an absolute directory as their first argument.
     if (a[1][0] == '-') {
         enum { MS_BIND = 4096, AT_FDCWD = -100, EEXIST = 17 };
         if (count != 11) end(126);
+        if (a[1][1] == 'u' && a[1][2] == 0) {
+            // -u mountpoint... cwd program arg arg arg
+            for (int i = 2; i < 6; ++i) check(call(UMOUNT2, (long)a[i], 0, 0));
+            check(call(CHDIR, (long)a[6], 0, 0));
+            call(EXECVE, (long)a[7], (long)(a + 7), (long)last);
+            end(126);
+        }
+        if (a[1][1] != '-') end(126);
         for (int i = 2; i < 8; i += 2)
             check(call5(MOUNT, (long)a[i], (long)a[i + 1], 0, MS_BIND, 0));
         long r = call(MKDIRAT, AT_FDCWD, (long)a[8], 0777);

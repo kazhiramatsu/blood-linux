@@ -36,6 +36,16 @@ priv fn Builder.begin(mut b: Builder, store: Store, step: linux.Instruction) nee
     b.args = []
 }
 
+/// Drop the nested mount before /dev. Only host-supplied arguments
+/// reach this guest helper, and none pass through a shell.
+fn archive_command() -> linux.Command {
+    linux.Command {
+        args: ["/blood-enter", "-u", "/image/dev/shm", "/image/sys", "/image/proc", "/image/dev",
+            "/image", "/bin/tar", "-cf", "-", "."]
+        timeout_ms: 120000, max_output: 536870912
+    }
+}
+
 priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, mut cache: linux.BuildTree, env: Vec<str>, options: BuildOptions, mut trace: Vec<str>) -> Vec<u8> needs { Machine, std.os.Libc } fails { Failure } {
     if step.body.starts_with("--") { fail Failure { message: "BuildKit RUN options are unsupported" } }
     let command = step.command(image.spec) catch { e => fail runtime_error(e) }
@@ -61,11 +71,7 @@ priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, m
     if !done.stderr.is_empty() { trace.push(std.text.from_utf8_lossy(done.stderr).trim_end().clone()) }
     trace.push(" ---> Removed intermediate container ${linux.hash_text(tmp)[7..19]}")
     if done.status() != 0 { fail Failure { message: "RUN exited with status ${done.status()}" } }
-    // Remove guest-only mounts before taking the diff. File names never cross a shell.
-    let snapshot = c.vm.guest.exec(linux.Command {
-        args: ["/bin/sh", "-ec", "for d in dev/shm sys proc dev; do umount /image/$$d; done; cd /image; exec /bin/tar -cf - ."]
-        timeout_ms: 120000, max_output: 536870912
-    }) catch { e => fail runtime_error(e) }
+    let snapshot = c.vm.guest.exec(archive_command()) catch { e => fail runtime_error(e) }
     if snapshot.status() != 0 { fail Failure { message: "cannot collect the RUN filesystem (exit ${snapshot.status()})" } }
     tree.changes(move snapshot.stdout) catch { e => fail runtime_error(e) }
 }
