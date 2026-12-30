@@ -66,9 +66,9 @@ priv fn paired_report(label: str, a: ImageTimes, b: ImageTimes) needs { std.sys.
     say("container: $label after/before time ${fixed(ratio, 4)}, instructions $count")
 }
 
-priv fn profile_imports(revs: [Revision], dir: str) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn profile_imports(revs: [Revision], dir: str, count: u64) needs { Machine, std.os.Libc } fails { Failure } {
     let samples = [Imports {}, Imports {}]
-    for i in 0..14 {
+    for i in 0..count+1 {
         for k in 0..2 {
             let j = (i + k) % 2
             let destination = temporary()?
@@ -90,8 +90,10 @@ priv fn profile_imports(revs: [Revision], dir: str) needs { Machine, std.os.Libc
 }
 
 priv fn profile_direct(revs: [Revision], dir: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    if suite != "sessions" { profile_imports(revs, dir)? }
+    if suite == "imports" { return profile_imports(revs, dir, 51)? }
+    if suite != "sessions" && suite != "builds" { profile_imports(revs, dir, 13)? }
     let trials: Vec<(str, u64)> = if suite == "sessions" { [("exec", 41u64)] }
+        else if suite == "builds" { [("build", 23u64)] }
         else { [("start", 21u64), ("exec", 5u64), ("build", 9u64)] }
     for (op, count) in trials {
         let samples = [ImageTimes {}, ImageTimes {}]
@@ -243,7 +245,8 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
     paired_report("Docker run -d", ImageTimes { ms: pg[0].mounted.clone() }, ImageTimes { ms: pg[1].mounted.clone() })?
     paired_report("TCP ready", ImageTimes { ms: pg[0].ready.clone() }, ImageTimes { ms: pg[1].ready.clone() })?
     paired_report("first query", ImageTimes { ms: pg[0].sql.clone() }, ImageTimes { ms: pg[1].sql.clone() })?
-    paired_report("new connection", ImageTimes { ms: pg[0].connect.clone() }, ImageTimes { ms: pg[1].connect.clone() })?
+    paired_report("first connection", ImageTimes { ms: pg[0].connect.clone() }, ImageTimes { ms: pg[1].connect.clone() })?
+    paired_report("reconnect", ImageTimes { ms: pg[0].reconnect.clone() }, ImageTimes { ms: pg[1].reconnect.clone() })?
 }
 
 /// Isolate image verification, mounting and guest startup from PostgreSQL
@@ -264,21 +267,59 @@ priv fn profile_large(revs: [Revision]) needs { Machine } fails { Failure } {
     paired_report("start echo in the PostgreSQL image", samples[0], samples[1])?
 }
 
+/// Use the small launcher from the KPI job for timing and RSS. Count
+/// instructions separately so the counters do not perturb the launch.
+priv fn profile_snapshots(t: Tools, base: str) needs { Machine } fails { Failure } {
+    let before = Tools { root: host_path(base), width: t.width }
+    let all = [ImageTimes {}, ImageTimes {}]
+    let native = Starter { name: "native", program: program(t.native_busybox()?, ["sh"]), input: ANSWER }
+    for trial in 0..4 {
+        let a = Starter { name: "before", program: before.new_machine().set("LINUX_SNAPSHOT", before.snapshot("profile-snapshot", "")?), input: "$ASK$POWER_OFF" }
+        let b = Starter { name: "after", program: t.new_machine().set("LINUX_SNAPSHOT", t.snapshot("profile-snapshot", "")?), input: "$ASK$POWER_OFF" }
+        let jobs: Vec<Starter> = if trial % 2 == 0 { [native.clone(), a, b] } else { [native.clone(), b, a] }
+        let runs = t.take_turns(jobs, 200)?
+        for row in runs {
+            if row.answer.len() != 200 { fail bad("missing snapshot start samples") }
+            if row.name == "native" { continue }
+            let j = if row.name == "before" { 0u64 } else { 1 }
+            for time in row.answer { all[j].ms.push(time) }
+            for time in row.end { all[j].end.push(time) }
+            let ratio = median(row.answer) / median(runs[0].answer)
+            say("container: snapshot ${trial + 1} ${row.name} ${fixed(median(row.answer), 4)} ms, ratio to native sh ${fixed(ratio, 3)}, ${fixed(median(row.peak), 3)} MB")
+        }
+        for _ in 0..15 {
+            for i in 1..3 {
+                let j = if jobs[i].name == "before" { 0u64 } else { 1 }
+                let u = measure(jobs[i].program, jobs[i].input)?
+                let answered = false
+                for l in u.lines { if l.text.ends_with("ready") { answered = true } }
+                if !answered { fail bad("restored shell did not answer") }
+                if u.minstr is .Some(n) { all[j].instructions.push(n) }
+            }
+        }
+    }
+    say("container: 800 starts per revision, with 60 separate instruction counts when available")
+    paired_report("restored shell", all[0], all[1])?
+}
+
 /// Check a translator change against all six regular workloads without
-/// relying on historical times. As in Tools.work each machine runs three
-/// rounds and the fastest complete round gives the sample.
-priv fn profile_workloads(t: Tools, base: str, dir: str) needs { Machine } fails { Failure } {
+/// relying on historical times. Use the same number of rounds per
+/// machine as Tools.work and report the fastest complete round.
+priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool) needs { Machine } fails { Failure } {
     let before = Tools { root: host_path(base), width: t.width }
     let pair = [before.fresh_machine().set("LINUX_CODE", "$dir/before"), t.fresh_machine().set("LINUX_CODE", "$dir/after")]
+    let runs = if interpret { "1" } else { "1 2 3" }
+    let required = if interpret { 1u64 } else { 3 }
+    if interpret { for p in mut pair { p = p.set("LINUX_JIT", "0") } }
     for p in pair {
         let check = measure(p, "\n$ASK$POWER_OFF")?
         if check.line("ready").is_none() { fail bad("comparison machine did not boot") }
     }
-    say("container: workload time is the fastest of three rounds per VM. Instructions include the entire VM and all three rounds.")
+    say("container: best of $required rounds per VM. Instructions include startup and every round.")
     for (name, body) in WORK {
         let samples = [ImageTimes {}, ImageTimes {}]
         let expected = ""
-        let script = "\nfor r in 1 2 3; do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $(cksum < /tmp/out)\"; done\n$POWER_OFF"
+        let script = "\nfor r in $runs; do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $(cksum < /tmp/out)\"; done\n$POWER_OFF"
         for i in 0..7 {
             for k in 0..2 {
                 let j = (i + k) % 2
@@ -297,7 +338,7 @@ priv fn profile_workloads(t: Tools, base: str, dir: str) needs { Machine } fails
                         mark = .None
                     }
                 }
-                if rounds != 3 || mark.is_some() || best <= 0.0 { fail bad("incomplete timed output for $name") }
+                if rounds != required || mark.is_some() || best <= 0.0 { fail bad("incomplete timed output for $name") }
                 samples[j].ms.push(best)
                 if u.minstr is .Some(n) { samples[j].instructions.push(n) }
             }
@@ -307,14 +348,15 @@ priv fn profile_workloads(t: Tools, base: str, dir: str) needs { Machine } fails
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "connections", "sessions", "scale", "workloads"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "imports", "builds"]
     if !suites.contains(suite) {
-        fail bad("choose all, direct, cli, daemon, postgres, large, connections, sessions, scale or workloads")
+        fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
     let dir = temporary()?
     defer discard(dir)
-    if suite == "all" { profile_workloads(t, base, dir)? }
-    if suite == "workloads" { return profile_workloads(t, base, dir)? }
+    if suite == "postgres" { profile_workloads(t, base, dir, false)? }
+    if suite == "snapshots" { return profile_snapshots(t, base)? }
+    if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
     let database_only = suite == "postgres" || suite == "connections" || suite == "large"
     if !database_only {
@@ -324,8 +366,10 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         make_dir("$dir/context")?
         write_text("$dir/context/Dockerfile", image_recipe("alpine:latest"))?
     }
-    if suite == "direct" || suite == "all" || suite == "sessions" { profile_direct(revs, dir, suite)? }
-    if suite == "direct" || suite == "sessions" { return }
+    if suite == "direct" || suite == "sessions" || suite == "imports" || suite == "builds" {
+        return profile_direct(revs, dir, suite)?
+    }
+    if suite == "all" { profile_direct(revs, dir, suite)? }
     if database_only || suite == "all" {
         let pg = database_image(revs[0].store)?
         pg.tags = ["profile-postgres:latest"]
