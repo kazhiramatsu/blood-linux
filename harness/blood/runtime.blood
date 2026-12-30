@@ -9,7 +9,7 @@ fn temporary() -> str needs { std.os.Libc } fails { Failure } {
 
 fn discard(dir: str) needs { std.os.Libc } { std.os.remove_all(dir) catch { _ => () } }
 
-struct Resources { memory_mib: u64 = 0, network: str = "" }
+struct Resources { memory_mib: u64 = 0, network: str = "", boot_code: str = "" }
 
 fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image_fd: i32, size: u64) -> Running needs { Machine } fails { Failure } {
     let socket = "$dir/vm"
@@ -21,6 +21,7 @@ fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image
         let target = p.image_target()
         p = p.set("LINUX_IMAGE_FD", "$target:$size")
     }
+    if !resources.boot_code.is_empty() { p = p.set("LINUX_BOOT_CODE", resources.boot_code) }
     p.isolated = true
     Running { child: launch(p, false)?, guest: linux.Machine { socket } }
 }
