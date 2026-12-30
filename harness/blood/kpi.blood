@@ -40,6 +40,10 @@ pub struct Kpi {
 }
 
 const TIME: f64 = 0.15
+/// Not compared with the previous commit at all, only with the limit. This is for times in ms: they come from another run on another
+/// machine, and even among those with the same processor a native process took 0.35 to 0.44 ms. The ratio next to each of them, of two
+/// times from one run, shows whether a commit made something slower.
+const ALONE: f64 = std.f64.INFINITY
 const COUNT: f64 = 0.05
 const MEMORY: f64 = 0.10
 /// Most of what a machine from a snapshot takes are pages of files. How many the system maps along with a page that is needed
@@ -124,7 +128,7 @@ fn kpis() -> Vec<Kpi> {
             value: .Ratio { over: "start.snapshot.answer", under: "start.sh.answer" }
         }
         Kpi {
-            id: "start.ms", title: "Start from a snapshot (ms)", kind: .Goal, limit: .AtMost(2.0), noise: TIME
+            id: "start.ms", title: "Start from a snapshot (ms)", kind: .Goal, limit: .AtMost(2.0), noise: ALONE
             how: "The same time for blood-linux alone"
             value: .Number("start.snapshot.answer")
         }
@@ -139,7 +143,7 @@ fn kpis() -> Vec<Kpi> {
             value: .Ratio { over: "start.blood.answer", under: "start.unkernel.answer" }
         }
         Kpi {
-            id: "boot.ms", title: "Boot (ms)", kind: .Goal, limit: .AtMost(20.0), noise: TIME
+            id: "boot.ms", title: "Boot (ms)", kind: .Goal, limit: .AtMost(20.0), noise: ALONE
             how: "The same time for blood-linux alone. The code that the first machine has translated is kept for the others"
             value: .Number("start.blood.answer")
         }

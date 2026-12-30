@@ -117,7 +117,7 @@ These conditions must hold in every workload, and CI fails if one is missed:
 - blood-linux **is faster than unkernel** in Node.js, with its JIT, and needs less memory.
 - All outputs are the same.
 
-Beyond that, a machine should start almost like a process: within 2.5 times the time that BusyBox `sh` takes natively. CI also fails if a value gets worse than in the previous commit; times are compared with the latest one that was measured on the same processor. [KPI.md](../kpi/KPI.md) shows which conditions hold at the moment.
+Beyond that, a machine should start almost like a process: within 2.5 times the time that BusyBox `sh` takes natively. CI also fails if a value gets worse than in the previous commit; what depends on the processor is compared with the latest one that was measured on the same. Times in ms are not compared, as the machines of CI differ too much, but the ratios next to them are. [KPI.md](../kpi/KPI.md) shows which conditions hold at the moment.
 
 ```sh
 ./harness.sh check            # types, lints, and the guest's processor against the host's; x86-64 needs --notes
