@@ -85,6 +85,10 @@ priv fn profile_direct(revs: [Revision], dir: str) needs { Machine, std.os.Libc 
                 let warm = ImageTimes {}
                 let id = if i == 0 { revs[j].direct(dir, op, mut warm)? }
                     else { revs[j].direct(dir, op, mut samples[j])? }
+                if i == 0 && op == "start" {
+                    let r = Results.new()
+                    warm.report("cold", if j == 0 { "before first local start" } else { "after first local start" }, mut r)
+                }
                 if wanted.is_empty() { wanted = id.clone() }
                 if id != wanted { fail bad("the revisions built different images") }
             }
@@ -172,6 +176,7 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
             if delta(start, hw.read().instructions) is .Some(n) { whole[j].instructions.push(n) }
         }
     }
+    say("container: first PostgreSQL TCP ready before ${fixed(pg[0].ready[0], 1)} ms, after ${fixed(pg[1].ready[0], 1)} ms")
     paired_report("PostgreSQL CLI through cleanup", whole[0], whole[1])?
     paired_report("TCP ready", ImageTimes { ms: pg[0].ready.clone() }, ImageTimes { ms: pg[1].ready.clone() })?
     paired_report("first query", ImageTimes { ms: pg[0].sql.clone() }, ImageTimes { ms: pg[1].sql.clone() })?

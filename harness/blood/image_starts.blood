@@ -161,6 +161,9 @@ fn Tools.image_starts(t: Tools, mut results: Results) needs { Machine, std.os.Li
                 let got = if i == 0 { t.image_trial(dir, op, engine, i, mut warmup)? }
                     else if engine == "blood" { t.image_trial(dir, op, engine, i, mut a)? }
                     else { t.image_trial(dir, op, engine, i, mut b)? }
+                if i == 0 && op == "start" {
+                    warmup.report("image.first.$engine", "$engine first local start", mut results)
+                }
                 if id.is_empty() { id = got.clone() }
                 if got != id { fail bad("the build guests produced different images") }
             }
