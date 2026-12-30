@@ -8,6 +8,7 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   translator                       build only the translator of the guest's code
   shared                           check shared Wasm memory on two workers (requires wat2wasm)
   smp-translate FILE               prepare a shared module under target/smp
+  smp-boot                         build and check the shared console guest
   network                          test the network, without a kernel
   boots                            boot the machine many times, and try its disks, its network and its snapshots
   docker COMMAND                   load, save, inspect and run Linux images (docker help for options)
@@ -70,6 +71,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         "translate" => t.translate()?
         "translator" => t.build_translator()?
         "shared" => t.shared()?
+        "smp-boot" => t.boot_shared()?
         "smp-translate" => { if words.len() != 2 { return 2 }; t.translate_shared(words[1])? }
         "network" => return verdict(t.network()?)
         "boots" => {

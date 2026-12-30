@@ -26,9 +26,28 @@ jobs:
           await loadKernelModule(readFileSync(bundledKernelUrl), { smp: true })
           JS
           test -s "$RUNNER_TEMP/multi.wasm"
-      - name: Check the shared translation
+      - name: Connect both processor entries
         run: |
+          free -mh
+          df -h "$RUNNER_TEMP"
           result=0
-          ./harness.sh smp-translate "$RUNNER_TEMP/multi.wasm" > "$RUNNER_TEMP/shared.log" 2>&1 || result=$?
-          grep -aE '^(smp:|error:|failed:|\[(contract|access|type|resolve|parse|emit)\])' "$RUNNER_TEMP/shared.log" | cut -c1-155 | head -12 || :
+          /usr/bin/time -f "resources: %e seconds, %M KiB" ./harness.sh smp-translate "$RUNNER_TEMP/multi.wasm" > "$RUNNER_TEMP/shared.log" 2>&1 || result=$?
+          grep -aE '^(resources:|smp:|error:|failed:|\[(contract|access|check|type|resolve|parse|emit)\])' "$RUNNER_TEMP/shared.log" | cut -c1-162 | head -14 || :
+          exit "$result"
+      - name: Build and boot the two-processor console
+        timeout-minutes: 28
+        run: |
+          free -mh
+          avail=$(df -BG "$RUNNER_TEMP" | awk 'NR==2{print $4+0}')
+          if test "$avail" -gt 13 && test "$(awk '$1=="SwapTotal:" {print $2}' /proc/meminfo)" -lt 8388608; then
+            sudo install -m 600 /dev/null "$RUNNER_TEMP/extra.swap"
+            sudo fallocate -l 8G "$RUNNER_TEMP/extra.swap"
+            sudo mkswap "$RUNNER_TEMP/extra.swap" > /dev/null
+            sudo swapon "$RUNNER_TEMP/extra.swap" || :
+          fi
+          export BLOOD_THREADS=2
+          result=0
+          /usr/bin/time -f "resources: %e seconds, %M KiB" ./harness.sh smp-boot > "$RUNNER_TEMP/boot.log" 2>&1 || result=$?
+          grep -aE '^(smp:|resources:|error:|failed:|clang:|ld.lld:|\[[a-z_]+\] (rejected|unsupported|unknown|expected|refused))' "$RUNNER_TEMP/boot.log" | cut -c1-175 |head -12 || :
+          free -mh
           exit "$result"

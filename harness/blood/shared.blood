@@ -23,3 +23,38 @@ fn Tools.shared(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
     run(program(binary, []).set("BLOOD_THREADS", "2"))?
     say("shared: two instances, 32768 atomic increments, a polling loop and wait/notify passed")
 }
+
+/// Link an independent console machine. Keep all generated files, the
+/// library and its RAM out of the default build and its caches.
+fn Tools.boot_shared(t: Tools) needs { Machine } fails { Failure } {
+    let root = t.at("target/smp")
+    let lib = "$root/libkernel.a"
+    let machine = "$root/linux"
+    say("smp: building the shared console machine")
+    run(t.blood(["build", "kernel", "--release", "--emit", "staticlib", "--rt-prefix", "kernel", "-o", lib.clone()]).in_dir("$root/kernel"))?
+    // The shared module initializes its passive segments on the first worker.
+    write_bytes("$root/data", std.Vec.zeroed_u8(8))?
+    let host = t.at("machine")
+    run(program("clang", [
+        "-DBLOOD_SHARED", "-O2", "-Wall", "-fno-stack-protector", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"
+        "$host/main.c", "$host/tasks.c", "$host/host.c", "$host/shared.c", lib.clone(), "-fuse-ld=lld", "-pthread", "-lm", "-o", machine.clone()
+    ]).in_dir(root))?
+    say("smp: starting two processors")
+    // The echoed input cannot itself satisfy either check.
+    let lines = r#"
+if [ "$(cat /sys/devices/system/cpu/online)" = "0-1" ]; then echo 'online:'two; fi
+if [ "$(grep -c '^processor' /proc/cpuinfo)" = 2 ]; then echo 'processors:'two; fi
+"#.clone()
+    let path = "$root/commands"
+    write_text(path, "$lines$POWER_OFF_FAST")?
+    let vm = program(machine, []).set("LINUX_INITRD", "$root/initrd").set("BLOOD_THREADS", "2")
+        .set("LINUX_CMDLINE", "console=hvc0 rdinit=/init norandmaps maxcpus=2").reading(path)
+    let c = vm.command()
+    c.timeout_ns = 180000000000
+    let done = finished(std.sys.Process.run_status(c) catch { e => fail problem(e) })
+    let online = done.out.contains("online:two")
+    let processors = done.out.contains("processors:two")
+    let panic = done.out.contains("Kernel panic") || done.err.contains("Kernel panic")
+    say("smp: two CPUs online $online, two processors $processors, shutdown ${done.ok}, timeout ${done.late}, panic $panic")
+    if !online || !processors || !done.ok || panic { fail bad("shared guest failed the two-CPU boot check") }
+}
