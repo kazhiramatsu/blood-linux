@@ -775,6 +775,69 @@ static int nowhere(void) {
         }
         if (rnd() % 4 == 0) wasm2blood_guest_flush(0, ~0ull);
     }
+    // A hot stack address must not outlive its mapping. The final
+    // 16 bytes of the page include a nonzero displacement from SP.
+    {
+        const u64 stack = 0x5600000;
+        u32 *code = (u32 *)(m + CODE);
+        code[0] = 0xf94007e0; // ldr x0,[sp,#8]
+        code[1] = 0xd4000001;
+        code[2] = 0xf90007e0; // str x0,[sp,#8]
+        code[3] = 0xd4000001;
+        code[4] = 0xa94007e0; // ldp x0,x1,[sp]
+        code[5] = 0xd4000001;
+        code[6] = 0xa90007e0; // stp x0,x1,[sp]
+        code[7] = 0xd4000001;
+        code[8] = 0xf85f83e0; // ldur x0,[sp,#-8]
+        code[9] = 0xd4000001;
+        code[10] = 0xf85fc3e0; // ldur x0,[sp,#-4]
+        code[11] = 0xd4000001;
+        wasm2blood_guest_flush(GUEST, GUEST + 4096);
+        for (int pass = 0; pass < 4; pass++) {
+            u64 physical = DATA + (pass & 1) * 4096;
+            map_page(stack, physical, pass == 1 ? 0x53 : 0xd7);
+            if (pass == 2) wasm2blood_guest_flush(0, ~0ull);
+            else wasm2blood_guest_flush(stack, stack + 4096);
+            *q(physical + 4088) = 31 + pass;
+            regs_t end = {.sp = stack + 4096, .pc = GUEST + 32};
+            done++;
+            if (guest_run(&end, 10) != 1 || end.x[0] != 31u + pass) {
+                puts("faults: wrong page at a negative stack offset");
+                return 1;
+            }
+            // A nearby unaligned load spans the boundary. The checked
+            // stack mapping alone can never authorize its second half.
+            u64 before = handed;
+            end.pc = GUEST + 40;
+            done++;
+            if (guest_run(&end, 10) != 1 || end.pc != GUEST + 40 || handed != before + 1) {
+                puts("faults: a stack load crossed a page");
+                return 1;
+            }
+            for (int pair = 0; pair < 2; pair++) {
+                for (int repeat = 0; repeat < 2; repeat++) {
+                    regs_t r = {.sp = stack + 4080, .pc = GUEST + pair * 16};
+                    u64 a = 41 + pass, b = 67 + pass;
+                    *q(physical + 4080) = a;
+                    *q(physical + 4088) = b;
+                    done++;
+                    if (guest_run(&r, 10) != 1 || r.x[0] != (pair ? a : b) || (pair && r.x[1] != b)) {
+                        puts("faults: wrong page after a stack remap");
+                        return 1;
+                    }
+                    r.pc = GUEST + pair * 16 + 8;
+                    r.x[0] = 77; r.x[1] = 88;
+                    done++;
+                    if (guest_run(&r, 10) != (pass == 1 ? 2u : 1u)
+                        || *q(physical + 4080) != (pass == 1 || !pair ? a : 77)
+                        || *q(physical + 4088) != (pass == 1 ? b : pair ? 88 : 77)) {
+                        puts("faults: wrong page or permission after a stack remap");
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
     // What the entry of a page has to say for a load and for a store: the bits for valid, readable, writable, the user's, accessed and
     // written. Twice each, as the first access leaves something behind for the second one.
     for (int i = 0; i < 64 * 4; i++) {
@@ -865,6 +928,55 @@ static int rewritten(void) {
     if (bad) printf("written code: event %u at %llx, %llu rounds were left, %llu calls got something else, %llu hand-overs\n", e, (unsigned long long)r.pc, (unsigned long long)r.x[1], (unsigned long long)r.x[3], (unsigned long long)(handed - before));
     return bad;
 }
+// Each load replaces its own base, so the translator cannot combine
+// them. A budget of one must exit before any of the loads can fault.
+static int long_budget(void) {
+    u32 *code = (u32 *)(m + CODE);
+    for (int i = 0; i < 768; i++)
+        code[i] = 0xa9400000 | 1 << 15 | 17 << 10 | 16 << 5 | 16; // ldp x16,x17,[x16,#8]
+    code[768] = 0xd4000001;
+    regs_t r = {.pc = GUEST, .sp = STACK};
+    u64 before = handed;
+    if (guest_run(&r, 1) != 1 || r.pc != GUEST || handed != before + 1 || *q(CPU + 24) != 1) {
+        puts("budget: did not reach the emulator at the start of a long block");
+        return 1;
+    }
+    // Test a guest bit branch, then use its patched destination again.
+    code[0] = 0x36000000 | 768 << 5; // tbz w0,#0,target
+    wasm2blood_guest_flush(GUEST, GUEST + 4096);
+    for (int i = 0; i < 2; i++) {
+        r.pc = GUEST;
+        if (guest_run(&r, 2) != 1 || r.pc != GUEST + 768 * 4 || handed != before + 1) {
+            puts("budget: long bit branch missed its destination");
+            return 1;
+        }
+    }
+    return 0;
+}
+// Restoring translations starts with an empty TLB. Exercise a saved
+// load and store with the data now mapped on the guest's first page.
+static int kept_data(int restored) {
+    const u64 pc = GUEST + 32768, va = restored ? 0 : 0x5006000;
+    u32 *code = (u32 *)(m + CODE + 32768);
+    code[0] = 0xf9400020; // ldr x0, [x1]
+    code[1] = 0xd4000001; // svc #0
+    code[2] = 0xf9000020; // str x0, [x1]
+    code[3] = 0xd4000001; // svc #0
+    map_page(pc, CODE + 32768, 0x5b);
+    map_page(va, DATA, 0xd7);
+    *q(DATA + 8) = 65;
+    regs_t r = {.pc = pc, .sp = STACK};
+    r.x[1] = va + 8;
+    if (sigsetjmp(back, 1)) {
+        printf("saved data access raised signal %d after restore=%d\n", caught, restored);
+        return 1;
+    }
+    if (guest_run(&r, 10) != 1 || r.x[0] != 65) { puts("saved load read the wrong data"); return 1; }
+    r.x[0] = 77;
+    r.pc = pc + 8;
+    if (guest_run(&r, 10) != 1 || *q(DATA + 8) != 77) { puts("saved store wrote the wrong data"); return 1; }
+    return 0;
+}
 // A guard is local to one machine. First translate a page until it has a
 // guard and save it. In the next machine give a different page the same
 // guard number through an alias, then execute it at the old address.
@@ -889,6 +1001,7 @@ static int kept_guard(const char *save, const char *load) {
             return 1;
         }
     }
+    if (kept_data(load != NULL)) return 1;
     if (save) {
         int f = open(save, O_RDWR | O_CREAT | O_TRUNC, 0600);
         if (f < 0 || !wasm2blood_guest_save(f, 0) || close(f)) { perror("KEEP"); return 1; }
@@ -914,6 +1027,7 @@ int wasm2blood_test_all(void) {
     for (int i = 0; i < 1024; i++) map_page((u64)m + STACK + i * 4096, STACK + i * 4096, 0xd7);
     map_page(0x3003000, DATA, 0x53);
     int pages = getenv("PAGES") ? atoi(getenv("PAGES")) : 40, bad = 0; const char *only = getenv("ONLY");
+    if (only && *only == 'b') return long_budget();
     if (only && *only == 'g') return kept_guard(getenv("KEEP"), getenv("TAKE"));
     if (only && *only == 'p') { char *argv[20], *t = strdup(getenv("RUN")); int n = 0; for (char *a = strtok(t, "|"); a; a = strtok(NULL, "|")) argv[n++] = a; argv[n] = NULL; double t0 = now();
         // TAKE=file: with the translated code that another run has left there, KEEP=file: leaves it there.

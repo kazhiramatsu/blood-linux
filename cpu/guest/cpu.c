@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <libkern/OSCacheControl.h>
@@ -24,7 +25,8 @@ enum { UNIT = 1 };
 #endif
 
 enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 327680 + PAGES * 1024 };
-enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, NOBODYS = 63, COUNTS = 53248, NEXT_SLOT = COUNTS + 9, SLOTS_READY = COUNTS + 11 };
+// Words 46 to 49 hold stack mappings within reach of LDP. The build metadata follows the slots.
+enum { MEMORY = 4064, CODE = 4065, HOST = 4066, NEXT_WORD = 4067, NEXT_PAGE = 50, ROUND = 51, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, NOBODYS = 63, COUNTS = 53248, NEXT_SLOT = COUNTS + 9, SLOTS_READY = COUNTS + 11 };
 enum { GUARDS_AT = 303104, STARTS_AT = 327680 }; // Of the tables, as in block.blood. All that is before it has the same size however many pages there are.
 
 void wasm2blood_cpu_slots(uint64_t *s, size_t sn, uint64_t count);
@@ -60,13 +62,13 @@ static void *map_at(uint64_t place, size_t by, size_t size, int prot) {
 }
 
 // Translated code kept in a file, each part at a multiple of PART: this head, then all the code, the tables up to where the code of
-// the last page starts, the copies of the pages, and the slots with what lies before them. Each is one mapping. The file has to be
+// the last page starts and the copies of the pages. Each is one mapping. The file has to be
 // from this build, which whoever names it sees to: then the code that all blocks share is what this one would make.
-enum { PART = 16384, SLOTS_SIZE = 32768, BEFORE_SLOTS = 512 };
+enum { PART = 16384, SLOT_COUNT = 4000 }; // SLOT_COUNT as in emit.blood.
+#define TRANSLATED "translated 16"
 typedef struct {
     char magic[16];
     uint64_t host, next_word, next_page, round, next_slot, slots, common, walks, finds;
-    uint64_t state; // Where the state was. The slots lead there.
 } kept;
 _Static_assert(sizeof(kept) <= PART, "the head of kept code");
 static kept head;
@@ -75,31 +77,25 @@ static int loaded;
 static uint64_t up(uint64_t n) { return (n + PART - 1) & ~(uint64_t)(PART - 1); }
 
 typedef struct { void *to; uint64_t size; } piece;
-enum { PIECES = 4 };
+enum { PIECES = 3 };
 static void pieces(piece p[PIECES]) {
     p[0] = (piece){code, up(head.next_word * UNIT)};
     p[1] = (piece){tables, up((STARTS_AT + head.next_page * 1024) * 4)};
     p[2] = (piece){copies, up(head.next_page * 4096)};
-    p[3] = (piece){state, SLOTS_SIZE};
 }
 
 /// Writes the translated code to the file `f` at `at`. Returns how many bytes that takes, or 0 if there is nothing to keep.
 uint64_t wasm2blood_guest_save(int f, uint64_t at) {
     if (ready <= 0) return 0;
     memset(&head, 0, sizeof head);
-    head = (kept){"translated 11", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
+    head = (kept){TRANSLATED, state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS]};
     piece p[PIECES];
     pieces(p);
     uint64_t to = at + PART;
     for (int i = 0; i < PIECES; i++)
         for (uint64_t done = 0; done < p[i].size; done += PART, to += PART) {
             static const uint8_t zero[PART];
-            static uint8_t first[PART];
             const uint8_t *part = (uint8_t *)p[i].to + done;
-            if (i == 3 && !done) { // Only the slots matter: a machine begins without registers and the like.
-                memcpy(first + BEFORE_SLOTS, part + BEFORE_SLOTS, PART - BEFORE_SLOTS);
-                part = first;
-            }
             if (done + PART < p[i].size && !memcmp(part, zero, PART)) continue; // A hole in the file, but not at its end.
             if (pwrite(f, part, PART, (off_t)to) != PART) return 0;
         }
@@ -131,16 +127,25 @@ static int take(int f, uint64_t from, piece p, int runs) {
 /// Takes the translated code in the file `f` at `at`, if it is for a processor like this one. Before `begin`.
 void wasm2blood_guest_load(int f, uint64_t at) {
     const char *wanted = getenv("LINUX_JIT");
-    if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
-        || strcmp(head.magic, "translated 11") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
+    struct stat file;
+    if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || fstat(f, &file) || file.st_size < PART
+        || at > (uint64_t)file.st_size - PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
+        || memcmp(head.magic, TRANSLATED, sizeof TRANSLATED) || head.host != features()
+        || !head.next_word || head.next_word >= CODE_WORDS * 4ul / UNIT || head.next_page > PAGES
+        || head.next_slot > head.slots || head.slots > SLOT_COUNT) { close(f); return; }
     void *memory[4];
     uint64_t size[4], from = at + PART;
     wasm2blood_guest_memory(memory, size);
     if (!state) { close(f); return; }
     piece p[PIECES];
     pieces(p);
+    // mmap can succeed beyond the end of a short file and then fault
+    // on the first access. Check all pieces before replacing any pages.
+    uint64_t end = from;
+    for (int i = 0; i < PIECES; i++) end += p[i].size;
+    if (end > (uint64_t)file.st_size) { close(f); return; }
     for (int i = 0; i < PIECES; i++) {
-        if (p[i].size && (i < 3 || head.state == (uint64_t)state) && !take(f, from, p[i], !i)) {
+        if (p[i].size && !take(f, from, p[i], !i)) {
 #if defined(__linux__)
             // A daemon's temporary directory may be mounted noexec. Failure
             // to map the first piece leaves all the anonymous mappings intact.
@@ -161,7 +166,10 @@ static void take_loaded(void) {
     memset(tables + GUARDS_AT, 0, head.next_page * sizeof *tables);
     state[NEXT_WORD] = head.next_word; state[NEXT_PAGE] = head.next_page; state[NEXT_SLOT] = head.next_slot;
     state[CODE] = head.common; state[WALKS] = head.walks; state[FINDS] = head.finds;
-    if (head.state == (uint64_t)state) state[SLOTS_READY] = head.slots; else wasm2blood_cpu_slots(state, STATE_WORDS, head.slots);
+    // A fresh TLB still has zero tags outside the buckets for page
+    // zero. A saved slot could point at any of them, so start with
+    // the same empty pairs used for newly translated accesses.
+    wasm2blood_cpu_slots(state, STATE_WORDS, head.slots);
     state[ROUND] = head.round + 1; // Every page is compared with its copy before its code runs.
 }
 

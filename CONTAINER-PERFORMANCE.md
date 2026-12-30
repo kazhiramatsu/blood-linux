@@ -77,7 +77,7 @@ gh run view RUN_ID --log | grep 'container:'
 | `cli` | 51 execs, 21 starts and nine builds using the same Docker CLI against two blood-linux daemons. |
 | `daemon` | 13 first requests on independent fresh daemons. Server setup is outside the timer. |
 | `scale` | 101 starts before 81 execs and nine builds to detect growing container lookup costs. |
-| `imports` | 51 imports into empty stores, each followed by a first start. Inspect the import, first line and sum together. |
+| `imports` | 51 imports into empty stores, each followed by a first start. Both `direct` and `imports` also report their initial load, first line and sum separately, outside the repeated trials. |
 | `builds` | 23 two-stage builds per revision. Check the image ID on every build and run both outputs. |
 | `copy` | Run `builds` first, then 23 no-cache builds that copy a 32 MiB file onto the local Alpine base after one warmup. Require identical image IDs and run SHA-256 inside both final guests outside the timer. |
 | `sessions` | 41 batches of 31 direct command connections. Time covers a single exec. Instructions cover the whole batch including VM startup and warmup. |
@@ -156,14 +156,21 @@ Each row compares one change against its own baseline on an arm64 Actions runner
 | `ba075f7` Keep guest x25 resident on ARM | [7 sort runs](https://github.com/kazhiramatsu/blood-linux/actions/runs/52838917636/job/163567294587) | 256.94 → 247.76 | 14344.61 → 14119.10 |
 | `d1b96a5` Map one checked input layer at a time | [11 unprepared echo launches](https://github.com/kazhiramatsu/blood-linux/actions/runs/52839797441/job/163570250505) | 1012.53 → 978.15 | 5115.45 → 5116.10 |
 | `dbe4c12` Hash a large input layer during expansion of the preceding layers | [11 unprepared echo launches](https://github.com/kazhiramatsu/blood-linux/actions/runs/52841839740/job/163577192721) | 983.94 → 957.70 | 5116.13 → 5119.16 |
+| `f30c621` Keep large local inputs in their original buffers | [23 large COPY builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52842907924/job/163580813065) | 104.15 → 98.37 | 235.59 → 231.39 |
+| `5837cbc` Collect RUN changes with the guest entry helper | [23 two-stage builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52843274418/job/163582053711) | 89.16 → 86.81 | 363.98 → 358.03 |
+| `809c233` Check the last generated tar before moving it into the image | [23 large COPY builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52843483327/job/163582777903) | 100.22 → 80.64 | 235.59 → 183.62 |
+| `738877f` Check prepared archives from 4 MiB in parts | [21 Alpine starts](https://github.com/kazhiramatsu/blood-linux/actions/runs/52845200599/job/163588618385) | 37.65 → 35.30 | 156.64 → 156.61 |
+| `b59011c` Check parts in parallel on import as well as on launch | [51 Alpine imports](https://github.com/kazhiramatsu/blood-linux/actions/runs/52846592619/job/163593379684) | 32.63 → 30.82 | 121.92 → 121.94 |
 
 With `cfdbb32` TCP readiness improved in all 11 pairs, with medians of 3601.37 → 3527.88 ms. Reconnect stayed close at 17.82 → 17.87 ms. The private archive check uses the same open file throughout. OCI digests still cover the original bytes.
 
 The jump-table reset improved TCP readiness in eight of eleven pairs in each of two jobs. The [repeat](https://github.com/kazhiramatsu/blood-linux/actions/runs/52837328931/job/163561869296) measured 2167.70 → 2140.64 ms to readiness and 2347.34 → 2336.27 ms through cleanup, with 17330.20 → 17273.23 M instructions. Reconnect took 11.27 → 11.35 ms and sort 249.62 → 252.85 ms. Keep those controls in the next trial.
 
-The [first four large COPY changes together](https://github.com/kazhiramatsu/blood-linux/actions/runs/52838399858/job/163565492788) gave 189.72 → 117.21 ms and 356.05 → 239.65 M instructions. Every one of eleven pairs improved. Two-stage builds in the same job were close at 94.45 → 94.97 ms and 363.38 → 363.59 M, 12 of 23 wins. In the final-index experiment two-stage builds took 96.04 → 98.10 ms and 363.76 → 363.26 M, 10 of 23 wins. Check the two sizes separately. The COPY suite reads the entire payload in the guest after timing.
+[Build changes from `45c91f6` through `809c233`](https://github.com/kazhiramatsu/blood-linux/actions/runs/52844450140/job/163586063509) reduced the 32 MiB COPY median by 59.68%, from 167.66 to 67.60 ms. Instructions went from 356.05 to 179.42 M. The candidate won 22 of 23 pairs. Two-stage builds in the same job were close at 68.02 → 67.68 ms and 364.45 → 358.56 M, 14 of 23 wins. For the [first five build changes alone](https://github.com/kazhiramatsu/blood-linux/actions/runs/52839802051/job/163570266986), use the builder from `78eccff` with the same baseline and the current profile driver. The COPY suite compares image IDs and reads the entire payload in the guest after timing.
 
-The [five build changes together](https://github.com/kazhiramatsu/blood-linux/actions/runs/52839802051/job/163570266986) took 180.06 → 97.36 ms for 32 MiB and 356.05 → 235.59 M instructions, winning all 23 pairs. Two-stage builds took 85.57 → 84.64 ms and 363.79 → 363.84 M, 12 of 23 wins. Use `copy` with baseline `45c91f6` and the builder from `78eccff` to reproduce the inputs. The profile driver needs the new two-size comparison.
+For `738877f` the import control took 33.69 → 33.61 ms. First output after import took 37.70 → 34.85 ms. Import plus first output took 71.42 → 68.21 ms, 278.55 → 278.59 M instructions and 12 wins out of 13. Only the private prepared archive is divided into parts. The OCI layers still require their individual full digests.
+
+For `b59011c` every import improved. First output after import stayed close at 34.01 → 33.98 ms (25 of 51 wins). Import plus first output took 66.61 → 64.64 ms and 278.55 → 278.56 M instructions. The sum improved in 46 of 51 pairs.
 
 With the profile driver at `fac3e63`, repeat the two sets of controls separately.
 
@@ -197,6 +204,17 @@ There are costs to check on the next change. In the import experiment, import it
 - [Clearing the page index with fill](https://github.com/kazhiramatsu/blood-linux/actions/runs/52840253375/job/163571792703) gave 3659.03 → 3657.22 ms through cleanup and 17511.14 → 17480.08 M with a readiness paired ratio of 1.0002. [Loading two dispatch fields together](https://github.com/kazhiramatsu/blood-linux/actions/runs/52840465230/job/163572525407) cost more through cleanup (3748.91 → 3777.20 ms and 17480.37 → 17483.68 M).
 - [Removing two indexed checks at aligned stack offsets](https://github.com/kazhiramatsu/blood-linux/actions/runs/52842416726/job/163579151335) gave 3536.07 → 3536.14 ms and 17467.81 → 17404.03 M through cleanup. Sort lost at 357.21 → 362.33 ms and 14023.91 → 14130.97 M.
 - [One guest umount command](https://github.com/kazhiramatsu/blood-linux/actions/runs/52842322625/job/163578837411) reduced the two-stage build from 364.34 to 360.64 M instructions, but both time medians were 65.37 ms.
+- [Sharing a budget across forward conditional branches](https://github.com/kazhiramatsu/blood-linux/actions/runs/52842679693/job/163580037960) reduced instructions on several workloads but lost all six time medians. SHA-256 took 88.61 → 93.51 ms and 4362.75 → 4499.04 M. Readiness improved in just 4 of 11 pairs.
+- [Holding the guest address and retry site in registers on a slot miss](https://github.com/kazhiramatsu/blood-linux/actions/runs/52843732504/job/163583645753) gave 3729.06 → 3720.36 ms and 17487.92 → 17401.64 M through cleanup. Readiness took 3406.82 → 3461.65 ms and reconnect took 16.83 → 17.17 ms. Spawn lost six of seven pairs.
+- [Doubling the initialized slot pairs on restore](https://github.com/kazhiramatsu/blood-linux/actions/runs/52845694153/job/163590308734) reduced instructions over 60 restores from 1.89 to 1.85 M. Time over 800 restores went from 1.0111 to 1.0136 ms. Keep the simple loop.
+
+## x86-64 translated code
+
+[Five repeats on Linux x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52845019829/job/163587981786) used software CPU-clock sampling. Loads accounted for 72.26% of samples inside translated user code for file, 18.64% for loop, 18.32% for clock and 16.46% for SHA-256. This excludes time in the kernel and translator. Use the `jit` suite on `ubuntu-24.04` to check changes to [memory operands](cpu/guest/x64_block.blood) against all six workloads and PostgreSQL.
+
+## Saved translations and correctness
+
+Keep the [two-process test](cpu/test/programs.sh) when changing code reuse. It checks a page alias, then loads and stores on a remapped guest page zero. Restoring pointers to earlier TLB entries [failed with signal 11](https://github.com/kazhiramatsu/blood-linux/actions/runs/52844257957/job/163585414202). Revision `9d374a4` discards those pointers and rebuilds the slots against the fresh TLB. The [regression passed](https://github.com/kazhiramatsu/blood-linux/actions/runs/52845515229/job/163589705513). On [one arm64 runner](https://github.com/kazhiramatsu/blood-linux/actions/runs/52844343103/job/163585699751), the median of 800 restores moved from 0.9186 to 0.9346 ms and instructions per 60 restores from 1.80 to 1.89 M. A faster loader must still discard the old guards and preserve the fresh address bindings.
 
 ## Where the database spends time
 
