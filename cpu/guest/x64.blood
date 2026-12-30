@@ -513,9 +513,11 @@ priv const SECOND: i64 = 2048 * 32
 
 /// r = how far the first place in the TLB for the address in `va` is from its start. The same as `tlb_number`.
 fn place(mut c: [u32], mut o: guest.Out, r: u32, va: u32) {
-    copy_to(mut c, mut o, r, va)
-    shift(mut c, mut o, SHR, true, reg(r), 12)
-    ins(mut c, mut o, XOR, true, r, reg(va))
+    // Only bits 12 through 23 of the xor survive. RORX shifts the
+    // source into a fresh register and wraps only bits above that range.
+    vex(mut c, mut o, RORX, true, false, r, 0, reg(va), 1)
+    bytes(mut c, mut o, 12, 1)
+    ins(mut c, mut o, XOR, false, r, reg(va))
     shift(mut c, mut o, SHR, false, reg(r), 7)
     with_number(mut c, mut o, AND, false, reg(r), PLACES)
 }

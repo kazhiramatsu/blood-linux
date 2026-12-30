@@ -124,3 +124,26 @@ test "builds reuse only a verified prefix and keep the base isolated from each s
     let replaced = Image.single(Config {}, tar.finish())
     assert cache.files(replaced)?.has("different") && !cache.files(replaced)?.has("etc/old")
 }
+
+test "build checks the exact compressed bytes and declared size of each reused layer" {
+    let cache = BuildTree {}
+    let image = sample_image()?
+    image.layers[0] = layer(std.compress.gzip.compress(sample_layer()?))
+    assert cache.files(image)?.text("etc/old") == "old"
+    assert cache.verified.len() == 1
+    for retain in [true, false] {
+        if !retain { cache.verified = [] }
+        let bad = image.clone()
+        bad.layers[0].info.size += 1
+        let wrong_size = try { let _ = cache.files(bad)?; false } catch { _ => true }
+        assert wrong_size
+        bad.layers[0].info.size -= 1
+        // Alter only gzip's modification time. The expanded tar still
+        // matches the diff ID, but the stored blob no longer matches.
+        bad.layers[0].bytes[4] ^= 1
+        assert bad.files()?.text("etc/old") == "old"
+        let changed = try { let _ = cache.files(bad)?; false } catch { _ => true }
+        assert changed
+        assert cache.files(image)?.text("etc/old") == "old"
+    }
+}

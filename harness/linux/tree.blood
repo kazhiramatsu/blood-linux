@@ -21,15 +21,12 @@ fn Tree.add(mut t: Tree, move e: Entry) fails { Error } {
 }
 
 fn Tree.parents(mut t: Tree, name: str) fails { Error } {
-    // Check every ancestor, borrowing the normalized path and the matching
-    // entry. Only directories missing from the archive need an owned path.
-    let depth = 1u64
-    for i in 0..name.len() {
-        if name.byte(i) != '/' { continue }
-        depth += 1
-        if depth > 256 { fail invalid("archive path is too deep") }
-        let here = name[0..i]
-        if t.files.get_view_str(here) is .Some(found) {
+    let here = ""
+    let parts = name.split("/")
+    if parts.len() > 256 { fail invalid("archive path is too deep") }
+    for i in 0..parts.len() - 1 {
+        here = join(here, parts[i])
+        if t.files.lookup(here) is .Some(found) {
             if found.kind != DIRECTORY { fail invalid("archive member has a non-directory parent: $here") }
         } else {
             t.add(Entry { name: here.clone(), kind: DIRECTORY, mode: 493 })?
