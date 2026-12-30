@@ -27,6 +27,8 @@ const HAS_DOT: u32 = 16
 const HAS_PMULL: u32 = 32
 const HAS_SHA512: u32 = 64
 const HAS_SHA3: u32 = 128
+/// FJCVTZS, which makes integers as JavaScript wants them. The bit below is taken: see x64.HERE.
+const HAS_JSCVT: u32 = 512
 
 @inline(always)
 fn bits(w: u32, low: u32, count: u32) -> u32 { (w >> low) & ((1u32 << count) - 1) }
@@ -126,7 +128,7 @@ priv fn register(w: u32, wide: bool, host: u32) -> u32 {
 priv fn vector(w: u32, wide: bool, host: u32) -> u32 {
     let all = COPIED | VECTOR
     let kind = bits(w, 22, 2)
-    if bits(w, 24, 5) == 30 && bits(w, 29, 2) == 0 { return scalar(w, wide, kind) }
+    if bits(w, 24, 5) == 30 && bits(w, 29, 2) == 0 { return scalar(w, wide, kind, host) }
     if bits(w, 24, 8) == 31 { return if kind <= 1 { all } else { 0 } }
     if wide { return hash(w, host) }
     // Vectors: the forms of ARMv8.0, without the half-precision ones.
@@ -146,7 +148,7 @@ priv fn hash(w: u32, host: u32) -> u32 {
     if sha512 && host & HAS_SHA512 != 0 || sha3 && host & HAS_SHA3 != 0 { COPIED | VECTOR } else { 0 }
 }
 
-priv fn scalar(w: u32, wide: bool, kind: u32) -> u32 {
+priv fn scalar(w: u32, wide: bool, kind: u32, host: u32) -> u32 {
     let all = COPIED | VECTOR
     if bits(w, 21, 1) == 0 {
         if kind > 1 || !wide && bits(w, 15, 1) == 0 { return 0 }
@@ -162,6 +164,7 @@ priv fn scalar(w: u32, wide: bool, kind: u32) -> u32 {
             return if kind == 2 && wide { all | (if mode == 14 { RD } else { RN }) } else { 0 }
         }
         if kind > 1 { return 0 }
+        if mode == 30 { return if kind == 1 && !wide && host & HAS_JSCVT != 0 { all | RD } else { 0 } }
         if mode == 6 || mode == 7 {
             return if wide == (kind == 1) { all | (if mode == 6 { RD } else { RN }) } else { 0 }
         }

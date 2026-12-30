@@ -379,6 +379,7 @@ priv fn convert(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, wide: bo
         give(mut c, mut b, rd, T0)
         return guest.ON
     }
+    if mode == 30 { return as_javascript(mut c, mut p, mut b, rd, rn) }
     if mode & 7 > 1 && mode != 4 && mode != 5 { return guest.NOT_DONE }
     let n = vector_value(mut c, mut b, rn, X1)
     to_integer(mut c, mut p, mut b, n, kind == 1, if mode & 4 != 0 { AWAY } else { mode >> 3 }, wide, mode & 1 == 1, 0)

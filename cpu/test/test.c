@@ -190,6 +190,7 @@ static int registers(int pages, u32 host) {
             static const struct { u32 word, open; } turned[] = {{0x1e200000, 0x805f03ff}, {0x1e000000, 0x805fffff}, {0x1e244000, 0x004383ff}, {0x0e218800, 0x60c053ff}, {0x0e21a800, 0x60c013ff},
                 {0x5e21a800, 0x20c013ff}, {0x5e21c800, 0x20c013ff}, {0x0f00e400, 0x607f1bff}, {0x5f00e400, 0x207f1bff}};
             if (rnd() % 8 == 0) { u32 k = rnd() % 9; w = turned[k].word | (w & turned[k].open); }
+            if (rnd() % 64 == 0) w = 0x1e7e0000 | (w & 0x3ff);
             // One number to another register, which must not change where it came from.
             if (rnd() % 32 == 0) w = 0x1e204000 | (w & 0x4003ff);
             if (rnd() % 8 == 0) w |= 31; if (rnd() % 8 == 0) w |= 31 << 5;
@@ -816,9 +817,9 @@ int wasm2blood_test_all(void) {
     m = mmap(there, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (there && m != there) { printf("the memory of the record is in use\n"); return 1; }
 #if defined(__APPLE__)
-    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0); u32 host = 255;
+    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0); u32 host = 1023 & ~256;
 #else
-    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0); u32 host = 255;
+    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0); u32 host = 1023 & ~256;
 #endif
     stack_t alt = {.ss_sp = malloc(65536), .ss_size = 65536}; sigaltstack(&alt, NULL);
     struct sigaction a = {.sa_sigaction = on_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK}; sigaction(SIGILL, &a, NULL); sigaction(SIGBUS, &a, NULL); sigaction(SIGSEGV, &a, NULL);

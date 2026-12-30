@@ -271,3 +271,28 @@ fn round_or_convert(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, code
     let how = match code { 26 => if second { UP } else { NEAREST }, 27 => if second { TOWARDS_0 } else { DOWN }, _ => AWAY }
     convert_lanes(mut c, mut p, mut b, w, code != 29, double, how, quad, one, 0)
 }
+
+/// FJCVTZS: the lowest 32 bits of a number without what is behind the point. Z says that nothing was lost.
+fn as_javascript(mut c: [u32], mut p: [u32], mut b: guest.Block, rd: u32, rn: u32) -> u32 {
+    let n = vector_value(mut c, mut b, rn, X1)
+    // This tells the guest what it has to know, also of what does not fit into 32 bits.
+    vex(mut c, mut b.o, 0x12c | OF2, false, false, T0, 0, reg(n), 0)
+    clear(mut c, mut b, X0)
+    vex(mut c, mut b.o, 0x12a | OF2, false, false, X0, X0, reg(T0), 0)
+    vex(mut c, mut b.o, 0x57e, true, false, X0, 0, reg(T1), 0)
+    vex(mut c, mut b.o, 0x57e, true, false, n, 0, reg(T2), 0)
+    ins(mut c, mut b.o, CMP, true, T1, reg(T2))
+    number(mut c, mut b.o, T1, 1 << 14)
+    let exact = skip_if(mut c, mut b.o, ZERO)
+    round_to(mut c, mut b, X0, n, true, false, 11)
+    vex(mut c, mut b.o, 0x12c | OF2, true, false, T0, 0, reg(X0), 0)
+    with_number(mut c, mut b.o, CMP, true, reg(T0), 1)
+    need(mut c, mut p, mut b, 1)
+    ins(mut c, mut b.o, MOV, false, T0, reg(T0))
+    number(mut c, mut b.o, T1, 0)
+    land(mut c, b.o, exact)
+    ins(mut c, mut b.o, MOV_TO, false, T1, state(guest.FLAGS))
+    give(mut c, mut b, rd, T0)
+    b.flags = 0
+    guest.ON
+}
