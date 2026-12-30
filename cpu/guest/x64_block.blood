@@ -284,12 +284,26 @@ fn leave(mut c: [u32], mut b: guest.Block, pc: u64, why: u64) {
     let _at = jump(mut c, mut b.o, b.common.leave)
 }
 
-/// to = the address of the host for the guest's address `from` + `n`, where `size` bytes are accessed. T1 is lost.
+/// to = the host address for the checked access or, with split, its translation offset. T1 is lost.
 /// The slot remembers the page as in the other translator. It may lead to any page, so both ends of the access have to be in it.
-fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: i64, size: u32, writes: bool) {
+fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: i64, size: u32, writes: bool, split: bool = false) {
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let half: u32 = if writes { 1 } else { 0 }
+    if from == SP {
+        // Subtract the start of the checked page. The unsigned limit
+        // excludes both negative offsets and spans into the next page.
+        let pair = guest.STACK_PAIR + half * 16
+        if n == 0 { copy_to(mut c, mut b.o, T1, SP) }
+        else { ins(mut c, mut b.o, LEA, true, T1, near(SP, n)) }
+        ins(mut c, mut b.o, SUB, true, T1, state(pair))
+        with_number(mut c, mut b.o, CMP, true, reg(T1), 4096 - size.to_i64())
+        let _miss = jump_if(mut c, mut b.o, ABOVE, 0)
+        part(mut p, mut b, if writes { guest.MISS_WRITE } else { guest.MISS_READ }, b.pc, b.done, from, n, size | (guest.STACK_PAIR / 8) << 16)
+        load(mut c, mut b.o, to, pair + 8)
+        if !split { ins(mut c, mut b.o, LEA, true, to, sum(to, SP, 0, n)) }
+        return
+    }
     if n == 0 { copy_to(mut c, mut b.o, to, from) } else { ins(mut c, mut b.o, LEA, true, to, near(from, n)) }
     if p[guest.WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 {
         place(mut c, mut b.o, T1, to)
@@ -305,7 +319,8 @@ fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: 
     with_number(mut c, mut b.o, CMP, true, reg(to), 4096 - size.to_i64())
     let _at = jump_if(mut c, mut b.o, ABOVE, 0)
     part(mut p, mut b, if writes { guest.MISS_WRITE } else { guest.MISS_READ }, b.pc, b.done, from, n, size | slot << 16)
-    ins(mut c, mut b.o, ADD, true, to, near(T1, 8))
+    ins(mut c, mut b.o, MOV, true, to, near(T1, 8))
+    if !split { ins(mut c, mut b.o, LEA, true, to, sum(to, from, 0, n)) }
 }
 
 /// The check just made is for a run of accesses.
@@ -437,7 +452,11 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
             place = near(RUN, b.run_moved + a.offset() - b.run_low)
         } else {
             let from = base(mut c, mut b, rn, T0)
-            check(mut c, mut p, mut b, T2, from, a.offset(), a.bytes(), a.writes)
+            // Transfer may overwrite T0 for a store or the base itself
+            // between the two loads of a pair. Keep their full address.
+            let split = !a.pair && (!a.writes || from != T0)
+            check(mut c, mut p, mut b, T2, from, a.offset(), a.bytes(), a.writes, split)
+            if split { place = sum(T2, from, 0, a.offset()) }
         }
         let opc = if a.pair { if a.writes { 0u32 } else if !a.fp && w >> 30 == 1 { 2 } else { 1 } } else { guest.bits(w, 22, 2) }
         if a.fp { transfer_vector(mut c, mut b, a.scale, a.writes, rt, place) } else { transfer(mut c, mut b, a.scale, opc, rt, place) }
@@ -487,7 +506,8 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
         place = near(RUN, 0)
     } else {
         sum_of(mut c, mut b, w)
-        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, writes)
+        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, writes, !writes)
+        if !writes { place = sum(T2, T0, 0, 0) }
     }
     if fp { transfer_vector(mut c, mut b, scale, writes, rt, place) } else { transfer(mut c, mut b, scale, opc, rt, place) }
     guest.ON
@@ -868,9 +888,25 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
                 ins(mut c, mut b.o, LEA, true, T0, near(va, offset))
                 va = T0
             }
+            let slot = p[at + guest.PART_SIZE] >> 16
+            if slot == guest.STACK_PAIR / 8 {
+                let half: u32 = if why == guest.MISS_WRITE { 16 } else { 0 }
+                place(mut c, mut b.o, T1, va)
+                copy_to(mut c, mut b.o, T2, va)
+                let size = p[at + guest.PART_SIZE] & 4095
+                ins(mut c, mut b.o, SUB, true, T2, state_by(T1, 0, guest.TLB + half))
+                with_number(mut c, mut b.o, CMP, true, reg(T2), 4096 - size.to_i64())
+                let miss = jump_if(mut c, mut b.o, ABOVE, 0)
+                ins(mut c, mut b.o, MOV, true, T2, state_by(T1, 0, guest.TLB + half))
+                store(mut c, mut b.o, T2, guest.STACK_PAIR + half)
+                ins(mut c, mut b.o, MOV, true, T2, state_by(T1, 0, guest.TLB + half + 8))
+                store(mut c, mut b.o, T2, guest.STACK_PAIR + half + 8)
+                let _again = jump(mut c, mut b.o, back)
+                aim(mut c, miss, b.o.at)
+                slot = 0
+            }
             store(mut c, mut b.o, va, guest.ADDRESS)
             place_of(mut c, mut b.o, T2, back)
-            let slot = p[at + guest.PART_SIZE] >> 16
             let m = b.common
             if slot != 0 { number(mut c, mut b.o, T1, slot.to_u64() * 8) }
             // Its page may be known to the kernel already. If not, on behind the jump.

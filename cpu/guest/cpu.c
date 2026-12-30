@@ -65,7 +65,7 @@ static void *map_at(uint64_t place, size_t by, size_t size, int prot) {
 // the last page starts and the copies of the pages. Each is one mapping. The file has to be
 // from this build, which whoever names it sees to: then the code that all blocks share is what this one would make.
 enum { PART = 16384, SLOT_COUNT = 4000 }; // SLOT_COUNT as in emit.blood.
-#define TRANSLATED "translated 16"
+#define TRANSLATED "translated 18"
 typedef struct {
     char magic[16];
     uint64_t host, next_word, next_page, round, next_slot, slots, common, walks, finds;
@@ -294,7 +294,7 @@ void wasm2blood_guest_begin(uint8_t *m) {
     state[ITSELF] = (uint64_t)state;
     state[TABLES] = (uint64_t)tables;
     static uint8_t nobodys[4096] __attribute__((aligned(4096)));
-    state[NOBODYS] = (uint64_t)nobodys - (UNIT == 4 ? EMPTY : 0); // As the other pages of the TLB have it.
+    state[NOBODYS] = (uint64_t)nobodys - EMPTY; // As the other pages of the TLB have it.
     wasm2blood_cpu_empty(state, STATE_WORDS);
     if (loaded) take_loaded(); else wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);
     large_code();
