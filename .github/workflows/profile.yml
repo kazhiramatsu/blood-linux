@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, connections, sessions, scale, workloads, interpreter, snapshots, imports, builds, initdb]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, interpreter, snapshots, imports, builds, initdb]
         default: all
       runner:
         description: Linux host
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: cddba49772097a587470e18fc5074b91b06d5780
+          BASELINE: ddac73c7f313c86815ded417ee128df76e6657e4
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -111,7 +111,7 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: initdb
+          SUITE: preparation
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0

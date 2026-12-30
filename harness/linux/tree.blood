@@ -48,16 +48,26 @@ fn Tree.ensure_dir(mut t: Tree, name: str, mode: u64) fails { Error } {
     t.add(Entry { name: name.clone(), kind: DIRECTORY, mode })?
 }
 
+/// A whiteout marker can occur only at the beginning of the final
+/// component. Inspect the path without allocating its parent or name.
+priv fn whiteout(name: str) -> bool {
+    let n = name.len()
+    while n != 0 && name.byte(n - 1) != '/' { n -= 1 }
+    name[n..name.len()].starts_with(".wh.")
+}
+
 /// Whiteouts hide only entries from earlier layers. A replacement of a directory
 /// with a file also removes its old children.
 priv fn Tree.clear_lower(mut t: Tree, layer: Vec<Entry>) fails { Error } {
     let removals: Map<str, bool> = Map.new()
     for e in layer {
-        let base = basename(e.name)
-        let dir = directory(e.name)
-        if base == ".wh..wh..opq" {
-            if !removals.contains(dir) { removals.insert(dir.clone(), false) }
-        } else if base.starts_with(".wh.") {
+        if whiteout(e.name) {
+            let base = basename(e.name)
+            let dir = directory(e.name)
+            if base == ".wh..wh..opq" {
+                if !removals.contains(dir) { removals.insert(dir.clone(), false) }
+                continue
+            }
             let target = base[4..base.len()].clone()
             if target.is_empty() || target == "." || target == ".." { fail invalid("bad whiteout") }
             removals.insert(join(dir, target), true)
@@ -88,7 +98,7 @@ fn Tree.apply(mut t: Tree, move bytes: Vec<u8>) fails { Error } {
     let hard: Vec<Entry> = []
     for item in layer {
         if item.name.is_empty() { continue }
-        if basename(item.name).starts_with(".wh.") {
+        if whiteout(item.name) {
             let dir = directory(item.name)
             if !dir.is_empty() { t.ensure_dir(dir, 493)? }
             continue

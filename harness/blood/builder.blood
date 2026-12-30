@@ -74,12 +74,11 @@ priv fn Builder.copy_layer(mut b: Builder, step: linux.Instruction, vars: Vec<st
     let n = b.stages.len() - 1
     try {
         let spec = step.copy_spec(b.stages[n].spec.workdir, vars)?
-        let target = b.cache.files(b.stages[n])?
-        if spec.stage.is_empty() { return spec.layer_from(ctx.files, target, ctx.ignore)? }
+        if spec.stage.is_empty() { return b.cache.copy_to(b.stages[n], spec, ctx.files, ctx.ignore)? }
         let .Some(index) = b.index.lookup(spec.stage) else { fail Failure { message: "unknown COPY stage: ${spec.stage}" } }
         if index >= n { fail Failure { message: "COPY --from may reference only a previous stage" } }
         let src = b.cache.files(b.stages[index])?
-        spec.layer_from(src, target, linux.Ignore {})?
+        b.cache.copy_to(b.stages[n], spec, src, linux.Ignore {})?
     } catch { linux.Error { message, .. } => fail Failure { message }, _ => ? }
 }
 

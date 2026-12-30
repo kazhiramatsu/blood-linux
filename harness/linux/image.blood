@@ -199,6 +199,16 @@ pub fn BuildTree.finish(move cache: BuildTree, image: Image) fails { Error } {
     }
 }
 
+/// COPY only reads its destination. A stage that still matches the
+/// verified base can use it directly, without copying the file tree.
+pub fn BuildTree.copy_to(mut cache: BuildTree, dest: Image, spec: CopySpec, src: Tree, ignore: Ignore) -> Vec<u8> fails { Error } {
+    if cache.diffs.len() == dest.layers.len() && cache.checked(dest)? {
+        return spec.layer_from(src, cache.base, ignore)?
+    }
+    let target = cache.files(dest)?
+    spec.layer_from(src, target, ignore)?
+}
+
 pub fn BuildTree.files(mut cache: BuildTree, image: Image) -> Tree fails { Error } {
     if cache.checked(image)? { return image.extend(cache.base.clone())? }
     let tree = image.files()?
