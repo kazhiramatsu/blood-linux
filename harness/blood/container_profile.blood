@@ -225,15 +225,34 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
     paired_report("new connection", ImageTimes { ms: pg[0].connect.clone() }, ImageTimes { ms: pg[1].connect.clone() })?
 }
 
+/// Isolate image verification, mounting and guest startup from PostgreSQL
+/// initialization. Both revisions start a fresh machine for every sample.
+priv fn profile_large(revs: [Revision]) needs { Machine } fails { Failure } {
+    let samples = [ImageTimes {}, ImageTimes {}]
+    for i in 0..16 {
+        for k in 0..2 {
+            let j = (i + k) % 2
+            let p = revs[j].command().with(["run", "--pull", "never", "-m", "1g", "--entrypoint", "/bin/echo", "profile-postgres", "ready"])
+            if i == 0 {
+                let cold = ImageTimes {}
+                cold.start(p)?
+                say("container: revision $j initial start from unprepared PostgreSQL image ${fixed(cold.ms[0], 2)} ms")
+            } else { samples[j].start(p)? }
+        }
+    }
+    paired_report("start echo in the PostgreSQL image", samples[0], samples[1])?
+}
+
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "postgres", "connections", "sessions", "scale"]
+    let suites: Vec<str> = ["all", "direct", "cli", "postgres", "large", "connections", "sessions", "scale"]
     if !suites.contains(suite) {
-        fail bad("choose all, direct, cli, postgres, connections, sessions or scale")
+        fail bad("choose all, direct, cli, postgres, large, connections, sessions or scale")
     }
     let dir = temporary()?
     defer discard(dir)
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
-    if suite != "postgres" && suite != "connections" {
+    let database_only = suite == "postgres" || suite == "connections" || suite == "large"
+    if !database_only {
         let image = alpine(revs[0].store)?
         revs[1].store.put(image)?
         write_bytes("$dir/alpine.tar", image.save() catch { e => fail runtime_error(e) })?
@@ -242,10 +261,11 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     }
     if suite == "direct" || suite == "all" || suite == "sessions" { profile_direct(revs, dir, suite)? }
     if suite == "direct" || suite == "sessions" { return }
-    if suite == "postgres" || suite == "connections" || suite == "all" {
+    if database_only || suite == "all" {
         let pg = database_image(revs[0].store)?
         pg.tags = ["profile-postgres:latest"]
         for rev in revs { rev.store.put(pg)? }
     }
+    if suite == "large" { return profile_large(revs)? }
     profile_sockets(revs, dir, suite)?
 }
