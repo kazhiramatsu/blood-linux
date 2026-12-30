@@ -190,7 +190,7 @@ priv const PAIRS: [u32; 11] = [0, 2, 4, 6, 8, 10, 12, 19, 21, 23, 29]
 priv const SINGLE: u32 = 25
 
 /// The code to get in and out. It is the same for all blocks.
-fn common(mut c: [u32]) -> Common needs { Machine } {
+fn common(mut c: [u32]) -> Common {
     let o = Out { at: 0 }
     let made = Common { enter: 0 }
     // enter(state, where to go, what T2 is there)
@@ -262,10 +262,6 @@ fn common(mut c: [u32]) -> Common needs { Machine } {
     made.walk_write = o.at
     made.find_write = walk_tables(mut c, mut o, true)
     made.end = o.at
-    labels(0, made.second, 10)
-    labels(made.second, made.leave, 11)
-    labels(made.leave, made.walk_read, 10)
-    labels(made.walk_read, made.end, 12)
     made
 }
 
@@ -273,7 +269,7 @@ fn common(mut c: [u32]) -> Common needs { Machine } {
 /// and goes there. What `code_page` and `note_jump` do, but it need not leave the translated code: after a change to another
 /// process both tables are empty, and hundreds of jumps come by here. Goes on behind this if there is no such code. T1 and T2
 /// are lost. The flags stay as they are.
-priv fn find_code(mut c: [u32], mut o: Out) needs { Machine } {
+priv fn find_code(mut c: [u32], mut o: Out) {
     let a: u32 = 9
     let b: u32 = 10
     put(mut c, mut o, 0xa9000000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
@@ -300,8 +296,6 @@ priv fn find_code(mut c: [u32], mut o: Out) needs { Machine } {
     load(mut c, mut o, T1, TABLES)
     put(mut c, mut o, 0xb5000000 | a)
     let _older = aim(mut c, o.at - 1, next)
-    labels(next, o.at, 37)
-    let h = o.at
     // Where the code for the instruction starts.
     sub(mut c, mut o, b, b, T1)
     add(mut c, mut o, T1, T1, b, 8)
@@ -312,8 +306,6 @@ priv fn find_code(mut c: [u32], mut o: Out) needs { Machine } {
     put(mut c, mut o, 0xb4000000 | T2)
     load(mut c, mut o, b, CODE_ADDRESS * 8)
     add(mut c, mut o, T2, b, T2, 2)
-    labels(h, o.at, 36)
-    let install = o.at
     // Its first place, or the second one if another address is there. An empty one holds an address of another entry.
     put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | T0 << 5 | T1)
     add(mut c, mut o, b, ST, T1, 5)
@@ -344,7 +336,6 @@ priv fn find_code(mut c: [u32], mut o: Out) needs { Machine } {
     let _full = aim(mut c, full, o.at)
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
-    labels(install, o.at, 38)
     for from in [odd, next, absent] { let _none = aim(mut c, from, o.at) }
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
 }
@@ -353,7 +344,7 @@ priv fn find_code(mut c: [u32], mut o: Out) needs { Machine } {
 /// T0 to T2 are lost. The flags stay as they are.
 /// Returns where to go instead if the access has a slot, whose offset in the state is in T1. The page may only be another
 /// one than the last time.
-fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 needs { Machine } {
+fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     let a: u32 = 9
     let b: u32 = 10
     let outs: [u64; 16] = [0; 16]
@@ -377,8 +368,6 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 needs { Machine } 
     outs[n] = o.at
     n += 1
     put(mut c, mut o, 0xb4000000 | b)
-    labels(inside, o.at, 29)
-    let second_start = o.at
     // In its second place? Then the two change places. Both are listed already.
     place(mut c, mut o, T2, a, true)
     put(mut c, mut o, 0xf9400000 | mine << 10 | T2 << 5 | T1)
@@ -386,8 +375,6 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 needs { Machine } 
     put(mut c, mut o, 0xcb400000 | T1 << 16 | 12 << 10 | b << 5 | b)
     let absent = o.at
     put(mut c, mut o, 0xb5000000 | b)
-    labels(second_start, o.at, 30)
-    let swap_start = o.at
     for i in 0u32..4u32 {
         put(mut c, mut o, 0xf9400000 | i << 10 | T0 << 5 | T1)
         put(mut c, mut o, 0xf9400000 | i << 10 | T2 << 5 | b)
@@ -396,8 +383,6 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 needs { Machine } 
     }
     let there = o.at
     put(mut c, mut o, 0x14000000)
-    labels(swap_start, o.at, 31)
-    let evict = o.at
     let _absent = aim(mut c, absent, o.at)
     // What is in the first place moves, if there is something.
     put(mut c, mut o, 0xf9400000 | T0 << 5 | T1)
@@ -410,8 +395,6 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 needs { Machine } 
         put(mut c, mut o, 0xa9000000 | i * 2 << 15 | b << 10 | T2 << 5 | T1)
     }
     note_entry(mut c, mut o, a, true)
-    labels(evict, o.at, 32)
-    let walk_start = o.at
     let _nothing = aim(mut c, nothing, o.at)
     load(mut c, mut o, T1, ROOT)
     for level in 0u32..4u32 {
@@ -448,8 +431,6 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 needs { Machine } 
         load(mut c, mut o, b, PHYSICAL)
         add(mut c, mut o, T1, b, T1, 12)
     }
-    labels(walk_start, o.at, 33)
-    let install_start = o.at
     put(mut c, mut o, 0x9274cc00 | a << 5 | a) // and a, a, #~4095
     sub(mut c, mut o, T1, T1, a)
     put(mut c, mut o, 0xa9000000 | mine << 15 | T1 << 10 | T0 << 5 | a)
@@ -462,8 +443,6 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 needs { Machine } 
     let _both = aim(mut c, both, o.at)
     put(mut c, mut o, 0xa9000000 | other << 15 | T1 << 10 | T0 << 5 | b)
     note_entry(mut c, mut o, a, false)
-    labels(install_start, o.at, 34)
-    let returns = o.at
     let _there = aim(mut c, there, o.at)
     load(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
@@ -476,7 +455,6 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 needs { Machine } 
     load(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
     put(mut c, mut o, 0xd61f0000 | T0 << 5)
-    labels(returns, o.at, 35)
     find_pair(mut c, mut o, writes, inside, failed)
 }
 
@@ -513,7 +491,7 @@ priv fn note_entry(mut c: [u32], mut o: Out, va: u32, second: bool) {
 }
 
 /// Points the slot at the pair for the address in ADDRESS. If the page is not there either, walks on `inside`.
-priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u64) -> u64 needs { Machine } {
+priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u64) -> u64 {
     let a: u32 = 9
     let b: u32 = 10
     let start = o.at
@@ -532,16 +510,11 @@ priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u
         found[i] = o.at
         put(mut c, mut o, 0xb4000000 | T2)
     }
-    labels(start, found[0] + 1, 25)
-    labels(found[0] + 1, o.at, 26)
-    let new_page = o.at
     // Nowhere yet. The walk fills the first place.
     place(mut c, mut o, b, a, false)
     if writes { add_number(mut c, mut o, b, b, 16) }
     put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b) // str b, [ST, T1]
     jump(mut c, mut o, inside)
-    labels(new_page, o.at, 27)
-    let retry = o.at
     for i in 0u64..2u64 { let _found = aim(mut c, found[i], o.at) }
     put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b)
     sub(mut c, mut o, T0, T0, b)
@@ -569,6 +542,5 @@ priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u
     let _right = aim(mut c, right, o.at)
     store(mut c, mut o, T1, WANDERED)
     jump(mut c, mut o, failed)
-    labels(retry, o.at, 28)
     start
 }
