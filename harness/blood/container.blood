@@ -77,6 +77,9 @@ priv fn Tools.boot_image(t: Tools, dir: str, move p: Prepared, limits: Resources
     let initrd = if fd >= 0 { t.image_prefix() } else { "$dir/initrd" }
     if fd < 0 { t.write_initrd(initrd, dir, p.bytes.view_of())? }
     let resources = limits.clone()
+    // Share only code generated through the first mount response.
+    // Keep executable translations next to the machine that built them.
+    if resources.boot_code.is_empty() { resources.boot_code = t.build("image-boot-code") }
     if resources.memory_mib == 0 && p.expanded > 64 * 1048576 {
         resources.memory_mib = 256 + 2 * ((p.expanded + 1048575) / 1048576)
     }
