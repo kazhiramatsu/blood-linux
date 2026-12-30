@@ -33,6 +33,7 @@ test "COPY respects ignore rules, permissions and directories" {
 test "RUN diff represents deletions and additions without copying unchanged files" {
     let base = Tree.unpack(sample_layer()?)?
     assert base.changes(sample_layer()?)?.is_empty()
+    assert base.changes(std.compress.gzip.compress(sample_layer()?))?.is_empty()
     let tar = Tar {}
     let name = std.text.repeat("a", 128)
     tar.file("etc/new", [123u8], 384)?

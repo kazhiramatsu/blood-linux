@@ -126,3 +126,26 @@ fn Tools.images_test(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fa
     say("images: $failed of 4 failed")
     r.set("images.failed", failed.to_f64())
 }
+
+test "prepared and legacy machine builds produce identical container input" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let t = Tools { root: dir.clone(), width: 1 }
+        make_dir(t.build(""))?
+        let base = [1u8, 2, 3]
+        let helper = [4u8, 0, 5]
+        let payload = [6u8, 0, 7]
+        atomic(t.initramfs(), base)?
+        atomic(t.build("blood-enter-v3"), helper)?
+        t.write_initrd("$dir/old", dir, payload)?
+        let prefix = linux.initrd_prefix(base, helper)
+        atomic(t.image_prefix(), prefix)?
+        remove(t.build("blood-enter-v3"))?
+        t.write_initrd("$dir/new", dir, payload)?
+        assert read_bytes("$dir/old")? == read_bytes("$dir/new")?
+        assert read_bytes(t.image_prefix())? == prefix
+        prefix.push_bytes(payload)
+        assert read_bytes("$dir/new")? == prefix
+    }
+}
