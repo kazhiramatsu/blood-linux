@@ -81,6 +81,29 @@ priv fn Tree.clear_lower(mut t: Tree, layer: Vec<Entry>) fails { Error } {
 }
 
 fn Tree.apply(mut t: Tree, move bytes: Vec<u8>) fails { Error } {
+    t.apply_index(bytes, t.layers.len())?
+    t.layers.push(move bytes)
+}
+
+/// A build checks the whole resulting directory tree, including hard
+/// links and whiteouts. It never reads the contents of any indexed file.
+/// Consume the tree here so a file with borrowed data cannot escape.
+fn Tree.check_layers(move t: Tree, image: Image) fails { Error } {
+    for i in t.layers.len()..image.layers.len() {
+        image.layers[i].info.check(image.layers[i].bytes)?
+        let expanded = decompress(image.layers[i].bytes, MAX_TAR - t.bytes)?
+        if move expanded is .Some(raw) {
+            if digest(raw) != image.diffs[i] { fail invalid("uncompressed layer digest mismatch at layer $i") }
+            t.apply_index(raw, i)?
+        } else {
+            // The stored bytes are plain tar and have just been checked.
+            if image.layers[i].info.id != image.diffs[i] { fail invalid("uncompressed layer digest mismatch at layer $i") }
+            t.apply_index(image.layers[i].bytes, i)?
+        }
+    }
+}
+
+priv fn Tree.apply_index(mut t: Tree, bytes: [u8], index: u64) fails { Error } {
     if bytes.len() > MAX_TAR - t.bytes { fail invalid("image layers exceed the size limit") }
     let layer = entries(bytes)?
     t.clear_lower(layer)?
@@ -97,7 +120,7 @@ fn Tree.apply(mut t: Tree, move bytes: Vec<u8>) fails { Error } {
         seen.insert(item.name.clone(), true)
         t.parents(item.name)?
         let e = item.clone()
-        e.layer = t.layers.len()
+        e.layer = index
         match e.kind {
             FILE | DIRECTORY | FIFO => ()
             LINK => if e.link.is_empty() { fail invalid("empty symlink") }
@@ -130,7 +153,6 @@ fn Tree.apply(mut t: Tree, move bytes: Vec<u8>) fails { Error } {
         hard = move pending
     }
     t.bytes += bytes.len()
-    t.layers.push(move bytes)
 }
 
 fn Tree.data(t: Tree, e: Entry) -> [u8] from { t } {
