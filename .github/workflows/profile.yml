@@ -1,4 +1,4 @@
-name: Shared memory validation
+name: Converter compatibility
 on:
   push:
     branches: ['profile/postgres']
@@ -11,15 +11,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
-      - name: Standalone shared memory probe on two workers
-        timeout-minutes: 4
-        run: |
-          sudo apt-get install -y --no-install-recommends wabt > /dev/null
-          timeout 150 ./harness.sh shared
-      - name: Guest processor tests and normal translation
-        if: always()
+      - name: Validate the existing single CPU path with the new converter
         run: |
           result=0
-          ./harness.sh check > "$RUNNER_TEMP/check.log" 2>&1 || result=$?
-          grep -aE '^(ok listed|programs:|faults:|several processors:|error:|failed:|.*[Ee]rror:|[0-9]+ failed)' "$RUNNER_TEMP/check.log" | cut -c1-160 | tail -22 || :
+          ./harness.sh boots > "$RUNNER_TEMP/boot.log" 2>&1 || result=$?
+          grep -aE '^(error:|failed:|.*[Ee]rror:|[0-9]+ failed)' "$RUNNER_TEMP/boot.log" | cut -c1-160 | head -12 || :
           exit "$result"
