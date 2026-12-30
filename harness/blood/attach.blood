@@ -9,10 +9,10 @@ fn open_stream(kind: str) needs { std.os.Libc } fails { Failure } {
 fn Record.wait(c: Record, state: str) needs { Machine, std.os.Libc } fails { Failure } {
     open_stream("application/json")?
     let watch = changes(c.dir, state)
-    defer watch.close()
+    defer Changes.close(move watch)
     while !c.done() {
         if exists("$state/shutdown") || exists("${c.dir}/removed") { return }
-        let _ = watch.wait(false, false)
+        let _ = watch.wait(.Files)
     }
     send_text("{\"StatusCode\":${c.exit_code()}}\n")?
 }
@@ -27,7 +27,7 @@ fn Record.attach(c: Record, state: str, q: Request, logs: bool) needs { Machine,
     let receiving = !logs && q.enabled("stdin") && boolean(c.request, "OpenStdin")
     let follow = if logs { q.enabled("follow") } else { q.enabled("stream") }
     let watch = if follow { changes(dir, state) } else { Changes {} }
-    defer watch.close()
+    defer Changes.close(move watch)
     let offset = if logs || q.enabled("logs") { 0u64 } else { std.sys.Fs.size(log) catch { e => fail problem(e) } }
     if logs {
         open_stream(if tty { "application/vnd.docker.raw-stream" } else { "application/vnd.docker.multiplexed-stream" })?
@@ -54,7 +54,7 @@ fn Record.attach(c: Record, state: str, q: Request, logs: bool) needs { Machine,
             }
         } else if finished { break }
         if receiving || got == 0 {
-            if !watch.wait(receiving, got > 0) { continue }
+            if !watch.wait(if !receiving { .Files } else if got != 0 { .InputNow } else { .FilesOrInput }) { continue }
             let n = Kernel.read(0, mut buf, 65536) catch { _ => 0 }
             if n <= 0 {
                 receiving = false
@@ -138,6 +138,7 @@ fn Engine.container_endpoint(s: Engine, t: Tools, q: Request) needs { Machine, s
             let lock = std.os.lock_file_blocking("${s.state}/names") catch { e => fail os_problem(e) }
             defer std.os.close_quiet(move lock)
             if s.find_container(name, false)? is .Some(_) { return api_error(409, "container name is already in use")? }
+            s.index_name(name, c.id)?
             atomic("${c.dir}/name", std.bytes.of_str(name))?
             reply(204, "")?
         }

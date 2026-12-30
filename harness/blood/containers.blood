@@ -26,31 +26,64 @@ fn Record.state(c: Record) -> str needs { std.sys.Fs } {
 
 fn Record.exit_code(c: Record) -> u64 needs { std.sys.Fs } { whole(read_text("${c.dir}/exit") ?? "0") ?? 125 }
 
+/// Keep socket paths short even on hosts with a small sockaddr_un. Check
+/// the full ID after the lookup. The directory is published by one rename.
+fn Engine.record_dir(s: Engine, id: str) -> str fails { Failure } {
+    if !linux.valid_digest("sha256:$id") { fail bad("invalid container ID") }
+    "${s.state}/.c-${id[0..32]}"
+}
+
+fn Engine.index_name(s: Engine, name: str, id: str) needs { std.sys.Fs } fails { Failure } {
+    atomic("${s.state}/name-${linux.hash_text(name)}", std.bytes.of_str(id))?
+}
+
+priv fn read_record(dir: str) -> Record needs { Machine } fails { Failure } {
+    let raw = bounded("$dir/request", 8388608)?
+    let request = linux.json(raw) catch { e => fail runtime_error(e) }
+    Record { dir: dir.clone(), id: read_text("$dir/id")?, name: read_text("$dir/name")?, image: read_text("$dir/image")?, request }
+}
 
 fn Engine.records(s: Engine) -> Vec<Record> needs { Machine } fails { Failure } {
     let all: Vec<Record> = []
     for short in names(s.state) {
-        if !short.starts_with(".c-") { continue }
-        let dir = "${s.state}/$short"
-        if !exists("$dir/id") { continue }
-        let id = read_text("$dir/id")?
-        let name = read_text("$dir/name")?
-        let raw = bounded("$dir/request", 8388608)?
-        let request = linux.json(raw) catch { e => fail runtime_error(e) }
-        all.push(Record { dir, id, name, image: read_text("$dir/image")?, request })
+        if short.starts_with(".c-") { all.push(read_record("${s.state}/$short")?) }
     }
     all
 }
 
+/// Names can be reused after removal. An index entry is only a hint until
+/// the record still has that name and is visible. A waiter may use an exact
+/// ID to collect the final status of an auto-removed container.
 fn Engine.find_container(s: Engine, key: str, waiting: bool) -> Option<Record> needs { Machine } fails { Failure } {
-    let found: Option<Record> = .None
-    for c in s.records()? {
-        if !c.visible() && !(waiting && key == c.id) { continue }
-        if key == c.id || key == c.name { return .Some(c.clone()) }
-        if key.len() >= 4 && c.id.starts_with(key) {
-            if found is .Some(_) { fail bad("ambiguous container ID") }
-            found = .Some(c.clone())
+    if linux.valid_digest("sha256:$key") {
+        let dir = s.record_dir(key)?
+        if exists("$dir/id") {
+            let c = read_record(dir)?
+            if c.id == key && (waiting || c.visible()) { return .Some(move c) }
         }
+    }
+    let index = "${s.state}/name-${linux.hash_text(key)}"
+    if exists(index) {
+        let id = read_text(index)?
+        let dir = s.record_dir(id)?
+        if exists("$dir/id") {
+            let c = read_record(dir)?
+            if c.id == id && c.name == key && c.visible() { return .Some(move c) }
+        }
+    }
+    if key.len() < 4 || key.len() >= 64 { return .None }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !(b >= 'a' && b <= 'f' || b >= '0' && b <= '9') { return .None }
+    }
+    let prefix = ".c-${key[0..std.num.min(key.len(), 32)]}"
+    let found: Option<Record> = .None
+    for short in names(s.state) {
+        if !short.starts_with(prefix) { continue }
+        let c = read_record("${s.state}/$short")?
+        if !c.id.starts_with(key) || !c.visible() { continue }
+        if found is .Some(_) { fail bad("ambiguous container ID") }
+        found = .Some(move c)
     }
     found
 }
@@ -102,15 +135,21 @@ fn container_command(spec: linux.Config, obj: std.json.Value) -> linux.Command f
     } catch { linux.Error { message, .. } => fail bad(message) }
 }
 
+/// Publish each file in the daemon's private, disposable directory in one
+/// rename. The record becomes visible only after the last file is in place.
+fn state_file(path: str, data: [u8]) needs { std.os.Libc } fails { Failure } {
+    std.os.replace_file(path, data, .RenameOnly) catch { e => fail os_problem(e) }
+}
+
 fn Engine.create(s: Engine, q: Request) needs { Machine, std.os.Libc } fails { Failure } {
     if !q.param("platform").is_empty() { check_platform(q.param("platform"))? }
     let request = q.json()?
     let source = linux.text_of(request, "Image")
     let .Some(image) = (s.store.resolve(source) ?? .None) else { return api_error(404, "No such image: $source")? }
     let _ = resources_for(linux.field_of(request, "HostConfig"))?
-    let stored = s.store.get(image)?
+    let (stored, _) = s.store.header(image)?
     let _ = container_command(stored.spec, request)?
-    let dir = std.os.temp_dir(s.state, "c-") catch { e => fail os_problem(e) }
+    let dir = std.os.temp_dir(s.state, "new-") catch { e => fail os_problem(e) }
     let id = linux.hash_text(dir)[7..71].clone()
     let name = q.param("name")
     if name.is_empty() { name = id[0..12].clone() }
@@ -118,12 +157,14 @@ fn Engine.create(s: Engine, q: Request) needs { Machine, std.os.Libc } fails { F
     let lock = std.os.lock_file_blocking("${s.state}/names") catch { e => fail os_problem(e) }
     defer std.os.close_quiet(move lock)
     if s.find_container(name, false)? is .Some(_) { return api_error(409, "container name is already in use")? }
-    write_bytes("$dir/request", q.body)?
-    write_text("$dir/name", name)?
-    write_text("$dir/image", image)?
-    write_text("$dir/input", "")?
-    write_text("$dir/log", "")?
+    state_file("$dir/request", q.body)?
+    state_file("$dir/name", std.bytes.of_str(name))?
+    state_file("$dir/image", std.bytes.of_str(image))?
+    state_file("$dir/input", [])?
+    state_file("$dir/log", [])?
     atomic("$dir/id", std.bytes.of_str(id))?
+    s.index_name(name, id)?
+    rename(dir, s.record_dir(id)?)?
     reply(201, "{\"Id\":\"$id\",\"Warnings\":[]}")?
 }
 
@@ -142,4 +183,37 @@ fn Engine.list_containers(s: Engine, q: Request) -> str needs { Machine } fails 
         objects.push("{\"Id\":\"${c.id}\",\"Names\":[\"/${c.name}\"],\"Image\":$image,\"ImageID\":\"${c.image}\",\"State\":\"${c.state()}\",\"Status\":\"${c.state()}\",\"Ports\":[],\"Labels\":{}}")
     }
     "[${std.text.join(objects, ",")}]"
+}
+
+test "record indexes honor rename, removal, wait and ambiguous short IDs" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let s = Engine { state: dir.clone(), store: Store { root: dir.clone() } }
+        let first = "abcd${linux.hash_text("one")[11..71]}"
+        let other = "abcd${linux.hash_text("two")[11..71]}"
+        for (name, id) in [("one", first.clone()), ("two", other.clone())] {
+            let root = s.record_dir(id)?
+            make_dir(root)?
+            atomic("$root/id", std.bytes.of_str(id))?
+            atomic("$root/name", std.bytes.of_str(name))?
+            atomic("$root/image", std.bytes.of_str("base"))?
+            atomic("$root/request", std.bytes.of_str("{\"HostConfig\":{\"AutoRemove\":true}}"))?
+            s.index_name(name, id)?
+        }
+        let clash = try { let _ = s.find_container("abcd", false)?; false } catch { _ => true }
+        assert clash
+        let root = s.record_dir(first)?
+        s.index_name("new", first)?
+        atomic("$root/name", std.bytes.of_str("new"))?
+        assert s.find_container("one", false)? is .None
+        assert s.find_container("new", false)? is .Some(_)
+        atomic("$root/exit", std.bytes.of_str("17"))?
+        assert s.find_container("new", false)? is .None && s.find_container(first, false)? is .None
+        assert s.find_container("../two", false)? is .None
+        let .Some(done) = s.find_container(first, true)? else { fail bad("missing wait record") }
+        assert done.exit_code() == 17
+        let .Some(unique) = s.find_container("abcd", false)? else { fail bad("missing prefix") }
+        assert unique.id == other
+    }
 }
