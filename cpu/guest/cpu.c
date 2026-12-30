@@ -188,10 +188,6 @@ static void note(uint64_t kind, uint64_t pc, uint64_t at) { last[lasts % 64].kin
 
 static void on_end(int signal) {
     counts();
-    for (int i = 0; i < 32; i++) fprintf(stderr, "x%d %llx%s", i, (unsigned long long)state[i], i % 8 == 7 ? "\n" : ", ");
-    for (unsigned long long i = lasts > 64 ? lasts - 64 : 0; i < lasts; i++)
-        fprintf(stderr, "%s%llx pc %llx (%llx)%s", last[i % 64].kind >> 63 ? "event " : "why ", (unsigned long long)last[i % 64].kind << 1 >> 1, (unsigned long long)last[i % 64].pc, (unsigned long long)last[i % 64].at, i % 3 == 2 ? "\n" : "; ");
-    fprintf(stderr, "\n");
     _exit(1);
 }
 

@@ -416,12 +416,6 @@ int32_t wasm2blood_vsock_init(uint32_t guest, uint32_t most) {
 // The head and the data are apart. Not 0: there is no room, and the kernel tries again after an interrupt.
 int32_t wasm2blood_vsock_send(uint8_t *m, size_t len, uint64_t head, uint64_t data, uint32_t size) {
     if (head > len || HEAD > len - head || data > len || size > len - data || size > LARGEST - HEAD || !wasm2blood_net()) abort();
-    static int connected;
-    if (!connected && size) {
-        extern void wasm2blood_boot_code(void);
-        connected = 1;
-        wasm2blood_boot_code();
-    }
     ring *r = &packets->from_guest;
     if (!put(r, m + head, HEAD, m + data, size)) {
         atomic_store(&refused, 1);

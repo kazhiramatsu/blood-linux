@@ -527,7 +527,6 @@ static const char CODE[16] = "linux code 1";
 static const char *code_path;
 static void take_code(void) {
     const char *path = getenv("LINUX_CODE");
-    if (!path) path = getenv("LINUX_BOOT_CODE");
     if (!path || !*path) return;
     code_head h;
     int f = open(path, O_RDONLY | O_CLOEXEC);
@@ -550,13 +549,6 @@ void wasm2blood_leave_code(void) {
     if (f < 0) { fprintf(stderr, "translated code: %s: %s\n", next, strerror(errno)); return; }
     int done = wasm2blood_guest_save(f, PART) && pwrite(f, &h, sizeof h, 0) == sizeof h;
     if (close(f) || !done || rename(next, code_path)) unlink(next); // Or nothing was translated.
-}
-
-void wasm2blood_boot_code(void) {
-    if (code_path && getenv("LINUX_BOOT_CODE")) {
-        wasm2blood_leave_code();
-        code_path = NULL;
-    }
 }
 
 static _Noreturn void go_on(void) {
