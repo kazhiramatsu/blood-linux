@@ -31,7 +31,7 @@ permissions:
 
 jobs:
   profile:
-    if: github.event_name == 'push' && !startsWith(github.ref_name, 'profile/containers/')
+    if: github.event_name == 'push' && !startsWith(github.ref_name, 'profile/containers/memory')
     name: Profile
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -62,9 +62,9 @@ jobs:
           echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
 
   containers:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/containers/')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/containers/memory')
     name: Paired container measurements
-    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: ${{ inputs.baseline || 'HEAD^' }}
+          BASELINE: 1ddde925598edd9ef90ab445a9ecc0ade004f035
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -111,7 +111,7 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: ${{ inputs.suite || 'all' }}
+          SUITE: workloads
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0

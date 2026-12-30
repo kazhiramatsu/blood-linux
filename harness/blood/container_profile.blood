@@ -524,7 +524,7 @@ priv fn profile_snapshots(t: Tools, base: str) needs { Machine } fails { Failure
 /// machine as Tools.work and report the fastest complete round.
 priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool) needs { Machine } fails { Failure } {
     let before = Tools { root: host_path(base), width: t.width }
-    let pair = [before.fresh_machine().set("LINUX_CODE", "$dir/before"), t.fresh_machine().set("LINUX_CODE", "$dir/after")]
+    let pair = [before.fresh_machine().set("LINUX_CODE", "$dir/before"), t.fresh_machine().set("LINUX_CODE", "$dir/after"), program("node", [t.unkernel("dist/cli.mjs"), "--distro", "none", "--mem", "256"])]
     let runs = if interpret { "1" } else { "1 2 3" }
     let required = if interpret { 1u64 } else { 3 }
     if interpret { for p in mut pair { p = p.set("LINUX_JIT", "0") } }
@@ -534,12 +534,13 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool) needs 
     }
     say("container: best of $required rounds per VM. Instructions include startup and every round.")
     for (name, body) in WORK {
-        let samples = [ImageTimes {}, ImageTimes {}]
+        if name != "file" { continue }
+        let samples = [ImageTimes {}, ImageTimes {}, ImageTimes {}]
         let expected = ""
-        let script = "\nfor r in $runs; do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $(cksum < /tmp/out)\"; done\n$POWER_OFF"
-        for i in 0..7 {
-            for k in 0..2 {
-                let j = (i + k) % 2
+        let script = "\nfor r in $$(seq 3); do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $$(cksum < /tmp/out)\"; done\n$POWER_OFF"
+        for i in 0..15 {
+            for k in 0..3 {
+                let j = (i + k) % 3
                 let u = measure(pair[j], script)?
                 let best = u.ms
                 let rounds = 0u64
@@ -556,6 +557,7 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool) needs 
                     }
                 }
                 if rounds != required || mark.is_some() || best <= 0.0 { fail bad("incomplete timed output for $name") }
+                say("container: file peak $i $j ${fixed(u.peak_mb, 3)} MB, ${fixed(best, 3)} ms")
                 samples[j].ms.push(best)
                 if u.minstr is .Some(n) { samples[j].instructions.push(n) }
             }
