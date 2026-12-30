@@ -200,6 +200,15 @@ pub fn BuildTree.finish(move cache: BuildTree, image: Image) fails { Error } {
     tree.check_layers(image)?
 }
 
+/// Validate the old chain and the new tar before taking ownership of
+/// its bytes. add_layer hashes exactly those bytes for both identifiers.
+pub fn BuildTree.finish_layer(move cache: BuildTree, mut image: Image, move data: Vec<u8>) fails { Error } {
+    if layer_media(data) != OCI_LAYER { fail invalid("expected a plain build layer") }
+    let tree = if cache.checked(image)? { move cache.base } else { Tree.empty() }
+    tree.check_layers(image, data)?
+    image.add_layer(move data)?
+}
+
 /// COPY only reads its destination. A stage that still matches the
 /// verified base can use it directly, without copying the file tree.
 pub fn BuildTree.copy_to(mut cache: BuildTree, dest: Image, spec: CopySpec, src: Tree, ignore: Ignore) -> Vec<u8> fails { Error } {

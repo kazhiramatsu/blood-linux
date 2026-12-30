@@ -249,3 +249,33 @@ test "COPY checks its cached destination and sees directories added by later lay
     assert Tree.unpack(second)?.text("target/old") == "old"
     assert !cache.base.has("target")
 }
+
+test "the final generated tar is validated and bound to its actual bytes" {
+    let base = sample_image()?
+    let cache = BuildTree {}
+    let _ = cache.files(base)?
+    let change = Tar {}
+    change.append(Entry { name: "saved", kind: HARD, link: "etc/old" }, [])?
+    let bytes = change.finish()
+    let before = base.clone()
+    before.add_layer(bytes.clone())?
+    cache.clone().finish(before)?
+    let after = base.clone()
+    cache.clone().finish_layer(mut after, bytes.clone())?
+    assert before.manifest_json() == after.manifest_json()
+    assert after.layers[1].bytes == bytes && after.diffs[1] == digest(bytes)
+    assert after.files()?.text("saved") == "old"
+
+    let bad = Tar {}
+    bad.append(Entry { name: "broken", kind: HARD, link: "absent" }, [])?
+    for invalid in [bad.finish(), std.compress.gzip.compress(bytes), [1u8, 2u8, 3u8]] {
+        let rejected = try { cache.clone().finish_layer(mut base, invalid.clone())?; false } catch { _ => true }
+        assert rejected && base.layers.len() == 1 && base.diffs.len() == 1
+    }
+    for i in 0..before.layers.len() {
+        let changed = before.clone()
+        changed.layers[i].bytes[512] ^= 1
+        let rejected = try { cache.clone().finish_layer(mut changed, sample_layer()?)?; false } catch { _ => true }
+        assert rejected && changed.layers.len() == before.layers.len()
+    }
+}

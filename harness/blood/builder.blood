@@ -15,6 +15,7 @@ struct Builder {
     cache: linux.BuildTree = linux.BuildTree {}
     global: Vec<str> = ["BUILDPLATFORM=linux/arm64", "TARGETPLATFORM=linux/arm64", "TARGETOS=linux", "TARGETARCH=arm64"]
     args: Vec<str> = []
+    layers_checked: bool = false
     own_cmd: bool = false
     selected: bool = false
 }
@@ -32,8 +33,19 @@ priv fn Builder.begin(mut b: Builder, store: Store, step: linux.Instruction) nee
     if !alias.is_empty() { b.index.insert(alias.clone(), n) }
     b.selected = !b.options.target.is_empty() && (alias == b.options.target || "$n" == b.options.target)
     b.stages.push(move image)
+    b.layers_checked = false
     b.own_cmd = false
     b.args = []
+}
+
+/// Drop the nested mount before /dev. Only host-supplied arguments
+/// reach this guest helper, and none pass through a shell.
+fn archive_command() -> linux.Command {
+    linux.Command {
+        args: ["/blood-enter", "-u", "/image/dev/shm", "/image/sys", "/image/proc", "/image/dev",
+            "/image", "/bin/tar", "-cf", "-", "."]
+        timeout_ms: 120000, max_output: 536870912
+    }
 }
 
 priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, mut cache: linux.BuildTree, env: Vec<str>, options: BuildOptions, mut trace: Vec<str>) -> Vec<u8> needs { Machine, std.os.Libc } fails { Failure } {
@@ -61,12 +73,7 @@ priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, m
     if !done.stderr.is_empty() { trace.push(std.text.from_utf8_lossy(done.stderr).trim_end().clone()) }
     trace.push(" ---> Removed intermediate container ${linux.hash_text(tmp)[7..19]}")
     if done.status() != 0 { fail Failure { message: "RUN exited with status ${done.status()}" } }
-    // Remove guest-only mounts before taking the diff. File names never cross a shell.
-    let snapshot = c.vm.guest.exec(linux.Command {
-        args: ["/blood-enter", "-u", "/image/dev/shm", "/image/sys", "/image/proc", "/image/dev",
-            "/image", "/bin/tar", "-cf", "-", "."]
-        timeout_ms: 120000, max_output: 536870912
-    }) catch { e => fail runtime_error(e) }
+    let snapshot = c.vm.guest.exec(archive_command()) catch { e => fail runtime_error(e) }
     if snapshot.status() != 0 { fail Failure { message: "cannot collect the RUN filesystem (exit ${snapshot.status()})" } }
     tree.changes(move snapshot.stdout) catch { e => fail runtime_error(e) }
 }
@@ -83,7 +90,7 @@ priv fn Builder.copy_layer(mut b: Builder, step: linux.Instruction, vars: Vec<st
     } catch { linux.Error { message, .. } => fail Failure { message }, _ => ? }
 }
 
-priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step: linux.Instruction, mut trace: Vec<str>) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step: linux.Instruction, last: bool, mut trace: Vec<str>) needs { Machine, std.os.Libc } fails { Failure } {
     if step.op == "FROM" { b.begin(store, step)?; return }
     if step.op == "ARG" {
         if b.stages.is_empty() { step.argument(mut b.global, b.options.args, []) catch { e => fail runtime_error(e) } }
@@ -103,7 +110,14 @@ priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step
             tree.workdir(b.stages[n].spec.workdir) catch { e => fail runtime_error(e) }
         }
     }
-    b.stages[n].add_layer(move changes) catch { e => fail runtime_error(e) }
+    if last && !changes.is_empty() {
+        let cache = std.mem.replace(mut b.cache, linux.BuildTree {})
+        cache.finish_layer(mut b.stages[n], move changes) catch { e => fail runtime_error(e) }
+        b.layers_checked = true
+    } else {
+        b.stages[n].add_layer(move changes) catch { e => fail runtime_error(e) }
+        b.layers_checked = false
+    }
 }
 
 fn Tools.build_context(t: Tools, store: Store, ctx: Context, options: BuildOptions) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
@@ -114,12 +128,21 @@ fn Tools.build_context(t: Tools, store: Store, ctx: Context, options: BuildOptio
 fn Tools.build_trace(t: Tools, store: Store, ctx: Context, options: BuildOptions, mut trace: Vec<str>) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
     let steps = linux.recipe(ctx.recipe) catch { e => fail runtime_error(e) }
     let b = Builder { options: options.clone(), index: Map.new() }
+    // Only configuration can follow the final filesystem operation.
+    // Earlier targets still use the general check below.
+    let last = steps.len()
+    for i in 0..steps.len() {
+        match steps[i].op {
+            "FROM" | "RUN" | "COPY" | "ADD" | "WORKDIR" => last = i
+            _ => {}
+        }
+    }
     for i in 0..steps.len() {
         let step = steps[i].clone()
         if b.selected && step.op == "FROM" { break }
         if !options.quiet { warn("Step ${i + 1}/${steps.len()}  ${step.op} (line ${step.line})") }
         trace.push("Step ${i + 1}/${steps.len()} : ${step.op} ${step.body}")
-        b.apply(t, store, ctx, step, mut trace) catch { Failure { message } => fail Failure { message: "Dockerfile:${step.line}: $message" } }
+        b.apply(t, store, ctx, step, i == last, mut trace) catch { Failure { message } => fail Failure { message: "Dockerfile:${step.line}: $message" } }
         if !b.stages.is_empty() {
             let stage = b.stages.len() - 1
             let id = linux.hash_text("${b.stages[stage].spec.encode()}:${std.json.encode(b.stages[stage].diffs)}")
@@ -130,7 +153,7 @@ fn Tools.build_trace(t: Tools, store: Store, ctx: Context, options: BuildOptions
     let final = b.stages.pop() catch { _ => fail Failure { message: "no final image" } }
     let image = final.built(options.tags)
     // Only publish tags after all steps and the complete layer chain validate.
-    b.cache.finish(image) catch { e => fail runtime_error(e) }
+    if !b.layers_checked { b.cache.finish(image) catch { e => fail runtime_error(e) } }
     store.put(image)?
     image
 }
