@@ -88,7 +88,7 @@ fn Tree.apply(mut t: Tree, move bytes: Vec<u8>) fails { Error } {
 /// A build checks the whole resulting directory tree, including hard
 /// links and whiteouts. It never reads the contents of any indexed file.
 /// Consume the tree here so a file with borrowed data cannot escape.
-fn Tree.check_layers(move t: Tree, image: Image) fails { Error } {
+fn Tree.check_layers(move t: Tree, image: Image, appended: [u8] = []) fails { Error } {
     for i in t.layers.len()..image.layers.len() {
         image.layers[i].info.check(image.layers[i].bytes)?
         let expanded = decompress(image.layers[i].bytes, MAX_TAR - t.bytes)?
@@ -101,6 +101,7 @@ fn Tree.check_layers(move t: Tree, image: Image) fails { Error } {
             t.apply_index(image.layers[i].bytes, i)?
         }
     }
+    if !appended.is_empty() { t.apply_index(appended, image.layers.len())? }
 }
 
 priv fn Tree.apply_index(mut t: Tree, bytes: [u8], index: u64) fails { Error } {
