@@ -140,15 +140,7 @@ void wasm2blood_guest_load(int f, uint64_t at) {
     piece p[PIECES];
     pieces(p);
     for (int i = 0; i < PIECES; i++) {
-        if (p[i].size && (i < 3 || head.state == (uint64_t)state) && !take(f, from, p[i], !i)) {
-#if defined(__linux__)
-            // A daemon's temporary directory may be mounted noexec. Failure
-            // to map the first piece leaves all the anonymous mappings intact.
-            if (!i) { close(f); return; }
-#endif
-            perror("translated code");
-            abort();
-        }
+        if (p[i].size && (i < 3 || head.state == (uint64_t)state) && !take(f, from, p[i], !i)) { perror("translated code"); abort(); }
         from += p[i].size;
     }
     close(f);
