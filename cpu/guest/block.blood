@@ -491,8 +491,10 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     } else if !busy && (!masked || size == 1) {
         // Direct pairs cache an inverted page number, making zero an
         // invalid tag even before the first invalidation.
-        let key = ((b.pc >> 2 ^ b.pc >> 12) & (DIRECT_WORDS / 4 - 1).to_u64()).to_u32()
-        slot = SLOTS / 8 + key * 4 + half * 2
+        let n = b.slot + ((b.slot ^ half) & 1)
+        if n < DIRECT_WORDS || n >= SLOT_COUNT { n = DIRECT_WORDS + half }
+        b.slot = n + 1
+        slot = SLOTS / 8 + n % (DIRECT_WORDS / 2) * 2
         load(mut c, mut b.o, T1, slot * 8)
         load(mut c, mut b.o, T2, slot * 8 + 8)
         if size > 1 {
@@ -1146,7 +1148,8 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         MISS_READ | MISS_WRITE => {
             let va = p[at + PART_REGISTER]
             let slot = p[at + PART_SIZE] >> 16
-            if slot == STACK_PAIR / 8 || slot == STACK_PAIR / 8 + 1 {
+            let direct = slot >= SLOTS / 8 && slot < SLOTS / 8 + DIRECT_WORDS
+            if direct || slot == STACK_PAIR / 8 || slot == STACK_PAIR / 8 + 1 {
                 // Populate the fast pair only after checking the primary
                 // TLB entry with the requested access permission.
                 let half: u32 = if why == MISS_WRITE { 1 } else { 0 }
@@ -1155,16 +1158,22 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                 put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
                 put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
                 sub(mut c, mut b.o, T1, va, T1)
-                if slot == STACK_PAIR / 8 + 1 {
-                    let size = p[at + PART_SIZE] & 4095
+                let size = p[at + PART_SIZE] & 4095
+                if slot == STACK_PAIR / 8 + 1 || direct && size > 1 {
                     add_number(mut c, mut b.o, RUN, T1, (size - 1).to_i64())
                     put(mut c, mut b.o, 0xaa000000 | RUN << 16 | T1 << 5 | T1)
                 }
                 put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
                 let miss = b.o.at
                 put(mut c, mut b.o, 0xb5000000 | T1)
-                put(mut c, mut b.o, 0xd34cfc00 | va << 5 | T1)
-                put(mut c, mut b.o, 0xa9000000 | (STACK_PAIR / 8 + half * 2) << 15 | T2 << 10 | ST << 5 | T1)
+                if direct {
+                    put(mut c, mut b.o, 0xaa6003e0 | va << 16 | 12 << 10 | T1)
+                    store(mut c, mut b.o, T1, slot * 8)
+                    store(mut c, mut b.o, T2, slot * 8 + 8)
+                } else {
+                    put(mut c, mut b.o, 0xd34cfc00 | va << 5 | T1)
+                    put(mut c, mut b.o, 0xa9000000 | (STACK_PAIR / 8 + half * 2) << 15 | T2 << 10 | ST << 5 | T1)
+                }
                 jump(mut c, mut b.o, from + 1)
                 let _other = aim(mut c, miss, b.o.at)
                 slot = 0
