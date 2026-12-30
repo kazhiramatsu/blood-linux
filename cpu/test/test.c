@@ -20,7 +20,7 @@
 #endif
 typedef uint64_t u64; typedef uint32_t u32; typedef uint8_t u8;
 typedef struct { u64 x[31], sp, pc; u32 nzcv, fpcr, fpsr, pad; u64 tpidr; u64 v[32][2]; } regs_t;
-enum { SIZE = 64 << 20, CPU = 4096, REGS = 8192, PGD = 0x10000, CODE = 0x200000, SEVERAL_AT = 0x300000, DATA = 0x400000, STACK = 0x800000, IMAGE = 0x1000000 };
+enum { SIZE = 64 << 20, CPU = 4096, REGS = 8192, PGD = 0x10000, CODE = 0x200000, SEVERAL_AT = 0x300000, IRQS_AT = 0x320000, DATA = 0x400000, STACK = 0x800000, IMAGE = 0x1000000 };
 u32 wasm2blood_guest_run(u8 *m, size_t mn, void *g, u64 cpu, u64 regs);
 int wasm2blood_guest_flush(u64 from, u64 to);
 void wasm2blood_guest_begin(u8 *m);
@@ -636,6 +636,7 @@ static int run_program(char **argv) {
 }
 // While several processors run, only what they do to their caches comes here: DC CVAU and IC IVAU. Then translated code goes on.
 static u32 cache_only(u64 cpu, regs_t *r) {
+    if (*q(cpu + 16) && *q(*q(cpu + 16))) return 0; // An interrupt waits.
     u64 at = place(r->pc); u32 w = at ? *(u32 *)(m + at) & ~31u : 0;
     if ((w != 0xd50b7b20 && w != 0xd50b7520) || *q(cpu + 24) != 1) { printf("%08x at %llx: handed over\n", w, (unsigned long long)r->pc); return 5; }
     *q(cpu + 24) = 0; r->pc += 4; return 0;
@@ -872,9 +873,17 @@ static const small runners[] = {
         // 1: ldar w4,[x8]; isb; blr x9; cmp w0,w4; cinc x3,x3,lo; stlr w4,[x10]; cmp w4,w1,lsl #1; b.lo 1b; svc #0
         {"it is run again and again", 0, {0x88dffd04, 0xd5033fdf, 0xd63f0120, 0x6b04001f, 0x9a832463, 0x889ffd44, 0x6b01049f, 0x54ffff23, 0xd4000001}},
 };
-void wasm2blood_guest_several(void), wasm2blood_guest_processor(u8 *m);
+// They never end. x0: 1024 pages, x1: how many rounds they have begun, `how`: how many instructions a round has. The second one leaves
+// the translated code all the time.
+static const small endless[] = {
+        // 1: ldr x4,[x0,x5]; add x1,x1,#1; add x5,x5,#4096; and x5,x5,#0x3ff000; fmov d0,x1; bl 2f; fadd d1,d0,d0; str x5,[x0,#8]; b 1b; 2: ret
+        {"a program that never ends is stopped", 10, {0xf8656804, 0x91000421, 0x914004a5, 0x927424a5, 0x9e670020, 0x94000004, 0x1e602801, 0xf9000405, 0x17fffff8, 0xd65f03c0}},
+        // 1: isb; add x1,x1,#1; b 1b
+        {"one that comes and goes is stopped", 3, {0xd5033fdf, 0x91000421, 0x17fffffe}},
+};
+void wasm2blood_guest_several(void), wasm2blood_guest_processor(u8 *m), wasm2blood_guest_kick(pthread_t t);
 enum { MANY = 8, APART = 1024, EACH = 1 << 20 };
-static struct { regs_t r; u32 event; } workers[MANY]; static int threads, rounds_done; static u32 arrived, turn_of;
+static struct { regs_t r; u32 event; u64 irq; } workers[MANY]; static int threads, rounds_done, all_kicked; static u32 arrived, turn_of; static pthread_t their[MANY];
 static void together(void) { // All threads wait here for each other.
     u32 mine = __atomic_load_n(&turn_of, __ATOMIC_SEQ_CST);
     if (__atomic_add_fetch(&arrived, 1, __ATOMIC_SEQ_CST) == (u32)threads) { arrived = 0; __atomic_add_fetch(&turn_of, 1, __ATOMIC_SEQ_CST); return; }
@@ -882,33 +891,70 @@ static void together(void) { // All threads wait here for each other.
 }
 static void work(int i) {
     u64 cpu = SEVERAL_AT + (u64)i * 8192, regs = cpu + 4096;
-    memcpy(m + regs, &workers[i].r, sizeof(regs_t)); memset(m + cpu, 0, 64); *q(cpu + 8) = PGD; *q(cpu + 24) = 1ull << 40;
+    memcpy(m + regs, &workers[i].r, sizeof(regs_t)); memset(m + cpu, 0, 64); *q(cpu + 8) = PGD; *q(cpu + 16) = workers[i].irq; *q(cpu + 24) = 1ull << 40;
     wasm2blood_guest_flush(0, ~0ull); together();
-    u32 e; do e = workers[i].r.pc ? wasm2blood_guest_run(m, SIZE, NULL, cpu, regs) : 1; while (e == 0 && *q(cpu + 24));
+    u32 e; do e = workers[i].r.pc ? wasm2blood_guest_run(m, SIZE, NULL, cpu, regs) : 1; while (e == 0 && *q(cpu + 24) && !workers[i].irq);
     memcpy(&workers[i].r, m + regs, sizeof(regs_t)); workers[i].event = e; together();
 }
 static void *worker(void *i) { wasm2blood_guest_processor(m); for (;;) { together(); if (rounds_done) return NULL; work((int)(size_t)i); } }
+// Stops the processors again and again, without an interrupt that they would find. They have to go on as if nothing had happened.
+static void *kicker(void *none) {
+    u64 kicks = 0, x = 88172645463325252ull;
+    while (!__atomic_load_n(&all_kicked, __ATOMIC_ACQUIRE)) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; wasm2blood_guest_kick(their[x % (u64)threads]); kicks++; for (volatile u64 i = x >> 32 & 8191; i; i--) ; }
+    return (void *)kicks;
+}
 // Everybody runs what is in `workers`. Returns how many did not end as they should.
 static int all_run(void) { int bad = 0; together(); work(0); for (int i = 0; i < threads; i++) if (workers[i].event != 1) { if (bad++ < 3) printf("processor %d: event %u at %llx\n", i, workers[i].event, (unsigned long long)workers[i].r.pc); } return bad; }
+static int chosen(const char *name) { const char *part = getenv("NAME"); return !part || strstr(name, part); }
 static void prepare(const small *p) {
     memcpy(m + CODE, p->code, sizeof p->code); memset(m + DATA, 0, 4096); memset(workers, 0, sizeof workers);
     for (int i = 0; i < threads; i++) { regs_t *r = &workers[i].r; r->pc = GUEST; r->sp = STACK; r->x[0] = (u64)m + DATA; r->x[1] = 1; }
 }
+// The first processor stops the others with an interrupt, at any time. Each of them has to come back soon, with the registers and the
+// count of instructions of the place where it was. And if it comes back because of the interrupt, that must be there.
+static int stopped(const small *p, int rounds) {
+    u64 wrong = 0; double t0 = now(), longest = 0;
+    for (int round = 0; round < rounds; round++) {
+        prepare(p); for (int i = 0; i < threads; i++) { workers[i].r.x[0] = (u64)m + STACK; workers[i].r.x[1] = 0; if (!i) workers[i].r.pc = 0; *q(IRQS_AT + (u64)i * 64) = 0; }
+        for (int i = 1; i < threads; i++) workers[i].irq = IRQS_AT + (u64)i * 64;
+        together(); wasm2blood_guest_flush(0, ~0ull); together(); // As in `work`.
+        for (volatile u64 i = rnd() % (round % 2 ? 300 : 30000); i; i--) ;
+        double t1 = now();
+        for (int i = 1; i < threads; i++) { __atomic_store_n(q(IRQS_AT + (u64)i * 64), 1, __ATOMIC_SEQ_CST); wasm2blood_guest_kick(their[i]); }
+        together(); double took = now() - t1; if (took > longest) longest = took;
+        for (int i = 1; i < threads; i++) {
+            u64 cpu = SEVERAL_AT + (u64)i * 8192, ran = *q(cpu + 32), left = *q(cpu + 24); regs_t *r = &workers[i].r; u64 at = (r->pc - GUEST) / 4;
+            // How many instructions of a round come before each one. The function of the first program is behind it.
+            static const u8 before[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 6}; u64 begun = r->x[1] - (at > 1);
+            if (workers[i].event != 0 || at >= (u64)p->how || ran + left != 1ull << 40 || ran != begun * (u64)p->how + before[at]) { if (wrong++ < 5) printf("stopped: round %d, event %u at %llx: %llu instructions, x1 %llu\n", round, workers[i].event, (unsigned long long)r->pc, (unsigned long long)ran, (unsigned long long)r->x[1]); }
+        }
+    }
+    printf("%-40s %6.1f ms, %d times, %.2f ms at most%s\n", p->name, now() - t0, rounds, longest, wrong ? "  WRONG" : "");
+    return wrong != 0;
+}
 static int processors(int pages) {
-    int bad = 0; u64 n = (u64)pages * 1000; pthread_t t[MANY];
+    int bad = 0; u64 n = (u64)pages * 1000; pthread_t *t = their, k0;
     long cores = sysconf(_SC_NPROCESSORS_ONLN); threads = getenv("THREADS") ? atoi(getenv("THREADS")) : cores < 4 ? (int)cores : 4;
     if (threads < 2) threads = 2;
     if (threads > MANY) threads = MANY;
     parallel = 1; wasm2blood_guest_several(); wasm2blood_guest_begin(m);
     for (int i = 1; i < threads; i++) if (pthread_create(&t[i], NULL, worker, (void *)(size_t)i)) { perror("a thread"); return 1; }
+    t[0] = pthread_self();
+    // All of it twice, the second time while somebody keeps stopping them.
+    for (int again = 0; again < 2; again++) {
+    if (again) { printf("The same, stopped all the time:\n"); if (pthread_create(&k0, NULL, kicker, NULL)) { perror("a thread"); return 1; } }
     for (unsigned k = 0; k < sizeof sums / sizeof *sums; k++) {
+        if (!chosen(sums[k].name)) continue;
         prepare(&sums[k]); u64 want = 0;
         for (int i = 0; i < threads; i++) { workers[i].r.x[1] = n; want += n * (workers[i].r.x[2] = 3 + (u64)i * 14); }
         double t0 = now(); int wrong = all_run(); u64 got = 0; memcpy(&got, m + DATA, sums[k].how); if (sums[k].how < 8) want &= (1ull << sums[k].how * 8) - 1;
         if (got != want || *q(DATA + 8)) wrong++;
+        // ADD takes three instructions a round. None may be counted twice, or not at all.
+        for (int i = 0; i < threads && !strncmp(sums[k].name, "add", 3); i++) wrong += *q(SEVERAL_AT + (u64)i * 8192 + 32) != 3 * n + 1;
         printf("%-40s %6.1f ms%s\n", sums[k].name, now() - t0, wrong ? "  WRONG" : ""); bad += wrong != 0;
     }
     for (unsigned k = 0; k < sizeof checks / sizeof *checks; k++) {
+        if (!chosen(checks[k].name)) continue;
         prepare(&checks[k]); u64 wrong = 0;
         for (int i = 0; i < threads; i++) { workers[i].r.x[1] = n; workers[i].r.x[2] = 1ull << i; workers[i].r.x[9] = (u64)m + DATA + 320; }
         *q(DATA + 128) = 0x80000000; if (!checks[k].how) *q(DATA + 192) = ~0ull;
@@ -917,26 +963,31 @@ static int processors(int pages) {
         if (checks[k].how == 2) wrong += *q(DATA + 64) != n * threads;
         printf("%-40s %6.1f ms%s\n", checks[k].name, now() - t0, wrong ? "  WRONG" : ""); bad += wrong != 0;
     }
-    if (n > EACH / 4) n = EACH / 4;
+    u64 few = n > EACH / 4 ? EACH / 4 : n;
     for (unsigned k = 0; k < sizeof orders / sizeof *orders; k++) {
+        if (!chosen(orders[k].name)) continue;
         prepare(&orders[k]); u64 missed = 0, wrong;
         for (int i = 0; i < threads; i++) { regs_t *r = &workers[i].r; if (i > 1) { r->pc = 0; continue; }
-            r->x[0] = (u64)m + DATA + i * APART; r->x[9] = (u64)m + DATA + (1 - i) * APART; r->x[8] = (u64)m + DATA + 2 * APART; r->x[10] = (u64)m + STACK + i * EACH; r->x[1] = n; r->x[2] = 1; }
+            r->x[0] = (u64)m + DATA + i * APART; r->x[9] = (u64)m + DATA + (1 - i) * APART; r->x[8] = (u64)m + DATA + 2 * APART; r->x[10] = (u64)m + STACK + i * EACH; r->x[1] = few; r->x[2] = 1; }
         double t0 = now(); wrong = all_run(); u32 *a = (u32 *)(m + STACK), *b = (u32 *)(m + STACK + EACH);
-        for (u64 i = 0; i < n; i++) { missed += a[i] == i && b[i] == i; wrong += (a[i] != i && a[i] != i + 1) || (b[i] != i && b[i] != i + 1); }
+        for (u64 i = 0; i < few; i++) { missed += a[i] == i && b[i] == i; wrong += (a[i] != i && a[i] != i + 1) || (b[i] != i && b[i] != i + 1); }
         if (orders[k].how) wrong += missed;
-        printf("%-40s %6.1f ms, both missed the other's store %llu times of %llu%s\n", orders[k].name, now() - t0, (unsigned long long)missed, (unsigned long long)n, wrong ? "  WRONG" : ""); bad += wrong != 0;
+        printf("%-40s %6.1f ms, both missed the other's store %llu times of %llu%s\n", orders[k].name, now() - t0, (unsigned long long)missed, (unsigned long long)few, wrong ? "  WRONG" : ""); bad += wrong != 0;
     }
     map_page(0x6000000, CODE + 4096, 0x5b); map_page(0x6100000, CODE + 4096, 0xd7);
-    n = n > 30000 ? 30000 : n; // The number of the version has to fit into 16 bits, twice for the last one.
+    few = n / 10 > 30000 ? 30000 : n / 10; // The number of the version has to fit into 16 bits, twice for the last one.
     for (unsigned k = 0; k < sizeof writers / sizeof *writers; k++) {
+        if (!chosen(writers[k].name)) continue;
         prepare(&writers[k]); memcpy(m + CODE + 2048, runners[k / 2].code, sizeof runners[0].code); u64 wrong;
         ((u32 *)(m + CODE + 4096))[0] = 0x52800000; ((u32 *)(m + CODE + 4096))[1] = 0xd65f03c0; // mov w0,#0; ret
         for (int i = 0; i < threads; i++) { regs_t *r = &workers[i].r; if (i > 1) { r->pc = 0; continue; }
-            r->x[0] = 0x6100000; r->x[9] = 0x6000000; r->x[8] = (u64)m + DATA; r->x[10] = (u64)m + DATA + APART; r->x[1] = n; r->x[2] = 1; if (i) r->pc = GUEST + 2048; }
+            r->x[0] = 0x6100000; r->x[9] = 0x6000000; r->x[8] = (u64)m + DATA; r->x[10] = (u64)m + DATA + APART; r->x[1] = few; r->x[2] = 1; if (i) r->pc = GUEST + 2048; }
         double t0 = now(); wrong = all_run() + workers[1].r.x[3];
         printf("%-40s %6.1f ms%s\n", writers[k].name, now() - t0, wrong ? "  WRONG" : ""); bad += wrong != 0;
     }
+    if (again) { __atomic_store_n(&all_kicked, 1, __ATOMIC_RELEASE); void *kicks; pthread_join(k0, &kicks); printf("%llu times\n", (unsigned long long)(size_t)kicks); }
+    }
+    for (int i = 0; i < 2; i++) if (chosen(endless[i].name)) bad += stopped(&endless[i], pages * (i ? 200 : 20));
     rounds_done = 1; together(); for (int i = 1; i < threads; i++) pthread_join(t[i], NULL);
     parallel = 0; printf("several processors: %d threads, %d tests went wrong\n", threads, bad);
     return bad;

@@ -857,7 +857,8 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block)
         b.known_until = 0
         // How many instructions this is gets known below. The number is the fourth byte.
         with_number(mut c, mut b.o, SUB, true, reg(LEFT), 1)
-        let _at = jump_if(mut c, mut b.o, BELOW, 0)
+        // Whoever wants one of several processors to stop makes the number negative.
+        let _at = jump_if(mut c, mut b.o, if b.host & guest.SEVERAL != 0 { NEGATIVE } else { BELOW }, 0)
         part(mut p, mut b, guest.SPENT, first, 0, 0, 0, 0)
         let how = guest.ON
         while how == guest.ON {
