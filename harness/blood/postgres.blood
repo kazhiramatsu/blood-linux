@@ -54,7 +54,12 @@ priv fn host_query(password: str, port: u64, statement: str) -> str needs { Mach
     result.out.trim().clone()
 }
 
-struct PgTimes { mounted: Vec<f64> = [], ready: Vec<f64> = [], sql: Vec<f64> = [], init: Vec<f64> = [], connect: Vec<f64> = [] }
+const RECONNECTS: u64 = 5
+
+struct PgTimes {
+    mounted: Vec<f64> = [], ready: Vec<f64> = [], sql: Vec<f64> = [], init: Vec<f64> = []
+    connect: Vec<f64> = [], reconnect: Vec<f64> = []
+}
 
 fn elapsed_ms(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / 1e6 }
 
@@ -77,6 +82,13 @@ fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgT
     verify_identity(password, port)?
     times.connect.push(elapsed_ms(connected))
     times.sql.push(elapsed_ms(began))
+    // Keep the first authenticated session above. Measure separate
+    // clients against the same running database without pooling.
+    for _ in 0..RECONNECTS {
+        let began_again = std.perf.now_ns()
+        verify_identity(password, port)?
+        times.reconnect.push(elapsed_ms(began_again))
+    }
     // A local relay must not silently bypass password authentication.
     let accepted = try { let _ = host_query("wrong-$password", port, "SELECT 1")?; true } catch {
         Failure { message } => {
@@ -89,13 +101,6 @@ fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgT
 
 priv fn query_database(c: Container, dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine, std.os.Libc } fails { Failure } {
     probe_database(dir, port, password, began, mut times)?
-    let controller = std.os.open(std.sys.Env.var("PERF_FIFO") ?? "/no-controller", std.os.O_WRONLY, 0) catch { e => fail os_problem(e) }
-    defer std.os.close_quiet(move controller)
-    std.os.write_all(controller, std.bytes.of_str("enable\n")) catch { e => fail os_problem(e) }
-    let at = std.perf.now_ns()
-    for _ in 0..301 { verify_identity(password, port)? }
-    std.os.write_all(controller, std.bytes.of_str("disable\n")) catch { e => fail os_problem(e) }
-    say("postgres: sampled 301 authenticated connections in ${fixed(elapsed_ms(at), 2)} ms")
     say("postgres: pg_isready on 127.0.0.1:$port accepted")
     say("postgres: TCP session matched database, user, PostgreSQL 16 and guest port 5432")
     let written = host_query(password, port, "CREATE TABLE probe (id integer PRIMARY KEY, value text NOT NULL); INSERT INTO probe VALUES (1,'blood-linux') RETURNING id;")?
@@ -143,12 +148,14 @@ fn Tools.postgres(t: Tools, count: u64, compare: bool, mut r: Results) needs { M
     }
     say("postgres: median of $count: image to mount ${fixed(median(times.mounted), 1)} ms, from server launch to ready ${fixed(median(times.init), 1)} ms")
     say("postgres: median of $count: local image to TCP ready ${fixed(median(times.ready), 1)} ms, to first query ${fixed(median(times.sql), 1)} ms")
-    say("postgres: median of $count: new psql process, TCP, authentication and SELECT ${fixed(median(times.connect), 2)} ms")
+    say("postgres: median of $count: first psql process, TCP, authentication and SELECT ${fixed(median(times.connect), 2)} ms")
+    say("postgres: median of ${times.reconnect.len()} fresh psql reconnects and SELECT ${fixed(median(times.reconnect), 2)} ms")
     r.set("postgres.count", count.to_f64())
     r.set("postgres.mount.ms", median(times.mounted))
     r.set("postgres.ready.ms", median(times.ready))
     r.set("postgres.sql.ms", median(times.sql))
     r.set("postgres.connect.ms", median(times.connect))
+    r.set("postgres.reconnect.ms", median(times.reconnect))
     if compare { compare_databases(times, other, "image", "golinux", mut r) }
 }
 
@@ -183,7 +190,8 @@ priv fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut ti
 fn compare_databases(a: PgTimes, b: PgTimes, key: str, other: str, mut r: Results) needs { std.sys.Stdio } {
     image_pair(ImageTimes { ms: a.ready.clone() }, ImageTimes { ms: b.ready.clone() }, "$key.ready", "PostgreSQL TCP ready", other, mut r)
     image_pair(ImageTimes { ms: a.sql.clone() }, ImageTimes { ms: b.sql.clone() }, "$key.query", "PostgreSQL first query", other, mut r)
-    image_pair(ImageTimes { ms: a.connect.clone() }, ImageTimes { ms: b.connect.clone() }, "$key.connect", "psql connect and query", other, mut r)
+    image_pair(ImageTimes { ms: a.connect.clone() }, ImageTimes { ms: b.connect.clone() }, "$key.connect", "first psql and query", other, mut r)
+    image_pair(ImageTimes { ms: a.reconnect.clone() }, ImageTimes { ms: b.reconnect.clone() }, "$key.reconnect", "psql reconnect and query", other, mut r)
 }
 
 priv fn Tools.go_database(t: Tools, archive: str, cache: str, port: u64, mut times: PgTimes) needs { Machine, std.os.Libc } fails { Failure } {

@@ -33,6 +33,7 @@ test "COPY respects ignore rules, permissions and directories" {
 test "RUN diff represents deletions and additions without copying unchanged files" {
     let base = Tree.unpack(sample_layer()?)?
     assert base.changes(sample_layer()?)?.is_empty()
+    assert base.changes(std.compress.gzip.compress(sample_layer()?))?.is_empty()
     let tar = Tar {}
     let name = std.text.repeat("a", 128)
     tar.file("etc/new", [123u8], 384)?
@@ -41,4 +42,20 @@ test "RUN diff represents deletions and additions without copying unchanged file
     let next = Tree.unpack(sample_layer()?)?
     next.apply(move changes)?
     assert next.has("etc/new") && next.has(name) && !next.has("etc/old") && !next.has("usr/bin/keep") && !next.has("bin")
+}
+
+test "RUN detects changes near both ends of a file with identical metadata" {
+    let bytes = Vec.zeroed_u8(8193)
+    let tar = Tar {}
+    tar.file("same-size", bytes, 420)?
+    let base = Tree.unpack(tar.finish())?
+    for i in [0u64, 7, 8, 4095, 8192] {
+        let output = Tar {}
+        bytes[i] = 255
+        output.file("same-size", bytes, 420)?
+        let change = base.changes(output.finish())?
+        let top = Tree.unpack(change)?
+        assert top.data(top.files.get("same-size")?)[i] == 255
+        bytes[i] = 0
+    }
 }

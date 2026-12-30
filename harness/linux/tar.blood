@@ -123,6 +123,21 @@ priv fn Extended.pax(mut x: Extended, data: [u8]) fails { Error } {
     }
 }
 
+/// Sum four lanes at once. Each lane contains 128 bytes, at most
+/// 32640, so carries never cross a 16-bit boundary. Tar counts the
+/// eight bytes of the checksum field as spaces.
+fn header_sum(block: [u8]) -> u64 {
+    let lanes = 0u64
+    let mask = 0x00ff00ff00ff00ffu64
+    for i in 0..64 {
+        let n = std.bytes.load_u64_le(block, i * 8)
+        lanes += (n & mask) + (n >> 8 & mask)
+    }
+    let sum = 256 + (lanes & 65535) + (lanes >> 16 & 65535) + (lanes >> 32 & 65535) + (lanes >> 48)
+    for i in 148..156 { sum -= block[i].to_u64() }
+    sum
+}
+
 fn entries(archive: [u8]) -> Vec<Entry> fails { Error } {
     let result: Vec<Entry> = []
     let x = Extended {}
@@ -134,9 +149,7 @@ fn entries(archive: [u8]) -> Vec<Entry> fails { Error } {
             for c in block { if c != 0 { fail invalid("invalid end of tar") } }
             return result
         }
-        let sum = 0u64
-        for i in 0..512 { sum += if i >= 148 && i < 156 { 32 } else { block[i].to_u64() } }
-        if unsigned(block[148..156])? != sum { fail invalid("tar header checksum mismatch") }
+        if unsigned(block[148..156])? != header_sum(block) { fail invalid("tar header checksum mismatch") }
         let kind = if block[156] == 0 { FILE } else { block[156] }
         let extra = kind == 'x' || kind == 'g' || kind == 'L' || kind == 'K'
         let declared = unsigned(block[124..136])?
@@ -200,10 +213,8 @@ priv fn Tar.ustar(mut t: Tar, entry: Entry, data: [u8]) fails { Error } {
     b[156] = entry.kind
     b.copy_from_str(157, entry.link, 0, entry.link.len())
     b.copy_from_str(257, "ustar\000", 0, 8)
-    for i in 148..156 { b[i] = ' ' }
-    let sum = 0u64
-    for c in b { sum += c.to_u64() }
-    b[154] = 0
+    b[155] = ' '
+    let sum = header_sum(b)
     octal(mut b, 148, 7, sum)
     t.bytes.push_bytes(b)
     t.bytes.push_bytes(data)
