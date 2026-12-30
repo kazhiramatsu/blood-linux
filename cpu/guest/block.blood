@@ -17,6 +17,8 @@ const WANDERS_AT: u32 = 163840
 const LINES_AT: u32 = 294912
 /// For each page the number of the guard that it was found unchanged under, or 0.
 const GUARDS_AT: u32 = 303104
+/// And for each page the one of the memory that it was translated from.
+const PLACES_AT: u32 = 307200
 /// For each page and each of its instructions, where its code starts. The last part, as only as much of it is used as there are pages.
 const STARTS_AT: u32 = 327680
 /// The longest run of accesses, in bytes.

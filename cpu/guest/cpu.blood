@@ -333,15 +333,27 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
         }
         of = p[record + 2]
     }
-    if s[NEXT_PAGE] >= PAGES_MAX.to_u64() { return 0 }
-    let number = s[NEXT_PAGE].to_u32()
-    s[NEXT_PAGE] += 1
-    let record = PAGES_AT + number * PAGE_WORDS
-    p[record] = page.to_u32()
-    p[record + 1] = (page >> 32).to_u32()
-    p[record + 2] = p[bucket]
-    p[record + 3] = round
-    p[bucket] = number + 1
+    // What another page of the memory held at this address may come back, with another process. But what this one held has been
+    // written over. A program that makes its code while it runs does so again and again.
+    of = p[bucket]
+    while of != 0 {
+        let record = PAGES_AT + (of - 1) * PAGE_WORDS
+        if p[PLACES_AT + of - 1].to_u64() == at >> 12 && p[record].to_u64() | p[record + 1].to_u64() << 32 == page { break }
+        of = p[record + 2]
+    }
+    let number = of - 1
+    if of == 0 {
+        if s[NEXT_PAGE] >= PAGES_MAX.to_u64() { return 0 }
+        number = s[NEXT_PAGE].to_u32()
+        s[NEXT_PAGE] += 1
+        let record = PAGES_AT + number * PAGE_WORDS
+        p[record] = page.to_u32()
+        p[record + 1] = (page >> 32).to_u32()
+        p[record + 2] = p[bucket]
+        p[bucket] = number + 1
+        p[PLACES_AT + number] = (at >> 12).to_u32()
+    }
+    p[PAGES_AT + number * PAGE_WORDS + 3] = round
     p[GUARDS_AT + number] = 0
     p[LINES_AT + number * 2] = 0
     p[LINES_AT + number * 2 + 1] = 0
