@@ -1,4 +1,4 @@
-name: PostgreSQL in blood-linux
+name: Snapshot memory comparison
 on:
   push:
     branches: ['profile/postgres']
@@ -9,11 +9,14 @@ permissions:
   contents: read
 jobs:
   test:
-    name: PostgreSQL 16 Alpine (linux/arm64)
+    name: Snapshot vs 86387c1 (linux/arm64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: ./.github/actions/tools
       - uses: actions/cache@v6
         with:
@@ -27,26 +30,16 @@ jobs:
             grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
             exit 1
           }
-      - name: PostgreSQL client on the host
+      - name: Prepare the previous kernel and link the matching machine
         run: |
-          command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
-          psql --version
-      - name: Start the official image, connect, write, reconnect and read
-        id: postgres
-        continue-on-error: true
-        run: |
-          result=0
-          ./harness.sh postgres --repeat 3 --with-go-linux > "$RUNNER_TEMP/postgres.log" 2>&1 || result=$?
-          grep -aE '^((postgres|container|error|failed):|[0-9]{4}/)' "$RUNNER_TEMP/postgres.log" | cut -c1-200 | tail -65 || true
-          exit "$result"
-      - name: Require a successful round trip
-        if: steps.postgres.outcome != 'success'
-        run: exit 1
-      - name: Start Alpine from a local image and measure the first output
-        if: always()
+          git worktree add --detach "$RUNNER_TEMP/before" 86387c161ed6ca4654b01c9d0550f84eef6e3dfb
+          ln -s "$GITHUB_WORKSPACE/.tools" "$RUNNER_TEMP/before/.tools"
+          cd "$RUNNER_TEMP/before"
+          ./harness.sh build > "$RUNNER_TEMP/old.log" 2>&1 || { grep -aE '^(error|failed):' "$RUNNER_TEMP/old.log" | cut -c1-160 | head; exit 1; }
+      - name: Compare peak RSS for four independent pairs of snapshots
         run: |
           result=0
           sudo sysctl -w kernel.perf_event_paranoid=2
-          ./harness.sh image-starts > "$RUNNER_TEMP/start.log" 2>&1 || result=$?
-          grep -aE '^((container|error|failed|tar|fatal|panic):|[0-9]{4}/)' "$RUNNER_TEMP/start.log" |cut -c1-200 |head -45 || true
+          ./harness.sh image-pairs "$RUNNER_TEMP/before" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
+          grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" |cut -c1-200 |head -55 || true
           exit "$result"

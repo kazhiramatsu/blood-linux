@@ -158,10 +158,10 @@ priv fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut ti
     }, .None) catch { e => fail runtime_error(e) }
     let resources = Resources { memory_mib: 1024 }
     resources.publish("127.0.0.1:$port:5432")?
-    let c = t.image_with(dir, image, cmd, resources)?
+    let c = t.image_with(dir, store, image, cmd, resources)?
     defer c.close()
     times.mounted.push(elapsed_ms(began))
-    let enter = c.tree.enter(cmd) catch { e => fail runtime_error(e) }
+    let enter = c.accounts.enter(cmd) catch { e => fail runtime_error(e) }
     write_text("$dir/command", std.json.encode(enter.args))?
     let child = talk(t.other(["serve-process", dir.clone()])?)?
     defer reap_process(child)

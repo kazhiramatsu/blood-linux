@@ -1,0 +1,23 @@
+namespace harness
+
+fn Tools.pair_times(t: Tools, baseline: str) needs { Machine } fails { Failure } {
+    let previous = Tools { root: baseline.clone(), width: t.width }
+    for trial in 0..4 {
+        let a = previous.new_machine().set("LINUX_SNAPSHOT", previous.snapshot("previous", "")?)
+        let b = t.new_machine().set("LINUX_SNAPSHOT", t.snapshot("current", "")?)
+        let before = Starter { name: "before", program: a.clone(), input: "$ASK$POWER_OFF" }
+        let after = Starter { name: "after", program: b.clone(), input: "$ASK$POWER_OFF" }
+        let jobs: Vec<Starter> = if trial % 2 == 0 { [before, after] } else { [after, before] }
+        for samples in t.take_turns(jobs, 200)? {
+            say("container: snapshot $trial ${samples.name} ${samples.peak.len()} median RSS ${fixed(median(samples.peak), 3)} MB, time ${fixed(median(samples.answer), 4)} ms")
+        }
+        for (name, tool) in [("before", a), ("after", b)] {
+            let inst: Vec<f64> = []
+            for _ in 0..15 {
+                let usage = measure(tool, "$ASK$POWER_OFF")?
+                if usage.minstr is .Some(n) { inst.push(n) }
+            }
+            if !inst.is_empty() { say("container: snapshot $trial $name ${fixed(median(inst), 4)} million instructions") }
+        }
+    }
+}
