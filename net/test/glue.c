@@ -50,6 +50,11 @@ static _Atomic uint32_t looks;
 static int counted(struct pollfd *all, nfds_t n, int ms) { looks++; return poll(all, n, ms > 0 ? (ms + speed() - 1) / speed() : ms); }
 uint32_t wasm2blood_test_looks(void) { return looks; }
 
+// There is no translator in this test. Count the first-payload notification.
+static uint32_t boot_replies;
+void wasm2blood_boot_code(void) { boot_replies++; }
+uint32_t wasm2blood_test_boot_replies(void) { return boot_replies; }
+
 // When the guest is switched off, the network cannot send any more.
 static _Atomic int gone;
 static ssize_t until_gone(int f, const void *from, size_t size, int flags) {
