@@ -25,6 +25,7 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   render --out DIR                 draw the charts again from the data in DIR
   definitions                      print what each KPI means
   blood [--update]                 is there a newer release of Blood? --update pins it
+  profile containers --baseline DIR  pair two prepared worktrees in one Actions job
   profile starts|order|WORKLOAD    where the time goes (Linux with `perf`)
 
 `build` takes several minutes and 11 GB of memory. The heavy commands are meant for GitHub Actions (.github/workflows/ci.yml).
@@ -55,7 +56,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
     let given = option(words, "--notes") ?? ""
     let notes = if given.is_empty() || given.starts_with("/") { given } else { t.at(given) }
     let out = option(words, "--out") ?? t.at("target/kpi")
-    if command == "setup" || command == "build" && words.len() == 1 || command == "check" || command == "measure" || command == "boots" || command == "translator" || command == "profile" { t.trim()? }
+    if command == "setup" || command == "build" && words.len() == 1 || command == "check" || command == "measure" || command == "boots" || command == "translator" || command == "profile" && !words.contains("containers") { t.trim()? }
     match command {
         "setup" => t.setup()?
         "build" => {
@@ -113,6 +114,10 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         "profile" => {
             let .Some(what) = option(words, "profile") else { fail Failure { message: "profile what?" } }
             match what {
+                "containers" => {
+                    let .Some(base) = option(words, "--baseline") else { fail bad("missing --baseline DIR") }
+                    t.profile_containers(base, option(words, "--suite") ?? "all")?
+                }
                 "starts" => t.profile_starts()?
                 "order" => t.profile_order()?
                 _ => t.profile_work(what)?
