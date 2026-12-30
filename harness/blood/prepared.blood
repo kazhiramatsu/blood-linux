@@ -91,7 +91,10 @@ priv fn Prepared.finish_tail(p: Prepared, move worker: Option<std.sys.Thread<(st
 }
 
 priv fn Store.check_layers(s: Store, layers: [linux.Descriptor]) needs { Machine, std.os.Libc } fails { Failure } {
-    for d in layers { s.check_layer(d)? }
+    for d in layers {
+        let bytes = s.checked_layer(d)?
+        std.ReadMap.close(move bytes) catch { _ => () }
+    }
 }
 
 priv fn Store.check_prepared(s: Store, move p: Prepared, manifest: str, expected: str, layers: [linux.Descriptor]) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
@@ -164,13 +167,17 @@ priv fn Prepared.publish(mut p: Prepared, path: str, manifest: str) -> str needs
 }
 
 priv fn Store.remember(s: Store, image: linux.Image, mut p: Prepared, launch: bool = false) needs { Machine, std.os.Libc } fails { Failure } {
+    s.remember_archive(image.config.info.id, image.manifest_json(), mut p, launch)?
+}
+
+priv fn Store.remember_archive(s: Store, id: str, manifest: str, mut p: Prepared, launch: bool) needs { Machine, std.os.Libc } fails { Failure } {
     if p.bytes.len() > 536870912 { return }
-    let path = s.prepared_path(image.config.info.id)
+    let path = s.prepared_path(id)
     make_dir("${s.root}/prepared-v1")?
-    let seal = if launch { p.publish("$path.files", image.manifest_json())? } else {
+    let seal = if launch { p.publish("$path.files", manifest)? } else {
         let first = linux.digest(p.bytes.view_of()[0..first_part(p.bytes.len())])
         atomic("$path.files", p.bytes.view_of())?
-        p.seal(image.manifest_json(), first, p.tail_digest())
+        p.seal(manifest, first, p.tail_digest())
     }
     let fields: Vec<str> = [seal, "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone()]
     atomic("$path.json", std.bytes.of_str(std.json.encode(fields)))?
@@ -189,24 +196,40 @@ fn Store.forget_prepared(s: Store, id: str) needs { std.sys.Fs } {
 
 /// A hit still authenticates every layer. Check one read-only mapping at
 /// a time instead of retaining a heap copy of the entire compressed image.
-priv fn Store.check_layer(s: Store, d: linux.Descriptor) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn Store.checked_layer(s: Store, d: linux.Descriptor) -> std.ReadMap needs { Machine, std.os.Libc } fails { Failure } {
     let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
     let fd = std.os.open("${s.root}/${d.path()}", flags, 0) catch { e => fail os_problem(e) }
     defer std.os.close_quiet(move fd)
+    let stat = fd.fstat() catch { e => fail os_problem(e) }
+    if std.sys.stat_meta(stat).kind != .File { fail bad("expected a regular image layer") }
     let bytes = map_files(fd)?
-    defer { std.ReadMap.close(move bytes) catch { _ => () } }
+    errdefer { std.ReadMap.close(move bytes) catch { _ => () } }
     d.check(bytes.view_of()) catch { e => fail runtime_error(e) }
+    move bytes
+}
+
+priv fn Store.expand_source(s: Store, source: ImageSource, dir: str) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
+    if source.pending.is_empty() { return prepared(prepare_image(source.image, dir)?) }
+    if source.pending.len() != source.image.diffs.len() { fail bad("layer count does not match rootfs.diff_ids") }
+    let tree = linux.Tree.empty()
+    for i in 0..source.pending.len() {
+        let bytes = s.checked_layer(source.pending[i])?
+        defer { std.ReadMap.close(move bytes) catch { _ => () } }
+        tree.add_verified(bytes.view_of(), source.image.diffs[i]) catch { e => fail runtime_error(e) }
+    }
+    tree.prepare(dir) catch { e => fail runtime_error(e) }
+    prepared(tree)
 }
 
 fn Store.for_run(s: Store, move source: ImageSource, dir: str) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
     let default_dir = if source.image.spec.workdir.is_empty() { "/" } else { source.image.spec.workdir.clone() }
-    if dir != default_dir { return prepared(prepare_image(source.materialize(s)?, dir)?) }
-    let cached: Option<Prepared> = try { .Some(s.read_prepared(source.image.config.info.id, source.manifest(), source.pending)?) } catch { _ => .None }
+    if dir != default_dir { return s.expand_source(source, dir)? }
+    let manifest = source.manifest()
+    let cached: Option<Prepared> = try { .Some(s.read_prepared(source.image.config.info.id, manifest, source.pending)?) } catch { _ => .None }
     if move cached is .Some(p) { return p }
-    let image = source.materialize(s)?
-    let p = prepared(prepare_image(image, dir)?)
+    let p = s.expand_source(source, dir)?
     // Failure to cache on a read-only or full disk cannot change the result.
-    s.remember(image, mut p, true) catch { _ => () }
+    s.remember_archive(source.image.config.info.id, manifest, mut p, true) catch { _ => () }
     p
 }
 

@@ -136,6 +136,14 @@ priv fn Image.extend(image: Image, move tree: Tree, verify: bool = false) -> Tre
     tree
 }
 
+/// Expand a checked layer from a local mapping. Keep only the plain
+/// data in the tree. The caller can then close the mapping.
+pub fn Tree.add_verified(mut tree: Tree, bytes: [u8], diff: str) fails { Error } {
+    let raw = expand(bytes, MAX_TAR - tree.bytes)?
+    if digest(raw) != diff { fail invalid("uncompressed layer digest mismatch at layer ${tree.layers.len()}") }
+    tree.apply(move raw)?
+}
+
 pub fn Image.size(image: Image) -> u64 {
     let n = image.config.bytes.len()
     for layer in image.layers { n += layer.bytes.len() }
