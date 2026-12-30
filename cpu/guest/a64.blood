@@ -29,6 +29,10 @@ const HAS_SHA512: u32 = 64
 const HAS_SHA3: u32 = 128
 /// FJCVTZS, which makes integers as JavaScript wants them. The bit below is taken: see x64.HERE.
 const HAS_JSCVT: u32 = 512
+/// Not the host's, but the machine's: it has several processors, each a thread with a state, tables and translated code of its own.
+/// What orders the guest's accesses then has to order the host's, and what is atomic has to be that. Without it, nothing of that
+/// is in the code.
+const SEVERAL: u32 = 1024
 
 @inline(always)
 fn bits(w: u32, low: u32, count: u32) -> u32 { (w >> low) & ((1u32 << count) - 1) }

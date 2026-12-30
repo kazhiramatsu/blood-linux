@@ -183,16 +183,27 @@ fn keep(mut c: [u32], mut o: Out, r: u32, spare: u32) { if r != 31 && !held(r) {
 
 /// Where the pieces every block uses are.
 @derive(Copy)
-struct Common { enter: u64 = 0, second: u64 = 0, walk_read: u64 = 0, walk_write: u64 = 0, find_read: u64 = 0, find_write: u64 = 0, leave: u64 = 0, vectors: u64 = 0, end: u64 = 0 }
+struct Common { enter: u64 = 0, second: u64 = 0, walk_read: u64 = 0, walk_write: u64 = 0, find_read: u64 = 0, find_write: u64 = 0, leave: u64 = 0, vectors: u64 = 0, end: u64 = 0, stops: u64 = 0 }
 
 /// Places of the registers in pairs that can be moved at once.
 priv const PAIRS: [u32; 11] = [0, 2, 4, 6, 8, 10, 12, 19, 21, 23, 29]
 priv const SINGLE: u32 = 25
 
-/// The code to get in and out. It is the same for all blocks.
-fn common(mut c: [u32]) -> Common {
+/// With several processors: not 0 if this one is to stop, see `on_kick` in cpu.c. A word of the state, on the page of the counters.
+const KICKED: u32 = 53262
+
+/// The code to get in and out. It is the same for all blocks. If there are several processors, whoever wants this one to stop has to
+/// know which instruction looks whether it should, and which ones load LEFT and store it: these are the `stops`.
+fn common(mut c: [u32], several: bool) -> Common {
     let o = Out { at: 0 }
     let made = Common { enter: 0 }
+    if several {
+        put(mut c, mut o, 0x91400000 | COUNTERS_AT / 4096 << 10 | T0) // From x0.
+        made.stops = o.at
+        put(mut c, mut o, 0xf9400000 | (KICKED - COUNTERS_AT / 8) << 10 | T0 << 5 | T0)
+        put(mut c, mut o, 0xb4000000 | 2 << 5 | T0)
+        put(mut c, mut o, 0xd65f03c0)
+    }
     // enter(state, where to go, what T2 is there)
     put(mut c, mut o, 0xa9b57bfd) // stp x29, x30, [sp, #-176]!
     for i in 0u32..5u32 { put(mut c, mut o, 0xa9000000 | (2 + i * 2) << 15 | (20 + i * 2) << 10 | 31 << 5 | (19 + i * 2)) }
@@ -202,6 +213,7 @@ fn common(mut c: [u32]) -> Common {
     copy_to(mut c, mut o, T2, 2)
     load(mut c, mut o, T1, FLAGS)
     put(mut c, mut o, 0xd51b4200 | T1)
+    made.stops = made.stops | o.at << 16
     load(mut c, mut o, LEFT, BUDGET)
     for r in PAIRS { put(mut c, mut o, 0xa9400000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
     load(mut c, mut o, SINGLE, SINGLE * 8)
@@ -224,6 +236,7 @@ fn common(mut c: [u32]) -> Common {
     store(mut c, mut o, T0, PC)
     store(mut c, mut o, T1, INFO)
     store(mut c, mut o, T2, RESUME)
+    made.stops = made.stops | o.at << 32
     store(mut c, mut o, LEFT, BUDGET)
     put(mut c, mut o, 0xd53b4200 | T1)
     store(mut c, mut o, T1, FLAGS)
@@ -248,6 +261,7 @@ fn common(mut c: [u32]) -> Common {
     put(mut c, mut o, 0xd65f03c0)
     // Loads the vector registers, then goes to T2.
     made.vectors = o.at
+    made.stops = made.stops | o.at << 48
     load(mut c, mut o, T1, VECTORS)
     for i in 0u32..16u32 { put(mut c, mut o, 0xad400000 | i * 2 << 15 | (i * 2 + 1) << 10 | T1 << 5 | i * 2) }
     load(mut c, mut o, T0, FPCR)

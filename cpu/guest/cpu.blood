@@ -14,6 +14,16 @@ pub extern service Machine {
     fn guarded(at: u64) -> u32 = "wasm2blood_cpu_guarded"
     /// The page at `at` was found unchanged once more. Sets up a guard if that is worth it.
     fn guard(at: u64) -> u32 = "wasm2blood_cpu_guard"
+    /// With several processors: how often one of them has said that it wrote code, and to say so. What was written before is seen by
+    /// whoever has seen the number.
+    fn written() -> u64 = "wasm2blood_cpu_written"
+    fn wrote() = "wasm2blood_cpu_wrote"
+    /// Whether somebody wants this processor to stop and look for interrupts. The other one looks: at the word `at` of the memory, if
+    /// that is not 0. Whoever writes there and stops this processor later will be heard.
+    fn kicked() -> bool = "wasm2blood_cpu_kicked"
+    fn interrupted(mut m: [u8], at: u64) -> bool = "wasm2blood_cpu_interrupted"
+    /// No load of the memory behind this comes before one that is before it.
+    fn settle(mut m: [u8]) = "wasm2blood_cpu_settle"
 }
 
 // The rest of the state, by word. The first four fields follow the slots
@@ -52,6 +62,12 @@ const JUMPS_LISTED: u64 = 512
 const CHANGED: u32 = 53260
 const CHANGES: u64 = 54288
 const CHANGES_MOST: u64 = 64
+/// What `written` said when this processor last looked.
+const SEEN: u32 = 53261
+/// Where the translated code looks whether it should stop, and what else `on_kick` has to know.
+const STOPS: u32 = 53263
+/// What `on_kick` takes away from the number of instructions left. There are never as many.
+const FAR: u64 = 1 << 62
 
 const BUDGET_EVENT: u32 = 0
 const SYSCALL_EVENT: u32 = 1
@@ -175,7 +191,9 @@ priv fn ready_slots(mut s: [u64], count: u64) {
 @export("wasm2blood_cpu_begin") pub fn begin(mut s: [u64], mut c: [u32], mut p: [u32]) {
     provide { Machine } {
         Machine.open()
-        let made = if unit(s) == 1 { x64.common(mut c) } else { common(mut c) }
+        let several = s[HOST] & SEVERAL.to_u64() != 0
+        let made = if unit(s) == 1 { x64.common(mut c, several) } else { common(mut c, several) }
+        s[STOPS] = made.stops
         Machine.close(c, 0, made.end)
         s[CODE] = made.leave | made.vectors << 16 | made.end << 32 | made.second << 48
         s[WALKS] = made.walk_read | made.walk_write << 16
@@ -295,6 +313,18 @@ priv fn fill(m: [u8], mut s: [u64], cpu: u64, va: u64, writes: bool) -> bool {
 /// Which 64 bytes of a page the translation depends on.
 priv fn lines_of(p: [u32], number: u32) -> u64 { p[LINES_AT + number * 2].to_u64() | p[LINES_AT + number * 2 + 1].to_u64() << 32 }
 
+/// Copies those of the page at `from` in `lines`.
+@overflow(wrap)
+priv fn keep_lines(m: [u8], mut k: [u8], from: u64, number: u32, lines: u64) {
+    let left = lines
+    while left != 0 {
+        let line = left.trailing_zeros() * 64
+        left = left & (left - 1)
+        let copy = number.to_u64() * 4096 + line
+        for i in 0u64..8u64 { std.bytes.store_u64_le_slice(mut k, copy + i * 8, word(m, from + line + i * 8)) }
+    }
+}
+
 /// Whether those of the page number `number` are what they were.
 @overflow(wrap)
 priv fn unchanged(p: [u32], k: [u8], now: [u8], number: u32) -> bool {
@@ -377,7 +407,12 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
 /// Runs the guest from its registers until something happens, as the kernel's kw_run.
 @export("wasm2blood_cpu_run") @overflow(wrap)
 pub fn run(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8], cpu: u64, regs: u64) -> u32 {
-    provide { Machine } { go_on(mut m, mut s, mut c, mut p, mut k, cpu, regs) }
+    provide { Machine } {
+        let event = go_on(mut m, mut s, mut c, mut p, mut k, cpu, regs)
+        // The barrier behind IC IVAU may be executed by another processor, if the kernel moves the program there now.
+        if s[STALE] != 0 && s[HOST].to_u32() & SEVERAL != 0 { Machine.wrote() }
+        event
+    }
 }
 
 /// The record of the page of `pc`, which has just run.
@@ -454,7 +489,8 @@ priv fn event(mut m: [u8], cpu: u64, kind: u32, access: u64, va: u64, left: u64,
 priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8], cpu: u64, regs: u64) -> u32 needs { Machine } {
     let budget = word(m, cpu + 24)
     let waiting = word(m, cpu + 16)
-    if budget == 0 || budget >> 62 != 0 || waiting != 0 && std.bytes.load_u32_le(m, waiting) != 0 { return Machine.interpret(mut m, cpu, regs) }
+    let several = s[HOST] & SEVERAL.to_u64() != 0
+    if budget == 0 || budget >> 62 != 0 || (if several { Machine.interrupted(mut m, waiting) } else { waiting != 0 && std.bytes.load_u32_le(m, waiting) != 0 }) { return Machine.interpret(mut m, cpu, regs) }
     let physical = word(m, cpu)
     let root = physical + word(m, cpu + 8)
     if root > m.len() - 4096 { return Machine.interpret(mut m, cpu, regs) }
@@ -476,10 +512,27 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
     // Where the last block ended, to be led to the next one.
     let link: u64 = 0
     while true {
-        if s[STALE] != 0 {
+        let stale = s[STALE] != 0
+        if several {
+            if stale { Machine.wrote() }
+            let now = Machine.written()
+            if now != s[SEEN] {
+                s[SEEN] = now
+                stale = true
+            }
+        }
+        if stale {
             s[STALE] = 0
             s[ROUND] += 1
             empty_jumps(mut s)
+        }
+        if several && Machine.kicked() && Machine.interrupted(mut m, waiting) {
+            // The kernel's emulator tells it, as at the beginning.
+            let rest = s[BUDGET / 8]
+            put_registers(mut m, s, regs)
+            std.bytes.store_u64_le_slice(mut m, cpu + 24, rest)
+            std.bytes.store_u64_le_slice(mut m, cpu + 32, word(m, cpu + 32) + (counted - rest))
+            return Machine.interpret(mut m, cpu, regs)
         }
         let pc = s[PC / 8]
         if pc >> 55 & 1 == 0 { pc = pc & 0xffffffffffffff }
@@ -508,16 +561,16 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     let from = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
                     let b = Block { o: Out { at: s[NEXT_WORD] }, common: made, host, page: page - 1, pc, slot: s[NEXT_SLOT].to_u32() }
                     let known = lines_of(p, page - 1)
+                    if several {
+                        // Another processor may write there right now. What is translated may be newer than its copy, which will be
+                        // noticed, but not older.
+                        keep_lines(m, mut k, from, page - 1, ~known)
+                        Machine.settle(mut m)
+                    }
                     Machine.open()
                     at = if unit(s) == 1 { x64.translate(m, from, mut c, mut p, mut b) } else { translate(m, from, mut c, mut p, mut b) }
                     Machine.close(c, at, b.o.at)
-                    let fresh = lines_of(p, page - 1) & ~known
-                    while fresh != 0 {
-                        let line = fresh.trailing_zeros() * 64
-                        fresh = fresh & (fresh - 1)
-                        let copy = (page - 1).to_u64() * 4096 + line
-                        for i in 0u64..8u64 { std.bytes.store_u64_le_slice(mut k, copy + i * 8, word(m, from + line + i * 8)) }
-                    }
+                    if !several { keep_lines(m, mut k, from, page - 1, lines_of(p, page - 1) & ~known) }
                     s[NEXT_WORD] = b.o.at
                     let last = b.slot.to_u64()
                     ready_slots(mut s, if last < s[NEXT_SLOT] { SLOT_COUNT.to_u64() } else { last })
@@ -539,12 +592,21 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
             } else { alone = true }
         }
         link = 0
+        if several && at != 0 { s[INFO / 8] = 0 }
         while at != 0 {
             s[COUNT_ENTERED] += 1
             Machine.enter(mut m, mut s, mut c, at, then)
             let info = s[INFO / 8]
             s[BUDGET / 8] += info >> 8 & 255
             let why = (info & 255).to_u32()
+            if several && Machine.kicked() {
+                if s[BUDGET / 8] >> 63 != 0 { s[BUDGET / 8] += FAR }
+                // On with the same instruction, or with the one that comes now, after a look for interrupts. All others see to that later.
+                if why == 0 || why == SPENT || (why == MISS_READ || why == MISS_WRITE) && s[WANDERED / 8] == 0 {
+                    s[LIVE / 8] = 0
+                    break
+                }
+            }
             if why == MISS_READ || why == MISS_WRITE {
                 let va = s[ADDRESS / 8]
                 let size = info >> 16 & 0xffff
@@ -625,6 +687,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                 if w & 0xffffffe0 == 0xd50b7520 {
                     s[ROUND] += 1
                     empty_jumps(mut s)
+                    if several { Machine.wrote() }
                 }
             }
             put_registers(mut m, s, regs)
