@@ -304,17 +304,24 @@ void wasm2blood_cpu_enter(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_
 }
 
 // What the emulator was needed for: instructions, by the bits that say which one it is, and what happened then.
-static struct { uint32_t word, event, one; unsigned long long times; } handed[256];
+enum { HANDED = 4096 };
+static struct handed { uint32_t word, event, one; unsigned long long times; } handed[HANDED];
 static void count_handed(uint32_t w, uint64_t budget, uint32_t event) {
     uint32_t kind = (w & 0xffc00000) == 0xd5000000 ? w & ~31u : w & 0xffe0fc00; // System instructions with their register.
-    for (int i = 0; i < 256; i++) {
-        if (!handed[i].times) { handed[i].word = kind; handed[i].event = event; handed[i].one = budget == 1; }
-        if (handed[i].word == kind && handed[i].event == event && handed[i].one == (budget == 1)) { handed[i].times++; return; }
+    uint32_t at = (kind ^ event ^ (uint32_t)(budget == 1) << 31) * 2654435769u >> 20;
+    for (int i = 0; i < HANDED; i++, at = (at + 1) % HANDED) {
+        if (!handed[at].times) { handed[at].word = kind; handed[at].event = event; handed[at].one = budget == 1; }
+        if (handed[at].word == kind && handed[at].event == event && handed[at].one == (budget == 1)) { handed[at].times++; return; }
     }
 }
+static int more_often(const void *a, const void *b) {
+    uint64_t x = ((const struct handed *)a)->times, y = ((const struct handed *)b)->times;
+    return (x < y) - (x > y);
+}
 static void say_handed(void) {
-    for (int i = 0; i < 256 && handed[i].times; i++)
-        fprintf(stderr, "handed over: %08x %llu times%s, event %u\n", handed[i].word, handed[i].times, handed[i].one ? "" : " with more", handed[i].event);
+    qsort(handed, HANDED, sizeof *handed, more_often);
+    for (int i = 0; i < HANDED && i < 256 && handed[i].times; i++)
+        fprintf(stderr, "handed over: %08x %llu times%s, event %u\n", handed[i].word, (unsigned long long)handed[i].times, handed[i].one ? "" : " with more", handed[i].event);
 }
 
 uint32_t wasm2blood_cpu_interpret(uint8_t *m, size_t mn, uint64_t cpu, uint64_t regs) {
