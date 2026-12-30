@@ -151,6 +151,8 @@ pub fn Image.single(spec: Config, move tar: Vec<u8>) -> Image {
     Image.new(spec, [layer(move tar)], [id])
 }
 
+priv const CACHE_BYTES: u64 = 64 * 1048576
+
 /// One immutable base per build. A stage may add layers or runtime mount points
 /// to its own copy. Neither can enter the base shared with a later stage.
 pub struct BuildTree {
@@ -170,7 +172,7 @@ priv fn BuildTree.matches(cache: BuildTree, image: Image) -> bool {
     true
 }
 
-pub fn BuildTree.files(mut cache: BuildTree, image: Image) -> Tree fails { Error } {
+priv fn BuildTree.checked(cache: BuildTree, image: Image) -> bool fails { Error } {
     if image.diffs.len() != image.layers.len() { fail invalid("layer count does not match rootfs.diff_ids") }
     if cache.matches(image) {
         for i in 0..cache.diffs.len() {
@@ -180,11 +182,28 @@ pub fn BuildTree.files(mut cache: BuildTree, image: Image) -> Tree fails { Error
                 fail invalid("cached base layer changed at layer $i")
             }
         }
-        return image.extend(cache.base.clone())?
+        return true
     }
+    false
+}
+
+/// Check the final image before publishing any tags. No later stage
+/// needs the base or any changes made while validating the last layer.
+pub fn BuildTree.finish(move cache: BuildTree, image: Image) fails { Error } {
+    if cache.checked(image)? {
+        for i in cache.diffs.len()..image.layers.len() { image.layers[i].info.check(image.layers[i].bytes)? }
+        let _ = image.extend(move cache.base)?
+    } else {
+        for layer in image.layers { layer.info.check(layer.bytes)? }
+        let _ = image.files()?
+    }
+}
+
+pub fn BuildTree.files(mut cache: BuildTree, image: Image) -> Tree fails { Error } {
+    if cache.checked(image)? { return image.extend(cache.base.clone())? }
     let tree = image.files()?
     // Keep retained layer data bounded even for long multi-stage builds.
-    if !image.layers.is_empty() && tree.bytes <= 64 * 1048576 {
+    if !image.layers.is_empty() && tree.bytes <= CACHE_BYTES {
         let ids: Vec<str> = []
         for layer in image.layers {
             layer.info.check(layer.bytes)?
@@ -192,7 +211,7 @@ pub fn BuildTree.files(mut cache: BuildTree, image: Image) -> Tree fails { Error
         }
         cache.base = tree.clone()
         cache.blobs = move ids
-        cache.verified = if tree.bytes + image.size() <= 64 * 1048576 { image.layers.clone() } else { [] }
+        cache.verified = if tree.bytes + image.size() <= CACHE_BYTES { image.layers.clone() } else { [] }
         cache.diffs = image.diffs.clone()
     }
     tree
