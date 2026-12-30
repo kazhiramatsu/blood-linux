@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: d8b1494e861bbe91d9dfdb3ae3a66106dc796c75
+          BASELINE: 670141cadb48d1201c994539a3e6c7fb6bb30843
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -106,7 +106,7 @@ jobs:
           (cd "$before" && ./harness.sh setup && build_machine before)
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: cli
+          SUITE: all
         run: |
           if [[ "$SUITE" == all || "$SUITE" == postgres ]]; then
             command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client

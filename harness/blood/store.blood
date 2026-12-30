@@ -155,7 +155,7 @@ test "creating a container checks its config and starting rechecks the stored la
         let id = image.config.info.id.clone()
         let (header, layers) = s.header(id)?
         assert header.spec.user == "1000" && header.layers.is_empty() && layers.len() == 1
-        let _ = s.for_run(s.get(id)?, "/")?
+        Prepared.close(s.for_run(s.get(id)?, "/")?)
         let data = image.layers[0].bytes.clone()
         data[0] ^= 1
         atomic("$dir/${layers[0].path()}", data)?
