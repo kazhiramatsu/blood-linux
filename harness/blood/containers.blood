@@ -150,6 +150,8 @@ fn Engine.create(s: Engine, q: Request) needs { Machine, std.os.Libc } fails { F
     let (stored, _) = s.store.header(image)?
     let _ = container_command(stored.spec, request)?
     let dir = std.os.temp_dir(s.state, "new-") catch { e => fail os_problem(e) }
+    let published = false
+    defer { if !published { discard(dir) } }
     let id = linux.hash_text(dir)[7..71].clone()
     let name = q.param("name")
     if name.is_empty() { name = id[0..12].clone() }
@@ -165,6 +167,7 @@ fn Engine.create(s: Engine, q: Request) needs { Machine, std.os.Libc } fails { F
     atomic("$dir/id", std.bytes.of_str(id))?
     s.index_name(name, id)?
     rename(dir, s.record_dir(id)?)?
+    published = true
     reply(201, "{\"Id\":\"$id\",\"Warnings\":[]}")?
 }
 

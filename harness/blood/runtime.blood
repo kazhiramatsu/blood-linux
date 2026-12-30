@@ -11,17 +11,22 @@ fn discard(dir: str) needs { std.os.Libc } { std.os.remove_all(dir) catch { _ =>
 
 struct Resources { memory_mib: u64 = 0, network: str = "" }
 
-fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources) -> Running needs { Machine } fails { Failure } {
+fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image_fd: i32, size: u64) -> Running needs { Machine } fails { Failure } {
     let socket = "$dir/vm"
     let p = program(t.machine(), []).set("LINUX_INITRD", initrd).set("LINUX_VSOCK", socket)
     if resources.memory_mib > 0 { p = p.set("LINUX_MEMORY_MIB", "${resources.memory_mib}") }
     if !resources.network.is_empty() { p = p.set("LINUX_NET", resources.network) }
+    if image_fd >= 0 {
+        p.image_fd = image_fd
+        let target = p.image_target()
+        p = p.set("LINUX_IMAGE_FD", "$target:$size")
+    }
     p.isolated = true
     Running { child: launch(p, false)?, guest: linux.Machine { socket } }
 }
 
 fn Tools.start(t: Tools, dir: str, initrd: str) -> Running needs { Machine } fails { Failure } {
-    t.start_with(dir, initrd, Resources {})?
+    t.start_with(dir, initrd, Resources {}, -1, 0)?
 }
 
 fn Running.close(vm: Running) needs { Machine } {

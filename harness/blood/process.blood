@@ -86,6 +86,10 @@ fn launch(p: Program, on_terminal: bool) -> Child needs { std.sys.Env, Kernel } 
             // A session owns its own pipes. The kernel console must never fill a pipe,
             // consume caller stdin, or mix its messages with the command's output.
             let null = std.ffi.CStr.from_str("/dev/null") catch { _ => fail Failure { message: "invalid console path" } }
+            if p.image_fd >= 0 && Kernel.copy(mut actions, p.image_fd, p.image_target()) != 0 {
+                let _ = Kernel.end(mut actions)
+                fail Failure { message: "cannot pass the prepared image to the machine" }
+            }
             for fd in 0..3 {
                 if Kernel.redirect(mut actions, fd.to_i32(), null, 2, 0) != 0 {
                     let _ = Kernel.end(mut actions)

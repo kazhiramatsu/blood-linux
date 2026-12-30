@@ -145,7 +145,7 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
     say("container: socket counters include the clients, daemons, guest processes and idle peer")
     if suite != "postgres" {
         for cli in clients { run(cli.clone().with(["run", "-d", "--name", "probe", "alpine", "sleep", "300"]))? }
-        for (op, count) in [("exec", 51u64), ("start", 21u64), ("build", 9u64)] {
+        for (op, count) in [("start", 101u64), ("exec", 81u64), ("build", 9u64)] {
             let samples = [ImageTimes {}, ImageTimes {}]
             let id = ""
             for i in 0..count+1 {

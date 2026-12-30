@@ -3,10 +3,14 @@ namespace harness
 /// The immutable user image alone. Every launch adds a fresh machine prefix
 /// and gets its own writable root. RUN steps and working directory overrides
 /// never change this cache.
-linear struct Prepared { bytes: std.ReadMap, expanded: u64, accounts: linux.Accounts }
+linear struct Prepared {
+    bytes: std.ReadMap, expanded: u64, accounts: linux.Accounts
+    file: Option<std.os.Fd> = .None
+}
 
-fn Prepared.close(move p: Prepared) {
-    let Prepared { bytes, .. } = move p
+fn Prepared.close(move p: Prepared) needs { std.os.Libc } {
+    let Prepared { bytes, file, .. } = move p
+    match move file { .Some(fd) => std.os.close_quiet(move fd), .None => () }
     std.ReadMap.close(move bytes) catch { _ => () }
 }
 
@@ -29,6 +33,16 @@ priv fn Prepared.seal(p: Prepared, image: linux.Image) -> str {
 
 priv fn Store.prepared_path(s: Store, id: str) -> str { "${s.root}/prepared-v1/$id" }
 
+fn Prepared.descriptor(p: Prepared) -> i32 {
+    if p.file is .Some(fd) { fd.borrow().raw_fd() } else { -1 }
+}
+
+priv fn map_files(fd: std.os.Fd) -> std.ReadMap needs { Machine, std.os.Libc } fails { Failure } {
+    let n = std.sys.Fs.size(fd) catch { e => fail problem(e) }
+    if n == 0 || n > 536870912 { fail bad("invalid image archive size") }
+    std.os.mmap_ro_fd(fd.borrow(), n) catch { e => fail os_problem(e) }
+}
+
 priv fn Store.read_prepared(s: Store, image: linux.Image) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
     let path = s.prepared_path(image.config.info.id)
     let meta = bounded("$path.json", 16777216)?
@@ -40,12 +54,9 @@ priv fn Store.read_prepared(s: Store, image: linux.Image) -> Prepared needs { Ma
     // referring to the verified bytes when the tag is replaced or deleted.
     let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
     let fd = std.os.open("$path.files", flags, 0) catch { e => fail os_problem(e) }
-    defer std.os.close_quiet(move fd)
-    let n = std.sys.Fs.size(fd) catch { e => fail problem(e) }
-    if n == 0 || n > 536870912 { fail bad("invalid image archive size") }
-    let bytes = std.os.mmap_ro_fd(fd.borrow(), n) catch { e => fail os_problem(e) }
+    let bytes = map_files(fd) catch { e => { std.os.close_quiet(move fd); fail e } }
     let p = Prepared {
-        bytes: move bytes, expanded: size
+        bytes: move bytes, expanded: size, file: .Some(move fd)
         accounts: linux.Accounts { passwd: fields[2].clone(), groups: fields[3].clone() }
     }
     if p.seal(image) != fields[0] { Prepared.close(move p); fail bad("prepared image mismatch") }
@@ -119,7 +130,7 @@ test "only verified prepared files from the requested image can be reused" {
 /// A single-image import has already expanded and validated the layers.
 /// Prepare from that tree before releasing it. Multiple images, workdirs
 /// that cannot be created, and a full disk use the normal launch path.
-fn Store.import_images(s: Store, raw: [u8]) -> Vec<linux.Image> needs { Machine } fails { Failure } {
+fn Store.import_images(s: Store, raw: [u8]) -> Vec<linux.Image> needs { Machine, std.os.Libc } fails { Failure } {
     let (images, tree) = linux.load_with_files(raw) catch { e => fail runtime_error(e) }
     for image in images { s.put(image)? }
     if tree is .Some(files) {
