@@ -269,6 +269,14 @@ static int memory(int pages, u32 host) {
             if (bad > 60) return bad;
         }
     }
+    // Atomic instructions of every size and order. The kernel's emulator would do them as well, but takes a hundred times as long.
+    for (u32 k = 0; k < 4 * 4 * 9; k++) {
+        u32 scale = k / 36, order = k / 9 % 4, op = k % 9, w = 0x38220023 | scale << 30 | order << 22 | (op == 8 ? 1u << 15 : op << 12);
+        if (scale < 2 && op >= 4 && op < 8) continue; // The largest and the smallest of these sizes are left to it on some hosts.
+        u32 *code = (u32 *)(m + CODE); code[0] = w; code[1] = 0xd4000001; wasm2blood_guest_flush(GUEST, GUEST + 4096);
+        regs_t r; memset(&r, 0, sizeof r); r.pc = GUEST; r.sp = STACK; r.x[1] = va; guest_run(&r, 10);
+        if (r.pc != GUEST + 4) { printf("memory: %08x was left to the emulator\n", w); bad++; }
+    }
     for (int i = 0; i < 4; i++) map_page(va + i * 4096, DATA + i * 4096, 0xd7);
     wasm2blood_guest_flush(0, ~0ull);
     printf("loads and stores: %ld agree with the processor, %ld were left to the emulator, %ld faults\n", done, left, faults);

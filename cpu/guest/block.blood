@@ -582,6 +582,8 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
     }
     if kind == 1 { return if fp { structures(mut c, mut p, mut b, w) } else { exclusive(mut c, mut p, mut b, w) } }
     if kind != 7 { return NOT_DONE }
+    // Here two bits say how the access is ordered, where others have what it is.
+    if w & 0x3b200c00 == 0x38200000 { return if fp { NOT_DONE } else { atomic(mut c, mut p, mut b, w) } }
     let opc = bits(w, 22, 2)
     let scale = w >> 30
     if fp {
@@ -606,7 +608,6 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
         way = bits(w, 10, 2)
         if fp && way == 2 { return NOT_DONE }
     } else {
-        if bits(w, 10, 2) == 0 { return if fp { NOT_DONE } else { atomic(mut c, mut p, mut b, w) } }
         if bits(w, 10, 2) != 2 || bits(w, 14, 1) == 0 { return NOT_DONE }
         indexed = true
     }

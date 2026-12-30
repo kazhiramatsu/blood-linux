@@ -464,6 +464,8 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
     }
     if kind == 1 { return if fp { structures(mut c, mut p, mut b, w) } else { exclusive(mut c, mut p, mut b, w) } }
     if kind != 7 { return guest.NOT_DONE }
+    // Here two bits say how the access is ordered, where others have what it is.
+    if w & 0x3b200c00 == 0x38200000 { return if fp { guest.NOT_DONE } else { atomic(mut c, mut p, mut b, w) } }
     let opc = guest.bits(w, 22, 2)
     let scale = w >> 30
     if fp {
@@ -474,10 +476,7 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
     } else if opc == 3 && scale >= 2 { return guest.NOT_DONE }
     let hint = !fp && opc == 2 && scale == 3
     let indexed = guest.bits(w, 24, 2) == 0 && guest.bits(w, 21, 1) == 1
-    if indexed {
-        if guest.bits(w, 10, 2) == 0 { return if fp { guest.NOT_DONE } else { atomic(mut c, mut p, mut b, w) } }
-        if guest.bits(w, 10, 2) != 2 || guest.bits(w, 14, 1) == 0 { return guest.NOT_DONE }
-    }
+    if indexed && (guest.bits(w, 10, 2) != 2 || guest.bits(w, 14, 1) == 0) { return guest.NOT_DONE }
     if hint { return if indexed || guest.bits(w, 24, 2) == 1 || guest.bits(w, 24, 2) == 0 && guest.bits(w, 10, 2) == 0 { guest.ON } else { guest.NOT_DONE } }
     if !indexed { return guest.NOT_DONE }
     if fp { need_vectors(mut c, mut p, mut b) }
