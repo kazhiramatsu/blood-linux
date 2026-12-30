@@ -61,7 +61,7 @@ fn ImageTimes.start(mut times: ImageTimes, p: Program) needs { Machine } fails {
     times.record(usage, line.at)
 }
 
-priv fn exec_times(output: str) -> Vec<f64> fails { Failure } {
+fn exec_times(output: str) -> Vec<f64> fails { Failure } {
     let values: Vec<f64> = []
     for line in output.lines() {
         if !line.starts_with("exec ") { fail bad("unexpected exec timing output") }
@@ -134,6 +134,10 @@ priv fn Tools.image_trial(t: Tools, dir: str, op: str, engine: str, round: u64, 
     ""
 }
 
+fn Tools.build_go_image(t: Tools) needs { Machine } fails { Failure } {
+    run(t.go(["build", "-o", t.build("golinux-oci"), "./image"]).in_dir(t.at("harness/programs/golinux")))?
+}
+
 fn Tools.image_starts(t: Tools, mut results: Results) needs { Machine, std.os.Libc } fails { Failure } {
     t.ready()?
     let dir = temporary()?
@@ -143,7 +147,7 @@ fn Tools.image_starts(t: Tools, mut results: Results) needs { Machine, std.os.Li
     write_bytes("$dir/alpine.tar", image.save() catch { e => fail runtime_error(e) })?
     make_dir("$dir/context")?
     write_text("$dir/context/Dockerfile", image_recipe("alpine:latest"))?
-    run(t.go(["build", "-o", t.build("golinux-oci"), "./image"]).in_dir(t.at("harness/programs/golinux")))?
+    t.build_go_image()?
     // Both engines start with the same local image. For the load comparison
     // every trial gets a new empty directory, even after warmup.
     run(t.go_image("load", dir, "$dir/converted"))?

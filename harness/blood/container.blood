@@ -23,7 +23,8 @@ fn Tools.image_with(t: Tools, dir: str, image: linux.Image, cmd: linux.Command, 
     }
     let vm = t.start_with(dir, initrd, resources)?
     let setup = linux.Command {
-        args: ["/bin/sh", "-ec", "for d in dev proc sys; do mount -o bind /$$d /image/$$d; done; mkdir -p /image/dev/shm; mount -t tmpfs -o mode=1777,size=64m tmpfs /image/dev/shm"]
+        args: ["/blood-enter", "--mount", "/dev", "/image/dev", "/proc", "/image/proc", "/sys", "/image/sys",
+            "/image/dev/shm", "tmpfs", "mode=1777,size=64m"]
         timeout_ms: 10000, max_output: 4096
     }
     let done = vm.guest.exec(setup) catch { e => { vm.close(); fail runtime_error(e) } }
@@ -61,7 +62,7 @@ fn Tools.test_image(t: Tools) -> linux.Image needs { Machine } fails { Failure }
         tar.file("etc/group", std.bytes.of_str("staff:x:50:\n"), 420)?
         tar.file("message", std.bytes.of_str("hello"), 420)?
         let image = linux.Image.single(linux.Config {
-            entrypoint: ["/bin/sh", "-c"], cmd: ["printf '%s|%s|%s|%s|%s' \"$$(cat /message)\" \"$$PWD\" \"$$VAR\" \"$$(id -u)\" \"$$(id -g)\"; test -c /dev/null && test -d /proc/self && test -d /sys/class || exit 40; echo ok >&2; exit 23"]
+            entrypoint: ["/bin/sh", "-c"], cmd: ["printf '%s|%s|%s|%s|%s' \"$$(cat /message)\" \"$$PWD\" \"$$VAR\" \"$$(id -u)\" \"$$(id -g)\"; test -c /dev/null && test -w /dev/shm && test -d /proc/self && test -d /sys/class || exit 40; echo ok >&2; exit 23"]
             env: ["PATH=/bin", "VAR=from image"], workdir: "/work", user: "app:staff"
         }, tar.finish())
         image.tags = ["blood-test:latest"]

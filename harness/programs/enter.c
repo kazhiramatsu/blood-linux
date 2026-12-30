@@ -1,13 +1,16 @@
 // A freestanding Linux arm64 program. Enter an image even when it has no shell,
 // chroot utility or libc. All strings and numbers come from the host as argv.
 typedef unsigned long word;
-enum { CHDIR = 49, CHROOT = 51, EXIT = 93, SETGID = 144, SETUID = 146, SETGROUPS = 159, EXECVE = 221 };
+enum { MKDIRAT = 34, MOUNT = 40, CHDIR = 49, CHROOT = 51, EXIT = 93, SETGID = 144, SETUID = 146, SETGROUPS = 159, EXECVE = 221 };
 
-static long call(long number, long a, long b, long c) {
+static long call5(long number, long a, long b, long c, long d, long e) {
     register long x8 __asm__("x8") = number, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c;
-    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+    register long x3 __asm__("x3") = d, x4 __asm__("x4") = e;
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
     return x0;
 }
+
+static long call(long number, long a, long b, long c) { return call5(number, a, b, c, 0, 0); }
 
 static void end(int code) { for (;;) call(EXIT, code, 0, 0); }
 static void check(long result) { if (result < 0) end(126); }
@@ -27,6 +30,18 @@ __attribute__((used)) static void run(word *stack) {
     word count = stack[0];
     if (count < 10) end(126);
     char **a = (char **)(stack + 1), **last = a + count;
+    // Setup runs once before any image command. Ordinary sessions always
+    // supply an absolute directory as their first argument.
+    if (a[1][0] == '-') {
+        enum { MS_BIND = 4096, AT_FDCWD = -100, EEXIST = 17 };
+        if (count != 11) end(126);
+        for (int i = 2; i < 8; i += 2)
+            check(call5(MOUNT, (long)a[i], (long)a[i + 1], 0, MS_BIND, 0));
+        long r = call(MKDIRAT, AT_FDCWD, (long)a[8], 0777);
+        if (r != -EEXIST) check(r);
+        check(call5(MOUNT, (long)a[9], (long)a[8], (long)a[9], 0, (long)a[10]));
+        end(0);
+    }
     unsigned groups[256], n = number(a[5]);
     if (n > 256 || n + 9 >= count) end(126);
     for (unsigned i = 0; i < n; ++i) groups[i] = number(a[6 + i]);

@@ -1,4 +1,4 @@
-name: Container comparisons
+name: Compare Docker Engine and blood-linux
 on:
   push:
     branches: ['profile/native']
@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   test:
-    name: Paired measurements (linux/arm64)
+    name: Native Docker Engine (linux/arm64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
@@ -27,27 +27,17 @@ jobs:
             grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
             exit 1
           }
-      - name: Build the same harness with the previous version of the changed files
-        run: |
-          cp -R baseline/harness/. harness/
-          ./harness.sh definitions > "$RUNNER_TEMP/previous.log" 2>&1 || { grep -aE '^(error|failed|\[)' "$RUNNER_TEMP/previous.log" |cut -c1-180 |head; exit 1; }
-          cp target/harness.exe "$RUNNER_TEMP/previous"
-          git restore harness
-      - name: Measure both on this processor
-        run: |
-          result=0
-          sudo sysctl -w kernel.perf_event_paranoid=2
-          ./harness.sh image-pairs "$RUNNER_TEMP/previous" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
-          grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" |cut -c1-200 |head -55 || true
-          exit "$result"
-      - name: Compare builds, first output, exec and SQL with the same client
+      - name: PostgreSQL client on the host
         run: |
           command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
+          psql --version
+      - name: Compare builds, first output, exec and SQL with the same client
+        run: |
           docker version
           docker buildx version
           result=0
           BLOOD_ENGINE_TRACE=1 ./harness.sh docker-times > "$RUNNER_TEMP/compare.log" 2>&1 || result=$?
-          grep -aE '^(container|failed|error|engine: request failed|ERROR|#.+ERROR|Error response|docker:)' "$RUNNER_TEMP/compare.log" | cut -c1-200 | tail -55 || true
+          grep -aE '^(container|postgres|failed|error|engine: request failed|ERROR|#.+ERROR|Error response|docker:)' "$RUNNER_TEMP/compare.log" | cut -c1-200 | tail -85 || true
           if test "$result" != 0; then
             grep -aE '^engine:' "$RUNNER_TEMP/compare.log" | cut -c1-150 | tail -15 || true
           fi
