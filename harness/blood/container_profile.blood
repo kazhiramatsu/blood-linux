@@ -136,7 +136,7 @@ priv fn profile_copy(revs: [Revision], dir: str) needs { Machine } fails { Failu
     write_text("$dir/context/Dockerfile", "FROM alpine:latest\nCOPY payload /payload\nCMD [\"/bin/busybox\",\"sha256sum\",\"/payload\"]\n")?
     let samples = [ImageTimes {}, ImageTimes {}]
     let expected = ""
-    for i in 0..12 {
+    for i in 0..24 {
         for k in 0..2 {
             let j = (i + k) % 2
             let cmd = revs[j].command().with(["build", "-q", "--no-cache", "-t", "profile-copy", "$dir/context"])
@@ -326,24 +326,28 @@ priv fn report_database(pg: [PgTimes]) needs { std.sys.Stdio } fails { Failure }
 priv fn profile_large(revs: [Revision], cold: bool) needs { Machine } fails { Failure } {
     let samples = [ImageTimes {}, ImageTimes {}]
     let count: u64 = if cold { 11 } else { 16 }
+    let ids: Vec<str> = []
+    for rev in revs {
+        let .Some(id) = rev.store.resolve("profile-postgres")? else { fail bad("missing PostgreSQL image") }
+        ids.push(id)
+    }
     for i in 0..count {
         for k in 0..2 {
             let j = (i + k) % 2
             let p = revs[j].command().with(["run", "--pull", "never", "-m", "1g", "--entrypoint", "/bin/echo", "profile-postgres", "ready"])
-            if cold {
-                // Clear only derived files in this private profile store.
+            let store = revs[j].store
+            if cold || i == 0 {
+                // Clear only derived files in the private profile store.
                 // Leave the original layer blobs in place on both sides.
-                let store = revs[j].store
-                let .Some(id) = store.resolve("profile-postgres")? else { fail bad("missing PostgreSQL image") }
-                store.forget_prepared(id)
-                if store.has_prepared(id) { fail bad("cannot clear prepared archive") }
-                samples[j].start(p)?
-                if !store.has_prepared(id) { fail bad("missing freshly prepared archive") }
-            } else if i == 0 {
+                store.forget_prepared(ids[j])
+                if store.has_prepared(ids[j]) { fail bad("cannot clear prepared archive") }
+            } else if !store.has_prepared(ids[j]) { fail bad("missing prepared archive") }
+            if !cold && i == 0 {
                 let first = ImageTimes {}
                 first.start(p)?
                 say("container: revision $j initial start from unprepared PostgreSQL image ${fixed(first.ms[0], 2)} ms")
             } else { samples[j].start(p)? }
+            if !store.has_prepared(ids[j]) { fail bad("missing freshly prepared archive") }
         }
     }
     let label = if cold { "prepare PostgreSQL image and start echo" } else { "start echo in the PostgreSQL image" }
@@ -508,17 +512,18 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool) needs 
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "imports", "builds", "copy", "initdb"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "imports", "builds", "copy", "initdb", "jit"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
     let dir = temporary()?
     defer discard(dir)
-    if suite == "initdb" { profile_workloads(t, base, dir, false)? }
+    if suite == "jit" { profile_workloads(t, base, dir, false)? }
     if suite == "snapshots" { return profile_snapshots(t, base)? }
     if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
-    let database_only = suite == "initdb" || suite == "postgres" || suite == "connections" || suite == "large" || suite == "preparation"
+    let initdb = suite == "initdb" || suite == "jit"
+    let database_only = initdb || suite == "postgres" || suite == "connections" || suite == "large" || suite == "preparation"
     if !database_only {
         let image = alpine(revs[0].store)?
         revs[1].store.put(image)?
@@ -526,7 +531,10 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         make_dir("$dir/context")?
         write_text("$dir/context/Dockerfile", image_recipe("alpine:latest"))?
     }
-    if suite == "copy" { return profile_copy(revs, dir)? }
+    if suite == "copy" {
+        profile_direct(revs, dir, "builds")?
+        return profile_copy(revs, dir)?
+    }
     if suite == "direct" || suite == "sessions" || suite == "imports" || suite == "builds" {
         return profile_direct(revs, dir, suite)?
     }
@@ -536,7 +544,8 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         pg.tags = ["profile-postgres:latest"]
         for rev in revs { rev.store.put(pg)? }
     }
-    if suite == "initdb" { return profile_initdb(t, base, revs)? }
-    if suite == "large" || suite == "preparation" { return profile_large(revs, suite == "preparation")? }
+    if initdb { return profile_initdb(t, base, revs)? }
+    if suite == "preparation" { profile_large(revs, true)? }
+    if suite == "large" || suite == "preparation" { return profile_large(revs, false)? }
     profile_sockets(revs, dir, suite)?
 }

@@ -277,20 +277,20 @@ priv fn find_code(mut c: [u32], mut o: Out) {
     load(mut c, mut o, T1, TABLES)
     put(mut c, mut o, 0xd3400000 | 12 << 16 | 21 << 10 | T0 << 5 | b)
     put(mut c, mut o, 0xb8607800 | b << 16 | T1 << 5 | T2) // ldr w(T2), [T1, b, lsl #2]
-    // No memory run crosses a jump. Hold the current round in RUN
-    // and fetch each record's link and round together. Its low word
-    // selects the next record, including the zero end marker.
-    put(mut c, mut o, 0xb9400000 | ROUND * 2 << 10 | ST << 5 | RUN)
+    // The pages of the bucket. T2 is the number of the next one and 1.
     let next = o.at
-    put(mut c, mut o, 0x34000000 | T2) // cbz w(T2)
-    put(mut c, mut o, 0x8b205000 | T2 << 16 | T1 << 5 | b) // add b, T1, w(T2), uxtw #4
+    put(mut c, mut o, 0xb4000000 | T2)
+    add(mut c, mut o, b, T1, T2, 4)
     let record = (PAGES_AT - PAGE_WORDS) * 4
     put(mut c, mut o, 0xf9400000 | record / 8 << 10 | b << 5 | a)
-    put(mut c, mut o, 0xf9400000 | (record + 8) / 8 << 10 | b << 5 | T2)
+    put(mut c, mut o, 0xb9400000 | (record + 8) / 4 << 10 | b << 5 | T2)
     put(mut c, mut o, 0xcb400000 | T0 << 16 | 12 << 10 | a << 5 | a) // sub a, a, T0, lsr #12
     put(mut c, mut o, 0xb5000000 | a)
     let _other = aim(mut c, o.at - 1, next)
-    put(mut c, mut o, 0xcb400000 | T2 << 16 | 32 << 10 | RUN << 5 | a) // sub a, RUN, T2, lsr #32
+    put(mut c, mut o, 0xb9400000 | (record + 12) / 4 << 10 | b << 5 | a)
+    put(mut c, mut o, 0xb9400000 | ROUND * 2 << 10 | ST << 5 | T1)
+    sub(mut c, mut o, a, a, T1)
+    load(mut c, mut o, T1, TABLES)
     put(mut c, mut o, 0xb5000000 | a)
     let _older = aim(mut c, o.at - 1, next)
     // Where the code for the instruction starts.
