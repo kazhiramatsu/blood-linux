@@ -27,7 +27,7 @@ Translating the kernel to another language does not change its licence. These ar
 
 These are used to build, test or compare, and are not part of the machine:
 
-- [Blood](https://blood-lang.org) 0.0.27, the compiler. Its runtime library is linked into what it builds.
+- [Blood](https://blood-lang.org) 0.0.28, the compiler. Its runtime library is linked into what it builds.
 - [wasm2blood](https://github.com/kazhiramatsu/wasm2blood), which translates WebAssembly to Blood.
 - [go-linux](https://github.com/goccy/go-linux) v0.4.1 (MIT) with [linuxwasm2go](https://github.com/goccy/linuxwasm2go) (GPL-2.0-only), only for measuring.
 - [Node.js](https://nodejs.org), only for measuring.
