@@ -175,8 +175,8 @@ static int registers(int pages, u32 host) {
             if (rnd() % 16 == 0) { u32 k = rnd() % 8; w = products[k] | (w & (k < 4 ? 0x405f03ff : k < 6 ? 0x005f03ff : 0x005f7fff)); }
             // One lane instead of all: sums that stay at the largest number, sums over a vector, distances, and products with a lane.
             static const struct { u32 word, open; } single[] = {{0x5e200c00, 0x20c003ff}, {0x5e202c00, 0x20c003ff}, {0x0e200c00, 0x60c003ff}, {0x0e202c00, 0x60c003ff},
-                {0x7ea0d400, 0x005f03ff}, {0x7e30d800, 0x004003ff}, {0x5f809000, 0x007f0bff}, {0x5f801000, 0x007f4bff}};
-            if (rnd() % 8 == 0) { u32 k = rnd() % 8; w = single[k].word | (w & single[k].open) | (k < 4 ? rnd() % 32 << 16 : 0); }
+                {0x7ea0d400, 0x005f03ff}, {0x7e30d800, 0x004003ff}, {0x5f809000, 0x007f0bff}, {0x5f801000, 0x007f4bff}, {0x0ee0e000, 0x401f03ff}};
+            if (rnd() % 8 == 0) { u32 k = rnd() % 9; w = single[k].word | (w & single[k].open) | (k < 4 ? rnd() % 32 << 16 : 0); }
             // Rounding, and integers from numbers and the other way round: general registers, bits behind the point, all lanes and one.
             static const struct { u32 word, open; } turned[] = {{0x1e200000, 0x805f03ff}, {0x1e000000, 0x805fffff}, {0x1e244000, 0x004383ff}, {0x0e218800, 0x60c053ff}, {0x0e21a800, 0x60c013ff},
                 {0x5e21a800, 0x20c013ff}, {0x5e21c800, 0x20c013ff}, {0x0f00e400, 0x607f1bff}, {0x5f00e400, 0x207f1bff}};
@@ -807,9 +807,9 @@ int wasm2blood_test_all(void) {
     m = mmap(there, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (there && m != there) { printf("the memory of the record is in use\n"); return 1; }
 #if defined(__APPLE__)
-    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0); u32 host = 31;
+    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0); u32 host = 63;
 #else
-    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0); u32 host = 31;
+    nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON, -1, 0); u32 host = 63;
 #endif
     stack_t alt = {.ss_sp = malloc(65536), .ss_size = 65536}; sigaltstack(&alt, NULL);
     struct sigaction a = {.sa_sigaction = on_signal, .sa_flags = SA_SIGINFO | SA_ONSTACK}; sigaction(SIGILL, &a, NULL); sigaction(SIGBUS, &a, NULL); sigaction(SIGSEGV, &a, NULL);

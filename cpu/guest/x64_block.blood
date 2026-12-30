@@ -751,7 +751,7 @@ fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u
         set(mut c, mut b, guest.bits(w, 0, 5), to.to_u64())
         return guest.ON
     }
-    if guest.plan(w, 31) == 0 { return guest.NOT_DONE }
+    if guest.plan(w, b.host) == 0 { return guest.NOT_DONE }
     match group {
         8 | 9 => immediate(m, page, mut c, mut p, mut b, w)
         5 | 13 => register(m, page, mut c, mut p, mut b, w)

@@ -24,6 +24,7 @@ const HAS_LSE: u32 = 2
 const HAS_AES: u32 = 4
 const HAS_SHA2: u32 = 8
 const HAS_DOT: u32 = 16
+const HAS_PMULL: u32 = 32
 
 @inline(always)
 fn bits(w: u32, low: u32, count: u32) -> u32 { (w >> low) & ((1u32 << count) - 1) }
@@ -181,7 +182,7 @@ priv fn simd(w: u32, quad: bool, size: u32, host: u32) -> u32 {
     let upper = bits(w, 29, 1)
     if bits(w, 21, 1) == 1 {
         if bits(w, 10, 1) == 1 { return if same_ok(bits(w, 11, 5), upper, size, quad) { all } else { 0 } }
-        if bits(w, 11, 1) == 0 { return if different_ok(bits(w, 12, 4), upper, size) { all } else { 0 } }
+        if bits(w, 11, 1) == 0 { return if different_ok(bits(w, 12, 4), upper, size, host) { all } else { 0 } }
         let code = bits(w, 12, 5)
         return match bits(w, 17, 4) {
             0 => if two_ok(code, upper, size, quad) { all } else { 0 }
@@ -246,8 +247,9 @@ priv fn same_ok(code: u32, upper: u32, size: u32, quad: bool) -> bool {
     }
 }
 
-priv fn different_ok(code: u32, upper: u32, size: u32) -> bool {
-    if size == 3 { return false }
+priv fn different_ok(code: u32, upper: u32, size: u32, host: u32) -> bool {
+    // PMULL of 64 bits.
+    if size == 3 { return code == 14 && upper == 0 && host & HAS_PMULL != 0 }
     match code {
         9 | 11 | 13 => upper == 0 && size != 0
         14 => upper == 0 && size == 0

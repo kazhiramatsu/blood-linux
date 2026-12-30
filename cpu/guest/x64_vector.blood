@@ -598,6 +598,12 @@ priv fn different(mut c: [u32], mut b: guest.Block, code: u32, upper: u32, size:
         narrow_to(mut c, mut b, size, quad, rd, X0)
         return guest.ON
     }
+    if code == 14 && size == 3 {
+        // A product without carries.
+        op3_with(mut c, mut b, 0x744, false, X0, n, y, if quad { 0x11 } else { 0 })
+        vector_give(mut c, mut b, rd, X0, true)
+        return guest.ON
+    }
     if code == 9 || code == 11 || code >= 13 { return guest.NOT_DONE }
     move_vector(mut c, mut b, X2, y)
     widen(mut c, mut b, size, signed, quad, X2, X2)

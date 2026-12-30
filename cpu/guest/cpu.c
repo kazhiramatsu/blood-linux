@@ -229,10 +229,10 @@ void wasm2blood_guest_memory(void *at[4], uint64_t size[4]) {
 // What the processor can do, as `HOST`.
 static uint64_t features(void) {
 #if defined(__APPLE__)
-    return 1 | 2 | 4 | 8 | 16;
+    return 1 | 2 | 4 | 8 | 16 | 32;
 #else
     unsigned long has = getauxval(AT_HWCAP);
-    return (has >> 7 & 1) | (has >> 8 & 1) << 1 | (has >> 3 & 1) << 2 | (has >> 6 & has >> 5 & 1) << 3 | (has >> 20 & 1) << 4;
+    return (has >> 7 & 1) | (has >> 8 & 1) << 1 | (has >> 3 & 1) << 2 | (has >> 6 & has >> 5 & 1) << 3 | (has >> 20 & 1) << 4 | (has >> 4 & 1) << 5;
 #endif
 }
 #elif defined(__x86_64__)
@@ -245,7 +245,7 @@ static uint64_t features(void) {
     if (c >> 27 & 1) __asm__("xgetbv" : "=a"(saves), "=d"(d) : "c"(0)); // The system keeps the whole vector registers.
     int fits = (c >> 28 & c >> 20 & c >> 12 & 1) && (more >> 3 & more >> 5 & more >> 8 & 1) && (own & own >> 5 & 1) && (saves & 6) == 6; // AVX, SSE4.2, FMA; BMI1, AVX2, BMI2; LAHF, LZCNT.
     const char *trust = getenv("LINUX_X64"); // Rosetta runs all this, but does not say so.
-    return fits || (trust && *trust == '1') ? 31 | 256 : 0;
+    return fits || (trust && *trust == '1') ? 1 | 2 | 4 | 8 | 16 | (c >> 1 & 1) << 5 | 256 : 0;
 }
 #else
 static uint64_t features(void) { return 0; }
