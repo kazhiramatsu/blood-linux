@@ -67,6 +67,11 @@ fn Tools.request(t: Tools, state: str) needs { Machine, std.os.Libc } {
     try {
         let q = receive_request(mut buffer)?
         if std.sys.Env.var("BLOOD_ENGINE_TRACE") is .Some(_) { warn("engine: ${q.method} ${q.path}") }
+        if q.negotiates() {
+            if !negotiated(mut buffer)? { return }
+            q = receive_request(mut buffer)?
+            if std.sys.Env.var("BLOOD_ENGINE_TRACE") is .Some(_) { warn("engine: ${q.method} ${q.path}") }
+        }
         server.respond(t, q)?
     } catch {
         Failure { message } => {

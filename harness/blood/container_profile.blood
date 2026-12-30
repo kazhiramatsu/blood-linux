@@ -90,8 +90,9 @@ priv fn profile_imports(revs: [Revision], dir: str) needs { Machine, std.os.Libc
 }
 
 priv fn profile_direct(revs: [Revision], dir: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
+    if suite != "sessions" { profile_imports(revs, dir)? }
     let trials: Vec<(str, u64)> = if suite == "sessions" { [("exec", 41u64)] }
-        else { [("build", 23u64)] }
+        else { [("start", 21u64), ("exec", 5u64), ("build", 9u64)] }
     for (op, count) in trials {
         let samples = [ImageTimes {}, ImageTimes {}]
         let wanted = ""

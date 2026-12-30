@@ -108,7 +108,7 @@ jobs:
         if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections'
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: direct
+          SUITE: cli
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0

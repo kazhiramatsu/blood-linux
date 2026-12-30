@@ -1,9 +1,9 @@
-/// One bounded HTTP request per Unix socket connection. Attach and exec upgrade
+/// One operation per connection, optionally after API negotiation. Attach and exec upgrade
 /// their connection and then use the Docker raw or multiplexed stream protocol.
 namespace harness
 
 struct Request {
-    method: str, path: str, query: Map<str, Vec<str>>, headers: Map<str, str>
+    method: str, path: str, http11: bool, query: Map<str, Vec<str>>, headers: Map<str, str>
     body: Vec<u8> = [], extra: Vec<u8> = []
 }
 
@@ -40,7 +40,7 @@ priv fn request_line(line: str) -> Request fails { Failure } {
         let _ = whole(path[4..n])?
         path = path[n..path.len()].clone()
     }
-    let q = Request { method: parts[0].clone(), path, query: Map.new(), headers: Map.new() }
+    let q = Request { method: parts[0].clone(), path, http11: parts[2] == "HTTP/1.1", query: Map.new(), headers: Map.new() }
     if url.len() == 2 {
         for item in url[1].split("&") {
             let pair = std.text.splitn(item, "=", 2)
@@ -59,9 +59,9 @@ fn write_socket(data: [u8]) needs { std.os.Libc } fails { Failure } {
 
 fn send_text(text: str) needs { std.os.Libc } fails { Failure } { write_socket(std.bytes.of_str(text))? }
 
-priv fn read_more(mut data: std.bytes.Bytes) needs { Machine } fails { Failure } {
+priv fn read_more(mut data: std.bytes.Bytes, timeout: i32 = 60000) needs { Machine } fails { Failure } {
     let watch = Awaited { fd: 0, events: READABLE, happened: 0 }
-    if Kernel.poll(mut watch, 1, 60000) <= 0 { fail bad("HTTP request timed out") }
+    if Kernel.poll(mut watch, 1, timeout) <= 0 { fail bad("HTTP request timed out") }
     let chunk = Vec.zeroed_u8(65536)
     let n = Kernel.read(0, mut chunk, 65536) catch { _ => fail bad("HTTP request read failed") }
     if n == 0 { fail bad("client closed the connection") }
@@ -130,6 +130,20 @@ fn receive_request(mut data: std.bytes.Bytes) -> Request needs { Machine, std.os
     q
 }
 
+/// Only an empty HTTP/1.1 negotiation can precede another operation.
+/// Preserve over-read bytes for the next request, including any upgrade.
+fn Request.negotiates(q: Request) -> bool {
+    q.http11 && q.method == "HEAD" && q.path == "/_ping" && q.body.is_empty() &&
+        !q.headers.contains("connection") && !q.headers.contains("transfer-encoding") &&
+        !q.headers.contains("upgrade") && !q.headers.contains("expect")
+}
+
+fn negotiated(mut buffer: std.bytes.Bytes) -> bool needs { Machine, std.os.Libc } fails { Failure } {
+    send_text("HTTP/1.1 200 OK\r\n${DAEMON}Content-Type: text/plain\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")?
+    if buffer.len() == 0 { read_more(mut buffer, 2000) catch { _ => return false } }
+    true
+}
+
 const API: str = "1.48"
 const DAEMON: str = "API-Version: 1.48\r\nOSType: linux\r\nBuilder-Version: 1\r\nServer: blood-linux\r\n"
 
@@ -165,5 +179,20 @@ test "parse versioned Docker requests with chunked input, repeated tags and esca
         b.push_str("POST /build HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n")
         let rejected = try { let _ = receive_request(mut b)?; false } catch { _ => true }
         assert rejected
+    }
+}
+
+test "a version probe retains exactly one following operation and its upgrade bytes" {
+    provide { Machine, std.os.Libc } {
+        let b = std.bytes.Bytes.new()
+        b.push_str("HEAD /_ping HTTP/1.1\r\nHost: docker\r\n\r\nPOST /v1.47/exec/abc/start HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}stdin")
+        assert receive_request(mut b)?.negotiates()
+        let q = receive_request(mut b)?
+        assert q.path == "/exec/abc/start" && q.body == std.bytes.of_str("{}") && q.extra == std.bytes.of_str("stdin")
+        for line in ["HTTP/1.0", "HTTP/1.1\r\nConnection: close", "HTTP/1.1\r\nUpgrade: tcp"] {
+            let other = std.bytes.Bytes.new()
+            other.push_str("HEAD /_ping $line\r\n\r\n")
+            assert !receive_request(mut other)?.negotiates()
+        }
     }
 }
