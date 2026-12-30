@@ -728,6 +728,28 @@ static int nowhere(void) {
         u32 e = guest_run(&r, 10), want = steps[i].there ? 1 : 2;
         if (e != want) { if (bad++ < 9) printf("nowhere: step %u: event %u, not %u\n", i, e, want); }
     }
+    // The two adjacent pages here have the same TLB index. After a load
+    // has stopped using its slot, a read spanning the boundary must still
+    // return to the emulator. Both pages belong to the test's data array.
+    {
+        u64 boundary = 1ull << 35;
+        map_page(boundary - 4096, DATA, 0xd7);
+        map_page(boundary, DATA + 4096, 0xd7);
+        u32 *code = (u32 *)(m + CODE);
+        code[0] = loads[0]; code[1] = 0xd4000001;
+        wasm2blood_guest_flush(GUEST, GUEST + 4096);
+        regs_t r = {0}; r.sp = STACK;
+        for (int k = 0; k < 9000; k++) {
+            r.pc = GUEST; r.x[1] = k & 1 ? boundary : boundary - 4096;
+            if (guest_run(&r, 10) != 1 || r.pc != GUEST + 4) { printf("nowhere: a mapped load failed\n"); return 1; }
+        }
+        u64 before = handed;
+        r.pc = GUEST; r.x[1] = boundary - 4; done++;
+        if (guest_run(&r, 10) != 1 || handed != before + 1 || r.pc != GUEST) {
+            printf("nowhere: an indexed read spanned two pages\n");
+            bad++;
+        }
+    }
     for (int round = 0; round < 40; round++) {
         for (unsigned i = 0; i < 5 * (sizeof none / 8 + 1) * 2; i++) {
             int writes = i & 1; u64 va = i / 10 < sizeof none / 8 ? none[i / 10] : fixed; u32 *code = (u32 *)(m + CODE);

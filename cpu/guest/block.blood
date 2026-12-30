@@ -464,7 +464,14 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
         put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
         put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
         sub(mut c, mut b.o, T1, va, T1)
-        if size > 1 { add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64()) }
+        if size > 1 {
+            // Adjacent pages can have the same index. A negative offset
+            // must not wrap into the page when we add the last byte.
+            // BIC leaves offsets below 4096 alone. For larger offsets it
+            // keeps the top set bit and prevents carry out of bit 63.
+            put(mut c, mut b.o, 0x8a600000 | T1 << 16 | 12 << 10 | T1 << 5 | T1) // bic T1, T1, T1, lsr #12
+            add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64())
+        }
         put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
     } else {
         // Those of the two halves of the TLB are never mixed: what may be read may not always be written.

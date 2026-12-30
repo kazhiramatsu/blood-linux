@@ -347,7 +347,6 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     store(mut c, mut o, T0, FAILED)
     store(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9000000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
-    let inside = o.at
     load(mut c, mut o, a, ADDRESS)
     put(mut c, mut o, 0xd370fc00 | a << 5 | b) // lsr b, a, #48
     outs[n] = o.at
@@ -378,7 +377,8 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     }
     let there = o.at
     put(mut c, mut o, 0x14000000)
-    let _absent = aim(mut c, absent, o.at)
+    let missing = o.at
+    let _absent = aim(mut c, absent, missing)
     // What is in the first place moves, if there is something.
     put(mut c, mut o, 0xf9400000 | T0 << 5 | T1)
     put(mut c, mut o, 0xd1000400 | T1 << 5 | b)
@@ -450,7 +450,7 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     load(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
     put(mut c, mut o, 0xd61f0000 | T0 << 5)
-    find_pair(mut c, mut o, writes, inside, failed)
+    find_pair(mut c, mut o, writes, missing, failed)
 }
 
 /// rd = the number of the first place in the TLB for the address in `va`. The stack, the heap and the libraries lie far
@@ -485,8 +485,8 @@ priv fn note_entry(mut c: [u32], mut o: Out, va: u32, second: bool) {
     let _full = aim(mut c, full, o.at)
 }
 
-/// Points the slot at the pair for the address in ADDRESS. If the page is not there either, walks on `inside`.
-priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u64) -> u64 {
+/// Points the slot at the pair for the address in ADDRESS. If neither place matches, go straight to the refill.
+priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, missing: u64, failed: u64) -> u64 {
     let a: u32 = 9
     let b: u32 = 10
     let start = o.at
@@ -505,11 +505,18 @@ priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u
         found[i] = o.at
         put(mut c, mut o, 0xb4000000 | T2)
     }
-    // Nowhere yet. The walk fills the first place.
-    place(mut c, mut o, b, a, false)
-    if writes { add_number(mut c, mut o, b, b, 16) }
-    put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b) // str b, [ST, T1]
-    jump(mut c, mut o, inside)
+    // Both checks have already missed. The refill needs the first and
+    // second entries in T0 and T2. The slot points to one half of T0.
+    if writes { add_number(mut c, mut o, T2, b, -16) } else { copy_to(mut c, mut o, T2, b) }
+    place(mut c, mut o, T0, a, false)
+    if writes { add_number(mut c, mut o, b, T0, 16) }
+    let pair = if writes { b } else { T0 }
+    put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | pair)
+    put(mut c, mut o, 0xd370fc00 | a << 5 | b) // lsr b, a, #48
+    let high = o.at
+    put(mut c, mut o, 0xb5000000 | b)
+    let _failed = aim(mut c, high, failed)
+    jump(mut c, mut o, missing)
     for i in 0u64..2u64 { let _found = aim(mut c, found[i], o.at) }
     put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b)
     sub(mut c, mut o, T0, T0, b)
