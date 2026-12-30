@@ -50,7 +50,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { F
     let given = option(words, "--notes") ?? ""
     let notes = if given.is_empty() || given.starts_with("/") { given } else { t.at(given) }
     let out = option(words, "--out") ?? t.at("target/kpi")
-    t.trim()?
+    if command == "setup" || command == "build" && words.len() == 1 || command == "check" || command == "measure" || command == "boots" || command == "translator" || command == "profile" { t.trim()? }
     match command {
         "setup" => t.setup()?
         "build" => {
@@ -68,12 +68,14 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { F
             return verdict(t.try_out()?)
         }
         "exec" => return t.execute(words)?
+        "postgres" => t.postgres()?
+        "serve-process" => { if words.len() != 2 { return 2 }; return serve_process(words[1])? }
         "docker" => {
             let args: Vec<str> = []
             for i in 1..words.len() { args.push(words[i].clone()) }
             return t.docker(args)?
         }
-        "images" | "load" | "save" | "inspect" | "tag" | "rmi" => return t.docker(words)?
+        "pull" | "images" | "load" | "save" | "inspect" | "tag" | "rmi" => return t.docker(words)?
         "run" => {
             if words.len() > 1 { return t.docker(words)? }
             t.require()?

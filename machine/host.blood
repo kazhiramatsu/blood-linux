@@ -2,6 +2,7 @@
 namespace kernel
 
 pub extern service Host {
+    fn initial_pages() -> i32 = "wasm2blood_memory_pages"
     fn switch_to(mut m: [u8], mut g: G, prev: i64, next: i64, is_new: i32, prev_dead: i32) -> i64 = "wasm2blood_switch_to"
     fn args_sizes_get(mut m: [u8], count: i32, size: i32) -> i32 = "wasm2blood_args_sizes_get"
     fn args_get(mut m: [u8], argv: i32, buf: i32) -> i32 = "wasm2blood_args_get"

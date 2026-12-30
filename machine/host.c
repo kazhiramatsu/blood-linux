@@ -45,6 +45,20 @@ static uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v
 static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
+// The kernel sizes guest RAM from memory.size. Memory has already been
+// reserved up to the Wasm maximum. Only the initial visible page count changes.
+int32_t wasm2blood_memory_pages(void) {
+    const char *value = getenv("LINUX_MEMORY_MIB");
+    if (!value || !*value) return 4096;
+    char *end;
+    unsigned long mib = strtoul(value, &end, 10);
+    if (*end || mib < 128 || mib > 4095) {
+        fprintf(stderr, "LINUX_MEMORY_MIB must be between 128 and 4095\n");
+        exit(2);
+    }
+    return (int32_t)(mib * 16);
+}
+
 static uint64_t now(clockid_t id) {
     struct timespec t;
     clock_gettime(id, &t);

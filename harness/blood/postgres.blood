@@ -1,0 +1,113 @@
+/// A database in a real image. Only the client runs on the GitHub runner.
+namespace harness
+
+// Docker Official Image postgres:16-alpine, Linux arm64 manifest.
+const POSTGRES: str = "sha256:0c39272ad29a6727398a3544a91ccdcc54752fd9224c56c9554638a8c02b8fac"
+
+fn pause_ms(ms: i32) needs { Kernel } {
+    let p = Awaited { fd: -1, events: 0, happened: 0 }
+    let _ = Kernel.poll(mut p, 0, ms)
+}
+
+/// An independent session keeps the server running while probes use other
+/// sessions. The arguments live only under the private VM directory.
+fn serve_process(dir: str) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+    let args: Vec<str> = std.json.decode(read_text("$dir/command")?) catch { _ => fail bad("invalid session arguments") }
+    let vm = linux.Machine { socket: "$dir/vm" }
+    let cmd = linux.Command { args, relay: dir.clone() }
+    let code = try { vm.exec(cmd)?.status() } catch { linux.Error { message, status } => { warn("failed: $message"); status } }
+    atomic("$dir/exit", std.bytes.of_str("$code"))?
+    code
+}
+
+priv fn reap_process(child: Child) needs { Machine } {
+    let _ = child.finish(true) catch { _ => return() }
+}
+
+priv fn database_image(store: Store) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
+    let name = "library/postgres@$POSTGRES"
+    store.pull("mirror.gcr.io/$name") catch { _ => store.pull(name)? }
+}
+
+/// Print only database diagnostics. The kernel console and archives never go to CI logs.
+priv fn pg_diagnostics(dir: str) needs { Machine } {
+    let log = bounded("$dir/log", 4194304) ?? []
+    let at = 0u64
+    let lines = std.bytes.Bytes.new()
+    while at + 8 <= log.len() {
+        let n = std.bytes.load_u32_be(log, at + 4).to_u64()
+        at += 8
+        if at + n > log.len() { break }
+        lines.push_bytes(log.view_of()[at..at + n])
+        at += n
+    }
+    let messages = std.text.from_utf8_lossy(lines.view_of()).lines()
+    let from = if messages.len() > 12 { messages.len() - 12 } else { 0 }
+    for i in from..messages.len() {
+        let text = messages[i].trim()
+        if text.is_empty() || text.contains("PASSWORD") || text.contains("password=") { continue }
+        warn("postgres: ${text[0..std.text.floor_char_boundary(text, std.num.min(160, text.len()))]}")
+    }
+}
+
+priv fn host_query(password: str, port: u64, statement: str) -> str needs { Machine } fails { Failure } {
+    let p = program("psql", ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres", "-c", statement.clone()])
+        .set("PGPASSWORD", password).set("PGCONNECT_TIMEOUT", "5").set("PGSSLMODE", "disable")
+    let result = finish(p)?
+    if !result.ok { fail bad("host psql: ${result.err.trim()}") }
+    result.out.trim().clone()
+}
+
+priv fn query_database(c: Container, dir: str, port: u64, password: str) needs { Machine, std.os.Libc } fails { Failure } {
+    let ready = program("pg_isready", ["-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres", "-t", "1"])
+    let start = std.perf.now_ns()
+    while !finish(ready)?.ok {
+        if exists("$dir/exit") { fail bad("PostgreSQL exited during initialization (status ${read_text("$dir/exit")?})") }
+        if std.perf.now_ns() - start > 180000000000 { fail bad("PostgreSQL did not accept TCP connections within 180 seconds") }
+        pause_ms(250)
+    }
+    say("postgres: pg_isready on 127.0.0.1:$port accepted")
+    let result = host_query(password, port, "SELECT current_database(), current_user, current_setting('server_version_num')::int / 10000, inet_server_port();")?
+    if result != "postgres|postgres|16|5432" { fail bad("unexpected PostgreSQL server identity") }
+    say("postgres: TCP session matched database, user, PostgreSQL 16 and guest port 5432")
+    let written = host_query(password, port, "CREATE TABLE probe (id integer PRIMARY KEY, value text NOT NULL); INSERT INTO probe VALUES (1,'blood-linux') RETURNING id;")?
+    if written != "1" { fail bad("database insert failed") }
+    let row = host_query(password, port, "SELECT id, value FROM probe;")?
+    if row != "1|blood-linux" { fail bad("wrong database row after reconnect") }
+    say("postgres: CREATE, INSERT, reconnect and SELECT returned 1|blood-linux")
+    let guest = c.exec(linux.Command {
+        args: ["/usr/local/bin/psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "/var/run/postgresql", "-d", "postgres", "-c", "SELECT count(*) FROM probe WHERE value='blood-linux';"]
+        user: "postgres", dir: "/", timeout_ms: 15000
+    })?
+    if guest.status() != 0 || guest.stdout != std.bytes.of_str("1\n") { fail bad("guest psql did not see the committed row (exit ${guest.status()})") }
+    say("postgres: guest psql also read the committed row over a Unix socket")
+    atomic("$dir/signal", std.bytes.of_str("INT"))?
+    for _ in 0..200 { if exists("$dir/exit") { break }; pause_ms(50) }
+    if (read_text("$dir/exit") ?? "") != "0" { fail bad("PostgreSQL did not shut down cleanly") }
+    say("postgres: clean shutdown")
+}
+
+fn Tools.postgres(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready()?
+    let dir = temporary()?
+    defer discard(dir)
+    let store = Store { root: "$dir/images" }
+    say("postgres: loading postgres:16-alpine for linux/arm64 at $POSTGRES")
+    let image = database_image(store)?
+    say("postgres: ${image.layers.len()} layers verified")
+    let password = linux.hash_text("$dir-${std.perf.now_ns()}")[7..39].clone()
+    let port = 25432u64
+    let cmd = image.spec.command(linux.Command {
+        args: ["postgres", "-c", "shared_buffers=8MB", "-c", "max_connections=10", "-c", "jit=off", "-c", "listen_addresses=*"]
+        env: ["POSTGRES_PASSWORD=$password", "POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale=C"]
+        user: ""
+    }, .None) catch { e => fail runtime_error(e) }
+    let c = t.image_with(dir, image, cmd, Resources { network: "$port:5432", memory_mib: 1024 })?
+    defer c.close()
+    let enter = c.tree.enter(cmd) catch { e => fail runtime_error(e) }
+    write_text("$dir/command", std.json.encode(enter.args))?
+    let child = talk(t.other(["serve-process", dir.clone()])?)?
+    defer reap_process(child)
+    say("postgres: started the image entrypoint in blood-linux")
+    query_database(c, dir, port, password) catch { Failure { message } => { pg_diagnostics(dir); fail bad(message) } }
+}

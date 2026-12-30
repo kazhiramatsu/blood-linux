@@ -1,22 +1,17 @@
-name: Profile
-
-# Where the time goes, for a branch whose name begins with "profile/". The numbers are in the log.
+name: PostgreSQL in blood-linux
 on:
   push:
-    branches: ['profile/**']
-
+    branches: ['profile/postgres']
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
+  group: blood-linux-postgres
+  cancel-in-progress: false
 permissions:
   contents: read
-
 jobs:
-  profile:
-    name: Profile
+  test:
+    name: PostgreSQL 16 Alpine (linux/arm64)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
@@ -26,19 +21,24 @@ jobs:
             target/machine/libkernel.a
             target/machine/kernel.stamp
           key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - name: Install perf
+      - name: Build the guest machine
         run: |
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
-          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-      - run: ./harness.sh build
-      - run: ./harness.sh profile starts
-      # These take their time. The message of the commit asks for them.
-      - name: Each workload
-        if: contains(github.event.head_commit.message, 'workloads')
-        run: for name in loop clock spawn file; do echo "Run ./harness.sh profile $name"; ./harness.sh profile $name; done
-      - name: The order of functions
-        if: contains(github.event.head_commit.message, 'order')
-        timeout-minutes: 3
+          ./harness.sh build > "$RUNNER_TEMP/build.log" 2>&1 || {
+            grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
+            exit 1
+          }
+      - name: PostgreSQL client on the host
         run: |
-          time ./harness.sh profile order
-          echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
+          command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
+          psql --version
+      - name: Start the official image, connect, write, reconnect and read
+        id: postgres
+        continue-on-error: true
+        run: |
+          result=0
+          ./harness.sh postgres > "$RUNNER_TEMP/postgres.log" 2>&1 || result=$?
+          grep -aE '^(postgres|error|failed):' "$RUNNER_TEMP/postgres.log" | cut -c1-200 | tail -40 || true
+          exit "$result"
+      - name: Require a successful round trip
+        if: steps.postgres.outcome != 'success'
+        run: exit 1
