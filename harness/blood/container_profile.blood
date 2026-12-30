@@ -313,6 +313,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     }
     let dir = temporary()?
     defer discard(dir)
+    if suite == "all" { profile_workloads(t, base, dir)? }
     if suite == "workloads" { return profile_workloads(t, base, dir)? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
     let database_only = suite == "postgres" || suite == "connections" || suite == "large"
