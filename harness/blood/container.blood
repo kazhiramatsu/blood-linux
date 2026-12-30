@@ -13,8 +13,8 @@ fn Tools.image_tree(t: Tools, dir: str, tree: linux.Tree, limits: Resources) -> 
     t.boot_image(dir, prepared(tree), limits)?
 }
 
-fn Tools.image_with(t: Tools, dir: str, store: Store, image: linux.Image, cmd: linux.Command, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
-    t.boot_image(dir, store.for_run(image, cmd.dir)?, limits)?
+fn Tools.image_with(t: Tools, dir: str, store: Store, move source: ImageSource, cmd: linux.Command, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
+    t.boot_image(dir, store.for_run(move source, cmd.dir)?, limits)?
 }
 
 priv fn Tools.write_initrd(t: Tools, path: str, dir: str, payload: [u8]) needs { Machine, std.os.Libc } fails { Failure } {
@@ -56,11 +56,11 @@ fn Container.exec(c: Container, cmd: linux.Command) -> linux.Output needs { std.
     c.vm.guest.exec(enter) catch { e => fail runtime_error(e) }
 }
 
-fn Tools.run_image(t: Tools, image: linux.Image, cmd: linux.Command, resources: Resources) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.run_image(t: Tools, move source: ImageSource, cmd: linux.Command, resources: Resources) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
     t.ready()?
     let dir = temporary()?
     defer discard(dir)
-    let container = t.image_with(dir, t.store(), image, cmd, resources)?
+    let container = t.image_with(dir, t.store(), move source, cmd, resources)?
     defer container.close()
     let enter = container.accounts.enter(cmd) catch { e => fail runtime_error(e) }
     process_status(container.vm.guest, enter)
@@ -99,7 +99,7 @@ fn Tools.images_test(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fa
     let cmd = spec.command(linux.Command { args: [], user: "", timeout_ms: 5000 }, .None) catch { e => fail runtime_error(e) }
     // Pin the checked inode, then drop its last tag and cache files before
     // spawning the machine. A path-based reopen would now fail.
-    let p = store.for_run(loaded[0], cmd.dir)?
+    let p = store.for_run(store.header(loaded[0].config.info.id)?, cmd.dir)?
     if p.descriptor() < 0 { Prepared.close(move p); fail bad("image import did not prepare a file") }
     store.delete("blood-test") catch { e => { Prepared.close(move p); fail e } }
     let c = t.boot_image(dir, move p, Resources {})?

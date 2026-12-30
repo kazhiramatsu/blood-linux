@@ -130,9 +130,17 @@ pub fn load_with_files(archive: [u8]) -> (Vec<Image>, Option<Tree>) fails { Erro
 }
 
 pub fn Image.manifest_json(image: Image) -> str {
+    let layers: Vec<Descriptor> = []
+    for b in image.layers { layers.push(b.info.clone()) }
+    manifest_json(image.config.info, layers)
+}
+
+/// A stored image can authenticate its prepared files from the manifest
+/// without allocating all its compressed layers at the same time.
+pub fn manifest_json(config: Descriptor, descriptions: [Descriptor]) -> str {
     let layers: Vec<str> = []
-    for b in image.layers { layers.push(b.info.encode()) }
-    "{\"schemaVersion\":2,\"mediaType\":\"$OCI_MANIFEST\",\"config\":${image.config.info.encode()},\"layers\":[${std.text.join(layers, ",")}]}"
+    for d in descriptions { layers.push(d.encode()) }
+    "{\"schemaVersion\":2,\"mediaType\":\"$OCI_MANIFEST\",\"config\":${config.encode()},\"layers\":[${std.text.join(layers, ",")}]}"
 }
 
 /// Write both the OCI layout and Docker's manifest. Content-addressed paths

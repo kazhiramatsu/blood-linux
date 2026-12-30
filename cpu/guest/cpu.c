@@ -25,7 +25,7 @@ enum { UNIT = 1 };
 
 enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 327680 + PAGES * 1024 };
 enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, NOBODYS = 63, COUNTS = 53248, NEXT_SLOT = COUNTS + 9, SLOTS_READY = COUNTS + 11 };
-enum { STARTS_AT = 327680 }; // Of the tables, as in block.blood. All that is before it has the same size however many pages there are.
+enum { GUARDS_AT = 303104, STARTS_AT = 327680 }; // Of the tables, as in block.blood. All that is before it has the same size however many pages there are.
 
 void wasm2blood_cpu_slots(uint64_t *s, size_t sn, uint64_t count);
 void wasm2blood_cpu_empty(uint64_t *s, size_t sn);
@@ -140,15 +140,7 @@ void wasm2blood_guest_load(int f, uint64_t at) {
     piece p[PIECES];
     pieces(p);
     for (int i = 0; i < PIECES; i++) {
-        if (p[i].size && (i < 3 || head.state == (uint64_t)state) && !take(f, from, p[i], !i)) {
-#if defined(__linux__)
-            // A daemon's temporary directory may be mounted noexec. Failure
-            // to map the first piece leaves all the anonymous mappings intact.
-            if (!i) { close(f); return; }
-#endif
-            perror("translated code");
-            abort();
-        }
+        if (p[i].size && (i < 3 || head.state == (uint64_t)state) && !take(f, from, p[i], !i)) { perror("translated code"); abort(); }
         from += p[i].size;
     }
     close(f);
@@ -156,6 +148,9 @@ void wasm2blood_guest_load(int f, uint64_t at) {
 }
 
 static void take_loaded(void) {
+    // Guard numbers belong to the previous process. The new process may
+    // assign the same numbers to pages containing entirely different code.
+    memset(tables + GUARDS_AT, 0, head.next_page * sizeof *tables);
     state[NEXT_WORD] = head.next_word; state[NEXT_PAGE] = head.next_page; state[NEXT_SLOT] = head.next_slot;
     state[CODE] = head.common; state[WALKS] = head.walks; state[FINDS] = head.finds;
     if (head.state == (uint64_t)state) state[SLOTS_READY] = head.slots; else wasm2blood_cpu_slots(state, STATE_WORDS, head.slots);

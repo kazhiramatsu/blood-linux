@@ -153,16 +153,16 @@ priv fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut ti
     let dir = temporary()?
     defer discard(dir)
     let began = std.perf.now_ns()
-    let image = store.get(name)?
+    let source = store.source(name, "never")?
     let password = linux.hash_text("$dir-${std.perf.now_ns()}")[7..39].clone()
-    let cmd = image.spec.command(linux.Command {
+    let cmd = source.image.spec.command(linux.Command {
         args: pg_command()
         env: ["POSTGRES_PASSWORD=$password", "POSTGRES_INITDB_ARGS=$PG_INIT"]
         user: ""
     }, .None) catch { e => fail runtime_error(e) }
     let resources = Resources { memory_mib: 1024 }
     resources.publish("127.0.0.1:$port:5432")?
-    let c = t.image_with(dir, store, image, cmd, resources)?
+    let c = t.image_with(dir, store, move source, cmd, resources)?
     defer c.close()
     times.mounted.push(elapsed_ms(began))
     let enter = c.accounts.enter(cmd) catch { e => fail runtime_error(e) }
