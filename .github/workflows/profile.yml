@@ -36,9 +36,17 @@ jobs:
         continue-on-error: true
         run: |
           result=0
-          ./harness.sh postgres > "$RUNNER_TEMP/postgres.log" 2>&1 || result=$?
-          grep -aE '^(postgres|error|failed):' "$RUNNER_TEMP/postgres.log" | cut -c1-200 | tail -40 || true
+          ./harness.sh postgres --repeat 5 > "$RUNNER_TEMP/postgres.log" 2>&1 || result=$?
+          grep -aE '^(postgres|error|failed):' "$RUNNER_TEMP/postgres.log" | cut -c1-200 | tail -65 || true
           exit "$result"
       - name: Require a successful round trip
         if: steps.postgres.outcome != 'success'
         run: exit 1
+      - name: Start Alpine from a local image and measure the first output
+        if: always()
+        run: |
+          result=0
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          ./harness.sh image-starts > "$RUNNER_TEMP/start.log" 2>&1 || result=$?
+          grep -aE '^(container|error|failed):' "$RUNNER_TEMP/start.log" |cut -c1-200 |head -12 || true
+          exit "$result"

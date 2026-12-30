@@ -36,11 +36,11 @@ fn Container.exec(c: Container, cmd: linux.Command) -> linux.Output needs { std.
     c.vm.guest.exec(enter) catch { e => fail runtime_error(e) }
 }
 
-fn Tools.run_image(t: Tools, image: linux.Image, cmd: linux.Command) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.run_image(t: Tools, image: linux.Image, cmd: linux.Command, resources: Resources) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
     t.ready()?
     let dir = temporary()?
     defer discard(dir)
-    let container = t.image_machine(dir, image, cmd)?
+    let container = t.image_with(dir, image, cmd, resources)?
     defer container.close()
     let enter = container.tree.enter(cmd) catch { e => fail runtime_error(e) }
     process_status(container.vm.guest, enter)
