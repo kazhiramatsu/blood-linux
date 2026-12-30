@@ -87,6 +87,7 @@ const NOT_BELOW: u32 = 3
 const ZERO: u32 = 4
 const NOT_ZERO: u32 = 5
 const ABOVE: u32 = 7
+const NEGATIVE: u32 = 8
 
 /// An operand: a register, or a place in memory.
 @derive(Copy)
@@ -336,8 +337,8 @@ priv const KEPT: [u32; 6] = [3, 5, 12, 13, 14, 15]
 /// all blocks need it.
 const COMPARED: u64 = 16
 
-/// The code to get in and out. It is the same for all blocks.
-fn common(mut c: [u32]) -> guest.Common {
+/// The code to get in and out. It is the same for all blocks. As in the other translator.
+fn common(mut c: [u32], several: bool) -> guest.Common {
     let o = guest.Out { at: 0 }
     let made = guest.Common {}
     // enter(state, where to go, what T2 is there)
@@ -346,6 +347,13 @@ fn common(mut c: [u32]) -> guest.Common {
     // Greater: C. Less: N. Equal: Z and C. Not to be compared: C and V.
     for i in 0u64..0x46 { bytes(mut c, mut o, match i { 0 => 0x100, 1 => 0x8000, 0x40 => 0x4100, 0x45 => 0x101, _ => 0 }, 2) }
     aim(mut c, over, o.at)
+    if several {
+        made.stops = o.at
+        with_number(mut c, mut o, CMP, true, near(7, guest.KICKED.to_i64() * 8), 0)
+        let on = skip_if(mut c, mut o, ZERO)
+        bytes(mut c, mut o, 0xc3, 1)
+        land(mut c, o, on)
+    }
     for r in KEPT { push(mut c, mut o, r) }
     ins(mut c, mut o, LEA, true, ST, near(7, BIAS))
     copy_to(mut c, mut o, T0, 6)
@@ -354,6 +362,7 @@ fn common(mut c: [u32]) -> guest.Common {
     number(mut c, mut o, 8, FLAG_BITS.to_u64())
     vex(mut c, mut o, PDEP, false, false, T1, T1, reg(8), 0)
     store(mut c, mut o, T1, guest.FLAGS)
+    made.stops = made.stops | o.at << 16
     load(mut c, mut o, LEFT, guest.BUDGET)
     load(mut c, mut o, RUN, guest.RUN_KEPT)
     for r in 0u32..32u32 { if held(r) { load(mut c, mut o, HOME[r], r * 8) } }
@@ -371,6 +380,7 @@ fn common(mut c: [u32]) -> guest.Common {
     store(mut c, mut o, T0, guest.PC)
     store(mut c, mut o, T1, guest.INFO)
     store(mut c, mut o, T2, guest.RESUME)
+    made.stops = made.stops | o.at << 32
     store(mut c, mut o, LEFT, guest.BUDGET)
     store(mut c, mut o, RUN, guest.RUN_KEPT)
     for r in 0u32..32u32 { if held(r) { store(mut c, mut o, HOME[r], r * 8) } }
@@ -396,6 +406,7 @@ fn common(mut c: [u32]) -> guest.Common {
     bytes(mut c, mut o, 0xc3, 1)
     // Loads the vector registers, then goes to T2.
     made.vectors = o.at
+    made.stops = made.stops | o.at << 48
     load(mut c, mut o, T0, guest.VECTORS)
     move_vectors(mut c, mut o, true)
     ins(mut c, mut o, 0x1ae, false, 2, state(CONTROL))
