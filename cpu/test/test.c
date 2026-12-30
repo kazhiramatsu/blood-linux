@@ -865,6 +865,31 @@ static int rewritten(void) {
     if (bad) printf("written code: event %u at %llx, %llu rounds were left, %llu calls got something else, %llu hand-overs\n", e, (unsigned long long)r.pc, (unsigned long long)r.x[1], (unsigned long long)r.x[3], (unsigned long long)(handed - before));
     return bad;
 }
+// Each load replaces its own base, so the translator cannot combine
+// them. A budget of one must exit before any of the loads can fault.
+static int long_budget(void) {
+    u32 *code = (u32 *)(m + CODE);
+    for (int i = 0; i < 768; i++)
+        code[i] = 0xa9400000 | 1 << 15 | 17 << 10 | 16 << 5 | 16; // ldp x16,x17,[x16,#8]
+    code[768] = 0xd4000001;
+    regs_t r = {.pc = GUEST, .sp = STACK};
+    u64 before = handed;
+    if (guest_run(&r, 1) != 1 || r.pc != GUEST || handed != before + 1 || *q(CPU + 24) != 1) {
+        puts("budget: did not reach the emulator at the start of a long block");
+        return 1;
+    }
+    // Test a guest bit branch, then use its patched destination again.
+    code[0] = 0x36000000 | 768 << 5; // tbz w0,#0,target
+    wasm2blood_guest_flush(GUEST, GUEST + 4096);
+    for (int i = 0; i < 2; i++) {
+        r.pc = GUEST;
+        if (guest_run(&r, 2) != 1 || r.pc != GUEST + 768 * 4 || handed != before + 1) {
+            puts("budget: long bit branch missed its destination");
+            return 1;
+        }
+    }
+    return 0;
+}
 // Restoring translations starts with an empty TLB. Exercise a saved
 // load and store with the data now mapped on the guest's first page.
 static int kept_data(int restored) {
@@ -939,6 +964,7 @@ int wasm2blood_test_all(void) {
     for (int i = 0; i < 1024; i++) map_page((u64)m + STACK + i * 4096, STACK + i * 4096, 0xd7);
     map_page(0x3003000, DATA, 0x53);
     int pages = getenv("PAGES") ? atoi(getenv("PAGES")) : 40, bad = 0; const char *only = getenv("ONLY");
+    if (only && *only == 'b') return long_budget();
     if (only && *only == 'g') return kept_guard(getenv("KEEP"), getenv("TAKE"));
     if (only && *only == 'p') { char *argv[20], *t = strdup(getenv("RUN")); int n = 0; for (char *a = strtok(t, "|"); a; a = strtok(NULL, "|")) argv[n++] = a; argv[n] = NULL; double t0 = now();
         // TAKE=file: with the translated code that another run has left there, KEEP=file: leaves it there.

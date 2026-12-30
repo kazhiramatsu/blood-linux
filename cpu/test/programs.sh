@@ -15,6 +15,8 @@ done
 rm -f guard.kept short.kept
 seq 300 > in.txt
 limit() { perl -e 'alarm shift; exec @ARGV' "$@"; } # macOS has no `timeout`.
+# A short budget must still reach the exit at the back of a long translation.
+ONLY=b limit 8 "$T" || { echo "budget: long translation failed"; exit 1; }
 for P in "$S1" "$S2" 'sort|-r' 'sha256sum' 'cksum'; do
   if [ -n "$replay" ]; then want=$(sed -n "$((n/258+1))p" "$replay"); else want=$(REF=1 ONLY=p RUN="$B|$P" $T < in.txt 2>/dev/null | cksum); fi
   [ -z "$record" ] || echo "$want" >> "$record"
