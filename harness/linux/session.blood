@@ -130,7 +130,7 @@ fn Machine.connect(m: Machine, wait_ms: u64) -> std.os.Fd needs { std.os.Libc } 
     fail Error { message: "guest session service did not answer at ${m.socket}" }
 }
 
-priv fn write_fd(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+pub fn write_fd(fd: i32, bytes: [u8]) needs { std.os.Libc } fails { Error } {
     let at = 0u64
     while at < bytes.len() {
         let n = std.os.Libc.write(fd, bytes[at..bytes.len()]) catch {

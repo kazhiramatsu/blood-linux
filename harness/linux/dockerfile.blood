@@ -1,0 +1,253 @@
+/// Dockerfile syntax shared by the command-line builder and the Engine API.
+/// Shell form stays a string until a shell in the image receives it.
+namespace linux
+
+pub struct Instruction { line: u64, op: str, body: str }
+
+pub fn recipe(text: str) -> Vec<Instruction> fails { Error } {
+    if text.len() > 1048576 || text.contains("\0") { fail invalid("invalid or oversized Dockerfile") }
+    let steps: Vec<Instruction> = []
+    let (line, first, body, from) = (0u64, 0u64, "", false)
+    for raw in text.split("\n") {
+        line += 1
+        let s = raw.trim()
+        if s.starts_with("#") || s.is_empty() { continue }
+        if body.is_empty() { first = line }
+        if s.ends_with("\\") && !s.ends_with("\\\\") {
+            body.push(s[0..s.len() - 1])
+            continue
+        }
+        body.push(s)
+        let n = 0u64
+        while n < body.len() && body.byte(n) != ' ' && body.byte(n) != '\t' { n += 1 }
+        let op = std.text.ascii_upper_str(body[0..n].clone())
+        let rest = body[n..body.len()].trim()
+        if rest.is_empty() { fail invalid("Dockerfile:$first: missing $op arguments") }
+        if op == "FROM" { from = true }
+        if !from && op != "ARG" { fail invalid("Dockerfile:$first: expected FROM") }
+        if steps.len() == 1024 { fail invalid("too many Dockerfile instructions") }
+        steps.push(Instruction { line: first, op, body: rest.clone() })
+        body = ""
+    }
+    if !body.is_empty() { fail invalid("unterminated Dockerfile continuation") }
+    if !from { fail invalid("Dockerfile needs FROM") }
+    steps
+}
+
+fn variable_char(c: u8) -> bool { c == '_' || std.text.is_ascii_alnum(c) }
+
+priv fn variable(text: str, mut i: u64, vars: Vec<str>) -> str fails { Error } {
+    let braces = i < text.len() && text.byte(i) == '{'
+    if braces { i += 1 }
+    let start = i
+    while i < text.len() && variable_char(text.byte(i)) { i += 1 }
+    if i == start && !braces { return "$$" }
+    let value = setting(vars, text[start..i]) ?? ""
+    if !braces { return value }
+    if std.text.matches_at(text, i, ":-") || std.text.matches_at(text, i, ":+") {
+        let fallback = text.byte(i + 1) == '-'
+        i += 2
+        let at = i
+        while i < text.len() && text.byte(i) != '}' { i += 1 }
+        if value.is_empty() == fallback { value = text[at..i].clone() }
+    }
+    if i >= text.len() || text.byte(i) != '}' { fail invalid("invalid variable expansion") }
+    i += 1
+    value
+}
+
+fn words_in(text: str, vars: Vec<str>) -> Vec<str> fails { Error } {
+    let words: Vec<str> = []
+    let token = std.bytes.Bytes.new()
+    let (i, quote, started) = (0u64, 0u8, false)
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if quote == 0 && (c == ' ' || c == '\t') {
+            if started { words.push(std.text.from_utf8_lossy(token.view_of())); token.resize(0, 0); started = false }
+            continue
+        }
+        started = true
+        if quote == 0 && (c == 39 || c == '"') { quote = c; continue }
+        if c == quote { quote = 0; continue }
+        if c == '\\' && quote != 39 {
+            if i >= text.len() { fail invalid("dangling backslash") }
+            token.push_byte(text.byte(i))
+            i += 1
+        } else if c == '$' && quote != 39 { token.push_str(variable(text, mut i, vars)?) }
+        else { token.push_byte(c) }
+    }
+    if quote != 0 { fail invalid("unterminated quote") }
+    if started { words.push(std.text.from_utf8_lossy(token.view_of())) }
+    words
+}
+
+priv fn as_list(body: str) -> Vec<str> fails { Error } {
+    let list: Vec<str> = std.json.decode(body) catch { _ => fail invalid("expected a JSON array of strings") }
+    list
+}
+
+pub fn Instruction.command(step: Instruction, spec: Config) -> Vec<str> fails { Error } {
+    if step.body.starts_with("[") { return as_list(step.body)? }
+    if step.op == "SHELL" { fail invalid("SHELL requires a JSON array") }
+    let shell = if spec.shell.is_empty() { ["/bin/sh", "-c"] } else { spec.shell.clone() }
+    shell.push(step.body.clone())
+    shell
+}
+
+pub fn Instruction.base(step: Instruction, vars: Vec<str>) -> (str, str) fails { Error } {
+    let words = words_in(step.body, vars)?
+    let i = 0u64
+    if !words.is_empty() && words[0].starts_with("--platform=") {
+        if words[0] != "--platform=linux/arm64" && words[0] != "--platform=linux/arm64/v8" { fail invalid(PLATFORM) }
+        i = 1
+    }
+    if words.len() == i + 1 { return (words[i].clone(), "") }
+    if words.len() == i + 3 && std.text.ascii_upper_str(words[i + 1]) == "AS" {
+        return (words[i].clone(), words[i + 2].clone())
+    }
+    fail invalid("expected FROM image [AS name]")
+}
+
+pub fn Instruction.argument(step: Instruction, mut vars: Vec<str>, supplied: Vec<str>, inherited: Vec<str>) fails { Error } {
+    let fields = words_in(step.body, vars)?
+    if fields.is_empty() { fail invalid("empty ARG") }
+    for field in fields {
+        let parts = std.text.splitn(field, "=", 2)
+        let key = parts[0].clone()
+        if key.is_empty() { fail invalid("invalid ARG") }
+        for i in 0..key.len() { if !variable_char(key.byte(i)) { fail invalid("invalid argument name") } }
+        let default: Option<str> = if parts.len() == 2 { .Some(parts[1].clone()) } else { setting(inherited, key) }
+        let value = setting(supplied, key) ?? (default ?? "")
+        set_env(mut vars, "$key=$value")?
+    }
+}
+
+pub fn environment(args: Vec<str>, env: Vec<str>) -> Vec<str> fails { Error } {
+    let result = args.clone()
+    for v in env { set_env(mut result, v)? }
+    result
+}
+
+fn image_path(base: str, path: str) -> str fails { Error } {
+    if path.is_empty() || path.contains("\0") { fail invalid("empty or invalid path") }
+    let full = if path.starts_with("/") { path.clone() } else { "$base/$path" }
+    let normal = ""
+    for piece in full.split("/") {
+        if piece.is_empty() || piece == "." { continue }
+        if piece == ".." { normal = directory(normal); continue }
+        normal = join(normal, piece)
+    }
+    "/${relative(normal)?}"
+}
+
+fn put_property(old: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let next = std.json.object()
+    if old is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { next.push(keys[i], values[i]) }
+        }
+    }
+    next.push(key, value)
+    next.finish()
+}
+
+priv fn assignments(parts: Vec<str>) -> Vec<str> fails { Error } {
+    if parts.is_empty() { fail invalid("missing assignment") }
+    if parts[0].contains("=") { return parts.clone() }
+    if parts.len() < 2 { fail invalid("expected KEY=VALUE") }
+    let value = parts[1].clone()
+    for i in 2..parts.len() { value.push(" ${parts[i]}") }
+    ["${parts[0]}=$value"]
+}
+
+/// Update image metadata. An explicit ENTRYPOINT clears only an inherited CMD.
+pub fn Instruction.configure(step: Instruction, mut spec: Config, vars: Vec<str>, mut own_cmd: bool) fails { Error } {
+    match step.op {
+        "CMD" => { spec.cmd = step.command(spec)?; own_cmd = true }
+        "ENTRYPOINT" => {
+            spec.entrypoint = step.command(spec)?
+            if !own_cmd { spec.cmd = [] }
+        }
+        "SHELL" => {
+            let shell = step.command(spec)?
+            if shell.is_empty() { fail invalid("empty shell") }
+            spec.shell = shell
+        }
+        "ENV" => for pair in assignments(words_in(step.body, vars)?)? { set_env(mut spec.env, pair)? }
+        "LABEL" => for pair in assignments(words_in(step.body, vars)?)? {
+            let split = std.text.splitn(pair, "=", 2)
+            if split.len() != 2 { fail invalid("expected LABEL key=value") }
+            spec.labels = put_property(spec.labels, split[0], .Str { value: split[1].clone() })
+        }
+        "WORKDIR" | "USER" | "STOPSIGNAL" => {
+            let parts = words_in(step.body, vars)?
+            if parts.len() != 1 || parts[0].is_empty() { fail invalid("expected one ${step.op} argument") }
+            if step.op == "USER" { spec.user = parts[0].clone() }
+            else if step.op == "WORKDIR" { spec.workdir = image_path(spec.workdir, parts[0])? }
+            else { spec.stop_signal = parts[0].clone() }
+        }
+        "EXPOSE" => for arg in words_in(step.body, vars)? {
+            let pair = arg.split("/")
+            let port = std.num.parse_u64(pair[0]) ?? 0
+            let proto = if pair.len() == 1 { "tcp" } else { pair[1].clone() }
+            if port == 0 || port > 65535 || pair.len() > 2 || (proto != "tcp" && proto != "udp" && proto != "sctp") { fail invalid("invalid exposed port") }
+            spec.ports = put_property(spec.ports, "$port/$proto", std.json.object().finish())
+        }
+        "VOLUME" => {
+            let dirs = if step.body.starts_with("[") { as_list(step.body)? } else { words_in(step.body, vars)? }
+            for dir in dirs { spec.volumes = put_property(spec.volumes, image_path("/", dir)?, std.json.object().finish()) }
+        }
+        _ => fail invalid("unsupported Dockerfile instruction: ${step.op}")
+    }
+}
+
+pub struct CopySpec {
+    stage: str = ""
+    owner: str = ""
+    mode: Option<u64> = .None
+    sources: Vec<str> = []
+    destination: str = ""
+    directory: bool = false
+    unpack: bool = false
+}
+
+pub fn Instruction.copy_spec(step: Instruction, base: str, vars: Vec<str>) -> CopySpec fails { Error } {
+    let copy = CopySpec { unpack: step.op == "ADD" }
+    let rest = step.body.clone()
+    while rest.starts_with("--") {
+        let n = 0u64
+        while n < rest.len() && rest.byte(n) != ' ' && rest.byte(n) != '\t' { n += 1 }
+        let opts = words_in(rest[0..n], vars)?
+        if opts.len() != 1 { fail invalid("invalid COPY option") }
+        let pair = std.text.splitn(opts[0], "=", 2)
+        if pair.len() != 2 || pair[1].is_empty() { fail invalid("expected --option=value") }
+        match pair[0] {
+            "--from" => copy.stage = pair[1].clone()
+            "--chown" => copy.owner = pair[1].clone()
+            "--chmod" => {
+                let mode = 0u64
+                for i in 0..pair[1].len() {
+                    let c = pair[1].byte(i)
+                    if c < '0' || c > '7' || i > 3 { fail invalid("expected an octal mode") }
+                    mode = mode * 8 + (c - '0').to_u64()
+                }
+                copy.mode = .Some(mode)
+            }
+            _ => fail invalid("unsupported COPY option: ${pair[0]}")
+        }
+        rest = rest[n..rest.len()].trim().clone()
+    }
+    let parts = if rest.starts_with("[") { as_list(rest)? } else { words_in(rest, vars)? }
+    if parts.len() < 2 { fail invalid("COPY and ADD require a source and destination") }
+    let dest = parts[parts.len() - 1].clone()
+    copy.destination = image_path(base, dest)?
+    copy.directory = dest.ends_with("/") || dest == "." || dest.ends_with("/.")
+    for i in 0..parts.len() - 1 {
+        if parts[i].contains("://") { fail invalid("remote ADD is unsupported") }
+        let src = std.text.trim_matches(parts[i], "/")
+        if parts[i].is_empty() { fail invalid("empty COPY source") }
+        copy.sources.push(relative(src)?)
+    }
+    copy
+}

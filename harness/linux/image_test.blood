@@ -57,3 +57,11 @@ test "user and group selection uses only the image's files" {
     let unknown = try { let _ = tree.enter(Command { args: ["true"], dir: "/", user: "nobody" })?; false } catch { _ => true }
     assert unknown
 }
+
+test "containerd needs the full image name and the tag in different annotations" {
+    let archive = Archive.read(sample_image()?.save()?)?
+    let index = json(archive.get("index.json")?)?
+    let notes = field_of(at(field_of(index, "manifests"), 0), "annotations")
+    assert text_of(notes, "io.containerd.image.name") == "docker.io/library/test:latest"
+    assert text_of(notes, "org.opencontainers.image.ref.name") == "latest"
+}

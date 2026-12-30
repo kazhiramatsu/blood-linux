@@ -108,10 +108,12 @@ fn Tools.try_out(t: Tools) -> Vec<str> needs { Machine, std.os.Libc } fails { Fa
     t.boots(mut r)?
     t.sessions(mut r)?
     t.images_test(mut r)?
+    t.build_checks(mut r)?
     let failed: Vec<str> = []
     if r.number("boots.failed") != .Some(0.0) { failed.push("boots") }
     if r.number("sessions.failed") != .Some(0.0) { failed.push("guest sessions") }
     if r.number("images.failed") != .Some(0.0) { failed.push("images") }
+    if r.number("dockerfile.failed") != .Some(0.0) { failed.push("Dockerfile") }
     if t.processes()? != 0 { failed.push("processes in a snapshot") }
     failed
 }
@@ -126,6 +128,7 @@ fn Tools.measure_all(t: Tools, notes: str) -> Results needs { Machine, std.os.Li
     t.boots(mut r)?
     t.sessions(mut r)?
     t.images_test(mut r)?
+    t.build_checks(mut r)?
     let others = t.others()?
     t.starts(others, mut r)?
     t.work(others, mut r)?

@@ -1,0 +1,44 @@
+namespace linux
+
+test "Dockerfile resolves ARG, quotes, continuations and the two command forms" {
+    let steps = recipe("# header\nARG BASE=scratch\nFROM $$BASE AS builder\nENV A='x y' \\\n B=\"hello world\"\nWORKDIR /opt/app\nWORKDIR ../dst\nCMD [\"echo\",\"$$A\"]\nENTRYPOINT echo $$A\n")?
+    let args: Vec<str> = []
+    steps[0].argument(mut args, ["BASE=example"], [])?
+    let (base, stage) = steps[1].base(args)?
+    assert base == "example" && stage == "builder"
+    let spec = Config {}
+    let cmd = false
+    for i in 2..steps.len() { steps[i].configure(mut spec, args, mut cmd)? }
+    assert spec.env == ["A=x y", "B=hello world"] && spec.workdir == "/opt/dst"
+    assert spec.cmd == ["echo", "$$A"] && spec.entrypoint == ["/bin/sh", "-c", "echo $$A"]
+    assert words_in("$${A:-hello} $${B:+yes} $${C:-value}", spec.env)? == ["x y", "yes", "value"]
+    assert (recipe("RUN echo bad") ?? []).is_empty()
+    assert (recipe("FROM scratch\nCMD x \\") ?? []).is_empty()
+}
+
+test "COPY respects ignore rules, permissions and directories" {
+    let src = Tree.unpack(sample_layer()?)?
+    let spec = Instruction { line: 1, op: "COPY", body: "--chown=9:8 --chmod=0751 etc /target/" }.copy_spec("/", [])?
+    let dest = Tree.empty()
+    let changes = spec.layer_from(src, dest, ignore("etc/sub")?)?
+    dest.apply(move changes)?
+    assert dest.text("target/old") == "old" && !dest.has("target/sub/lower")
+    let file = dest.files.get("target/old")?
+    assert file.uid == 9 && file.gid == 8 && file.mode == 489
+    let unsafe = Instruction { line: 2, op: "COPY", body: "../private /leak" }
+    let rejected = try { let _ = unsafe.copy_spec("/", [])?; false } catch { _ => true }
+    assert rejected
+}
+
+test "RUN diff represents deletions and additions without copying unchanged files" {
+    let base = Tree.unpack(sample_layer()?)?
+    assert base.changes(sample_layer()?)?.is_empty()
+    let tar = Tar {}
+    let name = std.text.repeat("a", 128)
+    tar.file("etc/new", [123u8], 384)?
+    tar.file(name, [], 420)?
+    let changes = base.changes(tar.finish())?
+    let next = Tree.unpack(sample_layer()?)?
+    next.apply(move changes)?
+    assert next.has("etc/new") && next.has(name) && !next.has("etc/old") && !next.has("usr/bin/keep") && !next.has("bin")
+}

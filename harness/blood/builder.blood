@@ -1,0 +1,217 @@
+namespace harness
+
+struct BuildOptions {
+    tags: Vec<str> = [], args: Vec<str> = []
+    target: str = "", file: str = ""
+    quiet: bool = false
+}
+
+struct Builder {
+    options: BuildOptions
+    stages: Vec<linux.Image> = []
+    index: Map<str, u64>
+    global: Vec<str> = ["BUILDPLATFORM=linux/arm64", "TARGETPLATFORM=linux/arm64", "TARGETOS=linux", "TARGETARCH=arm64"]
+    args: Vec<str> = []
+    own_cmd: bool = false
+    selected: bool = false
+}
+
+priv fn Builder.begin(mut b: Builder, store: Store, step: linux.Instruction) needs { Machine } fails { Failure } {
+    let (base, alias) = step.base(b.global) catch { e => fail runtime_error(e) }
+    let n = b.stages.len()
+    if !alias.is_empty() && (b.index.contains(alias) || (std.num.parse_u64(alias) ?? n + 1) <= n) {
+        fail Failure { message: "duplicate or numeric stage name: $alias" }
+    }
+    let image = if base == "scratch" { linux.Image.new(linux.Config {}, [], []) }
+        else if b.index.lookup(base) is .Some(i) { b.stages[i].clone() }
+        else { store.get(base)? }
+    b.index.insert("$n", n)
+    if !alias.is_empty() { b.index.insert(alias.clone(), n) }
+    b.selected = !b.options.target.is_empty() && (alias == b.options.target || "$n" == b.options.target)
+    b.stages.push(move image)
+    b.own_cmd = false
+    b.args = []
+}
+
+priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, env: Vec<str>, quiet: bool) -> Vec<u8> needs { Machine, std.os.Libc } fails { Failure } {
+    if step.body.starts_with("--") { fail Failure { message: "BuildKit RUN options are unsupported" } }
+    let command = step.command(image.spec) catch { e => fail runtime_error(e) }
+    let dir = if image.spec.workdir.is_empty() { "/" } else { image.spec.workdir.clone() }
+    let cmd = linux.Command { args: command, user: image.spec.user.clone(), dir, env: env.clone(), stream: !quiet, max_output: if quiet { 16777216 } else { 0 } }
+    t.ready()?
+    let tmp = temporary()?
+    defer discard(tmp)
+    let c = t.image_machine(tmp, image, cmd)?
+    defer c.close()
+    let done = c.exec(cmd)?
+    if done.status() != 0 { fail Failure { message: "RUN exited with status ${done.status()}" } }
+    // Remove guest-only mounts before taking the diff. File names never cross a shell.
+    let snapshot = c.vm.guest.exec(linux.Command {
+        args: ["/bin/sh", "-ec", "for d in sys proc dev; do umount /image/$$d; done; cd /image; exec /bin/tar -cf - ."]
+        timeout_ms: 120000, max_output: 536870912
+    }) catch { e => fail runtime_error(e) }
+    if snapshot.status() != 0 { fail Failure { message: "cannot collect the RUN filesystem (exit ${snapshot.status()})" } }
+    c.tree.changes(snapshot.stdout) catch { e => fail runtime_error(e) }
+}
+
+priv fn Builder.copy_layer(b: Builder, step: linux.Instruction, vars: Vec<str>, ctx: Context) -> Vec<u8> fails { Failure } {
+    let n = b.stages.len() - 1
+    try {
+        let spec = step.copy_spec(b.stages[n].spec.workdir, vars)?
+        let target = b.stages[n].files()?
+        if spec.stage.is_empty() { return spec.layer_from(ctx.files, target, ctx.ignore)? }
+        let .Some(index) = b.index.lookup(spec.stage) else { fail Failure { message: "unknown COPY stage: ${spec.stage}" } }
+        if index >= n { fail Failure { message: "COPY --from may reference only a previous stage" } }
+        let src = b.stages[index].files()?
+        spec.layer_from(src, target, linux.Ignore {})?
+    } catch { linux.Error { message, .. } => fail Failure { message }, _ => ? }
+}
+
+priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step: linux.Instruction) needs { Machine, std.os.Libc } fails { Failure } {
+    if step.op == "FROM" { b.begin(store, step)?; return }
+    if step.op == "ARG" {
+        if b.stages.is_empty() { step.argument(mut b.global, b.options.args, []) catch { e => fail runtime_error(e) } }
+        else { step.argument(mut b.args, b.options.args, b.global) catch { e => fail runtime_error(e) } }
+        return
+    }
+    if b.stages.is_empty() { fail Failure { message: "expected FROM" } }
+    let n = b.stages.len() - 1
+    let env = linux.environment(b.args, b.stages[n].spec.env) catch { e => fail runtime_error(e) }
+    let changes = match step.op {
+        "RUN" => t.run_layer(step, b.stages[n], env, b.options.quiet)?
+        "ADD" | "COPY" => b.copy_layer(step, env, ctx)?
+        _ => {
+            step.configure(mut b.stages[n].spec, env, mut b.own_cmd) catch { e => fail runtime_error(e) }
+            if step.op != "WORKDIR" { return }
+            let tree = b.stages[n].files() catch { e => fail runtime_error(e) }
+            tree.workdir(b.stages[n].spec.workdir) catch { e => fail runtime_error(e) }
+        }
+    }
+    b.stages[n].add_layer(move changes) catch { e => fail runtime_error(e) }
+}
+
+fn Tools.build_context(t: Tools, store: Store, ctx: Context, options: BuildOptions) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
+    let steps = linux.recipe(ctx.recipe) catch { e => fail runtime_error(e) }
+    let b = Builder { options: options.clone(), index: Map.new() }
+    for i in 0..steps.len() {
+        let step = steps[i].clone()
+        if b.selected && step.op == "FROM" { break }
+        if !options.quiet { warn("Step ${i + 1}/${steps.len()}  ${step.op} (line ${step.line})") }
+        b.apply(t, store, ctx, step) catch { Failure { message } => fail Failure { message: "Dockerfile:${step.line}: $message" } }
+    }
+    if !b.selected && !options.target.is_empty() { fail Failure { message: "unknown target stage: ${options.target}" } }
+    let final = b.stages.pop() catch { _ => fail Failure { message: "no final image" } }
+    let image = final.built(options.tags)
+    // Only publish tags after all steps and the complete layer chain validate.
+    let _ = image.files() catch { e => fail runtime_error(e) }
+    store.put(image)?
+    image
+}
+
+fn Tools.build_dockerfile(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+    let options = BuildOptions {}
+    let (path, i) = ("", 1u64)
+    while i < words.len() {
+        let arg = next_word(words, mut i)?
+        match arg {
+            "-t" | "--tag" => options.tags.push(ref_of(next_word(words, mut i)?)?.name())
+            "-f" | "--file" => options.file = next_word(words, mut i)?
+            "-q" | "--quiet" => options.quiet = true
+            "--target" => options.target = next_word(words, mut i)?
+            "--platform" => check_platform(next_word(words, mut i)?)?
+            "--build-arg" => {
+                let given = next_word(words, mut i)?
+                let value = if given.contains("=") { given.clone() } else { "$given=${std.sys.Env.var(given) ?? ""}" }
+                linux.set_env(mut options.args, value) catch { e => fail runtime_error(e) }
+            }
+            "--no-cache" => ()
+            _ => {
+                if arg != "-" && arg.starts_with("-") { fail Failure { message: "unknown build option: $arg" } }
+                if !path.is_empty() { fail Failure { message: "build needs just one build context" } }
+                path = arg.clone()
+            }
+        }
+    }
+    if path.is_empty() { fail Failure { message: "docker build needs a directory or - for stdin" } }
+    let ctx = if path == "-" {
+        let input = read_input("-")?
+        if input.len() >= 512 && std.text.from_utf8_lossy(input.view_of()[257..262]) == "ustar" ||
+            input.len() > 2 && std.bytes.load_u16_le(input, 0) == 0x8b1f { tar_context(input, options.file)? }
+        else {
+            let source = std.text.from_utf8(input) catch { _ => fail Failure { message: "expected a Dockerfile or tar archive on stdin" } }
+            Context { recipe: source, files: linux.Tree.empty(), ignore: linux.Ignore {} }
+        }
+    } else { local_context(host_path(path), options.file)? }
+    let image = t.build_context(t.store(), ctx, options)?
+    say(image.config.info.id)
+    0
+}
+
+/// Check RUN, its deletions and the transfer of just the requested files to a
+/// scratch stage. The only executable in the final stage is /cat.
+fn Tools.build_checks(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fails { Failure } {
+    let dir = temporary()?
+    defer discard(dir)
+    let store = Store { root: "$dir/store" }
+    let base = t.test_image()?
+    store.put(base)?
+    let root = "$dir/src"
+    make_dir(root)?
+    write_text("$root/Dockerfile", "FROM blood-test AS make\nUSER 0:0\nWORKDIR /work\nARG WORD\nCOPY . .\nRUN test ! -e hidden && echo \"$$WORD $$(cat data)\" > generated && rm /message\nRUN [\"sh\", \"-c\", \"test ! -e /message && test -s generated\"]\nFROM scratch\nCOPY --from=make /bin/busybox /cat\nCOPY --from=make /work/generated /answer\nUSER 123:45\nENTRYPOINT [\"/cat\"]\nCMD [\"/answer\"]\n")?
+    write_text("$root/data", "world\n")?
+    write_text("$root/hidden", "excluded\n")?
+    write_text("$root/.dockerignore", "hidden\n")?
+    let ctx = local_context(root, "")?
+    let options = BuildOptions { tags: ["built:test"], args: ["WORD=hello"], quiet: true }
+    let image = t.build_context(store, ctx, options)?
+    let saved = store.get("built:test")?
+    let files = saved.files() catch { e => fail runtime_error(e) }
+    let cmd = saved.spec.command(linux.Command { args: [], user: "", timeout_ms: 5000 }, .None) catch { e => fail runtime_error(e) }
+    let local = "$dir/run"
+    make_dir(local)?
+    let c = t.image_machine(local, saved, cmd)?
+    defer c.close()
+    let output = c.exec(cmd)?
+    let failed = 0u64
+    if output.status() != 0 || output.stdout != std.bytes.of_str("hello world\n") || !output.stderr.is_empty() {
+        failed += 1
+        warn("failed: Dockerfile command (exit ${output.status()})")
+    }
+    if files.has("bin/busybox") || files.has("message") || files.has("work/data") || files.has("hidden") || linux.setting(saved.spec.env, "WORD") is .Some(_) {
+        failed += 1
+        warn("failed: Dockerfile stage isolation")
+    }
+    let broken = Context { recipe: "FROM blood-test\nUSER 0\nRUN exit 17\n", files: linux.Tree.empty(), ignore: linux.Ignore {} }
+    let refused = try { let _ = t.build_context(store, broken, options)?; false } catch { Failure { message } => message.contains("status 17") }
+    if !refused || store.resolve("built:test")? != .Some(image.config.info.id.clone()) {
+        failed += 1
+        warn("failed: failed build replaced a tag or lost the exit status")
+    }
+    say("dockerfile: $failed of 3 failed")
+    r.set("dockerfile.failed", failed.to_f64())
+}
+
+test "build a tagged scratch image and reload its metadata and layers" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let t = Tools { root: dir.clone(), width: 1 }
+        let store = Store { root: "$dir/store" }
+        let layer = linux.Tar {}
+        layer.file("etc/old", std.bytes.of_str("old"), 420)?
+        let ctx = Context {
+            recipe: "FROM scratch AS base\nCOPY etc/ /app/\nFROM scratch\nCOPY --from=base /app/old /data\nARG TEST=1\nENV VALUE=$$TEST\nCMD [\"/data\"]\n"
+            files: linux.Tree.unpack(layer.finish())?, ignore: linux.Ignore {}
+        }
+        let image = t.build_context(store, ctx, BuildOptions { tags: ["scratch-test:one"], args: ["TEST=123"], quiet: true })?
+        store.tag(image.config.info.id, "second")?
+        store.delete("scratch-test:one")?
+        let saved = store.get("second")?
+        assert saved.config.info.id == image.config.info.id && saved.spec.env == ["VALUE=123"] && saved.tags == ["second:latest"]
+        assert saved.files()?.document("data")? == "old" && !saved.files()?.has("app/old")
+        let loaded = linux.load(saved.save()?)?
+        assert loaded[0].config.info.id == image.config.info.id && loaded[0].tags == saved.tags
+        store.delete("second")?
+        assert store.resolve("second")? is .None
+    }
+}

@@ -8,6 +8,8 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   translator                       build only the translator of the guest's code
   network                          test the network, without a kernel
   boots                            boot the machine many times, and try its disks, its network and its snapshots
+  docker COMMAND                   load, save, inspect and run Linux images (docker help for options)
+  run [OPTIONS] IMAGE [ARG...]     run an image in a fresh machine
   run                              boot to a shell on this terminal
   exec [OPTIONS] PROGRAM [ARG...]  run a command in a fresh machine (-i, -t, -u USER, -w DIR, -e KEY=VALUE)
   check [--notes DIR]              types, lints, and the guest's processor against the host's. On ARM, DIR gets what the
@@ -52,6 +54,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { F
     match command {
         "setup" => t.setup()?
         "build" => {
+            if words.len() > 1 { return t.docker(words)? }
             t.require()?
             t.build_machine()?
             say("ready: ${t.machine()}")
@@ -65,7 +68,14 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { F
             return verdict(t.try_out()?)
         }
         "exec" => return t.execute(words)?
+        "docker" => {
+            let args: Vec<str> = []
+            for i in 1..words.len() { args.push(words[i].clone()) }
+            return t.docker(args)?
+        }
+        "images" | "load" | "save" | "inspect" | "tag" | "rmi" => return t.docker(words)?
         "run" => {
+            if words.len() > 1 { return t.docker(words)? }
             t.require()?
             t.build_machine()?
             return if hand_over(t.new_machine())? { 0 } else { 1 }

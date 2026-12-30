@@ -52,7 +52,7 @@ priv fn Archive.oci(a: Archive, doc: std.json.Value, inherited: str, depth: u64,
         if !arm64(json(cfg.bytes)?) { continue }
         let image = Image.from_config(move cfg)?
         image.source = d.id.clone()
-        if !tag.is_empty() { image.tags.push(tag.clone()) }
+        if !tag.is_empty() { image.tags.push(reference(tag)?.name()) }
         for desc in m.layers { image.layers.push(a.read_blob(desc)?) }
         keep(mut result, move image)
     }

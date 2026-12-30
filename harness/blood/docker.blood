@@ -1,0 +1,126 @@
+namespace harness
+
+const DOCKER_USAGE: str = "usage: ./harness.sh docker COMMAND
+  build [-t NAME] [-f FILE] DIR    build a Dockerfile (supports --build-arg and --target)
+  load [-i FILE]                   import a docker save or OCI tar archive
+  save [-o FILE] IMAGE             export an image to a tar archive
+  images                           list local images
+  inspect IMAGE                    show the image configuration
+  tag IMAGE NEW_NAME               add or replace a tag
+  rmi IMAGE                        remove a tag or image
+  run [OPTIONS] IMAGE [ARG...]     run an image in a fresh Linux guest
+
+Run options include -e KEY=VALUE, -w DIR, -u USER[:GROUP], -i, -t, --entrypoint PATH,
+--platform linux/arm64, --timeout-ms N and --max-output BYTES."
+
+fn check_platform(value: str) fails { Failure } {
+    if value != "linux/arm64" && value != "linux/arm64/v8" { fail Failure { message: "only linux/arm64 is supported" } }
+}
+
+fn read_input(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Failure } {
+    if path != "-" { return bounded(host_path(path), 536870912)? }
+    let data: Vec<u8> = []
+    let buf = Vec.zeroed_u8(65536)
+    while true {
+        let n = std.os.Libc.read(0, mut buf) catch { e => { if e.code == std.os.EINTR { continue }; fail Failure { message: "reading stdin: ${e.message()}" } } }
+        if n == 0 { break }
+        if data.len() + n.to_u64() > 536870912 { fail Failure { message: "image archive too large" } }
+        data.push_bytes(buf.view_of()[0..n.to_u64()])
+    }
+    data
+}
+
+fn Tools.archive_io(t: Tools, words: Vec<str>) needs { Machine, std.os.Libc } fails { Failure } {
+    let loading = words[0] == "load"
+    let (i, path, image) = (1u64, "-", "")
+    while i < words.len() {
+        let word = next_word(words, mut i)?
+        if (loading && (word == "-i" || word == "--input")) || (!loading && (word == "-o" || word == "--output")) {
+            path = next_word(words, mut i)?
+        } else if word == "--platform" { check_platform(next_word(words, mut i)?)? }
+        else if !word.starts_with("-") && !loading && image.is_empty() { image = word.clone() }
+        else { fail Failure { message: "unexpected argument: $word" } }
+    }
+    let store = t.store()
+    if loading {
+        let raw = read_input(path)?
+        let items = linux.load(raw) catch { e => fail runtime_error(e) }
+        for item in items {
+            store.put(item)?
+            if item.tags.is_empty() { say("Loaded image ID: ${item.config.info.id}") }
+            for tag in item.tags { say("Loaded image: $tag") }
+        }
+    } else {
+        if image.is_empty() { fail Failure { message: "save needs an image" } }
+        let stored = store.get(image)?
+        let data = stored.save() catch { e => fail runtime_error(e) }
+        if path == "-" { linux.write_fd(1, data) catch { e => fail runtime_error(e) } }
+        else { atomic(host_path(path), data)? }
+    }
+}
+
+fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+    let i = 1u64
+    let options = linux.Command { args: [], user: "", stream: true }
+    let entry: Option<Vec<str>> = .None
+    while i < words.len() && words[i].starts_with("-") {
+        let word = next_word(words, mut i)?
+        if word == "--" { break }
+        if process_flag(mut options, word, words, mut i)? { continue }
+        match word {
+            "--rm" => ()
+            "--platform" => check_platform(next_word(words, mut i)?)?
+            "--entrypoint" => {
+                let value = next_word(words, mut i)?
+                entry = if value.is_empty() { .Some([]) } else { .Some([value]) }
+            }
+            _ => fail Failure { message: "unknown run option: $word" }
+        }
+    }
+    if i >= words.len() { fail Failure { message: "run needs an image name" } }
+    let reference = next_word(words, mut i)?
+    for j in i..words.len() { options.args.push(words[j].clone()) }
+    let image = t.store().get(reference)?
+    let cmd = image.spec.command(options, entry) catch { e => fail runtime_error(e) }
+    t.run_image(image, cmd)?
+}
+
+fn Tools.docker(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+    if words.is_empty() || words[0] == "help" || words[0] == "--help" { say(DOCKER_USAGE); return 0 }
+    let store = t.store()
+    match words[0] {
+        "build" => return t.build_dockerfile(words)?
+        "load" | "save" => t.archive_io(words)?
+        "images" => {
+            say("IMAGE ID       SIZE (bytes)  TAGS")
+            let refs = store.refs()?
+            let tags = refs.keys()
+            tags.sort()
+            for id in names("${store.root}/manifests") {
+                if !linux.valid_digest(id) { continue }
+                let (_, m) = store.metadata(id)?
+                let size = m.config.size
+                for layer in m.layers { size += layer.size }
+                let own: Vec<str> = []
+                for tag in tags { if refs.lookup(tag) == .Some(id.clone()) { own.push(tag.clone()) } }
+                say("${id[7..19]}   $size  ${std.text.join(own, ", ")}")
+            }
+        }
+        "inspect" => {
+            if words.len() != 2 { fail Failure { message: "inspect needs an image" } }
+            say("[${describe(store.get(words[1])?)}]")
+        }
+        "tag" => {
+            if words.len() != 3 { fail Failure { message: "tag needs an image and a tag" } }
+            let .Some(id) = store.resolve(words[1])? else { fail Failure { message: "no such image: ${words[1]}" } }
+            store.tag(id, words[2])?
+        }
+        "rmi" => {
+            if words.len() != 2 { fail Failure { message: "rmi needs an image or tag" } }
+            store.delete(words[1])?
+        }
+        "run" => return t.container_run(words)?
+        _ => fail Failure { message: "unknown docker command: ${words[0]}" }
+    }
+    0
+}

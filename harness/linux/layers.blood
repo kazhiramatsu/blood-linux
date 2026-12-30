@@ -1,0 +1,162 @@
+namespace linux
+
+pub fn Tree.unpack(bytes: [u8]) -> Tree fails { Error } {
+    let tree = Tree.empty()
+    tree.apply(expand(bytes, MAX_TAR)?)?
+    tree
+}
+
+pub fn Tree.document(t: Tree, name: str) -> str fails { Error } {
+    let path = relative(name)?
+    let .Some(e) = t.files.lookup(path) else { fail invalid("missing build file: $name") }
+    if e.kind != FILE || e.size > 1048576 { fail invalid("expected a small regular file: $name") }
+    std.text.from_utf8_slice(t.data(e)) catch { _ => fail invalid("expected a UTF-8 build file: $name") }
+}
+
+pub fn Tree.has(t: Tree, path: str) -> bool { t.files.contains(path) }
+
+pub fn Image.add_layer(mut image: Image, move data: Vec<u8>) fails { Error } {
+    if data.is_empty() { return }
+    if image.layers.len() >= 256 || image.size() + data.len() > MAX_TAR { fail invalid("image exceeds the layer or size limit") }
+    image.diffs.push(digest(data))
+    image.layers.push(layer(move data))
+}
+
+/// Refresh derived metadata only after the build has completed.
+pub fn Image.built(move image: Image, tags: Vec<str>) -> Image {
+    let built = Image.new(image.spec, move image.layers, image.diffs)
+    built.tags = tags.clone()
+    built
+}
+
+fn Tree.is_dir(tree: Tree, name: str) -> bool {
+    if name.is_empty() { return true }
+    let .Some(e) = tree.files.lookup(name) else { return false }
+    e.kind == DIRECTORY
+}
+
+pub fn Tree.workdir(tree: Tree, dir: str) -> Vec<u8> fails { Error } {
+    let name = relative(dir[1..dir.len()])?
+    if tree.is_dir(name) { return [] }
+    if tree.files.contains(name) { fail invalid("WORKDIR is not a directory") }
+    let layer = Tar {}
+    layer.directory(name, 493)?
+    layer.finish()
+}
+
+priv struct Additions {
+    made: Map<str, bool>
+    tar: Tar = Tar {}
+    owner: Option<Identity> = .None
+    mode: Option<u64> = .None
+}
+
+priv fn Additions.write(mut out: Additions, source: Tree, original: Entry, name: str) fails { Error } {
+    if name.is_empty() && original.kind == DIRECTORY { return }
+    if name.is_empty() || basename(name).starts_with(".wh.") { fail invalid("invalid COPY destination") }
+    if out.made.contains(name) {
+        if original.kind == DIRECTORY { return }
+        fail invalid("duplicate COPY destination: $name")
+    }
+    out.made.insert(name.clone(), true)
+    let item = original.clone()
+    item.name = name.clone()
+    if out.owner is .Some(id) { item.uid = id.uid; item.gid = id.gid }
+    if out.mode is .Some(mode) { item.mode = mode }
+    out.tar.append(item, source.data(original))?
+}
+
+priv fn Additions.folder(mut out: Additions, source: Tree, path: str, dest: str, ignore: Ignore) fails { Error } {
+    let prefix = if path.is_empty() { "" } else { "$path/" }
+    if !dest.is_empty() {
+        let dir = source.files.get(path) ?? Entry { name: "", kind: DIRECTORY, mode: 493 }
+        out.write(source, dir, dest)?
+    }
+    let names = source.files.keys()
+    names.sort()
+    for name in names {
+        if !name.starts_with(prefix) || ignore.excludes(name) { continue }
+        let item = source.files.get(name) catch { _ => continue() }
+        out.write(source, item, join(dest, name[prefix.len()..name.len()].clone()))?
+    }
+}
+
+pub fn CopySpec.layer_from(copy: CopySpec, src: Tree, dest: Tree, ignore: Ignore) -> Vec<u8> fails { Error } {
+    let out = Additions { made: Map.new(), mode: copy.mode }
+    if !copy.owner.is_empty() { out.owner = .Some(dest.identity(copy.owner)?) }
+    let target = relative(copy.destination[1..copy.destination.len()])?
+    let as_dir = copy.directory || dest.is_dir(target)
+    let selected: Vec<str> = []
+    for pattern in copy.sources {
+        let before = selected.len()
+        if pattern.is_empty() { selected.push("") }
+        else if src.files.contains(pattern) && !ignore.excludes(pattern) { selected.push(pattern.clone()) }
+        else {
+            for name in src.files.keys() {
+                if glob(pattern, name) && !ignore.excludes(name) { selected.push(name.clone()) }
+            }
+        }
+        if selected.len() == before { fail invalid("COPY source not found or excluded: $pattern") }
+    }
+    if selected.len() > 1 && !as_dir { fail invalid("multiple COPY sources require a directory") }
+    selected.sort()
+    for name in selected {
+        if src.is_dir(name) { out.folder(src, name, target, ignore)?; continue }
+        let item = src.files.get(name) catch { _ => fail invalid("missing COPY source") }
+        if copy.unpack && item.kind == FILE {
+            let data = src.data(item)
+            let looks_like_tar = data.len() > 262 && field_from_tar(data) || name.ends_with(".tgz") || name.ends_with(".tar.gz") || name.ends_with(".tar.zst")
+            if looks_like_tar {
+                let inner = Tree.unpack(data)?
+                out.folder(inner, "", target, Ignore {})?
+                continue
+            }
+        }
+        let path = if as_dir { join(target, basename(name)) } else { target }
+        out.write(src, item, path)?
+    }
+    out.tar.finish()
+}
+
+priv fn field_from_tar(bytes: [u8]) -> bool { std.text.from_utf8_lossy(bytes[257..262]) == "ustar" }
+
+priv fn same_file(before: Tree, a: Entry, after: Tree, b: Entry) -> bool {
+    if a.kind != b.kind || a.uid != b.uid || a.gid != b.gid || a.mode != b.mode || a.link != b.link ||
+        a.mtime != b.mtime || a.size != b.size { return false }
+    let old = before.data(a)
+    let new = after.data(b)
+    for i in 0..old.len() { if old[i] != new[i] { return false } }
+    true
+}
+
+/// Record the guest's changes as additions and whiteouts. Deleted directories
+/// need just one whiteout, however many files they held.
+pub fn Tree.changes(before: Tree, bytes: [u8]) -> Vec<u8> fails { Error } {
+    let after = Tree.unpack(bytes)?
+    let tar = Tar {}
+    let old = before.files.keys()
+    old.sort()
+    for path in old {
+        if after.has(path) || !after.is_dir(directory(path)) { continue }
+        tar.file(join(directory(path), ".wh.${basename(path)}"), [], 0)?
+    }
+    let paths = after.files.keys()
+    paths.sort()
+    let links: Map<u64, str> = Map.new()
+    for path in paths {
+        let e = after.files.get(path) catch { _ => continue() }
+        if before.files.lookup(path) is .Some(prior) {
+            if same_file(before, prior, after, e) { continue }
+        }
+        if e.kind == FILE {
+            if links.lookup(e.inode) is .Some(link) {
+                tar.append(Entry { kind: HARD, name: path.clone(), link }, [])?
+                continue
+            }
+            links.insert(e.inode, path.clone())
+        }
+        tar.append(e, after.data(e))?
+    }
+    if tar.bytes.is_empty() { return [] }
+    tar.finish()
+}

@@ -1,0 +1,101 @@
+namespace harness
+
+struct Context { recipe: str, files: linux.Tree, ignore: linux.Ignore }
+
+fn os_problem(e: std.os.Errno) -> Failure { Failure { message: e.message() } }
+
+/// Open each path component relative to its parent descriptor, without following
+/// symlinks. Record symlinks themselves and omit excluded files before reading.
+priv fn add_context(mut tar: linux.Tar, dir: std.os.DirFd, prefix: str, ignore: linux.Ignore, depth: u64) needs { Machine, std.os.Libc } fails { Failure } {
+    if depth > 128 { fail Failure { message: "build context too deep" } }
+    let list = dir.list_dir() catch { e => fail os_problem(e) }
+    let names: Vec<str> = []
+    for entry in list { names.push(entry.name.clone()) }
+    names.sort()
+    for leaf in names {
+        if leaf == "." || leaf == ".." || leaf.contains("/") { fail Failure { message: "invalid directory entry" } }
+        let name = "$prefix$leaf"
+        let skip = ignore.excludes(name)
+        if skip && !ignore.exceptions { continue }
+        let raw = dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) catch { e => fail os_problem(e) }
+        let stat = std.sys.stat_meta(raw)
+        if skip && stat.kind != .Dir { continue }
+        let mode = stat.mode.to_u64() & 511
+        match stat.kind {
+            .Dir => {
+                if !skip { tar.directory(name, mode) catch { e => fail runtime_error(e) } }
+                let child = dir.open_dir_at_nofollow(leaf) catch { e => fail os_problem(e) }
+                defer child.close_quiet()
+                add_context(mut tar, child, "$name/", ignore, depth + 1)?
+            }
+            .File => {
+                let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+                let fd = dir.open_at_bytes(std.bytes.of_str(leaf), flags, 0) catch { e => fail os_problem(e) }
+                defer std.os.close_quiet(move fd)
+                let data = std.sys.Fs.read_regular_bounded_fd(fd, 536870912 - tar.bytes.len()) catch { e => fail problem(e) }
+                tar.file(name, data.view_of(), mode) catch { e => fail runtime_error(e) }
+            }
+            .Symlink => {
+                let buf = Vec.zeroed_u8(4096)
+                let n = std.os.readlinkat(dir, leaf, mut buf) catch { e => fail os_problem(e) }
+                if n == buf.len() { fail Failure { message: "symlink too long: $name" } }
+                let target = std.text.from_utf8_slice(buf.view_of()[0..n]) catch { _ => fail Failure { message: "invalid symlink: $name" } }
+                tar.link(name, target) catch { e => fail runtime_error(e) }
+            }
+            .Other => fail Failure { message: "special file in build context: $name" }
+        }
+    }
+}
+
+fn context_files(root: str, ignore: linux.Ignore) -> Vec<u8> needs { Machine, std.os.Libc } fails { Failure } {
+    let dir = std.os.DirFd.open_dir(root) catch { e => fail os_problem(e) }
+    defer dir.close_quiet()
+    let tar = linux.Tar {}
+    add_context(mut tar, dir, "", ignore, 0)?
+    tar.finish()
+}
+
+priv fn build_text(path: str) -> str needs { Machine, std.os.Libc } fails { Failure } {
+    let data = if path == "-" { read_input("-")? } else { bounded(path, 1048576)? }
+    std.text.from_utf8(data) catch { _ => fail Failure { message: "expected a UTF-8 build file" } }
+}
+
+fn local_context(root: str, file: str) -> Context needs { Machine, std.os.Libc } fails { Failure } {
+    let path = if file.is_empty() { "$root/Dockerfile" } else if file == "-" { "-" } else { host_path(file) }
+    let dockerfile = build_text(path)?
+    let rules = if path != "-" && exists("$path.dockerignore") { "$path.dockerignore" } else { "$root/.dockerignore" }
+    let source = if exists(rules) { build_text(rules)? } else { "" }
+    let ignore = linux.ignore(source) catch { e => fail runtime_error(e) }
+    let tar = context_files(root, ignore)?
+    let files = linux.Tree.unpack(tar) catch { e => fail runtime_error(e) }
+    Context { recipe: dockerfile, files, ignore }
+}
+
+fn tar_context(data: [u8], file: str) -> Context fails { Failure } {
+    let path = if file.is_empty() { "Dockerfile" } else { file.clone() }
+    try {
+        let files = linux.Tree.unpack(data)?
+        let dockerfile = files.document(path)?
+        let rules = if files.has("$path.dockerignore") { "$path.dockerignore" } else { ".dockerignore" }
+        let source = if files.has(rules) { files.document(rules)? } else { "" }
+        Context { recipe: dockerfile, files, ignore: linux.ignore(source)? }
+    } catch { linux.Error { message, .. } => fail Failure { message } }
+}
+
+test "build context omits ignored data and never reads through a symlink" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let root = "$dir/build"
+        make_dir("$root/files")?
+        write_text("$root/Dockerfile", "FROM scratch\nCOPY . /\n")?
+        write_text("$root/.dockerignore", "files\n!files/ok\n")?
+        write_text("$root/files/ok", "included")?
+        write_text("$root/files/excluded", "excluded")?
+        write_text("$dir/private", "private")?
+        run(program("ln", ["-s", "../private", "$root/link"]))?
+        let ctx = local_context(root, "")?
+        assert ctx.files.document("files/ok")? == "included" && !ctx.files.has("files/excluded")
+        assert ctx.files.has("link") && (ctx.files.document("link") ?? "") == ""
+    }
+}

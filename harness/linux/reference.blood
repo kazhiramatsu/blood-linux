@@ -1,0 +1,72 @@
+namespace linux
+
+/// The registry uses a repository and a tag or digest in separate URL components.
+/// Keep these as data, never interpolate an unchecked reference in a URL or a path.
+pub struct Reference { registry: str, repository: str, version: str, by_digest: bool }
+
+priv fn component(part: str, upper: bool, host: bool) -> bool {
+    if part.is_empty() || part.len() > 255 || part == "." || part == ".." { return false }
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        let letter = c >= 'a' && c <= 'z' || upper && c >= 'A' && c <= 'Z'
+        if letter || c >= '0' && c <= '9' || !host && c == '_' { continue }
+        if i == 0 || c != '.' && c != '-' { return false }
+    }
+    true
+}
+
+pub fn reference(input: str) -> Reference fails { Error } {
+    let bad = invalid("invalid image reference")
+    if input.is_empty() || input.len() > 512 { fail bad }
+    let parts = input.split("@")
+    if parts.len() > 2 || parts.len() == 2 && !valid_digest(parts[1]) { fail bad }
+    let words = parts[0].split("/")
+    let last = words.len() - 1
+    let name = words[last].split(":")
+    if name.len() > 2 || !component(name[0], false, false) { fail bad }
+    let tag = if name.len() == 1 { "latest" } else { name[1].clone() }
+    if tag.len() > 128 || !component(tag, true, false) { fail bad }
+    words[last] = name[0].clone()
+    let first = words[0].clone()
+    let registry = "docker.io"
+    let offset = 0u64
+    if last > 0 && (first.contains(".") || first.contains(":") || first == "localhost") {
+        let pieces = first.split(":")
+        if pieces.len() > 2 || !component(pieces[0], false, true) { fail bad }
+        if pieces.len() == 2 {
+            let port = std.num.parse_u64(pieces[1]) ?? 0
+            if port == 0 || port > 65535 || "$port" != pieces[1] { fail bad }
+        }
+        if first != "index.docker.io" && first != "registry-1.docker.io" { registry = first.clone() }
+        offset = 1
+    }
+    let repo = ""
+    if offset == last && registry == "docker.io" { repo = "library" }
+    for i in offset..words.len() {
+        if !component(words[i], false, false) { fail bad }
+        repo = join(repo, words[i])
+    }
+    if repo.len() > 255 { fail bad }
+    let by_digest = parts.len() == 2
+    Reference { registry, repository: repo, version: if by_digest { parts[1].clone() } else { tag }, by_digest }
+}
+
+pub fn Reference.name(r: Reference) -> str {
+    let repo = if r.registry != "docker.io" { "${r.registry}/${r.repository}" }
+        else if r.repository.starts_with("library/") { r.repository[8..r.repository.len()].clone() }
+        else { r.repository.clone() }
+    if r.by_digest { "$repo@${r.version}" } else { "$repo:${r.version}" }
+}
+
+pub fn hash_text(text: str) -> str { digest(std.bytes.of_str(text)) }
+
+test "canonical repository names keep ports distinct from tags" {
+    assert reference("alpine")?.name() == "alpine:latest"
+    assert reference("docker.io/library/alpine:3.21")?.name() == "alpine:3.21"
+    let local = reference("127.0.0.1:5000/dev/app:v1")?
+    assert local.registry == "127.0.0.1:5000" && local.repository == "dev/app" && local.version == "v1"
+    for name in ["-oops", "/a", "a/../b", "https://localhost", "xx:bad:tag", "a@sha256:0", "a?bad", "a%20b"] {
+        let rejected = try { let _ = reference(name)?; false } catch { _ => true }
+        assert rejected
+    }
+}

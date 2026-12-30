@@ -48,8 +48,14 @@ pub fn Descriptor.check(d: Descriptor, data: [u8]) fails { Error } {
 }
 
 pub fn Descriptor.encode(d: Descriptor) -> str {
-    let tag = if d.tag.is_empty() { "" } else { ",\"annotations\":{\"org.opencontainers.image.ref.name\":${std.json.encode(d.tag)},\"io.containerd.image.name\":${std.json.encode(d.tag)}}" }
-    "{\"mediaType\":${std.json.encode(d.media)},\"size\":${d.size},\"digest\":\"${d.id}\"$tag}"
+    let tag = ""
+    if !d.tag.is_empty() {
+        let normalized = reference(d.tag) ?? Reference { registry: "", repository: "", version: d.tag.clone(), by_digest: false }
+        let full = if normalized.registry.is_empty() { d.tag.clone() }
+            else { "${normalized.registry}/${normalized.repository}:${normalized.version}" }
+        tag = ",\"annotations\":{\"io.containerd.image.name\":${std.json.encode(full)},\"org.opencontainers.image.ref.name\":${std.json.encode(normalized.version)}}"
+    }
+    "{\"mediaType\":${std.json.encode(d.media)},\"digest\":\"${d.id}\",\"size\":${d.size}$tag}"
 }
 
 pub fn Descriptor.path(d: Descriptor) -> str { "blobs/sha256/${d.id[7..71]}" }

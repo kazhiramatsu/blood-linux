@@ -184,7 +184,7 @@ priv fn octal(mut header: Vec<u8>, at: u64, width: u64, number: u64) {
     }
 }
 
-fn Tar.append(mut t: Tar, entry: Entry, data: [u8]) fails { Error } {
+priv fn Tar.ustar(mut t: Tar, entry: Entry, data: [u8]) fails { Error } {
     if entry.name.len() > 100 || entry.link.len() > 100 || entry.uid >= 2097152 || entry.gid >= 2097152 { fail invalid("entry does not fit in ustar header") }
     let b = Vec.zeroed_u8(512)
     b.copy_from_str(0, entry.name, 0, entry.name.len())
@@ -204,6 +204,31 @@ fn Tar.append(mut t: Tar, entry: Entry, data: [u8]) fails { Error } {
     t.bytes.push_bytes(b)
     t.bytes.push_bytes(data)
     t.bytes.resize_u8((t.bytes.len() + 511) / 512 * 512, 0)
+}
+
+priv fn extension(key: str, value: str) -> str {
+    let tail = " $key=$value\n"
+    let n = tail.len() + 1
+    while "$n".len() + tail.len() != n { n = "$n".len() + tail.len() }
+    "$n$tail"
+}
+
+fn Tar.append(mut t: Tar, entry: Entry, data: [u8]) fails { Error } {
+    if t.bytes.len() + data.len() + 1024 > MAX_TAR { fail invalid("tar archive too large") }
+    let e = entry.clone()
+    let record = ""
+    if e.name.len() > 100 { record.push(extension("path", e.name)); e.name = "PaxFile" }
+    if e.link.len() > 100 { record.push(extension("linkpath", e.link)); e.link = "PaxLink" }
+    if e.uid >= 2097152 { record.push(extension("uid", "${e.uid}")); e.uid = 0 }
+    if e.gid >= 2097152 { record.push(extension("gid", "${e.gid}")); e.gid = 0 }
+    if !record.is_empty() {
+        t.ustar(Entry { name: "PaxHeader", kind: 'x' }, std.bytes.of_str(record))?
+    }
+    t.ustar(e, data)?
+}
+
+pub fn Tar.directory(mut t: Tar, name: str, mode: u64) fails { Error } {
+    t.append(Entry { name: name.clone(), kind: DIRECTORY, mode }, [])?
 }
 
 pub fn Tar.file(mut t: Tar, name: str, data: [u8], mode: u64) fails { Error } {

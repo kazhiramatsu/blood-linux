@@ -83,6 +83,11 @@ fn kpis() -> Vec<Kpi> {
             value: .Number("images.failed")
         }
         Kpi {
+            id: "dockerfile", title: "Failed Dockerfile checks", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "Build in Linux from a directory with ignored files, check additions and deletions across RUN steps, copy to a scratch stage, run the result, and keep its tag when a later build fails"
+            value: .Number("dockerfile.failed")
+        }
+        Kpi {
             id: "cpu", title: "Failed processor tests", kind: .Must, limit: .AtMost(0.0), noise: 0.0
             how: "Of 8 tests that compare translated code with the processor itself: every instruction on registers, every load and store, those that fail, code that has moved, random sequences, flags across branches, compiled functions, and whole programs whose pages move while they run"
             value: .Number("cpu.failed")

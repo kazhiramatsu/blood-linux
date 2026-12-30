@@ -1,0 +1,133 @@
+namespace harness
+
+struct Store { root: str }
+
+fn host_path(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("/") { return path.clone() }
+    let base = std.sys.Env.var("HARNESS_CWD") ?? "."
+    "$base/$path"
+}
+
+fn Tools.store(t: Tools) -> Store needs { std.sys.Env } {
+    let root = std.sys.Env.var("BLOOD_IMAGE_STORE") ?? t.at("target/images")
+    Store { root: host_path(root) }
+}
+
+fn atomic(path: str, data: [u8]) needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.write_atomic(path, data) catch { e => fail problem(e) }
+}
+
+fn bounded(path: str, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { Failure } {
+    let b = std.sys.Fs.read_regular_bounded_nofollow(path, size) catch { e => fail problem(e) }
+    b.into_vec()
+}
+
+fn ref_of(name: str) -> linux.Reference fails { Failure } { linux.reference(name) catch { e => fail runtime_error(e) } }
+
+fn Store.tag_path(s: Store, tag: str) -> str { "${s.root}/refs/${linux.hash_text(tag)}" }
+
+fn Store.refs(s: Store) -> Map<str, str> needs { std.sys.Fs } fails { Failure } {
+    let all: Map<str, str> = Map.new()
+    for name in names("${s.root}/refs") {
+        if !linux.valid_digest(name) { continue }
+        let row = read_text("${s.root}/refs/$name")?
+        let .Some((tag, id)) = cut(row, "\n") else { fail Failure { message: "corrupt image reference" } }
+        if !linux.valid_digest(id) || linux.hash_text(tag) != name { fail Failure { message: "invalid image reference" } }
+        all.insert(tag, id)
+    }
+    all
+}
+
+fn Store.resolve(s: Store, given: str) -> Option<str> needs { std.sys.Fs } fails { Failure } {
+    if linux.valid_digest(given) {
+        return if exists("${s.root}/manifests/$given") { .Some(given.clone()) } else { .None }
+    }
+    let tag = ref_of(given)?.name()
+    let path = s.tag_path(tag)
+    if exists(path) {
+        let .Some((known, id)) = cut(read_text(path)?, "\n") else { fail Failure { message: "corrupt image reference" } }
+        if tag != known || !linux.valid_digest(id) { fail Failure { message: "invalid image reference" } }
+        return .Some(id)
+    }
+    if given.len() < 6 { return .None }
+    let found: Option<str> = .None
+    for id in names("${s.root}/manifests") {
+        if linux.valid_digest(id) && id.starts_with("sha256:$given") {
+            if found is .Some(_) { fail Failure { message: "ambiguous image id: $given" } }
+            found = .Some(id.clone())
+        }
+    }
+    found
+}
+
+fn Store.tag(s: Store, id: str, reference: str) needs { std.sys.Fs } fails { Failure } {
+    if !linux.valid_digest(id) || !exists("${s.root}/manifests/$id") { fail Failure { message: "unknown image id" } }
+    let tag = ref_of(reference)?.name()
+    atomic(s.tag_path(tag), std.bytes.of_str("$tag\n$id"))?
+}
+
+priv fn Store.put_blob(s: Store, b: linux.Blob) needs { std.sys.Fs } fails { Failure } {
+    if !linux.valid_digest(b.info.id) { fail Failure { message: "invalid image digest" } }
+    let path = "${s.root}/${b.info.path()}"
+    // A rename publishes the complete contents in one step, including when
+    // replacing a damaged or interrupted download.
+    atomic(path, b.bytes)?
+}
+
+fn Store.put(s: Store, image: linux.Image) needs { std.sys.Fs } fails { Failure } {
+    let tags: Vec<str> = []
+    for tag in image.tags { tags.push(ref_of(tag)?.name()) }
+    for dir in ["blobs/sha256", "manifests", "refs"] { make_dir("${s.root}/$dir")? }
+    s.put_blob(image.config)?
+    for layer in image.layers { s.put_blob(layer)? }
+    let meta = "{\"source\":${std.json.encode(image.source)},\"manifest\":${image.manifest_json()}}"
+    atomic("${s.root}/manifests/${image.config.info.id}", std.bytes.of_str(meta))?
+    for tag in tags { s.tag(image.config.info.id, tag)? }
+}
+
+priv fn Store.blob(s: Store, desc: linux.Descriptor) -> linux.Blob needs { std.sys.Fs } fails { Failure } {
+    let bytes = bounded("${s.root}/${desc.path()}", desc.size)?
+    desc.check(bytes) catch { e => fail runtime_error(e) }
+    linux.Blob { info: desc.clone(), bytes: move bytes }
+}
+
+fn Store.metadata(s: Store, id: str) -> (str, linux.Manifest) needs { std.sys.Fs } fails { Failure } {
+    if !linux.valid_digest(id) { fail Failure { message: "invalid image id" } }
+    let bytes = bounded("${s.root}/manifests/$id", 8388608)?
+    let doc = linux.json(bytes) catch { e => fail runtime_error(e) }
+    let manifest = linux.manifest(linux.field_of(doc, "manifest")) catch { e => fail runtime_error(e) }
+    if manifest.config.id != id { fail Failure { message: "inconsistent image manifest" } }
+    (linux.text_of(doc, "source"), manifest)
+}
+
+fn Store.get(s: Store, given: str) -> linux.Image needs { std.sys.Fs } fails { Failure } {
+    let .Some(id) = s.resolve(given)? else { fail Failure { message: "no such image: $given" } }
+    let (source, m) = s.metadata(id)?
+    let cfg = s.blob(m.config)?
+    let image = linux.Image.from_config(move cfg) catch { e => fail runtime_error(e) }
+    image.source = source
+    let refs = s.refs()?
+    for tag in refs.keys() {
+        if refs.lookup(tag) == .Some(id.clone()) { image.tags.push(tag.clone()) }
+    }
+    image.tags.sort()
+    for layer in m.layers { image.layers.push(s.blob(layer)?) }
+    image
+}
+
+fn Store.delete(s: Store, given: str) needs { std.sys.Fs } fails { Failure } {
+    let .Some(id) = s.resolve(given)? else { fail Failure { message: "no such image: $given" } }
+    let refs = s.refs()?
+    let tag = ref_of(given)?.name()
+    let other_tags = false
+    for name in refs.keys() {
+        if refs.lookup(name) != .Some(id.clone()) { continue }
+        if name == tag || !refs.contains(tag) { remove(s.tag_path(name))? }
+        else { other_tags = true }
+    }
+    if !other_tags { remove("${s.root}/manifests/$id")? }
+}
+
+fn describe(image: linux.Image) -> str {
+    "{\"Id\":\"${image.config.info.id}\",\"RepoTags\":${std.json.encode(image.tags)},\"Os\":\"linux\",\"Architecture\":\"arm64\",\"Size\":${image.size()},\"Config\":${image.spec.encode()},\"RootFS\":{\"Type\":\"layers\",\"Layers\":${std.json.encode(image.diffs)}}}"
+}
