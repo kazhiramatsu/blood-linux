@@ -30,8 +30,6 @@ const JUMPS_USED: u32 = 53253
 const WALKS: u32 = 53254
 /// Where the searches for another page begin, there too.
 const FINDS: u32 = 53255
-/// What an empty entry of the TLB adds.
-const NOWHERE: u32 = 53256
 /// The next slot to give to an access.
 const NEXT_SLOT: u32 = 53257
 /// How many slots lead to an entry of the TLB. The others are 0, and no access has them.
@@ -74,7 +72,16 @@ const EMPTY: u64 = 0xa55a0000000000
 @inline
 priv fn empty_pair(mut s: [u64], at: u64) {
     s[at] = EMPTY
-    s[at + 1] = s[NOWHERE]
+    s[at + 1] = s[NOBODYS / 8]
+}
+
+/// An entry that was never used is 0. The slot of the access that has just failed may lead there now, and for an address on the
+/// first page that would look like a page that was found.
+@inline
+priv fn empty_if_unused(mut s: [u64], at: u64) {
+    if s[at] | s[at + 1] | s[at + 2] | s[at + 3] != 0 { return }
+    empty_pair(mut s, at)
+    empty_pair(mut s, at + 2)
 }
 
 // An empty entry of the jumps holds an address that belongs to another entry.
@@ -503,6 +510,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
             if why == MISS_READ || why == MISS_WRITE {
                 let va = s[ADDRESS / 8]
                 let size = info >> 16 & 0xffff
+                if va >> 48 == 0 { empty_if_unused(mut s, tlb_entry(va >> 12)) }
                 let stuck = s[WANDERED / 8] != 0
                 s[WANDERED / 8] = 0
                 if stuck && (va & 4095) + (size & 4095) <= 4096 {

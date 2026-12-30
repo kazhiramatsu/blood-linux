@@ -538,6 +538,22 @@ static int nowhere(void) {
     static const u64 none[] = {0, 8, 4080, 0x800000 + 4096, 0x4004000, 0xfffffffff000, 0x800000000000}, same[] = {0x1001000, 0x2002000, 0x800000}, fixed = 0x3003000;
     static int bad, done;
     if (sigsetjmp(back, 1)) { printf("faults: after %d accesses, one to a page that is not there reached the host's memory\n", done); return 1; }
+    // An access may be led to a place in the TLB that never held a page: it failed there, or a page that is only for reading was
+    // moved there. If it then goes to the first page of all, that must not look like a page that was found.
+    static const struct { u64 at; int writes, there; } steps[] = {
+        {0x6007000, 0, 0}, {8, 0, 0}, {0x6007000, 1, 0}, {8, 1, 0},
+        // Two pages with the same place, the first one only for reading. A load that went to many pages no longer remembers where it
+        // was last, and makes the two change places.
+        {0x5006000, 0, 1}, {0x7004000, 0, 1}, {0x7004000, 1, 1}, {0x5006000, 0, 1}, {8, 1, 0}};
+    map_page(0x5006000, DATA, 0x53); map_page(0x7004000, DATA + 4096, 0xd7);
+    for (unsigned i = 0; i < sizeof steps / sizeof *steps; i++) {
+        u32 *code = (u32 *)(m + CODE); code[0] = steps[i].writes ? stores[0] : loads[0]; code[1] = 0xd4000001; wasm2blood_guest_flush(GUEST, GUEST + 4096);
+        regs_t r; memset(&r, 0, sizeof r); r.sp = STACK;
+        for (int k = 0; i == 4 && k < 9000; k++) { r.x[1] = (u64)m + (k & 1 ? DATA : STACK); r.pc = GUEST; guest_run(&r, 10); }
+        r.x[1] = steps[i].at; r.pc = GUEST; done++;
+        u32 e = guest_run(&r, 10), want = steps[i].there ? 1 : 2;
+        if (e != want) { if (bad++ < 9) printf("nowhere: step %u: event %u, not %u\n", i, e, want); }
+    }
     for (int round = 0; round < 40; round++) {
         for (unsigned i = 0; i < 5 * (sizeof none / 8 + 1) * 2; i++) {
             int writes = i & 1; u64 va = i / 10 < sizeof none / 8 ? none[i / 10] : fixed; u32 *code = (u32 *)(m + CODE);

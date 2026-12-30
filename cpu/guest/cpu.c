@@ -15,7 +15,7 @@
 #endif
 
 enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 327680 + PAGES * 1024 };
-enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, COUNTS = 53248, NOWHERE = COUNTS + 8, NEXT_SLOT = COUNTS + 9, SLOTS_READY = COUNTS + 11 };
+enum { MEMORY = 46, CODE = 47, HOST = 48, NEXT_WORD = 49, NEXT_PAGE = 50, ROUND = 51, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, NOBODYS = 63, COUNTS = 53248, NEXT_SLOT = COUNTS + 9, SLOTS_READY = COUNTS + 11 };
 enum { STARTS_AT = 327680 }; // Of the tables, as in block.blood. All that is before it has the same size however many pages there are.
 
 void wasm2blood_cpu_slots(uint64_t *s, size_t sn, uint64_t count);
@@ -240,7 +240,7 @@ void wasm2blood_guest_begin(uint8_t *m) {
     state[ITSELF] = (uint64_t)state;
     state[TABLES] = (uint64_t)tables;
     static uint8_t nobodys[4096] __attribute__((aligned(4096)));
-    state[NOWHERE] = (uint64_t)nobodys - EMPTY;
+    state[NOBODYS] = (uint64_t)nobodys - EMPTY;
     wasm2blood_cpu_empty(state, STATE_WORDS);
     if (loaded) take_loaded(); else wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);
     large_code();

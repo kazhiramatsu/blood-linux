@@ -48,6 +48,8 @@ const WANDERED: u32 = 480
 const ITSELF: u32 = 488
 /// The address of the tables of `block.blood`.
 const TABLES: u32 = 496
+/// What an empty entry of the TLB adds.
+const NOBODYS: u32 = 504
 /// For each access in the code, as long as there are enough: the address of the TLB's pair that it needed last.
 const SLOTS: u32 = 512
 const SLOT_COUNT: u32 = 4000
@@ -420,8 +422,14 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     put(mut c, mut o, 0x9274cc00 | a << 5 | a) // and a, a, #~4095
     sub(mut c, mut o, T1, T1, a)
     put(mut c, mut o, 0xa9000000 | mine << 15 | T1 << 10 | T0 << 5 | a)
-    put(mut c, mut o, 0xb5000000 | 2 << 5 | T2)
-    put(mut c, mut o, 0xa9000000 | other << 15 | T1 << 10 | T0 << 5 | a)
+    // The other half is the same page, or empty. It must not stay 0: a slot may lead there, and the first page would seem to be found.
+    copy_to(mut c, mut o, b, a)
+    let both = o.at
+    put(mut c, mut o, 0xb4000000 | T2)
+    number(mut c, mut o, b, EMPTY)
+    load(mut c, mut o, T1, NOBODYS)
+    let _both = aim(mut c, both, o.at)
+    put(mut c, mut o, 0xa9000000 | other << 15 | T1 << 10 | T0 << 5 | b)
     note_entry(mut c, mut o, a, false)
     let _there = aim(mut c, there, o.at)
     load(mut c, mut o, T2, RESUME)
