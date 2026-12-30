@@ -208,13 +208,7 @@ fn effect(w: u32, host: u32, r: u32) -> Effect {
         if index_of(w) != 0 { return Effect { last: bits(w, 26, 1) == 0 && bits(w, 22, 2) != 0 && rd == r && r != 31 } }
         return Effect { stop: true }
     }
-    access_effect(w, a, r)
-}
-
-/// The lookahead for a run has already decoded its loads and stores.
-@inline
-priv fn access_effect(w: u32, a: Access, r: u32) -> Effect {
-    if !a.fp && !a.writes && r != 31 && (bits(w, 0, 5) == r || a.pair && bits(w, 10, 5) == r) { return Effect { last: true } }
+    if !a.fp && !a.writes && r != 31 && (rd == r || a.pair && bits(w, 10, 5) == r) { return Effect { last: true } }
     if a.changes() && bits(w, 5, 5) == r { return Effect { by: a.n } }
     Effect {}
 }
@@ -244,14 +238,12 @@ fn run_of(m: [u8], page: u64, mut p: [u32], b: Block, w: u32, a: Access) -> Run 
     let low = a.offset()
     let high = low + a.bytes().to_i64()
     let writes = a.writes
-    let first = access_effect(w, a, rn)
-    if first.last { return Run {} }
-    let moved = first.by
-    let count: u32 = 1
+    let moved: i64 = 0
+    let count: u32 = 0
     let last = b.pc
-    let pc = b.pc + 4
+    let pc = b.pc
     let left = MOST_IN_BLOCK - b.done
-    while left > 1 && pc & 4095 != 0 {
+    while left > 0 {
         let v = read(m, page, mut p, b, pc)
         let one = access_of(v)
         if one.ok && bits(v, 5, 5) == rn {
@@ -266,10 +258,11 @@ fn run_of(m: [u8], page: u64, mut p: [u32], b: Block, w: u32, a: Access) -> Run 
             count += 1
             last = pc
         }
-        let e = if one.ok { access_effect(v, one, rn) } else { effect(v, b.host, rn) }
+        let e = effect(v, b.host, rn)
         if e.stop || e.last { break }
         moved += e.by
         pc += 4
+        if pc & 4095 == 0 { break }
         left -= 1
     }
     Run { ok: count >= 2, low, high, writes, last }
@@ -471,7 +464,14 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
         put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
         put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
         sub(mut c, mut b.o, T1, va, T1)
-        if size > 1 { add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64()) }
+        if size > 1 {
+            // Adjacent pages can have the same index. A negative offset
+            // must not wrap into the page when we add the last byte.
+            // BIC leaves offsets below 4096 alone. For larger offsets it
+            // keeps the top set bit and prevents carry out of bit 63.
+            put(mut c, mut b.o, 0x8a600000 | T1 << 16 | 12 << 10 | T1 << 5 | T1) // bic T1, T1, T1, lsr #12
+            add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64())
+        }
         put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
     } else {
         // Those of the two halves of the TLB are never mixed: what may be read may not always be written.
