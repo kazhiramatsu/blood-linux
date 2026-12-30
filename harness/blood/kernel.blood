@@ -63,7 +63,7 @@ priv fn section(mut out: Vec<u8>, id: u8, body: Vec<u8>) {
 
 /// Replaces the imported memory by one of the module's own, `pages` of 64 KiB, and takes the custom sections out. wasm2blood
 /// brings an implementation of WASI, but the kernel wants the one of `machine/`. So its imports get another module's name.
-priv fn prepare(module: Vec<u8>, pages: u64) -> Parts fails { Failure } {
+priv fn prepare(module: Vec<u8>, pages: u64, shared: bool = false) -> Parts fails { Failure } {
     let r = Reader { bytes: module.clone(), at: 0 }
     let head = r.take(8)?
     if head != [0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0] { fail Failure { message: "not a WebAssembly module" } }
@@ -74,9 +74,9 @@ priv fn prepare(module: Vec<u8>, pages: u64) -> Parts fails { Failure } {
         let size = r.number()?
         let body = r.take(size)?
         if id >= 6 && id <= 12 && !placed && memory {
-            let own: Vec<u8> = [1, 1]
+            let own: Vec<u8> = [1, if shared { 3 } else { 1 }]
             push_number(mut own, pages)
-            push_number(mut own, 65536)
+            push_number(mut own, if shared { pages } else { 65536 })
             section(mut parts.wasm, 5, own)
             placed = true
         }
@@ -106,8 +106,11 @@ priv fn prepare(module: Vec<u8>, pages: u64) -> Parts fails { Failure } {
                     kept.push_bytes(body.view_of()[start..b.at])
                 } else if kind == 2 {
                     let flags = b.byte()?
-                    let _ = b.number()?
-                    if flags & 1 != 0 { let _ = b.number()? }
+                    let first = b.number()?
+                    let most = if flags & 1 != 0 { b.number()? } else { 65536 }
+                    if memory || (shared && (flags != 3 || pages < first || pages > most)) || (!shared && flags & 2 != 0) {
+                        fail bad("unexpected memory import for this machine")
+                    }
                     memory = true
                 } else {
                     fail Failure { message: "the kernel imports something of kind $kind" }
@@ -121,7 +124,7 @@ priv fn prepare(module: Vec<u8>, pages: u64) -> Parts fails { Failure } {
             section(mut parts.wasm, id, body)
         }
     }
-    if !placed || parts.functions.len() != KNOWN.len() {
+    if !placed || !shared && parts.functions.len() != KNOWN.len() {
         fail Failure { message: "this is not the kernel that blood-linux knows: no imported memory, or not all functions" }
     }
     parts
@@ -508,4 +511,29 @@ fn Tools.translate(t: Tools) needs { Machine } fails { Failure } {
     run(program(t.wasm2blood()?, [t.build("kernel.wasm"), "-o", package.clone(), "--name", "kernel"]))?
     take_data(package, t.build("data"))?
     connect(package, t.at("machine"), parts)?
+}
+
+fn Tools.translate_shared(t: Tools, file: str) needs { Machine } fails { Failure } {
+    let root = t.at("target/smp")
+    let package = "$root/kernel"
+    let parts = prepare(read_bytes(file)?, 4096, true)?
+    make_dir(root)?
+    remove(package)?
+    write_bytes("$root/kernel.wasm", parts.wasm)?
+    let initrd = false
+    for e in parts.extras {
+        if e.name == "initrd" {
+            write_bytes("$root/initrd", e.bytes)?
+            initrd = true
+        }
+    }
+    if !initrd { fail bad("a shared module needs an initramfs") }
+    say("smp: prepared a fixed shared memory")
+    run(program(t.wasm2blood()?, ["$root/kernel.wasm", "--shared", "-o", package.clone(), "--name", "kernel"]))?
+    let lib = read_text("$package/lib.blood")?
+    if !lib.contains("pub fn kw_secondary_entry(") || !lib.contains("pub fn new_in(") { fail bad("missing shared kernel entry") }
+    say("smp: translated both processor entries")
+    write_text("$root/workspace.blood", "Workspace { members: [\"kernel\"] }\n")?
+    run(t.blood(["check", "."]).in_dir(package))?
+    say("smp: shared module passed the compiler checks")
 }

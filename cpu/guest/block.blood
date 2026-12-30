@@ -389,10 +389,9 @@ fn in_run(mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> u32 {
 
 /// Goes to the address of the guest in the register `to`, which may be anywhere.
 fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
-    // Compute the table base while the guest target is still in flight.
-    put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | ST << 5 | T2)
     put(mut c, mut b.o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | to << 5 | T1)
-    add(mut c, mut b.o, T1, T2, T1, 5)
+    add(mut c, mut b.o, T1, ST, T1, 5)
+    put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
     jump_at(mut c, mut p, mut b, to, JUMPS % 4096 / 8)
 }
 
@@ -963,7 +962,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
         leave(mut c, mut b, b.pc, SYSCALL.to_u64())
         return ENDED
     }
-    // Hints do nothing. With a single processor, neither do barriers.
+    // Hints do nothing. With a single processor, neither do barriers, but for the monitor.
     if w & 0xfffff01f == 0xd503201f { return ON }
     if w & 0xfffff01f == 0xd503301f {
         let code = bits(w, 5, 3)
@@ -973,6 +972,15 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
             return ON
         }
         if code < 4 || code > 6 { return NOT_DONE }
+        if b.host & SEVERAL != 0 {
+            put(mut c, mut b.o, w)
+            if code == 6 {
+                // ISB: from here on, the code that another processor has written has to be seen.
+                b.done += 1
+                leave(mut c, mut b, next, LOOKUP.to_u64())
+                return ENDED
+            }
+        }
         if code != 5 {
             // DSB, which has to follow IC IVAU, and ISB, which has to follow that.
             put(mut c, mut b.o, 0x91400000 | COUNTERS_AT / 4096 << 10 | ST << 5 | T0)
