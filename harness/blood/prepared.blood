@@ -91,3 +91,32 @@ test "only verified prepared files from the requested image can be reused" {
         assert !exists("$path.json") && !exists("$path.files")
     }
 }
+
+/// A single-image import has already expanded and validated the layers.
+/// Prepare from that tree before releasing it. Multiple images, workdirs
+/// that cannot be created, and a full disk use the normal launch path.
+fn Store.import_images(s: Store, raw: [u8]) -> Vec<linux.Image> needs { Machine } fails { Failure } {
+    let (images, tree) = linux.load_with_files(raw) catch { e => fail runtime_error(e) }
+    for image in images { s.put(image)? }
+    if tree is .Some(files) {
+        let image = images[0]
+        let dir = if image.spec.workdir.is_empty() { "/" } else { image.spec.workdir.clone() }
+        files.prepare(dir) catch { _ => return images }
+        s.remember(image, prepared(files)) catch { _ => () }
+    }
+    images
+}
+
+test "the first run after import can consume the tree verified during load" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let store = Store { root: dir.clone() }
+        let tar = linux.Tar {}
+        tar.file("message", std.bytes.of_str("hello"), 420)?
+        let image = linux.Image.single(linux.Config { workdir: "/work" }, tar.finish())
+        let loaded = store.import_images(image.save()?)?
+        assert loaded.len() == 1 && loaded[0].config.info.id == image.config.info.id
+        assert store.read_prepared(image)?.bytes == prepare_image(image, "/work")?.image_archive()
+    }
+}
