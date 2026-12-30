@@ -85,6 +85,7 @@ gh run view RUN_ID --log | grep 'container:'
 | `large` | Start `/bin/echo` in the PostgreSQL image. Check the unprepared launch separately, then compare 15 fresh VMs to isolate image work from database initialization. |
 | `preparation` | For each of 11 pairs, remove the prepared archive from both private stores, keep the OCI blobs and run `/bin/echo` in the PostgreSQL image. Check that the launch recreates the archive. Follow with `large` as a control on the same host. Neither runs a database. |
 | `postgres` | Five fresh databases per revision. Inspect detached start, TCP readiness, first SQL, first login, 25 fresh reconnects and cleanup separately. |
+| `database` | Sample user CPU time during bootstrap, post-bootstrap and 303 authenticated logins on one revision. This is a separate Actions job. The paired baseline is unused. |
 | `initdb` | Use the same instrumented harness with both machines. Alternate eleven fresh databases each. Check mount, bootstrap, post-bootstrap, TCP, SQL and full cleanup including instruction counts. |
 | `connections` | Alternate 51 fresh authenticated clients per revision after two independent servers have started. No pooling. |
 | `workloads` | Compare the six standard machine workloads on seven independent machines per revision. Verify all three rounds in each VM and compare the fastest round. Instruction counts cover the full machine lifetime. |
@@ -291,6 +292,16 @@ Keep the [two-process test](cpu/test/programs.sh) when changing code reuse. It c
 - `66eb8cb` keeps ARM TBZ and TBNZ destinations within the signed displacement range. A one-instruction budget for 768 synthetic loads [timed out](https://github.com/kazhiramatsu/blood-linux/actions/runs/52847518002/job/163596554869). The [fixed test](https://github.com/kazhiramatsu/blood-linux/actions/runs/52848251504/job/163599088324) also takes a guest bit branch twice. All six machine medians rose slightly in [the cost check](https://github.com/kazhiramatsu/blood-linux/actions/runs/52848466346/job/163599840797). Sort moved the most at 361.49 → 367.14 ms and 14065.72 → 14167.21 M. Database cleanup took 3837.16 → 3833.52 ms and 17502.79 → 17505.17 M. Keep the bounded exits in further experiments.
 
 ## Where the database spends time
+
+Run the CPU profile on a single revision. The workflow invokes `./harness.sh profile database` and reports aggregate counts. Use `jit`, `initdb` or `connections` for the paired test of a change.
+
+```sh
+gh workflow run profile.yml --ref main -f suite=database -f runner=ubuntu-24.04-arm
+```
+
+The [sampler](harness/blood/profile.blood) uses the monotonic clock for both `perf` and guest output frames. It checks three windows on each of three fresh servers. Each reconnect window follows the normal login checks, including rejection of a wrong password. It contains 101 new psql processes. The table write and read checks still run. Each percentage is a share of user CPU samples across all processes active in that phase. Concurrent work can overlap. Time spent asleep or in the host kernel falls outside these counts.
+
+An [arm64 sampling run](https://github.com/kazhiramatsu/blood-linux/actions/runs/52865722883/job/163658313502) put 510 of 608 bootstrap samples (83.88%) and 2,824 of 3,425 post-bootstrap samples (82.45%) in translated guest programs. Of 3,300 reconnect samples, 50.06% were in psql, 33.58% in translated programs, 11.00% in the guest kernel and 0.21% in networking. Start with guest memory checks and branch dispatch for post-bootstrap.
 
 [Five fresh databases](https://github.com/kazhiramatsu/blood-linux/actions/runs/52829024812/job/163533689794) took a median 3729.2 ms to reach TCP readiness, with 321.4 ms to mount the image, 379.1 ms for bootstrap and 2410.8 ms for post-bootstrap. Medians of stages need not add up to the median total. The first unprepared image took 1310.7 ms to mount. Use the [initdb suite](harness/blood/container_profile.blood) to repeat this breakdown. It timestamps guest output frames and measures the gaps between the `running bootstrap`, `post-bootstrap` and `syncing data` messages. These intervals include output delivery. If PostgreSQL changes these messages, update the parser and the split-frame tests together.
 
