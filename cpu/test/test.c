@@ -172,6 +172,10 @@ static int registers(int pages, u32 host) {
             // What multiplies or divides floating point.
             static const u32 products[] = {0x0e20cc00, 0x0ea0cc00, 0x2e20dc00, 0x2e20fc00, 0x1e200800, 0x1e201800, 0x1f000000, 0x1f208000};
             if (rnd() % 16 == 0) { u32 k = rnd() % 8; w = products[k] | (w & (k < 4 ? 0x405f03ff : k < 6 ? 0x005f03ff : 0x005f7fff)); }
+            // One lane instead of all: sums that stay at the largest number, sums over a vector, distances, and products with a lane.
+            static const struct { u32 word, open; } single[] = {{0x5e200c00, 0x20c003ff}, {0x5e202c00, 0x20c003ff}, {0x0e200c00, 0x60c003ff}, {0x0e202c00, 0x60c003ff},
+                {0x7ea0d400, 0x005f03ff}, {0x7e30d800, 0x004003ff}, {0x5f809000, 0x007f0bff}, {0x5f801000, 0x007f4bff}};
+            if (rnd() % 8 == 0) { u32 k = rnd() % 8; w = single[k].word | (w & single[k].open) | (k < 4 ? rnd() % 32 << 16 : 0); }
             // One number to another register, which must not change where it came from.
             if (rnd() % 32 == 0) w = 0x1e204000 | (w & 0x4003ff);
             if (rnd() % 8 == 0) w |= 31; if (rnd() % 8 == 0) w |= 31 << 5;

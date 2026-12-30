@@ -66,6 +66,8 @@ const PCMPEQ: [u32; 4] = [0x574, 0x575, 0x576, 0x629]
 const PCMPGT: [u32; 4] = [0x564, 0x565, 0x566, 0x637]
 /// With a sign first, then without; the larger ones, then the smaller ones.
 const EXTREME: [u32; 12] = [0x63c, 0x5ee, 0x63d, 0x5de, 0x63e, 0x63f, 0x638, 0x5ea, 0x639, 0x5da, 0x63a, 0x63b]
+/// Sums that stay at the largest number, for bytes and 16 bits: with a sign, then without. Then differences.
+const SATURATED: [u32; 8] = [0x5ec, 0x5ed, 0x5dc, 0x5dd, 0x5e8, 0x5e9, 0x5d8, 0x5d9]
 const BROADCAST: [u32; 4] = [0x678, 0x679, 0x658, 0x659]
 const PSHUFB: u32 = 0x600
 const PACKUSWB: u32 = 0x567
@@ -164,7 +166,8 @@ fn vector(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
     if top == 14 { return lanes(mut c, mut p, mut b, w, quad) }
     if top == 15 { return with_immediate(mut c, mut p, mut b, w, quad) }
     if top == 30 { return one_lane(mut c, mut p, mut b, w) }
-    if top == 31 && guest.bits(w, 10, 1) == 1 && guest.bits(w, 22, 1) == 1 {
+    if top == 31 && guest.bits(w, 10, 1) == 0 { return with_lane(mut c, mut p, mut b, w) }
+    if top == 31 && guest.bits(w, 22, 1) == 1 {
         // Shifts of one lane of 64 bits are what becomes of the lower half of two.
         let code = guest.bits(w, 11, 5)
         if code <= 6 && code & 1 == 0 || code == 10 { return with_immediate(mut c, mut p, mut b, w, false) }
@@ -540,6 +543,7 @@ priv fn lanes(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, quad: bool
     if guest.bits(w, 10, 1) == 1 {
         let code = guest.bits(w, 11, 5)
         if code >= 24 { return float_lanes(mut c, mut p, mut b, w, quad, code, upper, size, vector_home(rm)) }
+        if code == 1 || code == 5 { return saturate(mut c, mut b, w, quad, false) }
         let n = vector_value(mut c, mut b, rn, X1)
         let y = vector_home(rm)
         if code == 3 {
@@ -1152,6 +1156,71 @@ priv fn shift_left(mut c: [u32], mut b: guest.Block, size: u32, d: u32, a: u32, 
     op3(mut c, mut b, PAND, d, d, reg(X4))
 }
 
+/// Sums and differences that stay at the largest or smallest number instead of going beyond, for vectors or for `one` lane.
+priv fn saturate(mut c: [u32], mut b: guest.Block, w: u32, quad: bool, one: bool) -> u32 {
+    let size = guest.bits(w, 22, 2)
+    let upper = guest.bits(w, 29, 1)
+    let subtracts = guest.bits(w, 11, 5) == 5
+    // The host has them for bytes and for 16 bits.
+    if size == 3 || size == 2 && upper == 0 { return guest.NOT_DONE }
+    let n = vector_value(mut c, mut b, guest.bits(w, 5, 5), X1)
+    let y = vector_home(guest.bits(w, 16, 5))
+    if one {
+        splat(mut c, mut b, X3, match size { 0 => 0xff, 1 => 0xffff, _ => 0xffffffff })
+        op3(mut c, mut b, PAND, X2, X3, y)
+        op3(mut c, mut b, PAND, X1, X3, reg(n))
+        n = X1
+        y = reg(X2)
+    }
+    if size < 2 { op3(mut c, mut b, SATURATED[((if subtracts { 4u32 } else { 0 }) + upper * 2 + size)], X0, n, y) } else if subtracts {
+        op3(mut c, mut b, EXTREME[5], X0, n, y)
+        op3(mut c, mut b, PSUB[2], X0, X0, y)
+    } else {
+        splat(mut c, mut b, X4, ~0u64)
+        op3(mut c, mut b, PXOR, X4, X4, y)
+        op3(mut c, mut b, EXTREME[11], X0, n, reg(X4))
+        op3(mut c, mut b, PADD[2], X0, X0, y)
+    }
+    // The guest is told, in FPSR, if that is not what comes without staying there.
+    op3(mut c, mut b, if subtracts { PSUB[size] } else { PADD[size] }, X3, n, y)
+    op3(mut c, mut b, PXOR, X3, X3, reg(X0))
+    if quad { op3(mut c, mut b, 0x617, X3, 0, reg(X3)) } else {
+        vex(mut c, mut b.o, 0x57e, true, false, X3, 0, reg(T0), 0)
+        ins(mut c, mut b.o, TEST, true, T0, reg(T0))
+    }
+    ins(mut c, mut b.o, SET | NOT_ZERO | BYTE, false, 0, reg(T0))
+    ins(mut c, mut b.o, MOVZX8 | BYTE, false, T0, reg(T0))
+    shift(mut c, mut b.o, SHL, false, reg(T0), 27)
+    ins(mut c, mut b.o, 0x09, false, T0, state(guest.FPSR))
+    vector_give(mut c, mut b, guest.bits(w, 0, 5), X0, quad)
+    guest.ON
+}
+
+/// FMUL, FMLA and FMLS for one number and a lane of a vector.
+priv fn with_lane(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
+    let size = guest.bits(w, 22, 2)
+    let code = guest.bits(w, 12, 4)
+    if size < 2 || guest.bits(w, 29, 1) == 1 || code != 1 && code != 5 && code != 9 { return guest.NOT_DONE }
+    let double = size == 3
+    let rd = guest.bits(w, 0, 5)
+    let high = guest.bits(w, 11, 1)
+    let at = if double { high * 8 } else { (high * 2 + guest.bits(w, 21, 1)) * 4 }
+    let x = vector_value(mut c, mut b, guest.bits(w, 16, 5), X2)
+    if at != 0 {
+        shift_down(mut c, mut b, X2, x, at)
+        x = X2
+    }
+    let n = vector_value(mut c, mut b, guest.bits(w, 5, 5), X1)
+    if code == 9 { op3(mut c, mut b, 0x159 | (if double { OF2 } else { OF3 }), X0, n, reg(x)) } else {
+        move_vector(mut c, mut b, X0, vector_home(rd))
+        vex(mut c, mut b.o, if code == 5 { 0x6bd } else { 0x6b9 }, double, false, X0, n, reg(x), 0)
+    }
+    need_numbers(mut c, mut p, mut b, X0, double, false)
+    need_no_border(mut c, mut p, mut b, X0, double, false)
+    scalar_give(mut c, mut b, rd, X0, double)
+    guest.ON
+}
+
 /// Scalars in vector registers.
 priv fn one_lane(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
     let rd = guest.bits(w, 0, 5)
@@ -1167,26 +1236,41 @@ priv fn one_lane(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 
         vector_keep(mut c, mut b, rd, X0)
         return guest.ON
     }
-    let n = vector_value(mut c, mut b, rn, X1)
-    if guest.bits(w, 10, 1) == 1 {
-        if !combine(mut c, mut b, guest.bits(w, 11, 5), upper, size, X0, n, vector_home(guest.bits(w, 16, 5))) { return guest.NOT_DONE }
+    let double = size & 1 == 1
+    let low = guest.bits(w, 10, 2)
+    if low == 0 { return guest.NOT_DONE }
+    if low & 1 == 1 {
+        let code = guest.bits(w, 11, 5)
+        if code == 1 || code == 5 { return saturate(mut c, mut b, w, false, true) }
+        let n = vector_value(mut c, mut b, rn, X1)
+        let y = vector_home(guest.bits(w, 16, 5))
+        if code == 26 {
+            // How far two numbers are from each other.
+            op3(mut c, mut b, 0x15c | (if double { OF2 } else { OF3 }), X0, n, y)
+            need_numbers(mut c, mut p, mut b, X0, double, false)
+            splat(mut c, mut b, X2, if double { 0x7fffffffffffffff } else { 0x7fffffff })
+            op3(mut c, mut b, PAND, X0, X0, reg(X2))
+            scalar_give(mut c, mut b, rd, X0, double)
+            return guest.ON
+        }
+        if !combine(mut c, mut b, code, upper, size, X0, n, y) { return guest.NOT_DONE }
         vector_give(mut c, mut b, rd, X0, false)
         return guest.ON
     }
+    let n = vector_value(mut c, mut b, rn, X1)
     let code = guest.bits(w, 12, 5)
-    let double = size & 1 == 1
     match guest.bits(w, 17, 4) {
         0 => match code {
-            8 | 9 | 11 => return two_vectors(mut c, mut p, mut b, code, upper, size, false, rd, rn)
+            8 | 9 | 10 | 11 => return two_vectors(mut c, mut p, mut b, code, upper, size, false, rd, rn)
             27 => {
-                if upper == 1 { return guest.NOT_DONE }
+                if upper == 1 || size < 2 { return guest.NOT_DONE }
                 to_integer(mut c, mut p, mut b, n, double, 3, double, false)
                 vex(mut c, mut b.o, 0x56e, double, false, vector_target(rd, X0), 0, reg(T0), 0)
                 vector_keep(mut c, mut b, rd, X0)
                 return guest.ON
             }
             29 => {
-                if upper == 1 { return guest.NOT_DONE }
+                if upper == 1 || size >= 2 { return guest.NOT_DONE }
                 vex(mut c, mut b.o, 0x57e, double, false, n, 0, reg(T0), 0)
                 clear(mut c, mut b, X0)
                 vex(mut c, mut b.o, 0x12a | (if double { OF2 } else { OF3 }), double, false, X0, X0, reg(T0), 0)
@@ -1196,6 +1280,15 @@ priv fn one_lane(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 
             _ => return guest.NOT_DONE
         }
         8 => {
+            if upper == 1 {
+                // The sum of the two numbers of a vector.
+                if code != 13 { return guest.NOT_DONE }
+                shift_down(mut c, mut b, X0, n, if double { 8 } else { 4 })
+                op3(mut c, mut b, 0x158 | (if double { OF2 } else { OF3 }), X0, n, reg(X0))
+                need_numbers(mut c, mut p, mut b, X0, double, false)
+                scalar_give(mut c, mut b, rd, X0, double)
+                return guest.ON
+            }
             shift_down(mut c, mut b, X0, n, 8)
             op3(mut c, mut b, PADD[3], X0, X0, reg(n))
             vector_give(mut c, mut b, rd, X0, false)
