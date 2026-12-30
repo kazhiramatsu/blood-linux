@@ -277,8 +277,11 @@ fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u3
     check(mut c, mut p, mut b, va, (run.high - run.low).to_u32(), run.writes, rn == 31 && run.low & 15 == 0)
     let of = PARTS_AT + (b.parts - 1) * PART_WORDS + PART_SIZE
     p[of] = p[of] | 4096
-    add(mut c, mut b.o, RUN, va, T2, 0)
-    if run.low != 0 { add_number(mut c, mut b.o, RUN, RUN, 0 - run.low) }
+    // The page is checked at the lowest address. A resident base still
+    // has its original value, so add the page displacement there directly.
+    let original = if rn == 31 { HOST_SP } else if held(rn) { rn } else { va }
+    add(mut c, mut b.o, RUN, original, T2, 0)
+    if original == T0 && run.low != 0 { add_number(mut c, mut b.o, RUN, RUN, 0 - run.low) }
     b.run_last = run.last
     b.run_base = rn
     b.run_moved = 0
