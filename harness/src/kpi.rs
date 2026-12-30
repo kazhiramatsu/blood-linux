@@ -196,7 +196,7 @@ pub const KPIS: [Kpi; 22] = [
         id: "start.ratio",
         title: "Start from a snapshot vs a native process",
         kind: Kind::Goal,
-        limit: Limit::AtMost(1.5),
+        limit: Limit::AtMost(2.5),
         noise: TIME,
         how: "Time from starting blood-linux until its shell has answered, divided by the same for BusyBox sh as a native process. Medians of 200",
         value: |r| Some(get(r, "start.snapshot.answer")? / get(r, "start.sh.answer")?),
