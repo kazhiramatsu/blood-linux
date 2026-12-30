@@ -61,7 +61,7 @@ const DIRECT_WORDS: u32 = 256
 /// Each holds a guest page number and its host displacement.
 const STACK_PAIR: u32 = 368
 /// Pairs for reading and pairs for writing: the page, and what to add to get an address of the host.
-const TLB: u32 = 32768
+const TLB: u32 = 32704
 const TLB_ENTRIES: u64 = 4096
 /// Each page has two places. The first is where all look; what is there moves to the second one, this far away, when
 /// another page needs it. So two pages in use never drive each other out.
@@ -473,7 +473,8 @@ priv fn place(mut c: [u32], mut o: Out, rd: u32, va: u32, second: bool) {
     number_of(mut c, mut o, rd, va)
     if second { put(mut c, mut o, 0xd2400000 | (64 - TLB_SECOND.trailing_zeros().to_u32()) << 16 | rd << 5 | rd) } // eor
     add(mut c, mut o, rd, ST, rd, 5)
-    put(mut c, mut o, 0x91400000 | TLB / 4096 << 10 | rd << 5 | rd)
+    put(mut c, mut o, 0x91400000 | (TLB + 4095) / 4096 << 10 | rd << 5 | rd)
+    add_number(mut c, mut o, rd, rd, -64)
 }
 
 /// Lists this place of the address in `va` among those that were filled. T1, T2 and x10 are lost.
