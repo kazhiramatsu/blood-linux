@@ -1,0 +1,168 @@
+# Container performance
+
+The goal is to beat both comparison engines on every measured operation. Start with the latest [arm64 report](../kpi/KPI.md) and [x86-64 report](../kpi/x86-64/KPI.md). The [container guide](CONTAINERS.md) describes the supported runtime and Dockerfile features.
+
+## Open goals and next experiments
+
+A reference point for the first full series of 11 operations is [`cfdbb32`](https://github.com/kazhiramatsu/blood-linux/commit/cfdbb32). All six [Actions jobs](https://github.com/kazhiramatsu/blood-linux/actions/runs/52832035612) passed, including all seven upstream CLI cases and the example build. For a new result, read the published reports above. Keep separate records for each host.
+
+| Host and comparison | Result in that job | Follow-up |
+|---|---|---|
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52832035612/job/163543918120) against go-linux | All 11 operations won. Import was closest at 0.602. | Run `imports` and inspect the import-plus-first-start total as well as each component. |
+| arm64 against Docker 28.0.4 | Seven wins. The four losses below give both `native.worst` and `container.worst` a ratio of 3.172. | Start with `initdb`, then verify both sockets with the normal KPI job. |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52832035612/job/163544811131) against go-linux | All 11 operations won. Import was closest at 0.600. No native Docker series or user instruction counters. | Select `ubuntu-24.04`. Repeat a pair if the host does not expose counters. |
+| Both hosts against unkernel | All six workloads won on both hosts. The interpreter mean missed on arm64 (0.63) and x86-64 (0.86). The JIT mean also missed on x86-64 (0.26). | Use `interpreter` for the translated kernel and `workloads` for the guest JIT. File and SHA-256 had the largest x86-64 JIT ratios at 0.54 and 0.46. |
+
+| arm64 operation | blood-linux ms | Native Docker ms | Ratio |
+|---|---:|---:|---:|
+| Fresh database to TCP readiness | 3654.71 | 1152.22 | 3.172 |
+| Fresh database to first SQL response | 3691.75 | 1171.25 | 3.152 |
+| First psql and SELECT | 36.32 | 19.02 | 1.909 |
+| Fresh psql reconnect and SELECT | 16.31 | 12.64 | 1.291 |
+
+1. For startup, use the [phase breakdown](#where-the-database-spends-time) to isolate post-bootstrap from archive loading. Measure one change to the translated memory checks or the jump path. Keep the single-page checks, guest faults and instruction budget exact. Exercise the CPU tests before merging. A faster mount can still lose at readiness.
+2. For connections, use `connections` on an already running server to separate the cost of a new backend from startup. Examine user-mode translation and process creation before changing the socket implementation. Keep fresh psql processes, SCRAM, the wrong-password check and the same SQL.
+3. For a small or inconsistent gain, repeat the interleaved pair. Record the losing cases and discarded change here. A green goal still leaves room to improve. Keep measuring through cleanup and retain the first cold trial.
+
+## Read the measurements
+
+Each ratio is the blood-linux median divided by the comparison median on **one runner in one job**. Smaller is better. Use the unrounded ratio to evaluate a close result. Runner speeds vary too much to subtract times from different jobs. The [KPI definitions](harness/blood/kpi.blood) own all limits.
+
+- `image.*` compares the direct process interface with [go-linux v0.4.1](harness/programs/golinux/go.mod) on both architectures. The [Go driver](harness/programs/golinux/image/main.go) loads the same arm64 image, converts it to EROFS and runs it in go-linux. The build uses the same Blood frontend on both sides. Only the guest executing RUN changes. The resulting IDs must match and both images must run.
+- `native.*` compares two Docker sockets through the same Docker client on a native arm64 Linux runner. The Docker server uses BuildKit. The blood-linux server supports the classic API. Both build with `--no-cache --network none` from a local base. Both results must print `ready`. No cross-architecture Docker emulation enters this series.
+- `image.worst` and `native.worst` take the largest time ratio in each group. `container.worst` covers all twenty-two pairs on arm64. A tie or a loss on any operation misses the goal. A successful workflow can still have open speed goals. `container.missing` fails CI for absent, nonpositive or nonfinite required times. x86-64 has no native Docker or combined ratio.
+- In the source results, direct times start with `image.` and Docker client times start with `docker.`. For example, compare `docker.query.blood.ms` with `docker.query.docker.ms`. Through-exit uses `start.*.end`. The report and [container chart](../kpi/containers-light.svg) use the same pairs.
+
+| Operation | Input and timed interval |
+|---|---|
+| `build` | Seven two-stage builds. RUN writes a timestamped file, COPY brings it into the final image, CMD reads it. |
+| `start` | Eleven fresh Alpine containers from local images. Time to the first complete line from `/bin/echo ready`. |
+| `exit` | The same eleven launches through successful command exit and cleanup. |
+| `exec` | A new command in a live machine. Five batches of 31 commands per direct engine, or 31 independent Docker CLI processes per socket. |
+| `load` | Eleven imports of the same archive. Direct imports use empty stores. Docker removes the tag after each pair and can retain layers. |
+| `first` | First output of the first container immediately after each import, before inspection. |
+| `total` | Median of the eleven per-trial sums of import and first output. This captures work moved between the two operations. |
+| `ready` | Five fresh PostgreSQL data directories per engine. From launch using a local image through the first successful TCP readiness probe. |
+| `query` | From each of those launches through the first authenticated SQL response. |
+| `connect` | The client portion of that first query, including starting a new psql process, TCP, SCRAM, SELECT and exit. |
+| `reconnect` | Five more fresh psql clients on each of those five servers. Each of the 25 timed sessions authenticates and verifies the same query. No connection is pooled. |
+
+The harness alternates which engine goes first. Network retrieval and test setup are outside timed trials. Alpine trials have a discarded warmup. The first database is included even when it pays a one-time preparation cost. Compare corresponding rows within a group. Direct starts have no Docker client overhead.
+
+## Reproduce a change on GitHub Actions
+
+Use [Profile](.github/workflows/profile.yml) to build two checkouts on the same runner. Both revisions need a compatible `./harness.sh` command interface. Choose an ancestor as the baseline. The job checks ancestry and shares the kernel library only for matching build inputs. Each revision has its own machine, helper and private image store. Profiles never publish KPI history.
+
+Profile logs show the after/before ratio of medians, followed by the median of the individual time ratios and counts of faster, tied and slower trials. Check both. Equal medians can hide a change that wins most pairs. A single trial can dominate a small sample. For exec batches and database reconnects, samples in the same process or on the same server share state. The counts describe the observations and do not establish statistical significance.
+
+For a single optimization, push a test branch with the candidate at its tip. The parent is the baseline. Keep performance experiments on GitHub Actions.
+
+```sh
+git push origin HEAD:refs/heads/profile/containers/my-change
+gh run list --branch profile/containers/my-change --workflow profile.yml
+```
+
+For a specific suite on a branch already on GitHub, use the Actions UI or dispatch the workflow. Change the ref and baseline together when comparing earlier commits.
+
+```sh
+gh workflow run profile.yml --ref main -f baseline=HEAD^ -f suite=postgres -f runner=ubuntu-24.04-arm
+gh run list --branch main --workflow profile.yml
+gh run view RUN_ID --log | grep 'container:'
+```
+
+| Suite | What to inspect |
+|---|---|
+| `all` | Direct, Docker CLI and fresh PostgreSQL comparisons. Use this for the overall effect. |
+| `direct` | 13 imports with first starts, 21 repeated starts, five exec batches and nine builds. |
+| `cli` | 51 execs, 21 starts and nine builds using the same Docker CLI against two blood-linux daemons. |
+| `daemon` | 13 first requests on independent fresh daemons. Server setup is outside the timer. |
+| `scale` | 101 starts before 81 execs and nine builds to detect growing container lookup costs. |
+| `imports` | 51 imports into empty stores, each followed by a first start. Inspect the import, first line and sum together. |
+| `builds` | 23 two-stage builds per revision. Check the image ID on every build and run both outputs. |
+| `sessions` | 41 batches of 31 direct command connections. Time covers a single exec. Instructions cover the whole batch including VM startup and warmup. |
+| `large` | Start `/bin/echo` in the PostgreSQL image. Check the unprepared launch separately, then compare 15 fresh VMs to isolate image work from database initialization. |
+| `postgres` | Five fresh databases per revision. Inspect detached start, TCP readiness, first SQL, first login, 25 fresh reconnects and cleanup separately. |
+| `initdb` | Use the same instrumented harness with both machines. Alternate eleven fresh databases each. Check mount, bootstrap, post-bootstrap, TCP, SQL and full cleanup including instruction counts. |
+| `connections` | Alternate 51 fresh authenticated clients per revision after two independent servers have started. No pooling. |
+| `workloads` | Compare the six standard machine workloads on seven independent machines per revision. Verify all three rounds in each VM and compare the fastest round. Instruction counts cover the full machine lifetime. |
+| `interpreter` | Run the same six workloads with the guest JIT disabled. Check one round per VM, seven VMs per workload. |
+| `snapshots` | Compare four sets of 200 shell restores with native sh. Collect instruction counts separately from 60 more restores per revision. |
+
+A socket profile opens counters **before** spawning both daemons. Counts include the client, the two process trees and the idle peer. The native Docker KPI intentionally omits client-only instruction counts. A measured improvement should have a paired run, revision IDs, trial count, time and instructions in the commit. If counters are unavailable, repeat on a fresh runner. Confirm the full test workflow before merging. Keep regressions and cold costs visible.
+
+## Inputs and correctness
+
+- [Official CLI selection](harness/blood/official.blood) downloads and verifies [docker/cli at 0fd4807](https://github.com/docker/cli/tree/0fd480722286da80ac4d4210f56102c5b9100efe/e2e). It runs seven unchanged cases against the blood-linux socket. They are `TestBuildFromContextDirectoryWithTag`, `TestRunAttach`, `TestRunInvalidEntrypointWithAutoremove`, `TestAttachExitCode`, `TestContainerRename`, `TestKillContainer` and `TestInspectInvalidReference`. Separate project tests check live exec, streams, logs, status and shutdown, then build and run [examples/hello](examples/hello/Dockerfile) using the pinned Alpine base. This selection covers basic compatibility only.
+- The same file pins the Alpine index used by those upstream tests. [PostgreSQL](harness/blood/postgres.blood) pins the Linux arm64 manifest of the official PostgreSQL 16 Alpine image. Each database starts with a new password and empty storage, a 1 GiB machine or Docker memory limit, 8 MiB shared buffers, ten connections, JIT disabled in PostgreSQL and TCP password authentication. The guest translator stays active. The host waits 20 ms between unsuccessful `pg_isready` attempts. [Client setup](.github/actions/postgres/action.yml) resolves Ubuntu's wrapper once and checks both binary versions for every engine.
+- The direct smoke test checks the server identity, rejection of a bad password, table creation, insert, reconnect, the committed row, guest Unix-socket access and a clean stop. The Docker timing check verifies identity, denial of a bad password and exit status on both sockets. Never reuse a database, credentials or a running server in a cold trial.
+- Only reports, charts and timing data belong on the KPI branch. Follow [THIRD-PARTY.md](THIRD-PARTY.md) for guest code and binaries.
+
+## Source map
+
+| Task | Start here |
+|---|---|
+| Reproduce or extend a pair | [Paired profiler](harness/blood/container_profile.blood), [runner steps](.github/workflows/profile.yml), [process timing](harness/blood/process.blood) |
+| Direct and Docker comparisons | [Image trials](harness/blood/image_starts.blood), [Docker trials](harness/blood/docker_times.blood), [database probes](harness/blood/postgres.blood) |
+| Import and verify | [Archive reader](harness/linux/archive.blood), [image store](harness/blood/store.blood), [prepared files](harness/blood/prepared.blood), [newc output](harness/linux/cpio.blood) |
+| Build an image | [Dockerfile](harness/linux/dockerfile.blood), [builder](harness/blood/builder.blood), [tree cache](harness/linux/image.blood), [layer changes](harness/linux/layers.blood) |
+| Start and attach | [Machine launch](harness/blood/container.blood), [image reads](machine/host.c), [requests](harness/blood/attach.blood), [records](harness/blood/containers.blood) |
+| Live commands and network | [AF_VSOCK sessions](harness/linux/session.blood), [host sockets](machine/net.c), [network stack](net/stack) |
+| Translator changes | [Page identity and dispatch](cpu/guest/cpu.blood), [ARM blocks](cpu/guest/block.blood), [x86-64 blocks](cpu/guest/x64_block.blood), [native tests](cpu/test/test.c) |
+| Report a new metric | [KPI definitions](harness/blood/kpi.blood), [charts](harness/blood/chart.blood), [publication](.github/actions/kpi/action.yml) |
+
+## Experiments worth keeping
+
+Each row compares one change against its own baseline on an arm64 Actions runner. Times are paired medians in ms. Counts are millions of host user instructions per trial through completion. Read each row independently. The commit messages include secondary outcomes.
+
+| Change | Action and sample | Before → after (ms) | Before → after (M) |
+|---|---|---:|---:|
+| `a660f08` Build the guest helper with the machine | [21 starts](https://github.com/kazhiramatsu/blood-linux/actions/runs/52811646798) | 106.36 → 76.31 | 354.11 → 257.02 |
+| `267f137` Keep process settings with the live container | [51 CLI execs](https://github.com/kazhiramatsu/blood-linux/actions/runs/52812193385) | 42.97 → 22.37 | 146.46 → 37.69 |
+| `cad5bf1` Reuse verified image files | [21 starts](https://github.com/kazhiramatsu/blood-linux/actions/runs/52816131236) | 57.88 → 46.35 | 252.04 → 156.90 |
+| `b0759d9` Share one verified base tree per build | [9 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52816328946) | 131.35 → 106.02 | 748.35 → 459.78 |
+| `9dc0ad6` Prepare the image on import | [13 imports plus first starts](https://github.com/kazhiramatsu/blood-linux/actions/runs/52817187965) | 73.14 → 66.38 | 374.74 → 282.25 |
+| `7d54599` Pass the verified image file to the machine | [5 PostgreSQL runs through cleanup](https://github.com/kazhiramatsu/blood-linux/actions/runs/52818150615) | 2551 → 2473 | 21615 → 21536 |
+| `2f9fa31` Index container names | [81 CLI execs after 101 starts](https://github.com/kazhiramatsu/blood-linux/actions/runs/52818938111) | 16.15 → 11.36 | 45.79 → 31.15 |
+| `c6dc7d7` Reuse translations of the early boot inside one daemon | [21 CLI starts](https://github.com/kazhiramatsu/blood-linux/actions/runs/52821067709/job/163506670493) | 45.39 → 42.44 | 187.33 → 156.30 |
+| `b9492de` Verify stored layers one mapping at a time | [15 large image starts](https://github.com/kazhiramatsu/blood-linux/actions/runs/52821976857/job/163509744449) | 412.52 → 380.02 | 1257.79 → 1257.68 |
+| `ec9aa74` Precompute the table index for direct branches | [5 PostgreSQL runs through cleanup](https://github.com/kazhiramatsu/blood-linux/actions/runs/52823520066/job/163515009401) | 3947.01 → 3922.83 | 16875.85 → 16793.07 |
+| `e4e3b33` Prepare the machine prefix once | [21 starts](https://github.com/kazhiramatsu/blood-linux/actions/runs/52824281244/job/163517569818) | 41.35 → 39.65 | 156.97 → 156.73 |
+| `c22f363` Compare unchanged files with the byte library | [23 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52824811403/job/163519361374) | 104.98 → 102.71 | 459.01 → 386.58 |
+| `8c63bae` Borrow guest frame bodies | [23 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52825043326/job/163520145865) | 105.36 → 104.23 | 459.33 → 456.80 |
+| `acefc63` Transfer the RUN archive to its comparison tree | [23 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52825327272/job/163521122801) | 79.13 → 78.40 | 459.74 → 459.25 |
+| `f4e0f19` Sum four lanes of the tar header at once | [9 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52824554860/job/163518494981) | 102.05 → 100.51 | 460.69 → 454.96 |
+| `ff250f7` Overlap archive and layer verification | [5 PostgreSQL runs through cleanup](https://github.com/kazhiramatsu/blood-linux/actions/runs/52826138769/job/163523883593) | 3867.08 → 3785.49 | 16781.12 → 16790.19 |
+| `67028e3` Check aligned stack pairs with a single mask | [5 PostgreSQL runs through cleanup](https://github.com/kazhiramatsu/blood-linux/actions/runs/52826025846/job/163523503977) | 2416.99 → 2412.40 | 16530.40 → 16409.20 |
+| `839bcd1` Reuse the negotiation socket | [51 CLI execs](https://github.com/kazhiramatsu/blood-linux/actions/runs/52826606648/job/163525457804) | 21.34 → 20.49 | 37.41 → 36.86 |
+| `3a1a7e6` Skip writing identical base blobs | [23 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52825955337/job/163523265543) | 107.58 → 99.27 | 378.74 → 379.20 |
+| `bc3b9de` Compare a cached layer with its verified bytes | [23 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52827752653/job/163529354332) | 76.22 → 71.49 | 379.98 → 367.33 |
+| `139341e` Check parent directories using path prefixes | [51 imports](https://github.com/kazhiramatsu/blood-linux/actions/runs/52829075265/job/163533853680) | 28.63 → 28.52 | 122.16 → 121.80 |
+| `fb68fe6` Consume the base tree on the last stage | [23 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52829201736/job/163534259697) | 91.12 → 89.62 | 366.35 → 365.12 |
+| `b39329b` Reuse the machine prefix for RUN | [23 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52831269462/job/163541324195) | 93.22 → 91.65 | 364.92 → 364.29 |
+| `cfdbb32` Verify large prepared archives in two ordered parts | [11 PostgreSQL runs through cleanup](https://github.com/kazhiramatsu/blood-linux/actions/runs/52831360867/job/163541639430) | 3795.96 → 3723.40 | 17178.82 → 17161.62 |
+| `83212ee` Borrow the verified COPY destination | [23 builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52833805317/job/163549971589) | 89.68 → 86.96 | 365.01 → 363.85 |
+
+With `cfdbb32` TCP readiness improved in all 11 pairs, with medians of 3601.37 → 3527.88 ms. Reconnect stayed close at 17.82 → 17.87 ms. The private archive check uses the same open file throughout. OCI digests still cover the original bytes.
+
+There are costs to check on the next change. In the import experiment, import itself rose from 22.50 to 32.18 ms while the first launch fell from 50.68 to 34.47 ms. In the boot code experiment, the first launch on a new daemon took 51.01 and 52.27 ms. Keep the first sample visible. The private daemon saves code only up to the first reply from the trusted mount helper. Loaders must forget guards from the previous process, verify the pages and fall back safely when executable mapping fails.
+
+## Experiments to avoid repeating unchanged
+
+- Saving translations for the entire guest session made [PostgreSQL through cleanup](https://github.com/kazhiramatsu/blood-linux/actions/runs/52818858166/job/163499149305) slower, 4003 → 4421 ms and 23933 → 24416 M instructions. The retained cache stops before the user command.
+- [Small mappings](https://github.com/kazhiramatsu/blood-linux/actions/runs/52820971998/job/163506343863) took 3858 → 4444 ms to TCP readiness and 16890 → 16964 M instructions through cleanup.
+- [Twice as many jump entries](https://github.com/kazhiramatsu/blood-linux/actions/runs/52822278465/job/163510760660) gave 3884.05 → 3880.62 ms to TCP readiness and 16870.18 → 16847.06 M instructions through cleanup. A new connection took 38.58 → 38.98 ms. This did not justify the extra table space.
+- [Masking all 16-byte accesses](https://github.com/kazhiramatsu/blood-linux/actions/runs/52822304510/job/163510846836) took 3780.01 → 3780.02 ms to TCP readiness, 16831.15 → 16814.57 M instructions through cleanup. Alpine starts took 40.94 → 41.31 ms and 157.01 → 158.06 M instructions.
+- [Precomputing the x86-64 jump address](https://github.com/kazhiramatsu/blood-linux/actions/runs/52824179865/job/163517224597) reduced loop instructions from 23705 to 23272 M while increasing time from 510.76 to 524.25 ms. Spawn took 19.74 → 20.07 ms and 886.68 → 890 M instructions.
+- [Reserving x14 for the ARM TLB base](https://github.com/kazhiramatsu/blood-linux/actions/runs/52828386173/job/163531518310) helped loop, clock and sort but cost more on PostgreSQL. Through cleanup took 3843.76 → 3969.06 ms, despite 17161.17 → 16898.54 M instructions. TCP readiness took 3637.41 → 3757.97 ms.
+- [Grouping snapshot mappings across 512 pages](https://github.com/kazhiramatsu/blood-linux/actions/runs/52827748306/job/163529340228) helped only two of four sets. Overall 0.8545 → 0.8484 ms, instruction ratio 1.0013. Check the per-set shell ratio as well as the median.
+- [Writing only significant digits of newc headers](https://github.com/kazhiramatsu/blood-linux/actions/runs/52828239770/job/163531018536) gave 67.87 → 68.19 ms and 278.77 → 278.73 M instructions for 51 imports with first starts.
+
+## Where the database spends time
+
+[Five fresh databases](https://github.com/kazhiramatsu/blood-linux/actions/runs/52829024812/job/163533689794) took a median 3729.2 ms to reach TCP readiness, with 321.4 ms to mount the image, 379.1 ms for bootstrap and 2410.8 ms for post-bootstrap. Medians of stages need not add up to the median total. The first unprepared image took 1310.7 ms to mount. Use the [initdb suite](harness/blood/container_profile.blood) to repeat this breakdown. It timestamps guest output frames and measures the gaps between the `running bootstrap`, `post-bootstrap` and `syncing data` messages. These intervals include output delivery. If PostgreSQL changes these messages, update the parser and the split-frame tests together.
+
+These are separate arm64 sampling jobs. The percentages have different denominators. Do not compare elapsed times across jobs.
+
+- [Four fresh servers](https://github.com/kazhiramatsu/blood-linux/actions/runs/52821673843/job/163508719492) spent 55.28% of sampled user cycles in translated guest programs, 8.30% in the guest kernel, 15.41% in the harness, 11.74% in pg_isready and 3.19% in the translator. Readiness probes run concurrently with the guest. Their cycle share does not measure the delay they add.
+- [Inside translated code](https://github.com/kazhiramatsu/blood-linux/actions/runs/52823487756/job/163514897303), memory operations accounted for 17.92% of cycle samples, last-page slots for 12.72%, indexed checks for 11.25%, page walks for 8.63%, instruction budgets for 9.07%, jump lookup for 7.58%, fixed jumps for 5.71% and indirect jumps for 5.16%.
+- [301 fresh clients](https://github.com/kazhiramatsu/blood-linux/actions/runs/52826296534/job/163524417768) started after the first successful authentication. Sampling was enabled only for the reconnect loop. The host psql client accounted for 56.99% of sampled cycles, translated guest programs 28.51%, the guest kernel 7.94%, translation 2.40% and guest networking 0.28%. Keep a new psql process, TCP, SCRAM and the identity query in each measurement.

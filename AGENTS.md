@@ -8,3 +8,10 @@
 - **Measure, do not guess.** One optimization per commit, with its effect on time and instructions. Undo what does not help.
 - **Correctness first.** A fixed bug gets a test that finds it. Faults in the translator of the guest's code show up as random crashes in the guest, so `cpu/test` compares it with the processor itself.
 - **Never compare times of different CI runs**: the runners differ in speed by a quarter. Every KPI for speed is a ratio within one run.
+
+## Container performance
+
+- Keep the [container performance guide](CONTAINER-PERFORMANCE.md) current. It covers the comparison jobs, source locations, paired measurements and open work.
+- Aim to beat both go-linux and native Docker on every measured operation. Report every missed goal and name each workload that did not win, including ties. Identify missing comparisons and separate the architectures. Use the worst ratio to judge the full set. Keep the two interfaces separate. The Docker series includes the Docker client on both sides.
+- Run builds, integration tests and timing experiments in GitHub Actions. Keep both revisions in the same job for an optimization. Include the run ID, medians and instruction counts in the commit. If the runner lacks counters, request a fresh run.
+- When a target remains open, record the exact revision and job, inputs, observed gap, experiments and next reproducible step in the guide. Keep the goal unchanged.

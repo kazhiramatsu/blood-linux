@@ -16,7 +16,7 @@ priv fn Tools.build_library(t: Tools, name: str, dir: str, package: str) needs {
     let flags: Vec<str> = [
         "build", package.clone(), "--release", "--symbols", "--emit", "staticlib", "--rt-prefix", name.clone(), "-o", t.library(name)
     ]
-    if std.os.linux() && name == "kernel" { flags.push("--lto"); flags.push("thin") }
+    if std.os.linux() && name == "kernel" { flags.push("--opt"); flags.push("2") }
     run(t.blood(flags).in_dir(dir))?
 }
 
@@ -54,7 +54,7 @@ fn Tools.build_cpu_test(t: Tools) needs { Machine } fails { Failure } {
 priv fn Tools.build_kernel(t: Tools) needs { Machine } fails { Failure } {
     t.translate()?
     let stamp = t.build("kernel.stamp")
-    let now = "thin ${t.version()?} ${fingerprint(t.build("kernel"))?}"
+    let now = "opt2 ${t.version()?} ${fingerprint(t.build("kernel"))?}"
     if exists(t.library("kernel")) && exists(stamp) && read_text(stamp)? == now { return }
     say("building the kernel, which takes several minutes")
     write_text(t.build("workspace.blood"), "Workspace {\n    members: [\"kernel\"]\n}\n")?
