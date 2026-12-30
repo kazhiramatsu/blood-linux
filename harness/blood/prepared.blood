@@ -278,6 +278,44 @@ test "the first launch keeps its original archive when the cache entry is replac
     }
 }
 
+test "local mapped layers require stored bytes and expanded diff IDs before caching" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let store = Store { root: dir.clone() }
+        let tar = linux.Tar {}
+        tar.file("etc/first", std.bytes.of_str("old"), 420)?
+        let raw = tar.finish()
+        let compressed = linux.layer(std.compress.gzip.compress(raw))
+        let image = linux.Image.new(linux.Config {}, [compressed.clone()], [linux.digest(raw)])
+        let change = linux.Tar {}
+        change.file("etc/.wh.first", [], 0)?
+        change.file("etc/second", std.bytes.of_str("new"), 420)?
+        image.add_layer(change.finish())?
+        let complete = image.built([])
+        let id = complete.config.info.id.clone()
+        store.put(complete)?
+        let mapped = store.for_run(store.header(id)?, "/")?
+        defer Prepared.close(move mapped)
+        assert mapped.bytes.view_of() == prepare_image(complete, "/")?.image_archive().view_of()
+
+        let wrong = linux.Image.new(linux.Config {}, [compressed.clone()], [compressed.info.id.clone()])
+        store.put(wrong)?
+        let bad_id = wrong.config.info.id.clone()
+        let mismatch = try { Prepared.close(store.for_run(store.header(bad_id)?, "/")?); false } catch { _ => true }
+        assert mismatch && !store.has_prepared(bad_id)
+
+        // A valid file at the end of a symlink is still not a store blob.
+        store.forget_prepared(id)
+        let path = "$dir/${compressed.info.path()}"
+        remove(path)?
+        atomic("$dir/replacement", compressed.bytes)?
+        run(program("ln", ["-s", "$dir/replacement", path]))?
+        let linked = try { Prepared.close(store.for_run(store.header(id)?, "/")?); false } catch { _ => true }
+        assert linked && !store.has_prepared(id)
+    }
+}
+
 test "a replacement for the exclusive writer cannot become the launch descriptor" {
     provide { Machine, std.os.Libc } {
         let dir = temporary()?
