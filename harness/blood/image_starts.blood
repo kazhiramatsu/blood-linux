@@ -1,16 +1,5 @@
 namespace harness
 
-// The Alpine reference pinned by docker/cli's scripts/test/e2e/load-image.
-const ALPINE: str = "sha256:69665d02cb32192e52e07644d76bc6f25abeb5410edc1c7a81a10ba3f0efb90a"
-
-fn alpine(store: Store) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
-    let image = store.pull("mirror.gcr.io/library/alpine@$ALPINE") catch { _ => store.pull("alpine@$ALPINE")? }
-    store.tag(image.config.info.id, "alpine:latest")?
-    store.tag(image.config.info.id, "registry:5000/alpine:frozen")?
-    image.tags = ["alpine:latest"]
-    image
-}
-
 // A repeatable multi-stage build. Fix the output mtime so both backends must
 // produce the same image ID even when the two machines have different clocks.
 fn image_recipe(base: str) -> str {

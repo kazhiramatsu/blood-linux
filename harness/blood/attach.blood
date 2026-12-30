@@ -76,7 +76,9 @@ fn Record.start(c: Record, t: Tools, store: Store) needs { Machine, std.os.Libc 
     if !exists(t.machine()) { fail bad("build the machine with ./harness.sh build before starting a container") }
     let current = t.image_with(dir, image, cmd, resources_for(c.host())?)?
     defer current.close()
-    let enter = current.tree.enter(cmd) catch { e => fail runtime_error(e) }
+    let accounts = current.tree.accounts()
+    let enter = accounts.enter(cmd) catch { e => fail runtime_error(e) }
+    c.save_exec_defaults(cmd, accounts)?
     reply(204, "")?
     let _ = Kernel.disconnect(0, 2)
     code = try { current.vm.guest.exec(enter)?.status() } catch { linux.Error { status, .. } => status }

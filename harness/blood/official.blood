@@ -2,6 +2,17 @@
 /// Unix socket. The CLI, tests, Alpine and store exist only on the runner.
 namespace harness
 
+// The Alpine reference pinned by docker/cli's scripts/test/e2e/load-image.
+const ALPINE: str = "sha256:69665d02cb32192e52e07644d76bc6f25abeb5410edc1c7a81a10ba3f0efb90a"
+
+fn alpine(store: Store) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
+    let image = store.pull("mirror.gcr.io/library/alpine@$ALPINE") catch { _ => store.pull("alpine@$ALPINE")? }
+    store.tag(image.config.info.id, "alpine:latest")?
+    store.tag(image.config.info.id, "registry:5000/alpine:frozen")?
+    image.tags = ["alpine:latest"]
+    image
+}
+
 const DOCKER_CLI: str = "0fd480722286da80ac4d4210f56102c5b9100efe"
 const DOCKER_SHA: str = "139cc03a8c04ef7c9cf186e553745dd93c327682e6d1b2bb3bdd677bc5d3c61d"
 
