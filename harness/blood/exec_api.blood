@@ -1,5 +1,22 @@
 namespace harness
 
+/// Keep the effective settings and account files with the running machine.
+/// Starting another command needs no image store, decompression or layer walk.
+fn Record.save_exec_defaults(c: Record, cmd: linux.Command, accounts: linux.Accounts) needs { Machine } fails { Failure } {
+    let defaults = linux.Config { workdir: cmd.dir.clone(), user: cmd.user.clone(), env: cmd.env.clone() }
+    let fields: Vec<str> = [defaults.encode(), accounts.passwd.clone(), accounts.groups.clone()]
+    atomic("${c.dir}/defaults", std.bytes.of_str(std.json.encode(fields)))?
+}
+
+priv fn Record.exec_defaults(c: Record) -> (linux.Config, linux.Accounts) needs { Machine } fails { Failure } {
+    let text = read_text("${c.dir}/defaults")?
+    let fields: Vec<str> = std.json.decode(text) catch { _ => fail bad("invalid exec settings") }
+    if fields.len() != 3 { fail bad("missing exec settings") }
+    let json = std.json.Value.parse(fields[0]) catch { _ => fail bad("invalid exec config") }
+    let base = linux.config_of(json) catch { e => fail runtime_error(e) }
+    (base, linux.Accounts { passwd: fields[1].clone(), groups: fields[2].clone() })
+}
+
 /// An exec session uses the live machine. It sees files changed after startup
 /// and does not prepend the image entrypoint to the requested arguments.
 fn Engine.prepare_exec(s: Engine, c: Record, q: Request) needs { Machine, std.os.Libc } fails { Failure } {
@@ -33,18 +50,15 @@ fn Engine.exec_endpoint(s: Engine, q: Request) needs { Machine, std.os.Libc } fa
     if !c.live() { return api_error(409, "container is not running")? }
     let input = bounded("$dir/config", 8388608)?
     let config = linux.json(input) catch { e => fail runtime_error(e) }
-    let image = s.store.get(c.image)?
-    let env = container_command(image.spec, c.request)?
-    let base = linux.Config { workdir: env.dir, user: env.user, env: env.env }
+    let (base, accounts) = c.exec_defaults()?
     let cmd = container_command(base, config)?
-    let tree = image.files() catch { e => fail runtime_error(e) }
     let detached = boolean(q.json()?, "Detach")
     cmd.interactive = !detached && boolean(config, "AttachStdin")
     cmd.input = q.extra.clone()
     cmd.multiplexed = !detached && !cmd.terminal
     cmd.stream = !detached
     if detached { cmd.relay = dir.clone() }
-    let enter = tree.enter(cmd) catch { e => fail runtime_error(e) }
+    let enter = accounts.enter(cmd) catch { e => fail runtime_error(e) }
     std.os.mkdir("$dir/started", 448) catch { _ => return api_error(409, "exec already started")? }
     let code = 125u8
     defer { atomic("$dir/exit", std.bytes.of_str("$code")) catch { _ => () } }
@@ -54,4 +68,22 @@ fn Engine.exec_endpoint(s: Engine, q: Request) needs { Machine, std.os.Libc } fa
     } else { upgrade(cmd.terminal)? }
     let guest = linux.Machine { socket: "${c.dir}/vm" }
     code = try { guest.exec(enter)?.status() } catch { linux.Error { status, .. } => status }
+}
+
+test "live exec resolves named accounts and original defaults without an image store" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let record = Record { dir: dir.clone(), id: "id", name: "name", image: "unavailable", request: .Null }
+        let original = linux.Command { args: ["serve"], env: ["ONE=1", "TWO=2"], dir: "/work", user: "app" }
+        let accounts = linux.Accounts { passwd: "app:x:123:45::/home/app:/bin/sh\n", groups: "dev:x:246:app\n" }
+        record.save_exec_defaults(original, accounts)?
+        let (spec, users) = record.exec_defaults()?
+        let obj = std.json.Value.parse(r#"{"Cmd":["/bin/true"],"Env":["TWO=other"]}"#)?
+        let cmd = container_command(spec, obj)?
+        assert cmd.args == ["/bin/true"] && cmd.env == ["ONE=1", "TWO=other"]
+        let enter = users.enter(cmd)?
+        assert enter.args[2] == "/work" && enter.args[3] == "123" && enter.args[4] == "45"
+        assert enter.args[5] == "1" && enter.args[6] == "246" && enter.args.contains("HOME=/home/app")
+    }
 }
