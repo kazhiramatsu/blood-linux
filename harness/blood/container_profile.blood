@@ -124,6 +124,39 @@ priv fn profile_imports(revs: [Revision], dir: str, count: u64) needs { Machine,
     paired_report("load plus first start", samples[0].total, samples[1].total)?
 }
 
+/// Exercise a large, uncompressed COPY layer using the normal build command.
+/// The guest reads every byte of the result outside the timed section.
+priv fn profile_copy(revs: [Revision], dir: str) needs { Machine } fails { Failure } {
+    let payload = Vec.zeroed_u8(32 * 1048576)
+    payload[0] = 7
+    payload[payload.len() / 2] = 17
+    payload[payload.len() - 1] = 23
+    let digest = linux.digest(payload)
+    write_bytes("$dir/context/payload", payload)?
+    write_text("$dir/context/Dockerfile", "FROM alpine:latest\nCOPY payload /payload\nCMD [\"/bin/sha256sum\",\"/payload\"]\n")?
+    let samples = [ImageTimes {}, ImageTimes {}]
+    let expected = ""
+    for i in 0..12 {
+        for k in 0..2 {
+            let j = (i + k) % 2
+            let cmd = revs[j].command().with(["build", "-q", "--no-cache", "-t", "profile-copy", "$dir/context"])
+            let u = measure(cmd, "")?
+            let id = u.out.trim()
+            if !linux.valid_digest(id) || revs[j].store.resolve("profile-copy")? != .Some(id.clone()) {
+                fail bad("missing COPY image")
+            }
+            if expected.is_empty() { expected = id.clone() }
+            if expected != id { fail bad("different COPY images") }
+            if i != 0 { samples[j].record(u, u.ms) }
+        }
+    }
+    for rev in revs {
+        let result = output(rev.command().with(["run", "--pull", "never", "profile-copy"]))?
+        if result.trim() != "${digest[7..digest.len()]}  /payload" { fail bad("wrong payload in COPY image") }
+    }
+    paired_report("32 MiB COPY build", samples[0], samples[1])?
+}
+
 priv fn profile_direct(revs: [Revision], dir: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
     if suite == "imports" { return profile_imports(revs, dir, 51)? }
     if suite != "sessions" && suite != "builds" { profile_imports(revs, dir, 13)? }
@@ -475,12 +508,13 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool) needs 
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "imports", "builds", "initdb"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "imports", "builds", "copy", "initdb"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
     let dir = temporary()?
     defer discard(dir)
+    if suite == "initdb" { profile_workloads(t, base, dir, false)? }
     if suite == "snapshots" { return profile_snapshots(t, base)? }
     if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
@@ -492,6 +526,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         make_dir("$dir/context")?
         write_text("$dir/context/Dockerfile", image_recipe("alpine:latest"))?
     }
+    if suite == "copy" { return profile_copy(revs, dir)? }
     if suite == "direct" || suite == "sessions" || suite == "imports" || suite == "builds" {
         return profile_direct(revs, dir, suite)?
     }
