@@ -32,11 +32,28 @@ priv fn Tools.write_initrd(t: Tools, path: str, dir: str, payload: [u8]) needs {
     std.os.write_all(fd, payload) catch { e => fail os_problem(e) }
 }
 
+/// RUN and other uncached launches already have the complete image
+/// in memory. Hand the machine an unlinked image file and reuse its
+/// existing prefix, just as on a hit in the persistent image store.
+priv fn Prepared.stage(mut p: Prepared, dir: str) needs { std.os.Libc } fails { Failure } {
+    if p.descriptor() >= 0 || p.bytes.len() > 536870912 { return }
+    let path = "$dir/files"
+    let file = std.os.open(path, std.os.O_CREAT | std.os.O_EXCL | std.os.O_RDWR, 384) catch { e => fail os_problem(e) }
+    errdefer std.os.close_quiet(move file)
+    std.os.unlink(path) catch { e => fail os_problem(e) }
+    std.os.write_all(file, p.bytes.view_of()) catch { e => fail os_problem(e) }
+    let old = std.mem.replace(mut p.file, .Some(move file))
+    if move old is .Some(previous) { std.os.close_quiet(move previous) }
+}
+
 priv fn Tools.boot_image(t: Tools, dir: str, move p: Prepared, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
     defer Prepared.close(move p)
     // With an inherited image descriptor the machine reads the original
     // prefix in place. Only the combined fallback file belongs to this VM.
-    let fd = if exists(t.image_prefix()) { p.descriptor() } else { -1 }
+    let fd = if exists(t.image_prefix()) {
+        p.stage(dir)?
+        p.descriptor()
+    } else { -1 }
     let initrd = if fd >= 0 { t.image_prefix() } else { "$dir/initrd" }
     if fd < 0 { t.write_initrd(initrd, dir, p.bytes.view_of())? }
     let resources = limits.clone()
