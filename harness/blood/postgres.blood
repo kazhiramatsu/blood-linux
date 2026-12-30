@@ -7,11 +7,15 @@ const POSTGRES: str = "sha256:0c39272ad29a6727398a3544a91ccdcc54752fd9224c56c955
 
 /// An independent session keeps the server running while probes use other
 /// sessions. The arguments live only under the private VM directory.
-fn serve_process(dir: str) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+fn serve_process(dir: str, timed: bool) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
     let args: Vec<str> = std.json.decode(read_text("$dir/command")?) catch { _ => fail bad("invalid session arguments") }
     let vm = linux.Machine { socket: "$dir/vm" }
-    let cmd = linux.Command { args, relay: dir.clone() }
-    let code = try { vm.exec(cmd)?.status() } catch { linux.Error { message, status } => { warn("failed: $message"); status } }
+    let cmd = linux.Command { args, relay: dir.clone(), time_frames: timed }
+    let code = try {
+        let out = vm.exec(cmd)?
+        if timed { write_text("$dir/times", std.json.encode(out.frame_ns))? }
+        out.status()
+    } catch { linux.Error { message, status } => { warn("failed: $message"); status }, _ => ? }
     atomic("$dir/exit", std.bytes.of_str("$code"))?
     code
 }
@@ -59,6 +63,7 @@ const RECONNECTS: u64 = 5
 struct PgTimes {
     mounted: Vec<f64> = [], ready: Vec<f64> = [], sql: Vec<f64> = [], init: Vec<f64> = []
     connect: Vec<f64> = [], reconnect: Vec<f64> = []
+    bootstrap: Vec<f64> = [], post_bootstrap: Vec<f64> = []
 }
 
 fn elapsed_ms(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / 1e6 }
@@ -163,7 +168,7 @@ fn pg_command() -> Vec<str> {
     ["postgres", "-c", "shared_buffers=8MB", "-c", "max_connections=10", "-c", "jit=off", "-c", "listen_addresses=*"]
 }
 
-priv fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: PgTimes) needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: PgTimes, timed: bool = false) needs { Machine, std.os.Libc } fails { Failure } {
     let dir = temporary()?
     defer discard(dir)
     let began = std.perf.now_ns()
@@ -181,10 +186,18 @@ priv fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut ti
     times.mounted.push(elapsed_ms(began))
     let enter = c.accounts.enter(cmd) catch { e => fail runtime_error(e) }
     write_text("$dir/command", std.json.encode(enter.args))?
-    let child = talk(t.other(["serve-process", dir.clone()])?)?
+    let args: Vec<str> = ["serve-process", dir.clone()]
+    if timed { args.push("--time-frames") }
+    let child = talk(t.other(args)?)?
     defer reap_process(child)
     say("postgres: started the image entrypoint in blood-linux")
     query_database(c, dir, port, password, began, mut times) catch { Failure { message } => { pg_diagnostics(dir); fail bad(message) } }
+    if timed {
+        let stamps: Vec<u64> = std.json.decode(read_text("$dir/times")?) catch { _ => fail bad("invalid database frame times") }
+        let (bootstrap, post) = initdb_intervals(bounded("$dir/log", 4194304)?, stamps)?
+        times.bootstrap.push(bootstrap)
+        times.post_bootstrap.push(post)
+    }
 }
 
 fn compare_databases(a: PgTimes, b: PgTimes, key: str, other: str, mut r: Results) needs { std.sys.Stdio } {
