@@ -258,15 +258,16 @@ fn without_reset(source: &mut String, at: usize) -> Result<String> {
     let loops = body.find(" v3 = 9294304i64\n while true {\n").ok_or("kw_resume begins in another way")?;
     let ask = body.find(" v7 = f").ok_or("kw_resume does not ask for a JIT")?;
     let stores = body[loops..ask].lines().filter(|l| l.contains("st16(") || l.contains("st32(")).count();
-    let zeros = body[loops..ask].lines().filter(|l| l.ends_with(", 0u64, 0i32)")).count();
+    let zeros = body[loops..ask].lines().filter(|l| l.ends_with(", 0, 0i32)")).count();
     if ask < loops || stores != 25 || zeros != stores || body[loops..ask].matches("while true").count() != 2 {
         return fail("kw_resume is not the function that blood-linux knows");
     }
     // The first call behind that, with the emulator's part of the memory, drops all code that it has decoded.
-    let call = ask + 1 + body[ask + 1..].find("\n f").ok_or("kw_resume does not drop the emulator's code")? + 1;
+    let call = ask + 1 + body[ask + 1..].find("\n x").ok_or("kw_resume does not drop the emulator's code")? + 1;
     let line = body[call..].lines().next().unwrap_or_default();
-    let name = line.trim().strip_suffix("(mut m, mut g, v2)").and_then(|n| n.strip_prefix('f')).ok_or("kw_resume drops the emulator's code in another way")?;
-    let name = format!("x{name}");
+    let name =
+        line.trim().strip_suffix("(move pass(mut m), mut g, v2)").filter(|n| n.starts_with('x')).ok_or("kw_resume drops the emulator's code in another way")?;
+    let name = name.to_string();
     let new = format!("{}{}{}", &body[..loops], &body[ask..call], &body[call + line.len() + 1..]);
     source.replace_range(at..end, &new);
     Ok(name)
@@ -278,21 +279,20 @@ fn without_reset(source: &mut String, at: usize) -> Result<String> {
 fn freezes(source: &mut String, at: usize, index: u64) -> Result<()> {
     let end = at + source[at..].find("\n}\n").ok_or("a function without an end")?;
     let body = &source[at..end];
-    let restored = between(body, " if ld32(m, ", "i32, 0u64) != 0i32 {\n")?;
+    let restored = between(body, " if ld32(m, ", "i32, 0) != 0 {\n")?;
     // While there is none: `if requested == done`. Then `current = requested`, `value = wanted`, `wanted = 0`, `snapshot = value`.
-    let requested = between(body, "\n  if ld32(m, ", "i32, 0u64) == ld32(m, ")?;
-    let mut takes = body.lines().filter(|l| l.starts_with("  st32(mut m, ") && l.ends_with(&format!("i32, 0u64, ld32(m, {requested}i32, 0u64))")));
+    let requested = between(body, "\n  if ld32(m, ", "i32, 0) == ld32(m, ")?;
+    let mut takes = body.lines().filter(|l| l.starts_with("  st32(mut m, ") && l.ends_with(&format!("i32, 0, ld32(m, {requested}i32, 0))")));
     let (Some(line), None) = (takes.next(), takes.next()) else { return fail("kw_parkd_fn takes no request, or several") };
     let start = at + body.find(line).unwrap_or_default();
     let four: Vec<&str> = source[start..end].lines().take(4).collect();
     let wanted = between(four[1], "ld32(m, ", "i32")?;
-    if four[2] != format!("  st32(mut m, {wanted}i32, 0u64, 0i32)") || !four[3].starts_with("  st32(mut m, ") || !restored.bytes().all(|b| b.is_ascii_digit()) {
+    if four[2] != format!("  st32(mut m, {wanted}i32, 0, 0i32)") || !four[3].starts_with("  st32(mut m, ") || !restored.bytes().all(|b| b.is_ascii_digit()) {
         return fail("kw_parkd_fn is not the function that blood-linux knows");
     }
     let behind = start + four.iter().map(|l| l.len() + 1).sum::<usize>();
-    let new = format!(
-        "  if Host.freeze(mut m, mut g) != 0i32 {{\n   st32(mut m, {restored}i32, 0u64, 1i32)\n   return x{index}(move pass(mut m), mut g, 0i64)\n  }}\n"
-    );
+    let new =
+        format!("  if Host.freeze(mut m, mut g) != 0 {{\n   st32(mut m, {restored}i32, 0, 1i32)\n   return x{index}(move pass(mut m), mut g, 0i64)\n  }}\n");
     source.insert_str(behind, &new);
     Ok(())
 }
@@ -332,7 +332,7 @@ fn clears(source: &mut String, at: usize) -> Result<()> {
         8 => "(v1 - (-64i64))".to_string(),
         _ => format!("(v1 + {}i64)", n * 8),
     };
-    let stores: String = (0..9).map(|n| format!("  st64(mut m, {}.to_i32(), 0u64, 0i64)\n", place(n))).collect();
+    let stores: String = (0..9).map(|n| format!("  st64(mut m, {}.to_i32(), 0, 0i64)\n", place(n))).collect();
     let known = format!(" while true {{\n  v1 = (v0 + {base}i64)\n{stores}  v0 = (v0 + 72i64)\n  if v0 != {size}i64 {{ continue }}\n  break\n }}\n");
     // Before the loop, `v0` is only declared, as 0.
     if !body[begin..].starts_with(&known) || body[..begin].contains("\n v0 = ") || !body.contains("\n let v0 = 0i64\n") || size % 72 != 0 {

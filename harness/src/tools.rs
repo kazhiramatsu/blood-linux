@@ -11,7 +11,7 @@ use std::{
 
 const BLOOD: &str = "0.0.26";
 /// The translator from WebAssembly to Blood.
-const WASM2BLOOD: (&str, &str) = ("https://github.com/kazhiramatsu/wasm2blood.git", "8992460a36488290227bed0f80eccfbafe6c8c91");
+const WASM2BLOOD: (&str, &str) = ("https://github.com/kazhiramatsu/wasm2blood.git", "dde1622a33d4c21187562c9430925538dbff758f");
 /// The kernel, and the JavaScript host that it is compared with.
 const UNKERNEL: &str = "https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261211-8c60aa6.tgz";
 const UNKERNEL_SHA: &str = "8171889657a74a951d824f1bc9ab8b0347b3f124aa313a3cf4f6acd64ec75a74";
