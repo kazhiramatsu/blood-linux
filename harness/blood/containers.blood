@@ -1,0 +1,145 @@
+namespace harness
+
+/// The server's private directory contains a record per container. A display
+/// name, image tag or URL component is never used as a host path.
+struct Record { dir: str, id: str, name: str, image: str, request: std.json.Value }
+
+fn boolean(obj: std.json.Value, key: str) -> bool { linux.field_of(obj, key).as_bool() ?? false }
+
+fn Record.host(c: Record) -> std.json.Value { linux.field_of(c.request, "HostConfig") }
+
+fn Record.auto(c: Record) -> bool { boolean(c.host(), "AutoRemove") }
+
+fn Record.terminal(c: Record) -> bool { boolean(c.request, "Tty") }
+
+fn Record.done(c: Record) -> bool needs { std.sys.Fs } { exists("${c.dir}/exit") }
+
+fn Record.live(c: Record) -> bool needs { std.sys.Fs } { exists("${c.dir}/started") && !c.done() }
+
+fn Record.visible(c: Record) -> bool needs { std.sys.Fs } {
+    !exists("${c.dir}/removed") && !(c.auto() && c.done())
+}
+
+fn Record.state(c: Record) -> str needs { std.sys.Fs } {
+    if c.done() { "exited" } else if c.live() { "running" } else { "created" }
+}
+
+fn Record.exit_code(c: Record) -> u64 needs { std.sys.Fs } { whole(read_text("${c.dir}/exit") ?? "0") ?? 125 }
+
+
+fn Engine.records(s: Engine) -> Vec<Record> needs { Machine } fails { Failure } {
+    let all: Vec<Record> = []
+    for short in names(s.state) {
+        if !short.starts_with(".c-") { continue }
+        let dir = "${s.state}/$short"
+        if !exists("$dir/id") { continue }
+        let id = read_text("$dir/id")?
+        let name = read_text("$dir/name")?
+        let raw = bounded("$dir/request", 8388608)?
+        let request = linux.json(raw) catch { e => fail runtime_error(e) }
+        all.push(Record { dir, id, name, image: read_text("$dir/image")?, request })
+    }
+    all
+}
+
+fn Engine.find_container(s: Engine, key: str, waiting: bool) -> Option<Record> needs { Machine } fails { Failure } {
+    let found: Option<Record> = .None
+    for c in s.records()? {
+        if !c.visible() && !(waiting && key == c.id) { continue }
+        if key == c.id || key == c.name { return .Some(c.clone()) }
+        if key.len() >= 4 && c.id.starts_with(key) {
+            if found is .Some(_) { fail bad("ambiguous container ID") }
+            found = .Some(c.clone())
+        }
+    }
+    found
+}
+
+fn check_name(name: str) fails { Failure } {
+    if name.is_empty() { fail bad("new name cannot be blank") }
+    if name.len() > 255 { fail bad("container name is too long") }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_alnum(c) { continue }
+        if i == 0 || c != '-' && c != '_' && c != '.' { fail bad("invalid container name") }
+    }
+}
+
+fn resources_for(host: std.json.Value) -> Resources fails { Failure } {
+    if boolean(host, "Privileged") || boolean(host, "ReadonlyRootfs") { fail bad("privileged and read-only modes are unsupported") }
+    for key in ["Binds", "Mounts", "Devices", "CapAdd", "DeviceRequests", "VolumesFrom", "ExtraHosts", "SecurityOpt"] {
+        if linux.field_of(host, key).len() != 0 { fail bad("unsupported HostConfig field: $key") }
+    }
+    let network = linux.text_of(host, "NetworkMode")
+    if !network.is_empty() && network != "default" && network != "bridge" && network != "none" { fail bad("unsupported network mode") }
+    let r = Resources {}
+    let memory = linux.field_of(host, "Memory").as_u64() ?? 0
+    if memory > 0 { r.memory_mib = memory_size("$memory")? }
+    let bindings = linux.field_of(host, "PortBindings")
+    for key in names_of(bindings) {
+        let list = linux.field_of(bindings, key)
+        for i in 0..list.len() {
+            let binding = linux.at(list, i)
+            let ip = linux.text_of(binding, "HostIp")
+            if !ip.is_empty() && ip != "127.0.0.1" { fail bad("only localhost may be published") }
+            if network == "none" { fail bad("publishing requires networking") }
+            r.publish("${linux.text_of(binding, "HostPort")}:$key")?
+        }
+    }
+    r
+}
+
+fn container_command(spec: linux.Config, obj: std.json.Value) -> linux.Command fails { Failure } {
+    try {
+        let args = linux.strings(obj, "Cmd")?
+        let cmd = linux.Command {
+            args, env: linux.strings(obj, "Env")?, dir: linux.text_of(obj, "WorkingDir"), user: linux.text_of(obj, "User")
+            terminal: boolean(obj, "Tty"), interactive: boolean(obj, "OpenStdin")
+        }
+        let entry = linux.strings(obj, "Entrypoint")?
+        let override: Option<Vec<str>> = if entry.is_empty() { .None } else if entry == [""] { .Some([]) } else { .Some(entry) }
+        spec.command(cmd, override)?
+    } catch { linux.Error { message, .. } => fail bad(message) }
+}
+
+fn Engine.create(s: Engine, q: Request) needs { Machine, std.os.Libc } fails { Failure } {
+    if !q.param("platform").is_empty() { check_platform(q.param("platform"))? }
+    let request = q.json()?
+    let source = linux.text_of(request, "Image")
+    let .Some(image) = (s.store.resolve(source) ?? .None) else { return api_error(404, "No such image: $source")? }
+    let _ = resources_for(linux.field_of(request, "HostConfig"))?
+    let stored = s.store.get(image)?
+    let _ = container_command(stored.spec, request)?
+    let dir = std.os.temp_dir(s.state, "c-") catch { e => fail os_problem(e) }
+    let id = linux.hash_text(dir)[7..71].clone()
+    let name = q.param("name")
+    if name.is_empty() { name = id[0..12].clone() }
+    check_name(name)?
+    let lock = std.os.lock_file_blocking("${s.state}/names") catch { e => fail os_problem(e) }
+    defer std.os.close_quiet(move lock)
+    if s.find_container(name, false)? is .Some(_) { return api_error(409, "container name is already in use")? }
+    write_bytes("$dir/request", q.body)?
+    write_text("$dir/name", name)?
+    write_text("$dir/image", image)?
+    write_text("$dir/input", "")?
+    write_text("$dir/log", "")?
+    atomic("$dir/id", std.bytes.of_str(id))?
+    reply(201, "{\"Id\":\"$id\",\"Warnings\":[]}")?
+}
+
+fn Record.inspect(c: Record) -> str needs { Machine } {
+    let pid = if c.live() { whole(read_text("${c.dir}/pid") ?? "0") ?? 0 } else { 0 }
+    let state = "{\"Status\":\"${c.state()}\",\"Running\":${c.live()},\"Pid\":$pid,\"ExitCode\":${c.exit_code()},\"Error\":\"\"}"
+    let ports = linux.field_of(c.host(), "PortBindings").encode()
+    "{\"Id\":\"${c.id}\",\"Name\":\"/${c.name}\",\"State\":$state,\"Image\":\"${c.image}\",\"Config\":${c.request.encode()},\"HostConfig\":${c.host().encode()},\"NetworkSettings\":{\"Ports\":$ports,\"Networks\":{}},\"Mounts\":[],\"Platform\":\"linux\"}"
+}
+
+fn Engine.list_containers(s: Engine, q: Request) -> str needs { Machine } fails { Failure } {
+    let objects: Vec<str> = []
+    for c in s.records()? {
+        if !c.visible() || !q.enabled("all") && !c.live() { continue }
+        let image = std.json.encode(linux.text_of(c.request, "Image"))
+        objects.push("{\"Id\":\"${c.id}\",\"Names\":[\"/${c.name}\"],\"Image\":$image,\"ImageID\":\"${c.image}\",\"State\":\"${c.state()}\",\"Status\":\"${c.state()}\",\"Ports\":[],\"Labels\":{}}")
+    }
+    "[${std.text.join(objects, ",")}]"
+}

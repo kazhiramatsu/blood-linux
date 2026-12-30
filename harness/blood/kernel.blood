@@ -435,7 +435,10 @@ priv fn connect(package: str, machine: str, parts: Parts) needs { std.sys.Fs } f
         .replace("RUN", "o${parts.index("kw_run")?}").replace("RESET", reset).replace("TABLES", "o${parts.index("kw_set_pgd")?}")
     write_text("$package/host.blood", host)?
     write_text("$package/kernel_id.h", "#define KERNEL_ID \"${sha256(parts.wasm)}\"\n#define GLOBALS ${globals_size(library)?}\n")?
-    write_text("$package/lib.blood", needs_host(library).replace("pub struct G {", "@repr(C) @derive(Copy)\npub struct G {"))?
+    let initial = "G { pages: 4096i32, max_pages: 65536i32"
+    if library.split(initial).len() != 2 { fail Failure { message: "unexpected Wasm memory layout" } }
+    let sized = library.replace(initial, "G { pages: Host.initial_pages(), max_pages: 65536i32")
+    write_text("$package/lib.blood", needs_host(sized).replace("pub struct G {", "@repr(C) @derive(Copy)\npub struct G {"))?
     write_text("$package/imports.blood", imports(read_text("$package/imports.blood")?)?)?
     // The C functions join it when the program is linked, so that a change there does not mean to compile the kernel again.
     write_text("$package/package.blood", "Package {\n    name: \"kernel\"\n    version: \"0.1.0\"\n    caps: []\n    ffi: Ffi { symbols: [\"wasm2blood_*\"] }\n}\n")?

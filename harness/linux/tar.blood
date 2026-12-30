@@ -19,7 +19,7 @@ struct Entry {
 
 fn invalid(message: str) -> Error { Error { message: message.clone() } }
 
-fn digest(data: [u8]) -> str { "sha256:${std.text.to_hex(std.crypto.sha256(data).to_vec())}" }
+pub fn digest(data: [u8]) -> str { "sha256:${std.text.to_hex(std.crypto.sha256(data).to_vec())}" }
 
 fn expand(src: [u8], limit: u64) -> Vec<u8> fails { Error } {
     if src.len() >= 2 && std.bytes.load_u16_le(src, 0) == 0x8b1f {

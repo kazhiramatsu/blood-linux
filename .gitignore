@@ -4,3 +4,4 @@
 *.wasm
 *.bin
 *.so
+/.images

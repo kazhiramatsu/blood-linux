@@ -1,0 +1,115 @@
+/// Docker Engine on a native arm64 runner. Use the same installed docker
+/// client for both sockets. These timings include CLI and API overhead.
+namespace harness
+
+priv fn docker_client(dir: str, socket: str, builder: str) -> Program {
+    program("docker", []).set("DOCKER_HOST", "unix://$socket").set("DOCKER_CONFIG", "$dir/config")
+        .set("DOCKER_CONTEXT", "").set("DOCKER_TLS_VERIFY", "").set("DOCKER_CERT_PATH", "")
+        .set("DOCKER_API_VERSION", "").set("DOCKER_BUILDKIT", builder)
+}
+
+priv fn clean_docker(cli: Program, args: Vec<str>) needs { Machine } {
+    let _ = finish(cli.clone().with(args)) catch { _ => return() }
+}
+
+priv fn native_image(cli: Program, store: Store, dir: str, tag: str, move image: linux.Image) needs { Machine } fails { Failure } {
+    image.tags = [tag.clone()]
+    store.tag(image.config.info.id, tag)?
+    let path = "$dir/image.tar"
+    write_bytes(path, image.save() catch { e => fail runtime_error(e) })?
+    run(cli.clone().with(["load", "-i", path.clone()]))?
+    remove(path)?
+    say("container: both engines loaded $tag from config ${image.config.info.id}")
+}
+
+priv fn docker_sample(op: str, p: Program, mut times: ImageTimes) needs { Machine } fails { Failure } {
+    if op == "start" { return times.start(p)? }
+    let u = measure(p, "")?
+    if op == "exec" && u.out != "ready\n" { fail bad("unexpected docker exec output") }
+    if op == "build" && !linux.valid_digest(u.out.trim()) { fail bad("missing docker build image ID") }
+    // The client's instruction count excludes both daemons.
+    times.ms.push(u.ms)
+}
+
+priv fn docker_trials(op: str, n: u64, blood: Program, native: Program, mut r: Results) needs { Machine } fails { Failure } {
+    let (a, b) = (ImageTimes {}, ImageTimes {})
+    let ignored = ImageTimes {}
+    docker_sample(op, blood, mut ignored)?
+    docker_sample(op, native, mut ignored)?
+    for i in 0..n {
+        if i % 2 == 0 { docker_sample(op, native, mut b)? }
+        docker_sample(op, blood, mut a)?
+        if i % 2 == 1 { docker_sample(op, native, mut b)? }
+    }
+    a.instructions = []
+    b.instructions = []
+    image_pair(a, b, "docker.$op", "docker CLI $op", "docker", mut r)
+}
+
+priv fn cli_postgres(cli: Program, name: str, port: u64, image: str, mut times: PgTimes) needs { Machine } fails { Failure } {
+    let password = linux.hash_text("$name-${std.perf.now_ns()}")[7..39].clone()
+    let start = cli.clone().set("POSTGRES_PASSWORD", password).with([
+        "run", "--pull", "never", "-d", "--name", name.clone(), "-m", "1g", "-p", "127.0.0.1:$port:5432",
+        "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_INITDB_ARGS=--encoding=UTF8 --locale=C", image.clone()
+    ]).with(pg_command())
+    defer clean_docker(cli, ["rm", "-fv", name.clone()])
+    let began = std.perf.now_ns()
+    run(start)?
+    probe_database("", port, password, began, mut times)?
+    run(cli.clone().with(["kill", "-s", "INT", name.clone()]))?
+    if output(cli.clone().with(["wait", name.clone()]))?.trim() != "0" { fail bad("PostgreSQL did not stop cleanly") }
+}
+
+priv fn database_trials(blood: Program, native: Program, name: str, image: str, mut r: Results) needs { Machine } fails { Failure } {
+    let (a, b) = (PgTimes {}, PgTimes {})
+    for i in 0..5 {
+        if i % 2 == 0 { cli_postgres(native, name, 26432 + i, image, mut b)? }
+        cli_postgres(blood, name, 26442 + i, image, mut a)?
+        if i % 2 == 1 { cli_postgres(native, name, 26432 + i, image, mut b)? }
+    }
+    image_pair(ImageTimes { ms: a.ready }, ImageTimes { ms: b.ready }, "docker.ready", "PostgreSQL TCP ready", "docker", mut r)
+    image_pair(ImageTimes { ms: a.sql }, ImageTimes { ms: b.sql }, "docker.query", "PostgreSQL first query", "docker", mut r)
+    image_pair(ImageTimes { ms: a.connect }, ImageTimes { ms: b.connect }, "docker.connect", "psql connect and query", "docker", mut r)
+}
+
+fn Tools.docker_times(t: Tools, mut results: Results) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready()?
+    let dir = temporary()?
+    defer discard(dir)
+    make_dir("$dir/config")?
+    let socket = "$dir/docker.sock"
+    let store = Store { root: "$dir/store" }
+    let native = docker_client(dir, "/var/run/docker.sock", "1")
+    let blood = docker_client(dir, socket, "0")
+    let version = output(native.clone().with(["version", "--format", "{{.Server.Os}}/{{.Server.Arch}} client {{.Client.Version}} server {{.Server.Version}}"]))?
+    if !version.starts_with("linux/arm64 ") { fail bad("the Docker comparison requires a native arm64 Linux server") }
+    say("container: Docker ${version.trim()} with BuildKit")
+    let key = "blood-${linux.hash_text(dir)[7..19]}"
+    let base = "$key-alpine:local"
+    let built = "$key-built:local"
+    let postgres = "$key-postgres:local"
+    defer clean_docker(native, ["image", "rm", built.clone(), base.clone(), postgres.clone()])
+    native_image(native, store, dir, base, alpine(store)?)?
+    let daemon = t.start_daemon(socket, store)?
+    defer stop_daemon(daemon)
+    let context = "$dir/context"
+    make_dir(context)?
+    write_text("$context/Dockerfile", image_recipe(base))?
+    let start: Vec<str> = ["run", "--rm", "--pull", "never", "--network", "none", base.clone(), "/bin/echo", "ready"]
+    docker_trials("start", 11, blood.clone().with(start), native.clone().with(start), mut results)?
+    let live = "$key-live"
+    let launch: Vec<str> = ["run", "-d", "--pull", "never", "--network", "none", "--name", live.clone(), base.clone(), "/bin/sleep", "300"]
+    defer clean_docker(native, ["rm", "-f", live.clone()])
+    run(native.clone().with(launch))?
+    run(blood.clone().with(launch))?
+    let exec: Vec<str> = ["exec", live.clone(), "/bin/echo", "ready"]
+    docker_trials("exec", 31, blood.clone().with(exec), native.clone().with(exec), mut results)?
+    let build: Vec<str> = ["build", "-q", "--no-cache", "--network", "none", "-t", built.clone(), context.clone()]
+    docker_trials("build", 7, blood.clone().with(build), native.clone().with(build), mut results)?
+    for cli in [blood.clone(), native.clone()] {
+        let p = cli.clone().with(["run", "--rm", "--pull", "never", "--network", "none", built.clone()])
+        if output(p)? != "ready\n" { fail bad("wrong output from the Dockerfile image") }
+    }
+    native_image(native, store, dir, postgres, database_image(store)?)?
+    database_trials(blood, native, "$key-db", postgres, mut results)?
+}

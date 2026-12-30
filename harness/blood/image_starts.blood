@@ -1,0 +1,193 @@
+namespace harness
+
+// The Alpine reference pinned by docker/cli's scripts/test/e2e/load-image.
+const ALPINE: str = "sha256:69665d02cb32192e52e07644d76bc6f25abeb5410edc1c7a81a10ba3f0efb90a"
+
+fn alpine(store: Store) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
+    let image = store.pull("mirror.gcr.io/library/alpine@$ALPINE") catch { _ => store.pull("alpine@$ALPINE")? }
+    store.tag(image.config.info.id, "alpine:latest")?
+    store.tag(image.config.info.id, "registry:5000/alpine:frozen")?
+    image.tags = ["alpine:latest"]
+    image
+}
+
+// A repeatable multi-stage build. Fix the output mtime so both backends must
+// produce the same image ID even when the two machines have different clocks.
+fn image_recipe(base: str) -> str {
+    "FROM $base AS generate\nRUN echo ready > /answer && touch -t 200001010000 /answer\nFROM $base\nCOPY --from=generate /answer /answer\nCMD [\"/bin/cat\", \"/answer\"]\n"
+}
+
+const EXEC_SAMPLES: u64 = 31
+
+priv fn Tools.go_image(t: Tools, op: str, dir: str, cache: str) -> Program {
+    program(t.build("golinux-oci"), [op.clone(), "$dir/alpine.tar", cache.clone()])
+}
+
+/// The comparison uses one builder and changes only the machine for RUN.
+/// There is no docker build in go-linux. Only this fixed recipe can use it.
+fn Tools.image_build(t: Tools, dir: str, engine: str) needs { Machine, std.os.Libc } fails { Failure } {
+    let ctx = local_context("$dir/context", "")?
+    if ctx.recipe != image_recipe("alpine:latest") { fail bad("unexpected benchmark Dockerfile") }
+    let options = BuildOptions { tags: ["built-$engine:latest"], quiet: true, pull: "never" }
+    if engine == "golinux" { options.comparison = .Some(t.go_image("layer", dir, "$dir/converted")) }
+    else if engine != "blood" { fail bad("unknown build guest") }
+    let image = t.build_context(t.store(), ctx, options)?
+    say(image.config.info.id)
+}
+
+/// One running VM. Measure a fresh command connection through exit, leaving
+/// out VM construction and one untimed command, just as in the Go driver.
+fn Tools.image_exec(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    let image = t.store().get("alpine")?
+    let cmd = image.spec.command(linux.Command { args: ["/bin/echo", "ready"], user: "" }, .None) catch { e => fail runtime_error(e) }
+    let tmp = temporary()?
+    defer discard(tmp)
+    let c = t.image_machine(tmp, image, cmd)?
+    defer c.close()
+    for i in 0..EXEC_SAMPLES+1 {
+        let start = std.perf.now_ns()
+        let result = c.exec(cmd)?
+        let ns = std.perf.now_ns() - start
+        if result.status() != 0 || result.stdout != std.bytes.of_str("ready\n") || !result.stderr.is_empty() { fail bad("unexpected exec output") }
+        if i != 0 { say("exec $ns") }
+    }
+}
+
+struct ImageTimes {
+    ms: Vec<f64> = []
+    end: Vec<f64> = []
+    instructions: Vec<f64> = []
+}
+
+fn ImageTimes.record(mut times: ImageTimes, usage: Usage, ms: f64) {
+    times.ms.push(ms)
+    times.end.push(usage.ms)
+    if usage.minstr is .Some(count) { times.instructions.push(count) }
+}
+
+fn ImageTimes.start(mut times: ImageTimes, p: Program) needs { Machine } fails { Failure } {
+    let usage = measure(p, "")?
+    let .Some(line) = usage.line("ready") else { fail bad("container did not print ready") }
+    if usage.out != "ready\n" { fail bad("unexpected container output") }
+    times.record(usage, line.at)
+}
+
+priv fn exec_times(output: str) -> Vec<f64> fails { Failure } {
+    let values: Vec<f64> = []
+    for line in output.lines() {
+        if !line.starts_with("exec ") { fail bad("unexpected exec timing output") }
+        let ns = whole(line[5..line.len()])?
+        if ns == 0 { fail bad("empty exec timing") }
+        values.push(ns.to_f64() / 1e6)
+    }
+    if values.len() != EXEC_SAMPLES { fail bad("missing exec sample") }
+    values
+}
+
+fn ImageTimes.report(times: ImageTimes, key: str, label: str, mut r: Results) needs { std.sys.Stdio } {
+    let time = median(times.ms)
+    let summary = "container: $label median of ${times.ms.len()} ${fixed(time, 4)} ms"
+    r.set("$key.ms", time)
+    if !times.end.is_empty() {
+        r.set("$key.end", median(times.end))
+        if times.ms != times.end { summary.push(", exit ${fixed(median(times.end), 2)} ms") }
+    }
+    if !times.instructions.is_empty() {
+        r.set("$key.minstr", median(times.instructions))
+        summary.push(", ${fixed(median(times.instructions), 2)} million instructions")
+    }
+    say(summary)
+}
+
+fn image_pair(a: ImageTimes, b: ImageTimes, key: str, label: str, other: str, mut r: Results) needs { std.sys.Stdio } {
+    a.report("$key.blood", "blood-linux $label", mut r)
+    b.report("$key.$other", "$other $label", mut r)
+    say("container: $label time ratio blood-linux/$other ${fixed(median(a.ms) / median(b.ms), 4)}")
+}
+
+priv fn Tools.image_trial(t: Tools, dir: str, op: str, engine: str, round: u64, mut times: ImageTimes) -> str needs { Machine, std.os.Libc } fails { Failure } {
+    let blood = engine == "blood"
+    let store = Store { root: "$dir/store" }
+    let cli = t.other([])?.set("BLOOD_IMAGE_STORE", store.root)
+    let go = t.go_image(op, dir, "$dir/converted")
+    match op {
+        "load" => {
+            let empty = "$dir/import-$engine-$round"
+            defer discard(empty)
+            let p = if blood {
+                t.other(["load", "-i", "$dir/alpine.tar"])?.set("BLOOD_IMAGE_STORE", empty)
+            } else { t.go_image("load", dir, empty) }
+            let u = measure(p, "")?
+            if blood {
+                let loaded = Store { root: empty.clone() }
+                if loaded.resolve("alpine")? != store.resolve("alpine")? { fail bad("import changed the image ID") }
+            }
+            times.record(u, u.ms)
+        }
+        "build" => {
+            let u = measure(cli.with(["image-build", dir.clone(), engine.clone()]), "")?
+            let id = u.out.trim().clone()
+            if !linux.valid_digest(id) || store.resolve("built-$engine")? != .Some(id.clone()) { fail bad("missing built image") }
+            times.record(u, u.ms)
+            return id
+        }
+        "start" => {
+            let p = if blood { cli.with(["run", "--pull", "never", "alpine", "/bin/echo", "ready"]) } else { go }
+            times.start(p)?
+        }
+        "exec" => {
+            let p = if blood { cli.with(["image-exec"]) } else { go.with(["$EXEC_SAMPLES"]) }
+            let u = measure(p, "")?
+            for sample in exec_times(u.out)? { times.ms.push(sample) }
+        }
+        _ => fail bad("unknown container measurement")
+    }
+    ""
+}
+
+fn Tools.image_starts(t: Tools, mut results: Results) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready()?
+    let dir = temporary()?
+    defer discard(dir)
+    let store = Store { root: "$dir/store" }
+    let image = alpine(store)?
+    write_bytes("$dir/alpine.tar", image.save() catch { e => fail runtime_error(e) })?
+    make_dir("$dir/context")?
+    write_text("$dir/context/Dockerfile", image_recipe("alpine:latest"))?
+    run(t.go(["build", "-o", t.build("golinux-oci"), "./image"]).in_dir(t.at("harness/programs/golinux")))?
+    // Both engines start with the same local image. For the load comparison
+    // every trial gets a new empty directory, even after warmup.
+    run(t.go_image("load", dir, "$dir/converted"))?
+    for (op, count) in [("load", 11u64), ("start", 11u64), ("exec", 5u64), ("build", 7u64)] {
+        let (a, b) = (ImageTimes {}, ImageTimes {})
+        let id = ""
+        for i in 0..count+1 {
+            let order = if i % 2 == 0 { ["blood", "golinux"] } else { ["golinux", "blood"] }
+            for engine in order {
+                let warmup = ImageTimes {}
+                let got = if i == 0 { t.image_trial(dir, op, engine, i, mut warmup)? }
+                    else if engine == "blood" { t.image_trial(dir, op, engine, i, mut a)? }
+                    else { t.image_trial(dir, op, engine, i, mut b)? }
+                if id.is_empty() { id = got.clone() }
+                if got != id { fail bad("the build guests produced different images") }
+            }
+        }
+        if op == "build" {
+            for name in ["built-blood", "built-golinux"] {
+                let p = t.other(["run", "--pull", "never", name.clone()])?.set("BLOOD_IMAGE_STORE", store.root)
+                if output(p)? != "ready\n" { fail bad("the built image did not run correctly") }
+            }
+            say("container: both build guests produced $id and both images ran")
+        }
+        image_pair(a, b, "image.$op", op, "golinux", mut results)
+    }
+}
+
+test "exec samples require every verified command and a positive elapsed time" {
+    let report = ""
+    for _ in 0..EXEC_SAMPLES { report.push("exec 500000\n") }
+    assert median(exec_times(report)?) == 0.5
+    for wrong in ["", "exec 0\n", "${report}exec 1\n", "${report}unexpected\n"] {
+        assert (exec_times(wrong) ?? []).is_empty()
+    }
+}

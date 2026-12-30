@@ -1,0 +1,171 @@
+/// One bounded HTTP request per Unix socket connection. Attach and exec upgrade
+/// their connection and then use the Docker raw or multiplexed stream protocol.
+namespace harness
+
+struct Request {
+    method: str, path: str, query: Map<str, Vec<str>>, headers: Map<str, str>
+    body: Vec<u8> = [], extra: Vec<u8> = []
+}
+
+fn Request.param(q: Request, key: str) -> str {
+    let .Some(values) = q.query.lookup(key) else { return "" }
+    values[0].clone()
+}
+
+fn Request.enabled(q: Request, key: str) -> bool {
+    let value = q.param(key)
+    value == "1" || value == "true"
+}
+
+fn Request.json(q: Request) -> std.json.Value fails { Failure } {
+    if q.body.is_empty() { return std.json.object().finish() }
+    linux.json(q.body) catch { e => fail runtime_error(e) }
+}
+
+fn bad(message: str) -> Failure { Failure { message: message.clone() } }
+
+priv fn decoded(s: str, form: bool) -> str fails { Failure } {
+    let result = ""
+    if form { std.url.decode_component(s, mut result) catch { _ => fail bad("invalid query escape") } }
+    else { std.url.decode_segment(s, mut result) catch { _ => fail bad("invalid path escape") } }
+    if result.contains("\0") { fail bad("NUL in request") }
+    result
+}
+
+priv fn request_line(line: str) -> Request fails { Failure } {
+    let parts = line.split(" ")
+    if parts.len() != 3 || !parts[1].starts_with("/") || !parts[2].starts_with("HTTP/1.") { fail bad("invalid HTTP request") }
+    let url = std.text.splitn(parts[1], "?", 2)
+    let path = decoded(url[0], false)?
+    if path.starts_with("/v1.") {
+        let n = std.text.find_from(path, "/", 4) catch { _ => fail bad("invalid API version") }
+        let _ = whole(path[4..n])?
+        path = path[n..path.len()].clone()
+    }
+    let q = Request { method: parts[0].clone(), path, query: Map.new(), headers: Map.new() }
+    if url.len() == 2 {
+        for item in url[1].split("&") {
+            let pair = std.text.splitn(item, "=", 2)
+            let key = decoded(pair[0], true)?
+            let values = q.query.remove(key) ?? []
+            values.push(if pair.len() == 2 { decoded(pair[1], true)? } else { "" })
+            q.query.insert(key, move values)
+        }
+    }
+    q
+}
+
+fn write_socket(data: [u8]) needs { std.os.Libc } fails { Failure } {
+    linux.write_fd(1, data) catch { e => fail runtime_error(e) }
+}
+
+fn send_text(text: str) needs { std.os.Libc } fails { Failure } { write_socket(std.bytes.of_str(text))? }
+
+priv fn read_more(mut data: std.bytes.Bytes) needs { Machine } fails { Failure } {
+    let watch = Awaited { fd: 0, events: READABLE, happened: 0 }
+    if Kernel.poll(mut watch, 1, 60000) <= 0 { fail bad("HTTP request timed out") }
+    let chunk = Vec.zeroed_u8(65536)
+    let n = Kernel.read(0, mut chunk, 65536) catch { _ => fail bad("HTTP request read failed") }
+    if n == 0 { fail bad("client closed the connection") }
+    data.push_bytes(chunk.view_of()[0..n.to_u64()])
+}
+
+priv fn http_line(mut data: std.bytes.Bytes) -> str needs { Machine } fails { Failure } {
+    let n = 0u64
+    while true {
+        if n >= 16384 { fail bad("HTTP header line is too long") }
+        if n >= data.len() { read_more(mut data)? }
+        if data.byte(n) == '\n' {
+            if n == 0 || data.byte(n - 1) != '\r' { fail bad("invalid HTTP line ending") }
+            let line = std.text.from_utf8_slice(data.view_of()[0..n - 1]) catch { _ => fail bad("invalid HTTP header") }
+            data.consume(n + 1)
+            return line
+        }
+        n += 1
+    }
+    fail bad("truncated HTTP request")
+}
+
+priv fn body_bytes(mut data: std.bytes.Bytes, mut body: Vec<u8>, count: u64) needs { Machine } fails { Failure } {
+    if count > 536870912 - body.len() { fail bad("HTTP request too large") }
+    let remaining = count
+    while remaining > 0 {
+        if data.len() == 0 { read_more(mut data)? }
+        let n = std.num.min(data.len(), remaining)
+        body.push_bytes(data.view_of()[0..n])
+        data.consume(n)
+        remaining -= n
+    }
+}
+
+fn receive_request(mut data: std.bytes.Bytes) -> Request needs { Machine, std.os.Libc } fails { Failure } {
+    let q = request_line(http_line(mut data)?)?
+    let size = 0u64
+    while true {
+        let line = http_line(mut data)?
+        if line.is_empty() { break }
+        size += line.len()
+        if size > 65536 { fail bad("HTTP headers too large") }
+        let .Some((name, value)) = cut(line, ":") else { fail bad("invalid HTTP header") }
+        let key = std.text.ascii_lower_str(name.trim())
+        if q.headers.contains(key) && (key == "content-length" || key == "transfer-encoding") { fail bad("ambiguous HTTP body") }
+        q.headers.insert(key, value.trim().clone())
+    }
+    if q.headers.lookup("expect") == .Some("100-continue") { send_text("HTTP/1.1 100 Continue\r\n\r\n")? }
+    if q.headers.lookup("transfer-encoding") is .Some(enc) {
+        if std.text.ascii_lower_str(enc) != "chunked" || q.headers.contains("content-length") { fail bad("invalid transfer encoding") }
+        while true {
+            let line = http_line(mut data)?
+            let hex = std.text.splitn(line, ";", 2)
+            let count = std.num.parse_u64_radix(hex[0], 16) catch { _ => fail bad("invalid chunk length") }
+            if count == 0 {
+                while !http_line(mut data)?.is_empty() { size += 1; if size > 65536 { fail bad("too many trailers") } }
+                break
+            }
+            body_bytes(mut data, mut q.body, count)?
+            if !http_line(mut data)?.is_empty() { fail bad("invalid chunk end") }
+        }
+    } else if q.headers.lookup("content-length") is .Some(length) {
+        body_bytes(mut data, mut q.body, whole(length)?)?
+    }
+    q.extra = data.view_of().to_vec()
+    q
+}
+
+const API: str = "1.48"
+const DAEMON: str = "API-Version: 1.48\r\nOSType: linux\r\nBuilder-Version: 1\r\nServer: blood-linux\r\n"
+
+fn reply_bytes(status: u64, kind: str, body: [u8]) needs { std.os.Libc } fails { Failure } {
+    let reason = match status {
+        200 => "OK", 201 => "Created", 204 => "No Content", 304 => "Not Modified", 400 => "Bad Request", 404 => "Not Found"
+        409 => "Conflict", 501 => "Not Implemented", _ => "Internal Server Error"
+    }
+    send_text("HTTP/1.1 $status $reason\r\n${DAEMON}Connection: close\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\n\r\n")?
+    write_socket(body)?
+}
+
+fn reply(status: u64, body: str) needs { std.os.Libc } fails { Failure } {
+    reply_bytes(status, "application/json", std.bytes.of_str(body))?
+}
+
+fn api_error(status: u64, message: str) needs { std.os.Libc } fails { Failure } {
+    reply(status, "{\"message\":${std.json.encode(message)}}")?
+}
+
+fn upgrade(terminal: bool) needs { std.os.Libc } fails { Failure } {
+    let stream = if terminal { "raw-stream" } else { "multiplexed-stream" }
+    send_text("HTTP/1.1 101 Switching Protocols\r\nContent-Type: application/vnd.docker.$stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")?
+}
+
+test "parse versioned Docker requests with chunked input, repeated tags and escapes" {
+    provide { Machine, std.os.Libc } {
+        let b = std.bytes.Bytes.new()
+        b.push_str("POST /v1.47/build?t=org%2Ftest%3Aone&t=test%3Atwo&x=a+b HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2;x=1\r\nab\r\n1\r\nc\r\n0\r\n\r\n")
+        let q = receive_request(mut b)?
+        assert q.method == "POST" && q.path == "/build" && q.body == std.bytes.of_str("abc")
+        assert q.param("x") == "a b" && q.query.get("t")? == ["org/test:one", "test:two"]
+        b.push_str("POST /build HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n")
+        let rejected = try { let _ = receive_request(mut b)?; false } catch { _ => true }
+        assert rejected
+    }
+}

@@ -3,7 +3,9 @@ namespace harness
 struct BuildOptions {
     tags: Vec<str> = [], args: Vec<str> = []
     target: str = "", file: str = ""
-    quiet: bool = false
+    quiet: bool = false, pull: str = "missing"
+    // Only the benchmark can substitute go-linux for the RUN guest.
+    comparison: Option<Program> = .None
 }
 
 struct Builder {
@@ -16,7 +18,7 @@ struct Builder {
     selected: bool = false
 }
 
-priv fn Builder.begin(mut b: Builder, store: Store, step: linux.Instruction) needs { Machine } fails { Failure } {
+priv fn Builder.begin(mut b: Builder, store: Store, step: linux.Instruction) needs { Machine, std.os.Libc } fails { Failure } {
     let (base, alias) = step.base(b.global) catch { e => fail runtime_error(e) }
     let n = b.stages.len()
     if !alias.is_empty() && (b.index.contains(alias) || (std.num.parse_u64(alias) ?? n + 1) <= n) {
@@ -24,7 +26,7 @@ priv fn Builder.begin(mut b: Builder, store: Store, step: linux.Instruction) nee
     }
     let image = if base == "scratch" { linux.Image.new(linux.Config {}, [], []) }
         else if b.index.lookup(base) is .Some(i) { b.stages[i].clone() }
-        else { store.get(base)? }
+        else { store.obtain(base, b.options.pull)? }
     b.index.insert("$n", n)
     if !alias.is_empty() { b.index.insert(alias.clone(), n) }
     b.selected = !b.options.target.is_empty() && (alias == b.options.target || "$n" == b.options.target)
@@ -33,21 +35,34 @@ priv fn Builder.begin(mut b: Builder, store: Store, step: linux.Instruction) nee
     b.args = []
 }
 
-priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, env: Vec<str>, quiet: bool) -> Vec<u8> needs { Machine, std.os.Libc } fails { Failure } {
+priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, env: Vec<str>, options: BuildOptions, mut trace: Vec<str>) -> Vec<u8> needs { Machine, std.os.Libc } fails { Failure } {
     if step.body.starts_with("--") { fail Failure { message: "BuildKit RUN options are unsupported" } }
     let command = step.command(image.spec) catch { e => fail runtime_error(e) }
     let dir = if image.spec.workdir.is_empty() { "/" } else { image.spec.workdir.clone() }
+    let quiet = options.quiet
     let cmd = linux.Command { args: command, user: image.spec.user.clone(), dir, env: env.clone(), stream: !quiet, max_output: if quiet { 16777216 } else { 0 } }
     t.ready()?
     let tmp = temporary()?
     defer discard(tmp)
+    if options.comparison is .Some(go) {
+        let tree = image.files() catch { e => fail runtime_error(e) }
+        tree.prepare(cmd.dir) catch { e => fail runtime_error(e) }
+        let path = "$tmp/changes.tar"
+        run(go.clone().with([path.clone()]).with(cmd.args))?
+        let snapshot = bounded(path, 536870912)?
+        return tree.changes(snapshot) catch { e => fail runtime_error(e) }
+    }
     let c = t.image_machine(tmp, image, cmd)?
     defer c.close()
+    trace.push(" ---> Running in ${linux.hash_text(tmp)[7..19]}")
     let done = c.exec(cmd)?
+    if !done.stdout.is_empty() { trace.push(std.text.from_utf8_lossy(done.stdout).trim_end().clone()) }
+    if !done.stderr.is_empty() { trace.push(std.text.from_utf8_lossy(done.stderr).trim_end().clone()) }
+    trace.push(" ---> Removed intermediate container ${linux.hash_text(tmp)[7..19]}")
     if done.status() != 0 { fail Failure { message: "RUN exited with status ${done.status()}" } }
     // Remove guest-only mounts before taking the diff. File names never cross a shell.
     let snapshot = c.vm.guest.exec(linux.Command {
-        args: ["/bin/sh", "-ec", "for d in sys proc dev; do umount /image/$$d; done; cd /image; exec /bin/tar -cf - ."]
+        args: ["/bin/sh", "-ec", "for d in dev/shm sys proc dev; do umount /image/$$d; done; cd /image; exec /bin/tar -cf - ."]
         timeout_ms: 120000, max_output: 536870912
     }) catch { e => fail runtime_error(e) }
     if snapshot.status() != 0 { fail Failure { message: "cannot collect the RUN filesystem (exit ${snapshot.status()})" } }
@@ -67,7 +82,7 @@ priv fn Builder.copy_layer(b: Builder, step: linux.Instruction, vars: Vec<str>, 
     } catch { linux.Error { message, .. } => fail Failure { message }, _ => ? }
 }
 
-priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step: linux.Instruction) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step: linux.Instruction, mut trace: Vec<str>) needs { Machine, std.os.Libc } fails { Failure } {
     if step.op == "FROM" { b.begin(store, step)?; return }
     if step.op == "ARG" {
         if b.stages.is_empty() { step.argument(mut b.global, b.options.args, []) catch { e => fail runtime_error(e) } }
@@ -78,7 +93,7 @@ priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step
     let n = b.stages.len() - 1
     let env = linux.environment(b.args, b.stages[n].spec.env) catch { e => fail runtime_error(e) }
     let changes = match step.op {
-        "RUN" => t.run_layer(step, b.stages[n], env, b.options.quiet)?
+        "RUN" => t.run_layer(step, b.stages[n], env, b.options, mut trace)?
         "ADD" | "COPY" => b.copy_layer(step, env, ctx)?
         _ => {
             step.configure(mut b.stages[n].spec, env, mut b.own_cmd) catch { e => fail runtime_error(e) }
@@ -91,13 +106,24 @@ priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step
 }
 
 fn Tools.build_context(t: Tools, store: Store, ctx: Context, options: BuildOptions) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
+    let trace: Vec<str> = []
+    t.build_trace(store, ctx, options, mut trace)?
+}
+
+fn Tools.build_trace(t: Tools, store: Store, ctx: Context, options: BuildOptions, mut trace: Vec<str>) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
     let steps = linux.recipe(ctx.recipe) catch { e => fail runtime_error(e) }
     let b = Builder { options: options.clone(), index: Map.new() }
     for i in 0..steps.len() {
         let step = steps[i].clone()
         if b.selected && step.op == "FROM" { break }
         if !options.quiet { warn("Step ${i + 1}/${steps.len()}  ${step.op} (line ${step.line})") }
-        b.apply(t, store, ctx, step) catch { Failure { message } => fail Failure { message: "Dockerfile:${step.line}: $message" } }
+        trace.push("Step ${i + 1}/${steps.len()} : ${step.op} ${step.body}")
+        b.apply(t, store, ctx, step, mut trace) catch { Failure { message } => fail Failure { message: "Dockerfile:${step.line}: $message" } }
+        if !b.stages.is_empty() {
+            let stage = b.stages.len() - 1
+            let id = linux.hash_text("${b.stages[stage].spec.encode()}:${std.json.encode(b.stages[stage].diffs)}")
+            trace.push(" ---> ${id[7..19]}")
+        }
     }
     if !b.selected && !options.target.is_empty() { fail Failure { message: "unknown target stage: ${options.target}" } }
     let final = b.stages.pop() catch { _ => fail Failure { message: "no final image" } }
@@ -125,6 +151,7 @@ fn Tools.build_dockerfile(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.
                 linux.set_env(mut options.args, value) catch { e => fail runtime_error(e) }
             }
             "--no-cache" => ()
+            "--pull" => options.pull = "always"
             _ => {
                 if arg != "-" && arg.starts_with("-") { fail Failure { message: "unknown build option: $arg" } }
                 if !path.is_empty() { fail Failure { message: "build needs just one build context" } }
