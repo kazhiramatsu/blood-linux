@@ -73,7 +73,7 @@ jobs:
             grep -aE '^(error|failed):' boots.txt | cut -c1-160 | head
             exit 1
           }
-          grep -aE '^(boots|sessions|processes):' boots.txt
+          grep -aE '^(boots|sessions|images|processes):' boots.txt
 
   kpi-x86-64:
     name: KPI (x86-64)

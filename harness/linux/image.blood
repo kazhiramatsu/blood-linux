@@ -1,0 +1,141 @@
+/// OCI image manifests and the manifest.json used by docker image save.
+/// A descriptor always authenticates the stored bytes, a diff ID the plain tar.
+namespace linux
+
+pub const OCI_CONFIG: str = "application/vnd.oci.image.config.v1+json"
+pub const OCI_MANIFEST: str = "application/vnd.oci.image.manifest.v1+json"
+pub const OCI_INDEX: str = "application/vnd.oci.image.index.v1+json"
+pub const OCI_LAYER: str = "application/vnd.oci.image.layer.v1.tar"
+pub const DOCKER_LIST: str = "application/vnd.docker.distribution.manifest.list.v2+json"
+pub const DOCKER_MANIFEST: str = "application/vnd.docker.distribution.manifest.v2+json"
+const PLATFORM: str = "this machine runs linux/arm64 images only"
+
+pub struct Descriptor { id: str, size: u64, media: str = "", tag: str = "" }
+pub struct Manifest { config: Descriptor, layers: Vec<Descriptor> }
+pub struct Blob { info: Descriptor, bytes: Vec<u8> }
+pub struct Image {
+    tags: Vec<str> = []
+    config: Blob
+    spec: Config
+    layers: Vec<Blob> = []
+    diffs: Vec<str> = []
+    source: str = ""
+}
+
+pub fn valid_digest(id: str) -> bool {
+    if !id.starts_with("sha256:") || id.len() != 71 { return false }
+    for i in 7..71 {
+        let c = id.byte(i)
+        if !(c >= 'a' && c <= 'f' || c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+pub fn descriptor(v: std.json.Value) -> Descriptor fails { Error } {
+    let id = text_of(v, "digest")
+    if !valid_digest(id) { fail invalid("missing or invalid SHA-256 image digest") }
+    let .Some(size) = field_of(v, "size").as_u64() else { fail invalid("invalid image descriptor size") }
+    if size > MAX_TAR { fail invalid("image blob too large") }
+    let notes = field_of(v, "annotations")
+    let name = text_of(notes, "io.containerd.image.name")
+    let tag = if name.is_empty() { text_of(notes, "org.opencontainers.image.ref.name") } else { name }
+    Descriptor { id, size, media: text_of(v, "mediaType"), tag }
+}
+
+pub fn Descriptor.check(d: Descriptor, data: [u8]) fails { Error } {
+    if data.len() != d.size { fail invalid("blob size mismatch for ${d.id}") }
+    if digest(data) != d.id { fail invalid("blob digest mismatch for ${d.id}") }
+}
+
+pub fn Descriptor.encode(d: Descriptor) -> str {
+    let tag = if d.tag.is_empty() { "" } else { ",\"annotations\":{\"org.opencontainers.image.ref.name\":${std.json.encode(d.tag)},\"io.containerd.image.name\":${std.json.encode(d.tag)}}" }
+    "{\"mediaType\":${std.json.encode(d.media)},\"size\":${d.size},\"digest\":\"${d.id}\"$tag}"
+}
+
+pub fn Descriptor.path(d: Descriptor) -> str { "blobs/sha256/${d.id[7..71]}" }
+
+pub fn blob(move data: Vec<u8>, media: str) -> Blob {
+    Blob { info: Descriptor { id: digest(data), size: data.len(), media: media.clone() }, bytes: move data }
+}
+
+fn layer_media(data: [u8]) -> str {
+    if data.len() >= 2 && std.bytes.load_u16_le(data, 0) == 0x8b1f { return "$OCI_LAYER+gzip" }
+    if data.len() >= 4 && std.bytes.load_u32_le(data, 0) == 0xfd2fb528 { return "$OCI_LAYER+zstd" }
+    OCI_LAYER
+}
+
+fn arm64(v: std.json.Value) -> bool {
+    let variant = text_of(v, "variant")
+    text_of(v, "os") == "linux" && text_of(v, "architecture") == "arm64" && (variant.is_empty() || variant == "v8" || variant.starts_with("v8."))
+}
+
+pub fn image_index(doc: std.json.Value) -> Vec<Descriptor> fails { Error } {
+    let items = field_of(doc, "manifests")
+    if !items.is_array() || field_of(doc, "schemaVersion").as_u64() != .Some(2) { fail invalid("invalid OCI image index") }
+    let results: Vec<Descriptor> = []
+    for i in 0..items.len() {
+        let v = at(items, i)
+        let platform = field_of(v, "platform")
+        if !platform.is_null() && !arm64(platform) { continue }
+        if text_of(field_of(v, "annotations"), "vnd.docker.reference.type") == "attestation-manifest" { continue }
+        results.push(descriptor(v)?)
+    }
+    if results.is_empty() { fail invalid(PLATFORM) }
+    results
+}
+
+pub fn manifest(doc: std.json.Value) -> Manifest fails { Error } {
+    let items = field_of(doc, "layers")
+    if !items.is_array() || items.len() > 256 || field_of(doc, "schemaVersion").as_u64() != .Some(2) { fail invalid("invalid OCI image manifest") }
+    let result = Manifest { config: descriptor(field_of(doc, "config"))?, layers: [] }
+    let total = 0u64
+    for i in 0..items.len() {
+        let d = descriptor(at(items, i))?
+        total += d.size
+        if total > MAX_TAR { fail invalid("compressed image exceeds the size limit") }
+        result.layers.push(d)
+    }
+    result
+}
+
+pub fn Image.from_config(move config: Blob) -> Image fails { Error } {
+    let doc = json(config.bytes)?
+    if !arm64(doc) { fail invalid(PLATFORM) }
+    let root = field_of(doc, "rootfs")
+    if text_of(root, "type") != "layers" { fail invalid("image has no layered root filesystem") }
+    let diffs = strings(root, "diff_ids")?
+    for id in diffs { if !valid_digest(id) { fail invalid("invalid layer diff ID") } }
+    Image { config: move config, spec: config_of(field_of(doc, "config"))?, diffs }
+}
+
+pub fn Image.files(image: Image) -> Tree fails { Error } {
+    if image.diffs.len() != image.layers.len() { fail invalid("layer count does not match rootfs.diff_ids") }
+    let tree = Tree.empty()
+    for i in 0..image.layers.len() {
+        let raw = expand(image.layers[i].bytes, MAX_TAR - tree.bytes)?
+        if digest(raw) != image.diffs[i] { fail invalid("uncompressed layer digest mismatch at layer $i") }
+        tree.apply(move raw)?
+    }
+    tree
+}
+
+pub fn Image.size(image: Image) -> u64 {
+    let n = image.config.bytes.len()
+    for layer in image.layers { n += layer.bytes.len() }
+    n
+}
+
+pub fn Image.new(spec: Config, move layers: Vec<Blob>, diffs: Vec<str>) -> Image {
+    let config = "{\"architecture\":\"arm64\",\"os\":\"linux\",\"config\":${spec.encode()},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":${std.json.encode(diffs)}}}"
+    Image { config: blob(std.bytes.of_str(config), OCI_CONFIG), spec: spec.clone(), layers: move layers, diffs: diffs.clone() }
+}
+
+pub fn layer(move bytes: Vec<u8>) -> Blob {
+    let media = layer_media(bytes)
+    blob(move bytes, media)
+}
+
+pub fn Image.single(spec: Config, move tar: Vec<u8>) -> Image {
+    let id = digest(tar)
+    Image.new(spec, [layer(move tar)], [id])
+}

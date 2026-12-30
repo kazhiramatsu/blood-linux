@@ -1,0 +1,139 @@
+/// Apply layers in memory. File data remains in the layer in which it was written.
+namespace linux
+
+pub struct Tree {
+    files: Map<str, Entry>
+    layers: Vec<Vec<u8>> = []
+    bytes: u64 = 0
+    serial: u64 = 1
+}
+
+pub fn Tree.empty() -> Tree { Tree { files: Map.new() } }
+
+fn Tree.add(mut t: Tree, move e: Entry) fails { Error } {
+    if t.files.len() >= MAX_ENTRIES { fail invalid("too many files in image") }
+    if e.inode == 0 {
+        t.serial += 1
+        e.inode = t.serial
+    }
+    let name = e.name.clone()
+    t.files.insert(name, move e)
+}
+
+fn Tree.parents(mut t: Tree, name: str) fails { Error } {
+    let here = ""
+    let parts = name.split("/")
+    if parts.len() > 256 { fail invalid("archive path is too deep") }
+    for i in 0..parts.len() - 1 {
+        here = join(here, parts[i])
+        if t.files.lookup(here) is .Some(found) {
+            if found.kind != DIRECTORY { fail invalid("archive member has a non-directory parent: $here") }
+        } else {
+            t.add(Entry { name: here.clone(), kind: DIRECTORY, mode: 493 })?
+        }
+    }
+}
+
+fn Tree.ensure_dir(mut t: Tree, name: str, mode: u64) fails { Error } {
+    if t.files.lookup(name) is .Some(existing) {
+        if existing.kind != DIRECTORY { fail invalid("$name must be a directory") }
+        return
+    }
+    t.parents(name)?
+    t.add(Entry { name: name.clone(), kind: DIRECTORY, mode })?
+}
+
+/// Whiteouts hide only entries from earlier layers. A replacement of a directory
+/// with a file also removes its old children.
+priv fn Tree.clear_lower(mut t: Tree, layer: Vec<Entry>) fails { Error } {
+    let removals: Map<str, bool> = Map.new()
+    for e in layer {
+        let base = basename(e.name)
+        let dir = directory(e.name)
+        if base == ".wh..wh..opq" {
+            if !removals.contains(dir) { removals.insert(dir.clone(), false) }
+        } else if base.starts_with(".wh.") {
+            let target = base[4..base.len()].clone()
+            if target.is_empty() || target == "." || target == ".." { fail invalid("bad whiteout") }
+            removals.insert(join(dir, target), true)
+        } else if e.kind != DIRECTORY {
+            if t.files.lookup(e.name) is .Some(old) {
+                if old.kind == DIRECTORY { removals.insert(e.name.clone(), true) }
+            }
+        }
+    }
+    if removals.is_empty() { return }
+    for name in t.files.keys() {
+        let parent = directory(name)
+        let remove = removals.get(name) ?? false
+        while !remove {
+            if removals.contains(parent) { remove = true; break }
+            if parent.is_empty() { break }
+            parent = directory(parent)
+        }
+        if remove { let _ = t.files.remove(name) }
+    }
+}
+
+fn Tree.apply(mut t: Tree, move bytes: Vec<u8>) fails { Error } {
+    if bytes.len() > MAX_TAR - t.bytes { fail invalid("image layers exceed the size limit") }
+    let layer = entries(bytes)?
+    t.clear_lower(layer)?
+    let seen: Map<str, bool> = Map.new()
+    let hard: Vec<Entry> = []
+    for item in layer {
+        if item.name.is_empty() { continue }
+        if basename(item.name).starts_with(".wh.") {
+            let dir = directory(item.name)
+            if !dir.is_empty() { t.ensure_dir(dir, 493)? }
+            continue
+        }
+        if seen.contains(item.name) { fail invalid("duplicate path in layer: ${item.name}") }
+        seen.insert(item.name.clone(), true)
+        t.parents(item.name)?
+        let e = item.clone()
+        e.layer = t.layers.len()
+        match e.kind {
+            FILE | DIRECTORY | FIFO => ()
+            LINK => if e.link.is_empty() { fail invalid("empty symlink") }
+            HARD => {
+                e.link = relative(e.link)?
+                let _ = t.files.remove(e.name)
+                hard.push(move e)
+                continue
+            }
+            _ => fail invalid("unsupported file type in layer: ${e.name}")
+        }
+        if e.kind != FILE && e.size != 0 { fail invalid("data on a special file") }
+        if e.kind != DIRECTORY {
+            if t.files.lookup(e.name) is .Some(old) {
+                if old.kind == DIRECTORY { fail invalid("file would replace its own parent directory") }
+            }
+        }
+        t.add(move e)?
+    }
+    while !hard.is_empty() {
+        let pending: Vec<Entry> = []
+        for link in hard {
+            let .Some(e) = t.files.lookup(link.link) else { pending.push(link.clone()); continue }
+            if e.kind != FILE || t.files.contains(link.name) { fail invalid("invalid hard link") }
+            e.name = link.name.clone()
+            t.add(move e)?
+        }
+        if pending.len() == hard.len() { fail invalid("unresolved hard link in layer") }
+        hard = move pending
+    }
+    t.bytes += bytes.len()
+    t.layers.push(move bytes)
+}
+
+fn Tree.data(t: Tree, e: Entry) -> [u8] from { t } {
+    if e.size == 0 { return [] }
+    t.layers[e.layer].view_of()[e.start..e.start + e.size]
+}
+
+fn Tree.text(t: Tree, path: str) -> str {
+    let .Some(e) = t.files.lookup(path) else { return "" }
+    if e.kind != FILE || e.size > 1048576 { return "" }
+    std.text.from_utf8_lossy(t.data(e))
+}

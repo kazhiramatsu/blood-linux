@@ -1,0 +1,61 @@
+namespace linux
+
+fn sample_layer() -> Vec<u8> fails { Error } {
+    let a = Tar {}
+    a.file("./etc/old", std.bytes.of_str("old"), 420)?
+    a.file("etc/sub/lower", [1u8], 420)?
+    a.file("usr/bin/keep", [2u8], 493)?
+    a.link("bin", "usr/bin")?
+    a.finish()
+}
+
+test "tar, gzip, zstd and integrity" {
+    let plain = sample_layer()?
+    assert expand(std.compress.gzip.compress(plain), MAX_TAR)? == plain
+    assert expand(std.compress.zstd.compress(plain), MAX_TAR)? == plain
+    assert (expand(std.compress.gzip.compress(plain), 10) ?? []).is_empty()
+    let files = entries(plain)?
+    assert files.len() == 4 && files[0].name == "etc/old" && files[0].mode == 420 && files[3].link == "usr/bin"
+    assert (entries(plain.view_of()[0..513]) ?? []).is_empty()
+    plain[10] ^= 32
+    assert (entries(plain) ?? []).is_empty()
+    assert digest([]) == "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+}
+
+test "whiteouts precede additions even when they follow them in tar order" {
+    let tree = Tree.empty()
+    tree.apply(sample_layer()?)?
+    let top = Tar {}
+    top.file("etc/sub/upper", std.bytes.of_str("new"), 420)?
+    top.file("etc/sub/.wh..wh..opq", [], 0)?
+    top.file("etc/.wh.old", [], 0)?
+    top.append(Entry { name: "other", kind: HARD, link: "usr/bin/keep" }, [])?
+    tree.apply(top.finish())?
+    assert !tree.files.contains("etc/old") && !tree.files.contains("etc/sub/lower")
+    assert tree.text("etc/sub/upper") == "new" && !tree.files.contains("etc/.wh.old")
+    assert tree.files.get("other")?.inode == tree.files.get("usr/bin/keep")?.inode
+    tree.prepare("/a/b")?
+    let archive = tree.initrd([], [])
+    assert archive.len() % 4 == 0 && std.text.from_utf8_lossy(archive).starts_with("070701")
+}
+
+test "never follow a layer symlink while adding files" {
+    for path in ["../bad", "/abs", "a/../../b", "bin/sh", "usr/bin/keep/x"] {
+        let tree = Tree.empty()
+        tree.apply(sample_layer()?)?
+        let a = Tar {}
+        a.file(path, [], 420)?
+        let rejected = try { tree.apply(a.finish())?; false } catch { _ => true }
+        assert rejected
+    }
+}
+
+test "long file names in pax and GNU extensions" {
+    let tar = Tar {}
+    tar.append(Entry { name: "pax", kind: 'x' }, std.bytes.of_str("15 path=some/x\n9 uid=13\n"))?
+    tar.file("short", [], 420)?
+    tar.append(Entry { name: "././@LongLink", kind: 'L' }, std.bytes.of_str("another/file\0"))?
+    tar.file("short", [], 420)?
+    let files = entries(tar.finish())?
+    assert files[0].name == "some/x" && files[0].uid == 13 && files[1].name == "another/file"
+}

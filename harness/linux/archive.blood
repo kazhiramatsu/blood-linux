@@ -1,0 +1,139 @@
+namespace linux
+
+struct Archive { bytes: Vec<u8>, files: Map<str, Entry> }
+
+fn Archive.read(move data: Vec<u8>) -> Archive fails { Error } {
+    let files: Map<str, Entry> = Map.new()
+    for e in entries(data)? {
+        if e.kind == DIRECTORY { continue }
+        if e.kind != FILE || files.contains(e.name) { fail invalid("invalid or duplicate file in image archive") }
+        files.insert(e.name.clone(), e.clone())
+    }
+    Archive { bytes: move data, files }
+}
+
+fn Archive.get(a: Archive, name: str) -> [u8] from { a } fails { Error } {
+    let .Some(e) = a.files.lookup(relative(name)?) else { fail invalid("image archive lacks $name") }
+    a.bytes.view_of()[e.start..e.start + e.size]
+}
+
+priv fn Archive.read_blob(a: Archive, d: Descriptor) -> Blob fails { Error } {
+    let data = a.get(d.path())?
+    d.check(data)?
+    Blob { info: d.clone(), bytes: data.to_vec() }
+}
+
+priv fn keep(mut result: Vec<Image>, move image: Image) {
+    for i in 0..result.len() {
+        if result[i].config.info.id == image.config.info.id {
+            for tag in image.tags {
+                if !result[i].tags.contains(tag) { result[i].tags.push(tag.clone()) }
+            }
+            return
+        }
+    }
+    result.push(move image)
+}
+
+priv fn Archive.oci(a: Archive, doc: std.json.Value, inherited: str, depth: u64, mut result: Vec<Image>, mut remaining: u64) fails { Error } {
+    if depth > 4 { fail invalid("too many nested OCI indexes") }
+    for d in image_index(doc)? {
+        if remaining == 0 { fail invalid("too many manifests in OCI archive") }
+        remaining -= 1
+        let child = a.read_blob(d)?
+        let obj = json(child.bytes)?
+        let tag = if inherited.is_empty() { d.tag } else { inherited }
+        if field_of(obj, "manifests").is_array() {
+            a.oci(obj, tag, depth + 1, mut result, mut remaining)?
+            continue
+        }
+        let m = manifest(obj)?
+        let cfg = a.read_blob(m.config)?
+        if !arm64(json(cfg.bytes)?) { continue }
+        let image = Image.from_config(move cfg)?
+        image.source = d.id.clone()
+        if !tag.is_empty() { image.tags.push(tag.clone()) }
+        for desc in m.layers { image.layers.push(a.read_blob(desc)?) }
+        keep(mut result, move image)
+    }
+}
+
+priv fn Archive.docker(a: Archive, doc: std.json.Value, mut result: Vec<Image>) fails { Error } {
+    if !doc.is_array() || doc.len() > 256 { fail invalid("invalid docker save manifest") }
+    for i in 0..doc.len() {
+        let row = at(doc, i)
+        let path = text_of(row, "Config")
+        let cfg = a.get(path)?
+        if !arm64(json(cfg)?) { continue }
+        let image = Image.from_config(blob(cfg.to_vec(), OCI_CONFIG))?
+        let hex = image.config.info.id[7..71].clone()
+        if (path.ends_with(".json") && basename(path).len() == 69 && basename(path) != "$hex.json") ||
+            (path.starts_with("blobs/sha256/") && path != image.config.info.path()) { fail invalid("image config digest mismatch") }
+        image.tags = strings(row, "RepoTags")?
+        let names = strings(row, "Layers")?
+        if names.len() > 256 { fail invalid("too many layers") }
+        for name in names {
+            let item = layer(a.get(name)?.to_vec())
+            if name.starts_with("blobs/sha256/") && item.info.path() != name { fail invalid("docker save layer digest mismatch") }
+            image.layers.push(move item)
+        }
+        keep(mut result, move image)
+    }
+}
+
+pub fn load(archive: [u8]) -> Vec<Image> fails { Error } {
+    let a = Archive.read(expand(archive, MAX_TAR)?)?
+    let result: Vec<Image> = []
+    if a.files.contains("index.json") {
+        let layout = json(a.get("oci-layout")?)?
+        if text_of(layout, "imageLayoutVersion") != "1.0.0" { fail invalid("unsupported OCI layout version") }
+        let remaining = 256u64
+        a.oci(json(a.get("index.json")?)?, "", 0, mut result, mut remaining)?
+    } else {
+        a.docker(json(a.get("manifest.json")?)?, mut result)?
+    }
+    if result.is_empty() { fail invalid(PLATFORM) }
+    let size = 0u64
+    for image in result {
+        size += image.size()
+        if size > MAX_TAR { fail invalid("images exceed the size limit") }
+        let _ = image.files()?
+    }
+    result
+}
+
+pub fn Image.manifest_json(image: Image) -> str {
+    let layers: Vec<str> = []
+    for b in image.layers { layers.push(b.info.encode()) }
+    "{\"schemaVersion\":2,\"mediaType\":\"$OCI_MANIFEST\",\"config\":${image.config.info.encode()},\"layers\":[${std.text.join(layers, ",")}]}"
+}
+
+/// Write both the OCI layout and Docker's manifest. Content-addressed paths
+/// mean equal blobs (even repeated layers) occur only once.
+pub fn Image.save(image: Image) -> Vec<u8> fails { Error } {
+    let archive = Tar {}
+    let written: Map<str, bool> = Map.new()
+    let names: Vec<str> = []
+    archive.file(image.config.info.path(), image.config.bytes, 420)?
+    written.insert(image.config.info.id.clone(), true)
+    for b in image.layers {
+        names.push(b.info.path())
+        if written.contains(b.info.id) { continue }
+        archive.file(b.info.path(), b.bytes, 420)?
+        written.insert(b.info.id.clone(), true)
+    }
+    let m = blob(std.bytes.of_str(image.manifest_json()), OCI_MANIFEST)
+    archive.file(m.info.path(), m.bytes, 420)?
+    let descriptors: Vec<str> = []
+    for tag in image.tags {
+        m.info.tag = tag.clone()
+        descriptors.push(m.info.encode())
+    }
+    if descriptors.is_empty() { descriptors.push(m.info.encode()) }
+    let index = "{\"schemaVersion\":2,\"mediaType\":\"$OCI_INDEX\",\"manifests\":[${std.text.join(descriptors, ",")}]}"
+    let docker = "[{\"Config\":\"${image.config.info.path()}\",\"RepoTags\":${std.json.encode(image.tags)},\"Layers\":${std.json.encode(names)}}]"
+    archive.file("index.json", std.bytes.of_str(index), 420)?
+    archive.file("oci-layout", std.bytes.of_str("{\"imageLayoutVersion\":\"1.0.0\"}"), 420)?
+    archive.file("manifest.json", std.bytes.of_str(docker), 420)?
+    archive.finish()
+}

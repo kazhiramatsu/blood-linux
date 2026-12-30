@@ -1,0 +1,63 @@
+namespace harness
+
+/// Clang on macOS can cross-compile for Linux but the system linker cannot link a
+/// Linux ELF. The guest's enter.c has one self-contained text section. Check it
+/// has no relocations, then give that section an executable ELF header.
+fn enter_elf(object: [u8]) -> Vec<u8> fails { Failure } {
+    let bad = Failure { message: "enter.c did not compile to self-contained arm64 code" }
+    if object.len() < 64 || std.bytes.load_u32_le(object, 0) != 0x464c457f || object[4] != 2 || object[5] != 1 ||
+        std.bytes.load_u16_le(object, 18) != 183 || std.bytes.load_u16_le(object, 58) != 64 { fail bad }
+    let tables = std.bytes.load_u64_le(object, 40)
+    let count = std.bytes.load_u16_le(object, 60).to_u64()
+    if tables > object.len() || count * 64 > object.len() - tables { fail bad }
+    let (start, size) = (0u64, 0u64)
+    for i in 0..count {
+        let at = tables + i * 64
+        let kind = std.bytes.load_u32_le(object, at + 4)
+        let flags = std.bytes.load_u64_le(object, at + 8)
+        if kind == 4 || kind == 9 { fail bad }
+        if kind == 1 && flags & 4 != 0 {
+            if size != 0 { fail bad }
+            start = std.bytes.load_u64_le(object, at + 24)
+            size = std.bytes.load_u64_le(object, at + 32)
+        }
+    }
+    // _start begins with "mov x0, sp". No linker, so it must be first.
+    if start > object.len() || size < 8 || size > object.len() - start || std.bytes.load_u32_le(object, start) != 0x910003e0 { fail bad }
+    let base = 0x400000u64
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([127u8, 'E', 'L', 'F', 2, 1, 1])
+    b.resize(16, 0)
+    b.push_u16_le(2)
+    b.push_u16_le(183)
+    b.push_u32_le(1)
+    b.push_u64_le(base + 120)
+    b.push_u64_le(64)
+    b.resize(52, 0)
+    b.push_u16_le(64)
+    b.push_u16_le(56)
+    b.push_u16_le(1)
+    b.resize(64, 0)
+    b.push_u32_le(1)
+    b.push_u32_le(5)
+    for n in [0u64, base, base, 120 + size, 120 + size, 65536] { b.push_u64_le(n) }
+    b.push_bytes(object[start..start + size])
+    b.into_vec()
+}
+
+fn Tools.enter_program(t: Tools, dir: str) -> Vec<u8> needs { Machine } fails { Failure } {
+    let path = "$dir/enter.o"
+    run(program("clang", ["--target=aarch64-linux-gnu", "-Oz", "-ffreestanding", "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-c", t.at("harness/programs/enter.c"), "-o", path.clone()]))?
+    enter_elf(read_bytes(path)?)?
+}
+
+test "guest entry point is a static arm64 Linux executable" {
+    provide { Machine, std.os.Libc } {
+        let t = Tools { root: std.sys.Env.var("HARNESS_ROOT") ?? "..", width: 1 }
+        let dir = temporary()?
+        defer discard(dir)
+        let elf = t.enter_program(dir)?
+        assert std.bytes.load_u64_le(elf, 24) == 0x400078 && std.bytes.load_u64_le(elf, 96) == elf.len()
+        assert (enter_elf(elf) ?? []).is_empty()
+    }
+}

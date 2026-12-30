@@ -1,0 +1,220 @@
+/// Read names and offsets from tar. Never extract a path from an image on the host.
+namespace linux
+
+const MAX_TAR: u64 = 536870912
+const MAX_ENTRIES: u64 = 262144
+const FILE: u8 = '0'
+const HARD: u8 = '1'
+const LINK: u8 = '2'
+const DIRECTORY: u8 = '5'
+const FIFO: u8 = '6'
+
+struct Entry {
+    name: str, kind: u8 = FILE, mode: u64 = 420
+    uid: u64 = 0, gid: u64 = 0, mtime: u64 = 0
+    link: str = ""
+    start: u64 = 0, size: u64 = 0
+    layer: u64 = 0, inode: u64 = 0
+}
+
+fn invalid(message: str) -> Error { Error { message: message.clone() } }
+
+fn digest(data: [u8]) -> str { "sha256:${std.text.to_hex(std.crypto.sha256(data).to_vec())}" }
+
+fn expand(src: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    if src.len() >= 2 && std.bytes.load_u16_le(src, 0) == 0x8b1f {
+        return std.compress.gzip.decompress(src, limit) catch { _ => fail invalid("invalid or oversized gzip archive") }
+    }
+    if src.len() >= 4 && std.bytes.load_u32_le(src, 0) == 0xfd2fb528 {
+        return std.compress.zstd.decompress(src, limit) catch { _ => fail invalid("invalid or oversized zstd archive") }
+    }
+    if src.len() > limit { fail invalid("archive is too large") }
+    src.to_vec()
+}
+
+fn relative(path: str) -> str fails { Error } {
+    if path.starts_with("/") || path.contains("\0") || path.len() > 4000 { fail invalid("unsafe archive path") }
+    let result = ""
+    for part in path.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." || part.len() > 255 { fail invalid("unsafe archive path component") }
+        if !result.is_empty() { result.push("/") }
+        result.push(part)
+    }
+    result
+}
+
+fn directory(path: str) -> str {
+    let n = path.len()
+    while n > 0 && path.byte(n - 1) != '/' { n -= 1 }
+    if n == 0 { "" } else { path[0..n - 1].clone() }
+}
+
+fn basename(path: str) -> str {
+    let n = path.len()
+    while n > 0 && path.byte(n - 1) != '/' { n -= 1 }
+    path[n..path.len()].clone()
+}
+
+fn join(dir: str, name: str) -> str {
+    if dir.is_empty() { name.clone() } else { "$dir/$name" }
+}
+
+priv fn field(data: [u8]) -> str fails { Error } {
+    let n = 0u64
+    while n < data.len() && data[n] != 0 { n += 1 }
+    std.text.from_utf8_slice(data[0..n]) catch { _ => fail invalid("archive name is not UTF-8") }
+}
+
+priv fn unsigned(data: [u8]) -> u64 fails { Error } {
+    let n = 0u64
+    if data[0] == 128 {
+        for i in 1..data.len() {
+            if n > 0xffffff { fail invalid("tar number out of range") }
+            n = n * 256 + data[i].to_u64()
+        }
+    } else {
+        let ended = false
+        for c in data {
+            if c == 0 || c == ' ' {
+                if c == 0 || n != 0 { ended = true }
+            } else {
+                if ended || c < '0' || c > '7' { fail invalid("invalid octal tar number") }
+                n = n * 8 + (c - '0').to_u64()
+            }
+        }
+    }
+    if n > 0xffffffff { fail invalid("tar number out of range") }
+    n
+}
+
+priv struct Extended { name: str = "", link: str = "", size: Option<u64> = .None, uid: Option<u64> = .None, gid: Option<u64> = .None }
+
+priv fn decimal(value: str) -> u64 fails { Error } {
+    let n = std.num.parse_u64(value) catch { _ => fail invalid("invalid pax number") }
+    if n > 0xffffffff { fail invalid("pax number out of range") }
+    n
+}
+
+priv fn Extended.pax(mut x: Extended, data: [u8]) fails { Error } {
+    let pos = 0u64
+    while pos < data.len() {
+        let space = pos
+        while space < data.len() && data[space] != ' ' { space += 1 }
+        if space == data.len() { fail invalid("truncated pax header") }
+        let size = decimal(field(data[pos..space])?)?
+        if size > data.len() - pos || size < space - pos + 4 || data[pos + size - 1] != '\n' { fail invalid("bad pax length") }
+        let line = std.text.from_utf8_slice(data[space + 1..pos + size - 1]) catch { _ => fail invalid("invalid pax data") }
+        let pair = std.text.splitn(line, "=", 2)
+        if pair.len() != 2 { fail invalid("bad pax record") }
+        match pair[0] {
+            "path" => x.name = pair[1].clone()
+            "linkpath" => x.link = pair[1].clone()
+            "size" => x.size = .Some(decimal(pair[1])?)
+            "uid" => x.uid = .Some(decimal(pair[1])?)
+            "gid" => x.gid = .Some(decimal(pair[1])?)
+            _ => if pair[0].starts_with("GNU.sparse.") { fail invalid("sparse files are unsupported") }
+        }
+        pos += size
+    }
+}
+
+fn entries(archive: [u8]) -> Vec<Entry> fails { Error } {
+    let result: Vec<Entry> = []
+    let x = Extended {}
+    let at = 0u64
+    while at + 512 <= archive.len() {
+        let block = archive[at..at + 512]
+        at += 512
+        if block[0] == 0 {
+            for c in block { if c != 0 { fail invalid("invalid end of tar") } }
+            return result
+        }
+        let sum = 0u64
+        for i in 0..512 { sum += if i >= 148 && i < 156 { 32 } else { block[i].to_u64() } }
+        if unsigned(block[148..156])? != sum { fail invalid("tar header checksum mismatch") }
+        let kind = if block[156] == 0 { FILE } else { block[156] }
+        let extra = kind == 'x' || kind == 'g' || kind == 'L' || kind == 'K'
+        let declared = unsigned(block[124..136])?
+        let size = if extra { declared } else { x.size ?? declared }
+        let end = at + (size + 511) / 512 * 512
+        if end > archive.len() { fail invalid("truncated tar entry") }
+        if extra {
+            if size > 1048576 { fail invalid("oversized tar extension") }
+            let payload = archive[at..at + size]
+            if kind == 'x' { x.pax(payload)? }
+            if kind == 'L' { x.name = field(payload)? }
+            if kind == 'K' { x.link = field(payload)? }
+            at = end
+            continue
+        }
+        let name = x.name.clone()
+        if name.is_empty() {
+            name = field(block[0..100])?
+            if block[345] != 0 && block[262] == 0 && field(block[257..263])? == "ustar" {
+                name = join(field(block[345..500])?, name)
+            }
+        }
+        name = relative(name)?
+        if name.is_empty() && kind != DIRECTORY { fail invalid("empty tar file name") }
+        if result.len() >= MAX_ENTRIES { fail invalid("too many tar entries") }
+        let link = if !x.link.is_empty() { x.link.clone() } else { field(block[157..257])? }
+        if link.contains("\0") || link.len() > 4095 { fail invalid("invalid link target") }
+        result.push(Entry {
+            name, kind, link, start: at, size
+            mode: unsigned(block[100..108])? & 4095
+            uid: x.uid ?? unsigned(block[108..116])?
+            gid: x.gid ?? unsigned(block[116..124])?
+            mtime: if block[136] == 255 { 0 } else { unsigned(block[136..148])? }
+        })
+        x = Extended {}
+        at = end
+    }
+    fail invalid("missing tar end marker")
+}
+
+/// A small ustar writer for image export. All names are generated by the caller.
+pub struct Tar { bytes: Vec<u8> = [] }
+
+priv fn octal(mut header: Vec<u8>, at: u64, width: u64, number: u64) {
+    let n = number
+    for i in 1..width {
+        header[at + width - 1 - i] = '0' + (n % 8).to_u8()
+        n /= 8
+    }
+}
+
+fn Tar.append(mut t: Tar, entry: Entry, data: [u8]) fails { Error } {
+    if entry.name.len() > 100 || entry.link.len() > 100 || entry.uid >= 2097152 || entry.gid >= 2097152 { fail invalid("entry does not fit in ustar header") }
+    let b = Vec.zeroed_u8(512)
+    b.copy_from_str(0, entry.name, 0, entry.name.len())
+    octal(mut b, 100, 8, entry.mode)
+    octal(mut b, 108, 8, entry.uid)
+    octal(mut b, 116, 8, entry.gid)
+    octal(mut b, 124, 12, data.len())
+    octal(mut b, 136, 12, entry.mtime)
+    b[156] = entry.kind
+    b.copy_from_str(157, entry.link, 0, entry.link.len())
+    b.copy_from_str(257, "ustar\000", 0, 8)
+    for i in 148..156 { b[i] = ' ' }
+    let sum = 0u64
+    for c in b { sum += c.to_u64() }
+    b[154] = 0
+    octal(mut b, 148, 7, sum)
+    t.bytes.push_bytes(b)
+    t.bytes.push_bytes(data)
+    t.bytes.resize_u8((t.bytes.len() + 511) / 512 * 512, 0)
+}
+
+pub fn Tar.file(mut t: Tar, name: str, data: [u8], mode: u64) fails { Error } {
+    t.append(Entry { name: name.clone(), mode }, data)?
+}
+
+pub fn Tar.link(mut t: Tar, name: str, target: str) fails { Error } {
+    t.append(Entry { name: name.clone(), kind: LINK, mode: 511, link: target.clone() }, [])?
+}
+
+pub fn Tar.finish(move t: Tar) -> Vec<u8> {
+    t.bytes.resize_u8(t.bytes.len() + 1024, 0)
+    move t.bytes
+}

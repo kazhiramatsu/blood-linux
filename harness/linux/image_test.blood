@@ -1,0 +1,59 @@
+namespace linux
+
+fn sample_image() -> Image fails { Error } {
+    let image = Image.single(Config {
+        entrypoint: ["/start"], cmd: ["default"], user: "guest", workdir: "/work", env: ["USER=app", "A=1"]
+    }, sample_layer()?)
+    image.tags = ["test:latest", "test:other"]
+    image
+}
+
+test "load and save OCI with tags, entrypoint, arguments and environment" {
+    let image = sample_image()?
+    let loaded = load(image.save()?)?
+    assert loaded.len() == 1 && loaded[0].tags == image.tags && loaded[0].config.info.id == image.config.info.id
+    let config = loaded[0].spec.clone()
+    let cmd = config.command(Command { args: [], user: "" }, .None)?
+    assert cmd.user == "guest" && cmd.args == ["/start", "default"] && cmd.dir == "/work"
+    let override = config.command(Command { args: ["arg"], env: ["A=2", "B=3"] }, .None)?
+    assert override.args == ["/start", "arg"] && override.env == ["USER=app", "A=2", "B=3"]
+    let replaced = config.command(Command { args: [] }, .Some(["/other"]))?
+    assert replaced.args == ["/other"]
+    assert loaded[0].files()?.text("etc/old") == "old"
+}
+
+fn legacy(image: Image, arch: str, wrong: bool) -> Vec<u8> fails { Error } {
+    let t = Tar {}
+    let cfg = std.text.from_utf8_lossy(image.config.bytes).replace("arm64", arch)
+    t.file("config.json", std.bytes.of_str(cfg), 420)?
+    let tar = if wrong { Vec.zeroed_u8(1024) } else { image.layers[0].bytes.clone() }
+    t.file("a/layer.tar", std.compress.gzip.compress(tar), 420)?
+    t.file("manifest.json", std.bytes.of_str("[{\"Config\":\"config.json\",\"RepoTags\":[\"test:legacy\"],\"Layers\":[\"a/layer.tar\"]}]"), 420)?
+    t.finish()
+}
+
+test "docker save loads compressed layers and rejects other platforms and wrong diff IDs" {
+    let image = sample_image()?
+    let loaded = load(std.compress.gzip.compress(legacy(image, "arm64", false)?))?
+    assert loaded[0].tags == ["test:legacy"] && loaded[0].files()?.text("etc/old") == "old"
+    assert (load(legacy(image, "amd64", false)?) ?? []).is_empty()
+    assert (load(legacy(image, "arm64", true)?) ?? []).is_empty()
+    let bad = image.save()?
+    bad[520] ^= 1
+    assert (load(bad) ?? []).is_empty()
+}
+
+test "user and group selection uses only the image's files" {
+    let tree = Tree.empty()
+    let t = Tar {}
+    t.file("etc/passwd", std.bytes.of_str("guest:x:123:45::/opt:/bin/sh\n"), 420)?
+    t.file("etc/group", std.bytes.of_str("test:x:100:guest\n"), 420)?
+    tree.apply(t.finish())?
+    let cmd = tree.enter(Command { args: ["test", "xyz"], dir: "/", user: "guest" })?
+    assert cmd.args[3] == "123" && cmd.args[4] == "45" && cmd.args[5] == "1" && cmd.args[6] == "100"
+    assert cmd.args.contains("HOME=/opt") && cmd.args.contains("/bin/test")
+    let other = tree.enter(Command { args: ["/x"], dir: "/", user: "55:test" })?
+    assert other.args[3] == "55" && other.args[4] == "100" && other.args[5] == "0"
+    let unknown = try { let _ = tree.enter(Command { args: ["true"], dir: "/", user: "nobody" })?; false } catch { _ => true }
+    assert unknown
+}
