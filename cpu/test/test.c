@@ -172,6 +172,8 @@ static int registers(int pages, u32 host) {
             // What multiplies or divides floating point.
             static const u32 products[] = {0x0e20cc00, 0x0ea0cc00, 0x2e20dc00, 0x2e20fc00, 0x1e200800, 0x1e201800, 0x1f000000, 0x1f208000};
             if (rnd() % 16 == 0) { u32 k = rnd() % 8; w = products[k] | (w & (k < 4 ? 0x405f03ff : k < 6 ? 0x005f03ff : 0x005f7fff)); }
+            // One number to another register, which must not change where it came from.
+            if (rnd() % 32 == 0) w = 0x1e204000 | (w & 0x4003ff);
             if (rnd() % 8 == 0) w |= 31; if (rnd() % 8 == 0) w |= 31 << 5;
             u32 h = wasm2blood_test_plan(w, host);
             if (!h) continue;

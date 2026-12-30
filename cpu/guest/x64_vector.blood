@@ -106,17 +106,20 @@ fn vector_give(mut c: [u32], mut b: guest.Block, v: u32, x: u32, whole: bool) {
         if v < 8 { move_vector(mut c, mut b, VECTOR_HOME + v, reg(x)) } else { vector_keep(mut c, mut b, v, x) }
         return
     }
-    let d = vector_target(v, x)
-    op3(mut c, mut b, 0x17e | OF3, d, 0, reg(x))
-    vector_keep(mut c, mut b, v, x)
+    let spare = spare_for(x)
+    op3(mut c, mut b, 0x17e | OF3, vector_target(v, spare), 0, reg(x))
+    vector_keep(mut c, mut b, v, spare)
 }
+
+/// Where the lower part of x can be put on its way to the memory: x may be the home of another register of the guest, which stays as it is.
+priv fn spare_for(x: u32) -> u32 { if x >= VECTOR_HOME { X0 } else { x } }
 
 /// The guest's `v` = the lowest number of x, a double or a float, with zeros above.
 fn scalar_give(mut c: [u32], mut b: guest.Block, v: u32, x: u32, double: bool) {
     if double { return vector_give(mut c, mut b, v, x, false) }
-    let d = vector_target(v, x)
-    op3_with(mut c, mut b, 0x721, false, d, x, reg(x), 0x0e) // insertps, which clears the others
-    vector_keep(mut c, mut b, v, x)
+    let spare = spare_for(x)
+    op3_with(mut c, mut b, 0x721, false, vector_target(v, spare), x, reg(x), 0x0e) // insertps, which clears the others
+    vector_keep(mut c, mut b, v, spare)
 }
 
 /// Leaves the instruction to the emulator if x is not a number: which one it is differs between the processors.
