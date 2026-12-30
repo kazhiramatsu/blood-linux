@@ -16,12 +16,13 @@ pub extern service Machine {
     fn guard(at: u64) -> u32 = "wasm2blood_cpu_guard"
 }
 
-// The rest of the state, by word: ours, behind what translated code uses.
+// The rest of the state, by word. The first four fields follow the slots
+// so that stack mappings fit the signed offset of LDP in translated code.
 /// Added to an address of the guest's kernel to get one of the host.
-const MEMORY: u32 = 46
-const CODE: u32 = 47
-const HOST: u32 = 48
-const NEXT_WORD: u32 = 49
+const MEMORY: u32 = 4064
+const CODE: u32 = 4065
+const HOST: u32 = 4066
+const NEXT_WORD: u32 = 4067
 const NEXT_PAGE: u32 = 50
 const ROUND: u32 = 51
 /// How many entries of the table of jumps were filled since it was emptied. The first of them are listed.
@@ -160,6 +161,8 @@ priv fn ready_slots(mut s: [u64], count: u64) {
 /// The TLB and the table of jumps are 0 here, and entries for the address 0 are only right in the place that belongs to it. So
 /// these are the only ones to empty.
 @export("wasm2blood_cpu_empty") pub fn empty(mut s: [u64]) {
+    empty_pair(mut s, STACK_PAIR.to_u64() / 8)
+    empty_pair(mut s, STACK_PAIR.to_u64() / 8 + 2)
     for page in [0u64, TLB_SECOND] {
         empty_pair(mut s, tlb_entry(page))
         empty_pair(mut s, tlb_entry(page) + 2)
@@ -215,6 +218,9 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
     let count = s[CHANGED]
     if count == 0 { return }
     s[CHANGED] = 0
+    // A remap or permission change can affect either stack mapping.
+    empty_pair(mut s, STACK_PAIR.to_u64() / 8)
+    empty_pair(mut s, STACK_PAIR.to_u64() / 8 + 2)
     if count > CHANGES_MOST {
         flush(mut s, mut p, 0, ~0u64)
         return
@@ -268,7 +274,7 @@ priv fn fill(m: [u8], mut s: [u64], cpu: u64, va: u64, writes: bool) -> bool {
     if entry & 0x50 != 0x50 { return false }
     let page = va & ~4095u64
     let add = s[MEMORY] + word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
-    if unit(s) == 4 { add -= page }
+    add -= page
     let reads = entry & 2 != 0
     let stores = entry & 0x84 == 0x84
     if writes && !stores || !writes && !reads { return false }
