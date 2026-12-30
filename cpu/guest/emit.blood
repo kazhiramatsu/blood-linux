@@ -61,7 +61,7 @@ const TLB_ENTRIES: u64 = 4096
 const TLB_SECOND: u64 = 2048
 /// Pairs: an address of the guest, and the code of the host for it. Each address has two places, next to each other.
 const JUMPS: u32 = 163840
-const JUMP_BITS: u32 = 12
+const JUMP_BITS: u32 = 11
 const JUMP_ENTRIES: u64 = 1 << JUMP_BITS.to_u64()
 /// How often each slot was wrong. At the limit the access is translated so that it does without.
 const WRONG: u32 = 438272
@@ -257,6 +257,10 @@ fn common(mut c: [u32]) -> Common {
     made.walk_write = o.at
     made.find_write = walk_tables(mut c, mut o, true)
     made.end = o.at
+    labels(0, made.second, 10)
+    labels(made.second, made.leave, 11)
+    labels(made.leave, made.walk_read, 10)
+    labels(made.walk_read, made.end, 12)
     made
 }
 

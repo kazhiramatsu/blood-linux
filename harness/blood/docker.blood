@@ -88,9 +88,9 @@ fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.
     if i >= words.len() { fail Failure { message: "run needs an image name" } }
     let reference = next_word(words, mut i)?
     for j in i..words.len() { options.args.push(words[j].clone()) }
-    let image = t.store().obtain(reference, policy)?
-    let cmd = image.spec.command(options, entry) catch { e => fail runtime_error(e) }
-    t.run_image(image, cmd, resources)?
+    let source = t.store().source(reference, policy)?
+    let cmd = source.image.spec.command(options, entry) catch { e => fail runtime_error(e) }
+    t.run_image(move source, cmd, resources)?
 }
 
 fn Tools.docker(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {

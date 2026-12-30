@@ -87,7 +87,7 @@ static void pieces(piece p[PIECES]) {
 uint64_t wasm2blood_guest_save(int f, uint64_t at) {
     if (ready <= 0) return 0;
     memset(&head, 0, sizeof head);
-    head = (kept){"translated 7", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
+    head = (kept){"translated 6", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
     piece p[PIECES];
     pieces(p);
     uint64_t to = at + PART;
@@ -132,7 +132,7 @@ static int take(int f, uint64_t from, piece p, int runs) {
 void wasm2blood_guest_load(int f, uint64_t at) {
     const char *wanted = getenv("LINUX_JIT");
     if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
-        || strcmp(head.magic, "translated 7") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
+        || strcmp(head.magic, "translated 6") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
     void *memory[4];
     uint64_t size[4], from = at + PART;
     wasm2blood_guest_memory(memory, size);
@@ -197,12 +197,25 @@ static struct { uint64_t kind, pc, at; } last[64];
 static unsigned long long lasts;
 static void note(uint64_t kind, uint64_t pc, uint64_t at) { last[lasts % 64].kind = kind; last[lasts % 64].pc = pc; last[lasts++ % 64].at = at; }
 
+static uint8_t category[CODE_WORDS];
+
+void wasm2blood_cpu_labels(uint64_t start, uint64_t end, uint32_t id) {
+    for (uint64_t i = start; i < end && i < CODE_WORDS; ++i) if (!category[i]) category[i] = id;
+}
+
 static void on_end(int signal) {
-    counts();
-    for (int i = 0; i < 32; i++) fprintf(stderr, "x%d %llx%s", i, (unsigned long long)state[i], i % 8 == 7 ? "\n" : ", ");
-    for (unsigned long long i = lasts > 64 ? lasts - 64 : 0; i < lasts; i++)
-        fprintf(stderr, "%s%llx pc %llx (%llx)%s", last[i % 64].kind >> 63 ? "event " : "why ", (unsigned long long)last[i % 64].kind << 1 >> 1, (unsigned long long)last[i % 64].pc, (unsigned long long)last[i % 64].at, i % 3 == 2 ? "\n" : "; ");
-    fprintf(stderr, "\n");
+    const char *names[] = {"other", "arithmetic", "memory", "control", "slot", "indexed", "fixed_jump", "indirect_jump", "budget", "tail", "state", "lookup", "walk"};
+    char path[128];
+    snprintf(path, sizeof path, "/tmp/perf-%d.map", getpid());
+    FILE *out = fopen(path, "wx");
+    if (out) {
+        for (uint64_t i = 0, n; i < state[NEXT_WORD]; i = n) {
+            n = i + 1;
+            while (n < state[NEXT_WORD] && category[i] == category[n]) n++;
+            fprintf(out, "%lx %lx label_%s\n", (unsigned long)(code + i), (unsigned long)(4 * (n - i)), names[category[i]]);
+        }
+        fclose(out);
+    }
     _exit(1);
 }
 

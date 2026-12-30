@@ -501,12 +501,12 @@ priv fn find_code(mut c: [u32], mut o: guest.Out) {
     for r in [old, at, page] { pop(mut c, mut o, r) }
 }
 
-/// T1 = an eighth of the distance of the first place in the table of jumps for the address in T0: its bits 2 to 13.
+/// T1 = an eighth of the distance of the first place in the table of jumps for the address in T0: its bits 2 to 12.
 fn jump_place(mut c: [u32], mut o: guest.Out) {
     ins(mut c, mut o, MOV, false, T1, reg(T0))
     with_number(mut c, mut o, AND, false, reg(T1), JUMP_MASK)
 }
-const JUMP_MASK: i64 = 4095 * 4
+const JUMP_MASK: i64 = 2047 * 4
 
 const PLACES: i64 = 4095 * 32
 priv const SECOND: i64 = 2048 * 32

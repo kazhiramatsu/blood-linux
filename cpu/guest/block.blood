@@ -1,5 +1,9 @@
 namespace guest
 
+fn labels(first: u64, end: u64, id: u32) {
+    provide { Machine } { Machine.labels(first, end, id) }
+}
+
 // The tables, in 32-bit words: the first page of each bucket, the pages, the parts that follow the block being made, and
 // for each page where the code for each of its instructions starts.
 const PAGES_MAX: u32 = 4096
@@ -395,6 +399,7 @@ fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
     put(mut c, mut b.o, 0xa9400000 | JUMPS % 4096 / 8 << 15 | T2 << 10 | T1 << 5 | T1)
     sub(mut c, mut b.o, T1, T1, to)
     put(mut c, mut b.o, 0xb5000000 | T1)
+    labels(b.o.at - 6, b.o.at + 1, if to == T0 { 6 } else { 7 })
     part(mut p, mut b, MISSING, 0, b.done, to, 0)
     put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
 }
@@ -431,6 +436,7 @@ fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
 /// multiple of its size a single mask tells; others lose their slot.
 fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: bool) {
     let at = (b.pc & 4095).to_u32() / 4
+    let in_check = b.o.at
     let slot: u32 = 0
     let busy = b.pc <= b.run_last && b.run_last != 0
     let masked = size & (size - 1) == 0 && size <= 8 || size == 64 || busy && size & (size - 1) == 0
@@ -463,6 +469,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
         }
     }
     put(mut c, mut b.o, 0xb5000000 | T1)
+    labels(in_check, b.o.at, if slot != 0 { 4 } else { 5 })
     part(mut p, mut b, if writes { MISS_WRITE } else { MISS_READ }, b.pc, b.done, va, size | slot << 16)
 }
 
@@ -992,12 +999,15 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         b.first_part = b.parts
         put(mut c, mut b.o, 0xd1000000 | LEFT << 5 | LEFT)
         put(mut c, mut b.o, 0xb7f80000 | LEFT)
+        labels(begin, b.o.at, 8)
         part(mut p, mut b, SPENT, first, 0, 0, 0)
         let how = ON
         while how == ON {
             b.at = b.o.at
             let w = read(m, page, mut p, b, b.pc)
             how = step(m, page, mut c, mut p, mut b, w)
+            let group = bits(w, 25, 4)
+            labels(b.at, b.o.at, if group & 5 == 4 { 2 } else if group & 14 == 10 { 3 } else { 1 })
             if how == ON {
                 if b.pc < b.run_last { b.run_moved += effect(w, b.host, b.run_base).by }
                 b.done += 1
@@ -1025,7 +1035,9 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
     }
     let i: u32 = 0
     while i < b.parts {
+        let started = b.o.at
         finish(mut c, mut p, mut b, i)
+        labels(started, b.o.at, 9)
         i += 1
     }
     start
