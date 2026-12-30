@@ -54,6 +54,10 @@ pub struct Config {
 
 pub fn config_of(value: std.json.Value) -> Config fails { Error } {
     if !value.is_object() && !value.is_null() { fail invalid("invalid image config") }
+    for key in ["User", "WorkingDir", "StopSignal"] {
+        let field = field_of(value, key)
+        if !field.is_null() && field.as_str().is_none() { fail invalid("expected a string in $key") }
+    }
     let conf = Config {
         entrypoint: strings(value, "Entrypoint")?
         cmd: strings(value, "Cmd")?

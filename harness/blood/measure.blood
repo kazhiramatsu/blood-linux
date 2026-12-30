@@ -118,7 +118,7 @@ fn Tools.try_out(t: Tools) -> Vec<str> needs { Machine, std.os.Libc } fails { Fa
     failed
 }
 
-fn Tools.measure_all(t: Tools, notes: str) -> Results needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.measure_all(t: Tools, notes: str, native_docker: bool) -> Results needs { Machine, std.os.Libc } fails { Failure } {
     let r = Results.new()
     identify_processor(mut r, read_text("/proc/cpuinfo") ?? "")
     // In processes of their own: the peak memory of a child is at least that of the process that starts it.
@@ -143,8 +143,9 @@ fn Tools.measure_all(t: Tools, notes: str) -> Results needs { Machine, std.os.Li
             docker_cases().len()
         }
     }
-    let database = try { t.postgres(1)?; 0.0 } catch { Failure { message } => { warn("failed: PostgreSQL: $message"); 1.0 } }
+    let database = try { t.postgres(5, mut r)?; 0.0 } catch { Failure { message } => { warn("failed: PostgreSQL: $message"); 1.0 } }
     r.set("postgres.failed", database)
+    if native_docker { t.docker_times(mut r)? }
     r
 }
 

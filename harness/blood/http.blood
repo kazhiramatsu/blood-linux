@@ -22,8 +22,6 @@ fn Request.json(q: Request) -> std.json.Value fails { Failure } {
     linux.json(q.body) catch { e => fail runtime_error(e) }
 }
 
-fn bad(message: str) -> Failure { Failure { message: message.clone() } }
-
 priv fn decoded(s: str, form: bool) -> str fails { Failure } {
     let result = ""
     if form { std.url.decode_component(s, mut result) catch { _ => fail bad("invalid query escape") } }

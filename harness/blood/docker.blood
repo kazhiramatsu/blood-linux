@@ -11,7 +11,8 @@ const DOCKER_USAGE: str = "usage: ./harness.sh docker COMMAND
   rmi IMAGE                        remove a tag or image
   run [OPTIONS] IMAGE [ARG...]     run an image in a fresh Linux guest
 
-Run options include -e KEY=VALUE, -w DIR, -u USER[:GROUP], -i, -t, --entrypoint PATH,
+Run options include -e KEY[=VALUE], -w DIR, -u USER[:GROUP], -i, -t, --entrypoint PATH,
+-m MEMORY, -p [127.0.0.1:]HOST_PORT:GUEST_PORT, --pull always|missing|never,
 --platform linux/arm64, --timeout-ms N and --max-output BYTES."
 
 fn check_platform(value: str) fails { Failure } {
@@ -69,6 +70,8 @@ fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.
     while i < words.len() && words[i].starts_with("-") {
         let word = next_word(words, mut i)?
         if word == "--" { break }
+        if word.starts_with("--pull=") { policy = word[7..word.len()].clone(); continue }
+        if word.starts_with("--platform=") { check_platform(word[11..word.len()])?; continue }
         if process_flag(mut options, word, words, mut i)? { continue }
         match word {
             "--rm" => ()
