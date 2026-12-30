@@ -181,6 +181,39 @@ fn describe(image: linux.Image) -> str {
     "{\"Id\":\"${image.config.info.id}\",\"RepoTags\":${std.json.encode(image.tags)},\"Os\":\"linux\",\"Architecture\":\"arm64\",\"Size\":${image.size()},\"Config\":${image.spec.encode()},\"RootFS\":{\"Type\":\"layers\",\"Layers\":${std.json.encode(image.diffs)}}}"
 }
 
+test "a later FROM resolves the current tag and reuses only matching stage bytes" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let s = Store { root: dir.clone() }
+        let first = linux.Tar {}
+        first.file("version", std.bytes.of_str("one"), 420)?
+        let a = linux.Image.single(linux.Config {}, first.finish())
+        a.tags = ["source:latest"]
+        s.put(a)?
+        let stages = [s.obtain("source", "never", [])?]
+        let layer = stages[0].layers[0].info.clone()
+        remove("$dir/${layer.path()}")?
+        // Only this build still owns the checked layer.
+        let reused = s.obtain("source", "never", stages)?
+        assert reused.files()?.document("version")? == "one"
+        let absent = try { let _ = s.get("source")?; false } catch { _ => true }
+        assert absent
+        layer.size += 1
+        let wrong = try { let _ = s.stage_blob(layer, stages, 0)?; false } catch { _ => true }
+        assert wrong
+
+        let next = linux.Tar {}
+        next.file("version", std.bytes.of_str("two"), 420)?
+        let b = linux.Image.single(linux.Config {}, next.finish())
+        b.tags = ["source:latest"]
+        s.put(b)?
+        let changed = s.obtain("source", "never", stages)?
+        assert changed.files()?.document("version")? == "two"
+        assert changed.config.info.id == b.config.info.id
+    }
+}
+
 test "creating a container checks its config and starting rechecks the stored layers" {
     provide { Machine, std.os.Libc } {
         let dir = temporary()?
