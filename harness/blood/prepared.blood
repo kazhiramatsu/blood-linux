@@ -197,10 +197,14 @@ priv fn Store.remember_archive(s: Store, id: str, manifest: str, mut p: Prepared
     if p.bytes.len() > 536870912 { return }
     let path = s.prepared_path(id)
     make_dir("${s.root}/prepared-v1")?
-    let seal = if launch { p.publish("$path.files", manifest)? } else {
-        let first = linux.digest(p.bytes.view_of()[0..first_part(p.bytes.len())])
+    // Imports can also check the tail on workers. A small import needs
+    // no second descriptor because the caller does not launch it here.
+    let seal = if launch || first_part(p.bytes.len()) < p.bytes.len() {
+        p.publish("$path.files", manifest)?
+    } else {
+        let first = linux.digest(p.bytes.view_of())
         atomic("$path.files", p.bytes.view_of())?
-        p.seal(manifest, first, p.finish_tail(ArchiveJobs {}))
+        p.seal(manifest, first, "")
     }
     let fields: Vec<str> = [seal, "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone()]
     atomic("$path.json", std.bytes.of_str(std.json.encode(fields)))?
@@ -530,8 +534,10 @@ priv fn check_archive_parts(n: u64, expected: u64) needs { Machine, std.os.Libc 
     }
     defer Prepared.close(move initial)
     let metadata = "${store.prepared_path(id)}.json"
-    store.remember(image, mut initial)?
+    provide { std.sys.Threads.Denied } { store.remember(image, mut initial)? }
     let reference = read_text(metadata)?
+    store.remember(image, mut initial)?
+    assert initial.descriptor() >= 0 && reference == read_text(metadata)?
     store.remember(image, mut initial, true)?
     assert reference == read_text(metadata)?
     Prepared.close(store.read_prepared(id, manifest)?)
