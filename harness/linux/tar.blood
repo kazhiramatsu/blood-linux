@@ -21,15 +21,19 @@ fn invalid(message: str) -> Error { Error { message: message.clone() } }
 
 pub fn digest(data: [u8]) -> str { "sha256:${std.text.to_hex(std.crypto.sha256(data).to_vec())}" }
 
-fn expand(src: [u8], limit: u64) -> Vec<u8> fails { Error } {
+fn decompress(src: [u8], limit: u64) -> Option<Vec<u8>> fails { Error } {
     if src.len() >= 2 && std.bytes.load_u16_le(src, 0) == 0x8b1f {
-        return std.compress.gzip.decompress(src, limit) catch { _ => fail invalid("invalid or oversized gzip archive") }
+        return .Some(std.compress.gzip.decompress(src, limit) catch { _ => fail invalid("invalid or oversized gzip archive") })
     }
     if src.len() >= 4 && std.bytes.load_u32_le(src, 0) == 0xfd2fb528 {
-        return std.compress.zstd.decompress(src, limit) catch { _ => fail invalid("invalid or oversized zstd archive") }
+        return .Some(std.compress.zstd.decompress(src, limit) catch { _ => fail invalid("invalid or oversized zstd archive") })
     }
     if src.len() > limit { fail invalid("archive is too large") }
-    src.to_vec()
+    .None
+}
+
+fn expand(src: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    decompress(src, limit)? ?? src.to_vec()
 }
 
 fn relative(path: str) -> str fails { Error } {

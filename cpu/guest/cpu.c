@@ -87,7 +87,7 @@ static void pieces(piece p[PIECES]) {
 uint64_t wasm2blood_guest_save(int f, uint64_t at) {
     if (ready <= 0) return 0;
     memset(&head, 0, sizeof head);
-    head = (kept){"translated 6", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
+    head = (kept){"translated 7", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
     piece p[PIECES];
     pieces(p);
     uint64_t to = at + PART;
@@ -132,7 +132,7 @@ static int take(int f, uint64_t from, piece p, int runs) {
 void wasm2blood_guest_load(int f, uint64_t at) {
     const char *wanted = getenv("LINUX_JIT");
     if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
-        || strcmp(head.magic, "translated 6") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
+        || strcmp(head.magic, "translated 7") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
     void *memory[4];
     uint64_t size[4], from = at + PART;
     wasm2blood_guest_memory(memory, size);
@@ -140,7 +140,15 @@ void wasm2blood_guest_load(int f, uint64_t at) {
     piece p[PIECES];
     pieces(p);
     for (int i = 0; i < PIECES; i++) {
-        if (p[i].size && (i < 3 || head.state == (uint64_t)state) && !take(f, from, p[i], !i)) { perror("translated code"); abort(); }
+        if (p[i].size && (i < 3 || head.state == (uint64_t)state) && !take(f, from, p[i], !i)) {
+#if defined(__linux__)
+            // A daemon's temporary directory may be mounted noexec. Failure
+            // to map the first piece leaves all the anonymous mappings intact.
+            if (!i) { close(f); return; }
+#endif
+            perror("translated code");
+            abort();
+        }
         from += p[i].size;
     }
     close(f);

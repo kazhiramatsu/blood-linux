@@ -12,9 +12,9 @@ on:
         required: true
         default: HEAD^
       suite:
-        description: Container operations to pair
+        description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, postgres, large, connections, sessions, scale]
+        options: [all, direct, cli, daemon, postgres, large, connections, sessions, scale, workloads]
         default: all
       runner:
         description: Linux host
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 79dfed18a9480ffac988303e391f41ae81e85e0f
+          BASELINE: 28d04ffd5223b446f4252615b675d21f88719912
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -108,7 +108,7 @@ jobs:
         if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections'
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: large
+          SUITE: workloads
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0

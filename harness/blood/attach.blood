@@ -66,7 +66,7 @@ fn Record.attach(c: Record, state: str, q: Request, logs: bool) needs { Machine,
 
 /// Keep the start request's handler alive to own and reap the machine, with
 /// the client connection shut down as soon as the mounted filesystem is ready.
-fn Record.start(c: Record, t: Tools, store: Store) needs { Machine, std.os.Libc } fails { Failure } {
+fn Record.start(c: Record, t: Tools, store: Store, state: str) needs { Machine, std.os.Libc } fails { Failure } {
     if c.live() { return reply(304, "")? }
     if c.done() { return api_error(501, "create a new container after exit")? }
     let dir = c.dir.clone()
@@ -77,7 +77,9 @@ fn Record.start(c: Record, t: Tools, store: Store) needs { Machine, std.os.Libc 
     let cmd = container_command(source.image.spec, c.request)?
     cmd.relay = dir.clone()
     if !exists(t.machine()) { fail bad("build the machine with ./harness.sh build before starting a container") }
-    let current = t.image_with(dir, store, move source, cmd, resources_for(c.host())?)?
+    let resources = resources_for(c.host())?
+    resources.boot_code = "$state/boot-code"
+    let current = t.image_with(dir, store, move source, cmd, resources)?
     defer current.close()
     let enter = current.accounts.enter(cmd) catch { e => fail runtime_error(e) }
     c.save_exec_defaults(cmd, current.accounts)?
@@ -126,7 +128,7 @@ fn Engine.container_endpoint(s: Engine, t: Tools, q: Request) needs { Machine, s
     match action {
         "GET json" => reply(200, c.inspect())?
         "POST exec" => s.prepare_exec(c, q)?
-        "POST start" => c.start(t, s.store)?
+        "POST start" => c.start(t, s.store, s.state)?
         "POST wait" => c.wait(s.state)?
         "POST attach" => c.attach(s.state, q, false)?
         "GET logs" => c.attach(s.state, q, true)?
