@@ -464,10 +464,9 @@ int wasm2blood_guest_flush(uint64_t from, uint64_t to) {
     if (ready <= 0) return 0;
     uint64_t n = state[CHANGED], *change = state + CHANGES + 2 * n;
     if (n > MOST) return 1;
-    // A range larger than 64 pages makes flush() drop both tables.
-    // No translated code runs between these queued notifications.
-    if (n && change[-1] == from) { change -= 2; from = change[0]; n--; }
-    if (to >> 48 || ((to + 4095) >> 12) - (from >> 12) > 64 || n == MOST) state[CHANGED] = MOST + 1;
+    if (to >> 48) state[CHANGED] = MOST + 1;
+    else if (n && change[-1] == from) change[-1] = to;
+    else if (n == MOST) state[CHANGED] = MOST + 1;
     else { change[0] = from; change[1] = to; state[CHANGED] = n + 1; }
     return 1;
 }

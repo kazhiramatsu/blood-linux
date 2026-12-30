@@ -26,6 +26,36 @@ fn database_image(store: Store) -> linux.Image needs { Machine, std.os.Libc } fa
 }
 
 /// Print only database diagnostics. The kernel console and archives never go to CI logs.
+priv fn phases(dir: str, began: u64) needs { Machine } {
+    let log = bounded("$dir/log", 4194304) ?? []
+    let at = 0u64
+    let marks = [
+        "files belonging", "selecting dynamic", "selecting default max_connections",
+        "selecting default shared_buffers", "selecting default time zone", "creating configuration",
+        "running bootstrap", "post-bootstrap", "syncing data", "Success.", "waiting for server to start",
+        "listening on Unix socket", "ready to accept connections", "waiting for server to shut down",
+        "database system is shut down", "init process complete", "listening on IPv4"
+    ]
+    let prior = began
+    let pending = ""
+    while at + 16 <= log.len() {
+        let instant = std.bytes.load_u64_le(log, at)
+        let n = std.bytes.load_u32_be(log, at + 12).to_u64()
+        at += 16
+        if at + n > log.len() { break }
+        pending.push(std.text.from_utf8_lossy(log.view_of()[at..at + n]))
+        let found = false
+        for mark in marks {
+            if pending.contains(mark) {
+                say("phase: ${fixed((instant - began).to_f64() / 1e6, 1)} ms +${fixed((instant - prior).to_f64() / 1e6, 1)} $mark")
+                prior = instant
+                found = true
+            }
+        }
+        if found || pending.len() > 2048 { pending = "" }
+        at += n
+    }
+}
 priv fn pg_diagnostics(dir: str) needs { Machine } {
     let log = bounded("$dir/log", 4194304) ?? []
     let at = 0u64
@@ -184,7 +214,8 @@ priv fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut ti
     let child = talk(t.other(["serve-process", dir.clone()])?)?
     defer reap_process(child)
     say("postgres: started the image entrypoint in blood-linux")
-    query_database(c, dir, port, password, began, mut times) catch { Failure { message } => { pg_diagnostics(dir); fail bad(message) } }
+    query_database(c, dir, port, password, began, mut times)?
+    phases(dir, began)
 }
 
 fn compare_databases(a: PgTimes, b: PgTimes, key: str, other: str, mut r: Results) needs { std.sys.Stdio } {
