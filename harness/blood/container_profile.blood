@@ -144,6 +144,15 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
     let clients = [docker_client(dir, revs[0].socket, "0"), docker_client(dir, revs[1].socket, "0")]
     say("container: socket counters include the clients, daemons, guest processes and idle peer")
     if suite != "postgres" {
+        for j in 0..2 {
+            let start = hw.read().instructions
+            let first = cli_sample(clients[j], "start", dir)?
+            first.minstr = delta(start, hw.read().instructions)
+            let sample = ImageTimes {}
+            sample.record(first, first.ms)
+            let r = Results.new()
+            sample.report("first", "daemon $j first container through exit", mut r)
+        }
         for cli in clients { run(cli.clone().with(["run", "-d", "--name", "probe", "alpine", "sleep", "300"]))? }
         for (op, count) in [("exec", 51u64), ("start", 21u64), ("build", 9u64)] {
             let samples = [ImageTimes {}, ImageTimes {}]

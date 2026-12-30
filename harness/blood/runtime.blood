@@ -21,7 +21,7 @@ fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image
         let target = p.image_target()
         p = p.set("LINUX_IMAGE_FD", "$target:$size")
     }
-    if !resources.code.is_empty() { p = p.set("LINUX_CODE", resources.code) }
+    if !resources.code.is_empty() { p = p.set("LINUX_BOOT_CODE", resources.code) }
     p.isolated = true
     Running { child: launch(p, false)?, guest: linux.Machine { socket } }
 }

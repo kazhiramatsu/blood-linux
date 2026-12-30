@@ -78,8 +78,7 @@ fn Record.start(c: Record, t: Tools, store: Store, state: str) needs { Machine, 
     cmd.relay = dir.clone()
     if !exists(t.machine()) { fail bad("build the machine with ./harness.sh build before starting a container") }
     let resources = resources_for(c.host())?
-    resources.code = "$state/translated-${c.image}"
-    let create = !exists(resources.code)
+    resources.code = "$state/boot-code"
     let current = t.image_with(dir, store, image, cmd, resources)?
     defer current.close()
     let enter = current.accounts.enter(cmd) catch { e => fail runtime_error(e) }
@@ -87,12 +86,6 @@ fn Record.start(c: Record, t: Tools, store: Store, state: str) needs { Machine, 
     reply(204, "")?
     let _ = Kernel.disconnect(0, 2)
     code = try { current.vm.guest.exec(enter)?.status() } catch { linux.Error { status, .. } => status }
-    if create {
-        try { let _ = current.vm.guest.exec(linux.Command {
-            args: ["/bin/sh", "-c", "echo o >/proc/sysrq-trigger"], timeout_ms: 2000
-        })? } catch { _ => () }
-        for _ in 0..200 { if exists(resources.code) { break }; pause_ms(2) }
-    }
 }
 
 fn signal_name(name: str) -> str fails { Failure } {
@@ -147,6 +140,7 @@ fn Engine.container_endpoint(s: Engine, t: Tools, q: Request) needs { Machine, s
             let lock = std.os.lock_file_blocking("${s.state}/names") catch { e => fail os_problem(e) }
             defer std.os.close_quiet(move lock)
             if s.find_container(name, false)? is .Some(_) { return api_error(409, "container name is already in use")? }
+            s.index_name(name, c.id)?
             atomic("${c.dir}/name", std.bytes.of_str(name))?
             reply(204, "")?
         }
