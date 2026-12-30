@@ -135,20 +135,27 @@ pub fn Tree.changes(before: Tree, move bytes: Vec<u8>) -> Vec<u8> fails { Error 
     if decompress(bytes, MAX_TAR)? is .Some(plain) { after.apply(move plain)? }
     else { after.apply(move bytes)? }
     let tar = Tar {}
-    let old = before.files.keys()
-    old.sort()
-    for path in old {
-        if after.has(path) || !after.is_dir(directory(path)) { continue }
+    // Only emitted names need to be in a deterministic order. Most RUN
+    // steps leave all but a few entries unchanged.
+    let removed: Vec<str> = []
+    for path in before.files.keys_view() {
+        if !after.has(path) && after.is_dir(directory(path)) { removed.push(path.clone()) }
+    }
+    removed.sort()
+    for path in removed {
         tar.file(join(directory(path), ".wh.${basename(path)}"), [], 0)?
     }
-    let paths = after.files.keys()
+    let paths: Vec<str> = []
+    for e in after.files.values_view() {
+        if before.files.get_view_str(e.name) is .Some(prior) {
+            if same_file(before, prior, after, e) { continue }
+        }
+        paths.push(e.name.clone())
+    }
     paths.sort()
     let links: Map<u64, str> = Map.new()
     for path in paths {
-        let e = after.files.get(path) catch { _ => continue() }
-        if before.files.lookup(path) is .Some(prior) {
-            if same_file(before, prior, after, e) { continue }
-        }
+        let .Some(e) = after.files.get_view_str(path) else { continue }
         if e.kind == FILE {
             if links.lookup(e.inode) is .Some(link) {
                 tar.append(Entry { kind: HARD, name: path.clone(), link }, [])?

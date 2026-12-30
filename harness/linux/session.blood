@@ -181,9 +181,6 @@ priv fn Receiver.receive(mut r: Receiver, cmd: Command, kind: u8, flags: u8, bod
             }
             r.size += body.len()
             if !cmd.relay.is_empty() {
-                let clock = std.bytes.Bytes.new()
-                clock.push_u64_le(std.perf.now_ns())
-                relay_log(cmd.relay, clock.view_of())?
                 if cmd.terminal { relay_log(cmd.relay, body)? }
                 else { relay_log(cmd.relay, multiplex(body, kind == STDERR))? }
             } else if cmd.multiplexed { write_fd(1, multiplex(body, kind == STDERR))? }

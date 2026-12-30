@@ -140,6 +140,7 @@ fn Tools.measure_all(t: Tools, notes: str, native_docker: bool) -> Results needs
             warn("failed: Docker CLI: $message")
             r.set("docker.cli.failed", docker_cases().len().to_f64())
             r.set("docker.exec.failed", 1.0)
+            r.set("docker.example.failed", 1.0)
             docker_cases().len()
         }
     }

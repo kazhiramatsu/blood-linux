@@ -71,3 +71,15 @@ test "long file names in pax and GNU extensions" {
     let files = entries(tar.finish())?
     assert files[0].name == "some/x" && files[0].uid == 13 && files[1].name == "another/file"
 }
+
+test "archive ancestors preserve UTF-8 names and enforce the path depth limit" {
+    let tree = Tree.empty()
+    tree.parents("caf\u{e9}/tables/data")?
+    tree.parents("caf\u{e9}/tables/other")?
+    assert tree.files.len() == 2
+    assert tree.files.get("caf\u{e9}/tables")?.kind == DIRECTORY
+    let prefix = std.text.repeat("a/", 255)
+    tree.parents("${prefix}file")?
+    let rejected = try { tree.parents("${prefix}extra/file")?; false } catch { _ => true }
+    assert rejected
+}
