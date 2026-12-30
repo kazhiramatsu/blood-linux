@@ -536,6 +536,10 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         for rev in revs { rev.store.put(pg)? }
     }
     if suite == "initdb" { return profile_initdb(t, base, revs)? }
+    if suite == "preparation" {
+        profile_large(revs, true)?
+        return profile_large(revs, false)?
+    }
     if suite == "large" || suite == "preparation" { return profile_large(revs, suite == "preparation")? }
     profile_sockets(revs, dir, suite)?
 }
