@@ -121,19 +121,18 @@ pub fn Image.files(image: Image) -> Tree fails { Error } {
     image.extend(Tree.empty())?
 }
 
-priv fn Image.extend(image: Image, move tree: Tree, verify: bool = false) -> Tree fails { Error } {
+priv fn Image.extend(image: Image, move tree: Tree) -> Tree fails { Error } {
     for i in tree.layers.len()..image.layers.len() {
-        if verify { image.layers[i].info.check(image.layers[i].bytes)? }
-        let expanded = decompress(image.layers[i].bytes, MAX_TAR - tree.bytes)?
-        // Only an uncompressed layer just verified against its descriptor
-        // can use that digest as the diff ID. Inspect bytes, not media tags.
-        let same = verify && expanded.is_none()
-        let raw = move expanded ?? image.layers[i].bytes.clone()
-        let diff = if same { image.layers[i].info.id.clone() } else { digest(raw) }
-        if diff != image.diffs[i] { fail invalid("uncompressed layer digest mismatch at layer $i") }
-        tree.apply(move raw)?
+        tree.apply_layer(image.layers[i].bytes, image.diffs[i])?
     }
     tree
+}
+
+/// Check the diff ID and keep only the expanded tar in the tree.
+pub fn Tree.apply_layer(mut tree: Tree, bytes: [u8], diff: str) fails { Error } {
+    let raw = expand(bytes, MAX_TAR - tree.bytes)?
+    if digest(raw) != diff { fail invalid("uncompressed layer digest mismatch at layer ${tree.layers.len()}") }
+    tree.apply(move raw)?
 }
 
 pub fn Image.size(image: Image) -> u64 {
@@ -198,7 +197,7 @@ priv fn BuildTree.checked(cache: BuildTree, image: Image) -> bool fails { Error 
 /// needs the base or any changes made while validating the last layer.
 pub fn BuildTree.finish(move cache: BuildTree, image: Image) fails { Error } {
     let tree = if cache.checked(image)? { move cache.base } else { Tree.empty() }
-    let _ = image.extend(move tree, true)?
+    tree.check_layers(image)?
 }
 
 /// COPY only reads its destination. A stage that still matches the

@@ -183,6 +183,31 @@ test "final validation reuses a digest only for verified plain tar bytes" {
     assert truncated
 }
 
+test "final validation follows hard links and whiteouts across plain and compressed layers" {
+    let image = sample_image()?
+    let cache = BuildTree {}
+    let _ = cache.files(image)?
+    let first = Tar {}
+    first.append(Entry { name: "saved", kind: HARD, link: "etc/old" }, [])?
+    image.add_layer(first.finish())?
+    let second = Tar {}
+    second.file("etc/.wh.old", [], 0)?
+    second.append(Entry { name: "copy", kind: HARD, link: "saved" }, [])?
+    let raw = second.finish()
+    image.add_layer(raw.clone())?
+    image.layers[2] = layer(std.compress.gzip.compress(raw))
+    cache.clone().finish(image)?
+    BuildTree {}.finish(image)?
+    let tree = image.files()?
+    assert !tree.has("etc/old") && tree.text("copy") == "old"
+    let third = Tar {}
+    third.append(Entry { name: "broken", kind: HARD, link: "etc/old" }, [])?
+    image.add_layer(third.finish())?
+    let cached = try { cache.finish(image)?; false } catch { _ => true }
+    let fresh = try { BuildTree {}.finish(image)?; false } catch { _ => true }
+    assert cached && fresh
+}
+
 test "final build validation checks both the cached base and all added layers" {
     let image = sample_image()?
     let cache = BuildTree {}
