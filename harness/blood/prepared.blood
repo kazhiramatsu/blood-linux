@@ -24,9 +24,16 @@ fn prepared(tree: linux.Tree) -> Prepared {
     Prepared { bytes: std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(tree.image_archive())), expanded: tree.bytes, accounts: tree.accounts() }
 }
 
-priv fn Prepared.seal(p: Prepared, manifest: str) -> str {
+/// Large local archives can be verified in two parts while the caller
+/// checks the OCI blobs. The midpoint is also a valid mapping offset.
+priv fn first_part(size: u64) -> u64 {
+    if size < 32 * 1048576 { size } else { (size / 2) & ~16383u64 }
+}
+
+priv fn Prepared.seal(p: Prepared, manifest: str, first: str, last: str) -> str {
+    let archive = if last.is_empty() { first.clone() } else { "split-${p.bytes.len()}-$first-$last" }
     let inputs: Vec<str> = [
-        manifest.clone(), "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone(), linux.digest(p.bytes.view_of())
+        manifest.clone(), "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone(), archive
     ]
     linux.hash_text(std.json.encode(inputs))
 }
@@ -45,10 +52,35 @@ priv fn map_files(fd: std.os.Fd) -> std.ReadMap needs { Machine, std.os.Libc } f
 
 /// The worker owns the archive until join. The caller checks source
 /// layers concurrently. Neither can publish a partially verified image.
-priv fn sealed(move input: (Prepared, str)) -> (Prepared, str) {
-    let (p, manifest) = move input
-    let seal = p.seal(manifest)
-    (move p, move seal)
+priv fn first_digest(move p: Prepared) -> (Prepared, str) {
+    let end = first_part(p.bytes.len())
+    let value = linux.digest(p.bytes.view_of()[0..end])
+    (move p, move value)
+}
+
+priv fn last_digest(move data: std.ReadMap) -> (std.ReadMap, str) {
+    let value = linux.digest(data.view_of())
+    (move data, move value)
+}
+
+priv fn Prepared.tail_worker(p: Prepared) -> Option<std.sys.Thread<(std.ReadMap, str)>> needs { std.os.Libc, std.sys.Threads } {
+    let start = first_part(p.bytes.len())
+    if start == p.bytes.len() { return .None }
+    let .Some(fd) = p.file else { return .None }
+    let data = std.os.mmap_ro_fd_at(fd.borrow(), start, p.bytes.len() - start) catch { _ => return .None }
+    match std.sys.Thread.spawn(move data, last_digest) {
+        .Ok(worker) => .Some(move worker)
+        .Err(failed) => {
+            std.ReadMap.close(move failed.arg) catch { _ => () }
+            .None
+        }
+    }
+}
+
+priv fn Prepared.tail_digest(p: Prepared) -> str {
+    let n = p.bytes.len()
+    let start = first_part(n)
+    if start < n { linux.digest(p.bytes.view_of()[start..n]) } else { "" }
 }
 
 priv fn Store.check_layers(s: Store, layers: [linux.Descriptor]) needs { Machine, std.os.Libc } fails { Failure } {
@@ -57,14 +89,23 @@ priv fn Store.check_layers(s: Store, layers: [linux.Descriptor]) needs { Machine
 
 priv fn Store.check_prepared(s: Store, move p: Prepared, manifest: str, expected: str, layers: [linux.Descriptor]) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
     let error: Option<Failure> = .None
-    let (ready, seal) = if layers.is_empty() { sealed((move p, manifest.clone())) } else {
-        let pending = std.sys.Thread.spawn((move p, manifest.clone()), sealed)
+    // Each worker owns its mapping. The extra mapping refers to the
+    // same open file even if the path is replaced before either join.
+    let tail_job = p.tail_worker()
+    let (ready, first) = if layers.is_empty() { first_digest(move p) } else {
+        let pending = std.sys.Thread.spawn(move p, first_digest)
         s.check_layers(layers) catch { e => error = .Some(e) }
         match move pending {
             .Ok(worker) => std.sys.Thread.join(move worker)
-            .Err(failed) => sealed(move failed.arg)
+            .Err(failed) => first_digest(move failed.arg)
         }
     }
+    let last = if move tail_job is .Some(job) {
+        let (mapping, end) = std.sys.Thread.join(move job)
+        std.ReadMap.close(move mapping) catch { _ => () }
+        end
+    } else { ready.tail_digest() }
+    let seal = ready.seal(manifest, first, last)
     if error is .Some(e) { Prepared.close(move ready); fail e }
     if seal != expected { Prepared.close(move ready); fail bad("prepared image mismatch") }
     ready
@@ -93,7 +134,8 @@ priv fn Store.remember(s: Store, image: linux.Image, p: Prepared) needs { Machin
     if p.bytes.len() > 536870912 { return }
     let path = s.prepared_path(image.config.info.id)
     make_dir("${s.root}/prepared-v1")?
-    let fields: Vec<str> = [p.seal(image.manifest_json()), "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone()]
+    let first = linux.digest(p.bytes.view_of()[0..first_part(p.bytes.len())])
+    let fields: Vec<str> = [p.seal(image.manifest_json(), first, p.tail_digest()), "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone()]
     atomic("$path.files", p.bytes.view_of())?
     atomic("$path.json", std.bytes.of_str(std.json.encode(fields)))?
 }
@@ -212,5 +254,43 @@ test "the first run after import can consume the tree verified during load" {
         let hit = store.read_prepared(image.config.info.id, image.manifest_json())?
         defer Prepared.close(move hit)
         assert hit.bytes.view_of() == prepare_image(image, "/work")?.image_archive().view_of()
+    }
+}
+
+test "both halves of a large prepared image are checked even without workers" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let store = Store { root: dir.clone() }
+        let image = linux.Image.new(linux.Config {}, [], [])
+        let id = image.config.info.id.clone()
+        let manifest = image.manifest_json()
+        let n = 32u64 * 1048576 + 23
+        let middle = first_part(n)
+        assert first_part(32 * 1048576 - 1) == 32 * 1048576 - 1
+        assert middle == 16 * 1048576
+        let initial = Prepared {
+            bytes: std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(Vec.zeroed_u8(n))), expanded: n
+            accounts: linux.Accounts { passwd: "", groups: "" }
+        }
+        defer Prepared.close(move initial)
+        store.remember(image, initial)?
+        Prepared.close(store.read_prepared(id, manifest)?)
+        provide { std.sys.Threads.Denied } {
+            Prepared.close(store.read_prepared(id, manifest)?)
+        }
+        let path = "${store.prepared_path(id)}.files"
+        let copy = Vec.zeroed_u8(n)
+        for pos in [middle - 1, middle, n - 1] {
+            copy[pos] = 1
+            atomic(path, copy)?
+            let rejected = try { Prepared.close(store.read_prepared(id, manifest)?); false } catch { _ => true }
+            assert rejected
+            provide { std.sys.Threads.Denied } {
+                let refused = try { Prepared.close(store.read_prepared(id, manifest)?); false } catch { _ => true }
+                assert refused
+            }
+            copy[pos] = 0
+        }
     }
 }

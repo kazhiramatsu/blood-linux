@@ -23,12 +23,17 @@ The idea comes from goccy's [go-linux](https://github.com/goccy/go-linux), which
   <img alt="Run time, memory and starting times from the first commit to the latest" src="../kpi/progress-light.svg">
 </picture>
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../kpi/containers-dark.svg">
+  <img alt="Container build, start, import, exec and PostgreSQL times relative to go-linux and native Docker" src="../kpi/containers-light.svg">
+</picture>
+
 GitHub Actions measures both Linux hosts on every push to `main`. The charts above show ARM. The `kpi` branch keeps the results and charts for each architecture separately.
 
 | Host | Latest measurements | History | Charts |
 |---|---|---|---|
-| ARM | [KPI.md](../kpi/KPI.md) | [history.tsv](../kpi/history.tsv) | [Run time and memory](../kpi/speed-light.svg) · [Start](../kpi/start-light.svg) · [Progress](../kpi/progress-light.svg) |
-| x86-64 | [KPI.md](../kpi/x86-64/KPI.md) | [history.tsv](../kpi/x86-64/history.tsv) | [Run time and memory](../kpi/x86-64/speed-light.svg) · [Start](../kpi/x86-64/start-light.svg) · [Progress](../kpi/x86-64/progress-light.svg) |
+| ARM | [KPI.md](../kpi/KPI.md) | [history.tsv](../kpi/history.tsv) | [Run time and memory](../kpi/speed-light.svg) · [Start](../kpi/start-light.svg) · [Progress](../kpi/progress-light.svg) · [Containers](../kpi/containers-light.svg) |
+| x86-64 | [KPI.md](../kpi/x86-64/KPI.md) | [history.tsv](../kpi/x86-64/history.tsv) | [Run time and memory](../kpi/x86-64/speed-light.svg) · [Start](../kpi/x86-64/start-light.svg) · [Progress](../kpi/x86-64/progress-light.svg) · [Containers](../kpi/x86-64/containers-light.svg) |
 
 unkernel runs in Node.js here, with its JIT, and go-linux with its JIT for basic blocks. All three run the same BusyBox on a kernel with one processor.
 
@@ -41,14 +46,26 @@ You need Linux on ARM, Linux on x86-64, or macOS on ARM, and Git, curl, cpio, cl
 ./harness.sh run     # translate the kernel, build the machine, boot it to a shell
 ```
 
+Run a command directly, or give it a Linux arm64 image. The first image run pulls missing layers over HTTPS.
+
+```sh
+./harness.sh exec /bin/uname -m
+./harness.sh run --rm alpine:3.22 /bin/echo ready
+./harness.sh docker build -t example examples/hello
+./harness.sh run example
+```
+
+[Working with containers](CONTAINERS.md) covers Dockerfiles, archives, PostgreSQL, the local Docker CLI endpoint and its limitations. The [performance guide](CONTAINER-PERFORMANCE.md) explains the comparisons and open targets.
+
 The machine is `target/machine/blood-linux`. `poweroff -f` ends it, and `echo o > /proc/sysrq-trigger` does so without starting a program. It takes its settings from the environment:
 
 | Variable | Meaning |
 |---|---|
 | `LINUX_INITRD` | the initramfs, `target/machine/initrd` |
+| `LINUX_MEMORY_MIB` | guest RAM in MiB, 128 to 4095, with 256 as the default |
 | `LINUX_CMDLINE` | the kernel's command line, `console=hvc0 rdinit=/init norandmaps`. As in unkernel, programs get the same addresses every time, and find the code again that was translated for earlier ones; `kw.aslr=1` in place of `norandmaps` gives them random ones |
 | `LINUX_DISKS` | files for the guest's disks `/dev/wda`, `/dev/wdb` and so on, with `:` between them. The guest can only read a disk with `,ro` behind its name. A snapshot can only have disks of that kind, and goes on with the same ones |
-| `LINUX_NET` | gives the guest a network, `eth0`. A list with `,` between its words: `on` lets it reach other hosts, `loopback` also what listens at 127.0.0.1 on this one, and `8080:80` leads who connects to port 8080 of 127.0.0.1 to port 80 of the guest |
+| `LINUX_NET` | gives the guest a network, `eth0`. A list with `,` between its words: `on` lets it reach other hosts, `loopback` also what listens at 127.0.0.1 on this one, and `8080:80` leads who connects to port 8080 of 127.0.0.1 to port 80 of the guest. Add `inbound` to permit only forwarded connections |
 | `LINUX_VSOCK` | gives the guest `AF_VSOCK`, with Unix sockets on the host that are named as in Firecracker. With `/tmp/vm`, a program in the guest that connects to port 52 of the host reaches `/tmp/vm_52`. Who connects to `/tmp/vm` and writes the line `CONNECT 80` reaches port 80 in the guest, and reads a line with `OK` first |
 | `LINUX_JIT` | `0`: interpret the guest's code instead of translating it |
 | `LINUX_CODE` | file for the translated code of machines that boot: the first one writes it when it ends, later ones use it |
@@ -111,33 +128,40 @@ It runs in a thread of its own, which exists only with `LINUX_NET`. TCP ends the
 ## What works
 
 - **Hosts**: Linux on ARM and on x86-64, and macOS on ARM. CI measures on Linux only. A start from a snapshot takes about 3 ms on macOS. On x86-64, translation requires AVX and AVX2 with OS support, SSE4.2, FMA, F16C, BMI1, BMI2, LAHF and LZCNT. If any are missing, the guest runs in the interpreter. PCLMULQDQ and SHA-NI are optional.
-- **The guest**: one processor, a console, disks, a network, `AF_VSOCK`, an initramfs with BusyBox, and 256 MB of memory.
+- **The guest**: one processor, a console, disks, a network, `AF_VSOCK`, an initramfs with BusyBox, and 256 MiB of memory by default. Each container boots a separate Linux machine.
 - **Missing**: more than one processor, x86-64 programs. unkernel and go-linux have all of these.
 
 ## Development
 
-These conditions must hold in every workload, and CI fails if one is missed:
+These conditions must hold in each of the six workload comparisons. CI fails if any is missed.
 
 - blood-linux **is faster than go-linux**, with its JIT.
 - blood-linux **is faster than unkernel** in Node.js, with its JIT, and needs less memory.
 - All outputs are the same.
 
-Beyond that, a machine should start almost like a process: within 2.5 times the time that BusyBox `sh` takes natively. CI also fails if a value gets worse than in the previous commit; what depends on the processor is compared with the latest one that was measured on the same. Times in ms are not compared, as the machines of CI differ too much, but the ratios next to them are. [KPI.md](../kpi/KPI.md) shows which conditions hold at the moment.
+The container goal is to beat go-linux and native Docker on **all eleven measured operations**, including both the first PostgreSQL login and fresh connections to a running server. Each comparison uses a ratio of medians on a single runner. A tie misses the goal. Missing required results fail CI. Docker runs on native arm64 and the go-linux comparison runs on both architectures.
+
+A machine restored from a snapshot should answer within 2.5 times the native BusyBox `sh` time. Regression checks use comparable results on the same processor model. Compare speed ratios from paired measurements. Runner speeds vary too much to compare elapsed times across jobs. [KPI.md](../kpi/KPI.md) shows which conditions hold at the moment.
 
 ```sh
 ./harness.sh check            # types, lints, and the guest's processor against the host's; x86-64 needs --notes
 ./harness.sh translator       # build only the translator of the guest's code (seconds)
 ./harness.sh network          # test the network without a kernel (seconds)
 ./harness.sh boots            # boot many times, try disks, network and snapshots, measure nothing
+./harness.sh docker-tests     # upstream Docker CLI cases, the example build and live exec
+./harness.sh postgres         # connect to a new PostgreSQL 16 database, write and read a row
+./harness.sh image-starts     # time Alpine build, start, live exec and import vs go-linux
+./harness.sh docker-times     # compare both Docker Engine sockets on an arm64 GitHub runner
 ./harness.sh measure          # measure and judge the KPIs, draw the charts
 ./harness.sh definitions      # how each KPI is measured
-./harness.sh profile starts   # where the time of a start goes; also `order` or the name of a workload
+./harness.sh profile starts   # where time goes during a start
+./harness.sh profile containers --baseline DIR --suite all  # paired Actions experiment
 ./harness.sh blood            # is there a newer release of Blood? --update pins it
 ```
 
 The harness is written in Blood, like most of blood-linux. `harness.sh` downloads the pinned compiler, builds the harness with it, and runs it.
 
-`build` and `measure` are heavy, so normally leave them to GitHub Actions.
+GitHub Actions runs CI, including kernel builds, repeated boots, Docker tests, PostgreSQL and performance measurements. The PostgreSQL check needs `psql` and `pg_isready` on the runner.
 
 A machine from a snapshot answers in about a millisecond, so how the time is taken matters. The harness starts a machine and a native BusyBox `sh` by turns, 200 times each, and compares the medians. The time ends when the answer arrives. A small C program ([start.c](harness/programs/start.c)) does this, because a larger one takes longer to start others. While it waits, it keeps asking for output instead of sleeping, because otherwise the time that Linux takes to wake it up would count as well, on both sides.
 
