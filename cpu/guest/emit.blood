@@ -9,10 +9,10 @@ const RUN: u32 = 14
 /// Points at the state.
 const ST: u32 = 28
 /// Instructions that may still run.
-const LEFT: u32 = 13
+const LEFT: u32 = 26
 /// Holds the guest's stack pointer.
 const HOST_SP: u32 = 15
-priv const AWAY: u32 = 0x1807e000
+priv const AWAY: u32 = 0x1c07c000
 
 // The state: an array of 64-bit words, here as byte offsets. The registers x0 to x30 and sp come first.
 const PC: u32 = 256
@@ -182,7 +182,7 @@ fn keep(mut c: [u32], mut o: Out, r: u32, spare: u32) { if r != 31 && !held(r) {
 struct Common { enter: u64 = 0, second: u64 = 0, walk_read: u64 = 0, walk_write: u64 = 0, find_read: u64 = 0, find_write: u64 = 0, leave: u64 = 0, vectors: u64 = 0, end: u64 = 0 }
 
 /// Places of the registers in pairs that can be moved at once.
-priv const PAIRS: [u32; 11] = [0, 2, 4, 6, 8, 10, 19, 21, 23, 25, 29]
+priv const PAIRS: [u32; 11] = [0, 2, 4, 6, 8, 10, 12, 19, 21, 23, 29]
 
 /// The code to get in and out. It is the same for all blocks.
 fn common(mut c: [u32]) -> Common {
@@ -199,7 +199,7 @@ fn common(mut c: [u32]) -> Common {
     put(mut c, mut o, 0xd51b4200 | T1)
     load(mut c, mut o, LEFT, BUDGET)
     for r in PAIRS { put(mut c, mut o, 0xa9400000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
-    load(mut c, mut o, 12, 12 * 8)
+    load(mut c, mut o, 25, 25 * 8)
     load(mut c, mut o, RUN, RUN_KEPT)
     load(mut c, mut o, HOST_SP, 31 * 8)
     put(mut c, mut o, 0xd61f0000 | T0 << 5)
@@ -223,7 +223,7 @@ fn common(mut c: [u32]) -> Common {
     put(mut c, mut o, 0xd53b4200 | T1)
     store(mut c, mut o, T1, FLAGS)
     for r in PAIRS { put(mut c, mut o, 0xa9000000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
-    store(mut c, mut o, 12, 12 * 8)
+    store(mut c, mut o, 25, 25 * 8)
     store(mut c, mut o, RUN, RUN_KEPT)
     store(mut c, mut o, HOST_SP, 31 * 8)
     load(mut c, mut o, T1, LIVE)
