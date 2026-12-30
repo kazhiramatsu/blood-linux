@@ -59,7 +59,7 @@ fn kpis() -> Vec<Kpi> {
         }
         Kpi {
             id: "host", title: "Processor of the host", kind: .Record, limit: .AtLeast(0.0), noise: 0.0
-            how: "The part number that Linux reports. GitHub's hosts differ in speed, so times are compared with the latest earlier commit measured on the same processor"
+            how: "The ARM part number or x86-64 model name reported by Linux. Speed ratios are compared with the latest earlier commit measured on the same processor"
             value: .Number("host.cpu")
         }
         Kpi {
@@ -166,7 +166,7 @@ fn kpis() -> Vec<Kpi> {
 }
 
 /// Raw numbers by name.
-pub struct Results { numbers: Map<str, f64> }
+pub struct Results { numbers: Map<str, f64>, model: str = "" }
 
 fn Results.new() -> Results { Results { numbers: Map.new() } }
 
@@ -182,6 +182,7 @@ fn Results.lines(r: Results) -> str {
     for name in r.numbers.keys_view() { order.push(name.clone()) }
     order.sort()
     let out = ""
+    if !r.model.is_empty() { out.push("host.model\t${r.model}\n") }
     for name in order { out.push("$name\t${fixed(r.number(name) ?? 0.0, 4)}\n") }
     out
 }
@@ -189,7 +190,9 @@ fn Results.lines(r: Results) -> str {
 /// Takes in what [[Results.lines]] wrote.
 fn Results.read(mut r: Results, text: str) fails { Failure } {
     for line in text.lines() {
-        if cut(line, "\t") is .Some((name, value)) { r.set(name, number(value)?) }
+        if cut(line, "\t") is .Some((name, value)) {
+            if name == "host.model" { r.model = value } else { r.set(name, number(value)?) }
+        }
     }
 }
 
@@ -244,10 +247,14 @@ priv fn shown(value: Option<f64>) -> str {
 pub struct Verdict { markdown: str, failures: Vec<str> }
 
 /// Judges a run against the limits and against the earlier commits, the latest of which is last.
-fn judge(r: Results, earlier: [Row], host: Option<f64>) -> Verdict {
+fn judge(r: Results, earlier: [Row]) -> Verdict {
     let failures: Vec<str> = []
     let out = "| Kind | KPI | Limit | Before | Now | Verdict |\n|---|---|---|---|---|---|\n"
     for k in kpis() {
+        if k.id == "host" && !r.model.is_empty() {
+            out.push("| record | ${k.title} | — | — | ${r.model.replace("|", "\\|")} | — |\n")
+            continue
+        }
         let limit = match k.limit {
             .Below(l) => "below ${shown(.Some(l))}"
             .AtMost(l) => "at most ${shown(.Some(l))}"
@@ -260,7 +267,7 @@ fn judge(r: Results, earlier: [Row], host: Option<f64>) -> Verdict {
         for i in 0..earlier.len() {
             let row = earlier[earlier.len() - 1 - i]
             // Times are compared with the latest commit that was measured on the same processor.
-            if k.depends_on_host() && (host.is_none() || row.number("host") != host) { continue }
+            if k.depends_on_host() && !row.same_processor(r) { continue }
             before = row.number(k.id)
             comparable = !k.covers_workloads() || row.number("workloads") == .Some(WORK.len().to_f64())
             break

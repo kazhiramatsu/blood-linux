@@ -70,14 +70,17 @@ jobs:
       - run: ./harness.sh build > build.txt 2>&1 || { grep -a '^error\|^failed' build.txt | cut -c1-160 | head; exit 1; }
       - run: ./harness.sh boots
 
-  # The same KPIs on the other processor. Only the ones on ARM go into the history.
   kpi-x86-64:
     name: KPI (x86-64)
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: write # Publishes to the x86-64 directory on the kpi branch.
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # The history is kept in commit order.
       - uses: ./.github/actions/tools
       - uses: actions/cache@v6
         with:
@@ -91,70 +94,24 @@ jobs:
           path: ${{ runner.temp }}/notes
       - name: Get a BusyBox of the host to compare with
         run: sudo apt-get install -y --no-install-recommends busybox-static
-      - name: Allow reading the CPU's instruction counter
-        run: sudo sysctl -w kernel.perf_event_paranoid=2
-      - name: Measure
-        run: ./harness.sh measure --notes "$RUNNER_TEMP/notes" --out "$RUNNER_TEMP/kpi"
-      - name: Show the result
-        if: always()
-        run: cat "$RUNNER_TEMP/kpi/KPI.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: ./.github/actions/kpi
 
   kpi:
     name: KPI
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     permissions:
-      contents: write # Publishes to the kpi branch.
+      contents: write # Publishes to the root of the kpi branch.
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0 # The history is kept in commit order.
+          fetch-depth: 0
       - uses: ./.github/actions/tools
-      # Building the kernel takes minutes and most commits do not change it. What is kept is under GPL-2.0-only, made by this
-      # workflow from public sources, and used by nothing but this workflow.
+      # Building the kernel takes minutes. Only this workflow uses the cache, and the kernel stays out of the results.
       - uses: actions/cache@v6
         with:
           path: |
             target/machine/libkernel.a
             target/machine/kernel.stamp
           key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - name: Allow reading the CPU's instruction counter
-        run: sudo sysctl -w kernel.perf_event_paranoid=2
-      - name: Build the machine
-        run: ./harness.sh build
-
-      # The kpi branch holds only the measurements and the charts drawn from them.
-      - name: Get the history
-        run: |
-          echo "KPI=$RUNNER_TEMP/kpi" >> "$GITHUB_ENV"
-          if git fetch --depth 1 origin kpi; then
-            git worktree add --detach "$RUNNER_TEMP/kpi" FETCH_HEAD
-          else
-            git worktree add --orphan -b kpi "$RUNNER_TEMP/kpi"
-          fi
-
-      - name: Measure
-        run: ./harness.sh measure --out "$KPI"
-
-      - name: Show the result
-        if: always()
-        run: cat "$KPI/KPI.md" >> "$GITHUB_STEP_SUMMARY"
-
-      # A commit that misses a limit still belongs in the history.
-      - name: Publish
-        if: always() && github.ref == 'refs/heads/main'
-        run: |
-          git config --global user.name 'github-actions[bot]'
-          git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          for try in 1 2 3 4 5; do
-            # Another commit may have been published since the start.
-            if git -C "$KPI" fetch --depth 1 origin kpi; then
-              git -C "$KPI" checkout --force --detach FETCH_HEAD
-            fi
-            ./harness.sh record --results target/machine/results.tsv --out "$KPI"
-            git -C "$KPI" add history.tsv results.tsv KPI.md '*.svg'
-            git -C "$KPI" commit -m "KPI of ${GITHUB_SHA::7}"
-            git -C "$KPI" push origin HEAD:refs/heads/kpi && exit 0
-            sleep $((try * 5))
-          done
-          exit 1
+      - uses: ./.github/actions/kpi

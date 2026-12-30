@@ -85,3 +85,44 @@ test "data of the kernel" {
     unpack("~(((", 1, mut out)
     assert out == [130, 32, 8, 52]
 }
+
+test "the processor survives recording and reading the history" {
+    provide { Machine } {
+        let arm = Results.new()
+        identify_processor(mut arm, "model name : ARM\nCPU part\t: 0xd49\n")
+        assert arm.number("host.cpu") == .Some(3401.0) && arm.model.is_empty()
+        let x64 = Results.new()
+        identify_processor(mut x64, "processor : 0\nmodel name\t: Intel(R) Xeon(R) 6975P-C\n")
+        let saved = Results.new()
+        saved.read(x64.lines())?
+        assert saved.model == "Intel(R) Xeon(R) 6975P-C"
+        let path = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/blood-linux-history.tsv"
+        let rows: Vec<Row> = [Row.new("aaa", "2026-12-30", arm)]
+        write_history(path, rows)?
+        assert !read_text(path)?.contains("host.model")
+        rows.push(Row.new("bbb", "2026-12-31", saved))
+        write_history(path, rows)?
+        let history = read_history(path)?
+        remove(path)?
+        assert history.len() == 2
+        assert history[0].same_processor(arm) && !history[0].same_processor(x64)
+        assert history[1].same_processor(x64) && !history[1].same_processor(arm)
+        assert !Row.new("ccc", "", Results.new()).same_processor(Results.new())
+    }
+}
+
+test "speed ratios use the previous measurement of this processor model" {
+    let r = Results.new()
+    identify_processor(mut r, "model name : AMD EPYC 7763 64-Core Processor")
+    r.set("start.sh.answer", 0.4)
+    r.set("start.snapshot.answer", 0.8)
+    let earlier: Vec<Row> = [Row.new("aaa", "", r)]
+    let other = Results.new()
+    identify_processor(mut other, "model name : AMD EPYC 9V74 96-Core Processor")
+    other.set("start.sh.answer", 0.5)
+    other.set("start.snapshot.answer", 0.5)
+    earlier.push(Row.new("bbb", "", other))
+    // The more recent measurement belongs to a different runner.
+    assert judge(r, earlier.view_of()).markdown.contains(" | 2 | 2 | ✅ |")
+    assert judge(other, earlier.view_of()[0..1]).markdown.contains(" | — | 1 | ✅ |")
+}

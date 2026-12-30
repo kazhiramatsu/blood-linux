@@ -1,0 +1,73 @@
+name: KPIs
+description: Measure on one processor and keep its own history on the kpi branch
+
+runs:
+  using: composite
+  steps:
+    - name: Measure
+      id: measure
+      shell: bash
+      run: |
+        notes=()
+        case "$RUNNER_ARCH" in
+          ARM64) prefix= ;;
+          X64) prefix=x86-64/; notes=(--notes "$RUNNER_TEMP/notes") ;;
+          *) echo "Unknown processor $RUNNER_ARCH"; exit 1 ;;
+        esac
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+
+        # Only the history is needed to judge a run. The first run of an architecture has none.
+        out="$RUNNER_TEMP/kpi"
+        mkdir -p "$out"
+        if git cat-file -e "origin/kpi:${prefix}history.tsv" 2>/dev/null; then
+          git show "origin/kpi:${prefix}history.tsv" > "$out/history.tsv"
+        fi
+        sudo sysctl -w kernel.perf_event_paranoid=2
+        # A compiler diagnostic can quote the translated kernel.
+        ./harness.sh measure "${notes[@]}" --out "$out" > "$RUNNER_TEMP/measure.log" 2>&1 || {
+          grep -aE '^(error|failed):' "$RUNNER_TEMP/measure.log" | cut -c1-160 | head
+          exit 1
+        }
+
+    - name: Show the result
+      if: always()
+      shell: bash
+      run: |
+        if test -f "$RUNNER_TEMP/kpi/KPI.md"; then
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/kpi/KPI.md"
+        fi
+
+    # Even a missed limit belongs in the history. Do not publish an incomplete measurement.
+    - name: Publish
+      if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+      shell: bash
+      env:
+        PREFIX: ${{ steps.measure.outputs.prefix }}
+      run: |
+        test -s target/machine/results.tsv || exit 1
+        tree="$RUNNER_TEMP/history"
+        if git show-ref --verify --quiet refs/remotes/origin/kpi; then
+          git worktree add --detach "$tree" origin/kpi
+        else
+          git worktree add --orphan -b kpi "$tree"
+        fi
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        for try in 1 2 3 4 5; do
+          # Either processor, or another commit, may have published since checkout.
+          if git -C "$tree" fetch --depth 1 origin kpi; then
+            git -C "$tree" checkout --force --detach FETCH_HEAD
+          elif git -C "$tree" rev-parse --verify --quiet HEAD; then
+            # A previous, unsuccessful push may have left a local commit.
+            sleep $((try * 5))
+            continue
+          fi
+          mkdir -p "$tree/$PREFIX"
+          ./harness.sh record --results target/machine/results.tsv --out "$tree/$PREFIX"
+          git -C "$tree/$PREFIX" add -- history.tsv results.tsv KPI.md ':(glob)*.svg'
+          if git -C "$tree" diff --cached --quiet; then exit 0; fi
+          git -C "$tree" commit -m "KPI of ${GITHUB_SHA::7} on $RUNNER_ARCH"
+          git -C "$tree" push origin HEAD:refs/heads/kpi && exit 0
+          sleep $((try * 5))
+        done
+        exit 1

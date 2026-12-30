@@ -80,16 +80,20 @@ priv fn Tools.session(t: Tools, engine: str, commands: str) -> Usage needs { Mac
     measure(t.engine(engine, script), if engine == "golinux" { "" } else { "\n$commands$POWER_OFF" })?
 }
 
-/// The part number of the processor, as in 3401 for 0xd49.
-priv fn processor_part() -> Option<u64> needs { std.sys.Fs } {
-    let info = read_text("/proc/cpuinfo") catch { _ => return .None }
+/// Linux gives ARM a part number and x86-64 a model name. Prefer the part number where both are present.
+fn identify_processor(mut r: Results, info: str) {
+    let model = ""
     for line in info.lines() {
-        if line.starts_with("CPU part") {
-            let digits = cut(line, "0x")?.1
-            return .Some(std.num.parse_u64_radix(digits.trim(), 16) catch { _ => return .None })
+        let .Some((key, value)) = cut(line, ":") else { continue }
+        if key.trim() == "CPU part" {
+            let .Some((_, digits)) = cut(value, "0x") else { return }
+            let part = std.num.parse_u64_radix(digits.trim(), 16) catch { _ => return }
+            r.set("host.cpu", part.to_f64())
+            return
         }
+        if key.trim() == "model name" && model.is_empty() { model = value.trim().replace("\t", " ") }
     }
-    .None
+    r.model = model
 }
 
 /// Another process of this program.
@@ -110,7 +114,7 @@ fn Tools.try_out(t: Tools) -> Vec<str> needs { Machine } fails { Failure } {
 
 fn Tools.measure_all(t: Tools, notes: str) -> Results needs { Machine } fails { Failure } {
     let r = Results.new()
-    if processor_part() is .Some(part) { r.set("host.cpu", part.to_f64()) }
+    identify_processor(mut r, read_text("/proc/cpuinfo") ?? "")
     // In processes of their own: the peak memory of a child is at least that of the process that starts it.
     run(t.other(["build"])?)?
     let _ = watch(t.other(if notes.is_empty() { ["processor"] } else { ["processor", "--notes", notes.clone()] })?)?

@@ -23,7 +23,12 @@ The idea comes from goccy's [go-linux](https://github.com/goccy/go-linux), which
   <img alt="Run time, memory and starting times from the first commit to the latest" src="../kpi/progress-light.svg">
 </picture>
 
-GitHub Actions measures all of this again on every push to `main`, on Linux on ARM. It also checks the same conditions on Linux on x86-64, without charts. The numbers are in [KPI.md](../kpi/KPI.md) and the data behind the charts is in [history.tsv](../kpi/history.tsv), both on the `kpi` branch.
+GitHub Actions measures both Linux hosts on every push to `main`. The charts above show ARM. The `kpi` branch keeps the results and charts for each architecture separately.
+
+| Host | Latest measurements | History | Charts |
+|---|---|---|---|
+| ARM | [KPI.md](../kpi/KPI.md) | [history.tsv](../kpi/history.tsv) | [Run time and memory](../kpi/speed-light.svg) · [Start](../kpi/start-light.svg) · [Progress](../kpi/progress-light.svg) |
+| x86-64 | [KPI.md](../kpi/x86-64/KPI.md) | [history.tsv](../kpi/x86-64/history.tsv) | [Run time and memory](../kpi/x86-64/speed-light.svg) · [Start](../kpi/x86-64/start-light.svg) · [Progress](../kpi/x86-64/progress-light.svg) |
 
 unkernel runs in Node.js here, with its JIT, and go-linux with its JIT for basic blocks. All three run the same BusyBox on a kernel with one processor.
 

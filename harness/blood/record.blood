@@ -31,7 +31,7 @@ fn Tools.record(t: Tools, dir: str, r: Results) -> Vec<str> needs { Machine } fa
     rows.push(Row.new(commit, date, r))
     for row in old { if !commits.contains(row.commit) && row.commit != commit { rows.push(row.clone()) } }
 
-    let verdict = judge(r, rows.view_of()[0..at], rows[at].number("host"))
+    let verdict = judge(r, rows.view_of()[0..at])
     write_history(path, rows)?
     let report = "# KPIs ($commit)\n\n${verdict.markdown}\n## Details\n\n${details(r)}\n## How it is measured\n\n${definitions()}"
     // The program of an older commit may not know all that is in the results of the latest one, so it leaves them alone.
