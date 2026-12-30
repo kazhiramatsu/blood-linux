@@ -130,7 +130,7 @@ fn Tools.build_trace(t: Tools, store: Store, ctx: Context, options: BuildOptions
     let final = b.stages.pop() catch { _ => fail Failure { message: "no final image" } }
     let image = final.built(options.tags)
     // Only publish tags after all steps and the complete layer chain validate.
-    let _ = b.cache.files(image) catch { e => fail runtime_error(e) }
+    b.cache.finish(image) catch { e => fail runtime_error(e) }
     store.put(image)?
     image
 }

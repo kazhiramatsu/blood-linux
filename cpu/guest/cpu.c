@@ -312,7 +312,7 @@ void wasm2blood_cpu_close(uint32_t *c, size_t cn, uint64_t from, uint64_t to) {
 
 void wasm2blood_cpu_enter(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint64_t at, uint64_t then) {
     ((void (*)(uint64_t *, char *, char *))c)(s, (char *)c + at * UNIT, (char *)c + then * UNIT);
-    if (counting) note(s[35], s[32], at);
+    note(s[35], s[32], at);
 }
 
 // What the emulator was needed for: instructions, by the bits that say which one it is, and what happened then.
@@ -337,11 +337,10 @@ static void say_handed(void) {
 }
 
 uint32_t wasm2blood_cpu_interpret(uint8_t *m, size_t mn, uint64_t cpu, uint64_t regs) {
-    if (!counting) return wasm2blood_kw_run(m, mn, globals, cpu, regs);
     uint64_t pc = *(uint64_t *)(m + regs + 256);
     uint64_t budget = *(uint64_t *)(m + cpu + 24);
     uint32_t event = wasm2blood_kw_run(m, mn, globals, cpu, regs);
-    count_handed((uint32_t)state[COUNTS + 10], budget, event);
+    if (counting) count_handed((uint32_t)state[COUNTS + 10], budget, event);
     note(1ull << 63 | event, pc, *(uint64_t *)(m + regs + 256));
     return event;
 }

@@ -143,19 +143,27 @@ pub fn Tree.changes(before: Tree, move bytes: Vec<u8>) -> Vec<u8> fails { Error 
     }
     let paths = after.files.keys()
     paths.sort()
-    let links: Map<u64, str> = Map.new()
+    // Inode numbers are local to each tree. Each group of linked files
+    // can keep one old inode. Two now-independent groups cannot keep
+    // the same one, even if their contents and metadata still match.
+    let used: Map<u64, bool> = Map.new()
+    let links: Map<u64, (str, u64)> = Map.new()
     for path in paths {
         let e = after.files.get(path) catch { _ => continue() }
-        if before.files.lookup(path) is .Some(prior) {
-            if same_file(before, prior, after, e) { continue }
-        }
-        if e.kind == FILE {
-            if links.lookup(e.inode) is .Some(link) {
+        let old = before.files.lookup(path)
+        if e.kind == FILE && (before.has_links || after.has_links) {
+            if links.lookup(e.inode) is .Some((link, kept)) {
+                if old is .Some(prior) && prior.inode == kept { continue }
                 tar.append(Entry { kind: HARD, name: path.clone(), link }, [])?
                 continue
             }
-            links.insert(e.inode, path.clone())
-        }
+            if old is .Some(prior) && !used.contains(prior.inode) && same_file(before, prior, after, e) {
+                used.insert(prior.inode, true)
+                links.insert(e.inode, (path.clone(), prior.inode))
+                continue
+            }
+            links.insert(e.inode, (path.clone(), 0u64))
+        } else if old is .Some(prior) && same_file(before, prior, after, e) { continue }
         tar.append(e, after.data(e))?
     }
     if tar.bytes.is_empty() { return [] }

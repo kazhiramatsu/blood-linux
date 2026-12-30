@@ -243,6 +243,10 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
     say("container: first PostgreSQL TCP ready before ${fixed(pg[0].ready[0], 1)} ms, after ${fixed(pg[1].ready[0], 1)} ms")
     paired_report("PostgreSQL CLI through cleanup", whole[0], whole[1])?
     paired_report("Docker run -d", ImageTimes { ms: pg[0].mounted.clone() }, ImageTimes { ms: pg[1].mounted.clone() })?
+    report_database(pg)?
+}
+
+priv fn report_database(pg: [PgTimes]) needs { std.sys.Stdio } fails { Failure } {
     paired_report("TCP ready", ImageTimes { ms: pg[0].ready.clone() }, ImageTimes { ms: pg[1].ready.clone() })?
     paired_report("first query", ImageTimes { ms: pg[0].sql.clone() }, ImageTimes { ms: pg[1].sql.clone() })?
     paired_report("first connection", ImageTimes { ms: pg[0].connect.clone() }, ImageTimes { ms: pg[1].connect.clone() })?
@@ -341,10 +345,7 @@ priv fn profile_initdb(t: Tools, base: str, revs: [Revision]) needs { Machine, s
     paired_report("mount", ImageTimes { ms: pg[0].mounted.clone() }, ImageTimes { ms: pg[1].mounted.clone() })?
     paired_report("initdb bootstrap", ImageTimes { ms: pg[0].bootstrap.clone() }, ImageTimes { ms: pg[1].bootstrap.clone() })?
     paired_report("initdb post-bootstrap", ImageTimes { ms: pg[0].post_bootstrap.clone() }, ImageTimes { ms: pg[1].post_bootstrap.clone() })?
-    paired_report("TCP ready", ImageTimes { ms: pg[0].ready.clone() }, ImageTimes { ms: pg[1].ready.clone() })?
-    paired_report("first query", ImageTimes { ms: pg[0].sql.clone() }, ImageTimes { ms: pg[1].sql.clone() })?
-    paired_report("first connection", ImageTimes { ms: pg[0].connect.clone() }, ImageTimes { ms: pg[1].connect.clone() })?
-    paired_report("reconnect", ImageTimes { ms: pg[0].reconnect.clone() }, ImageTimes { ms: pg[1].reconnect.clone() })?
+    report_database(pg)?
 }
 
 /// Use the small launcher from the KPI job for timing and RSS. Count
