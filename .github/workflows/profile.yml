@@ -12,9 +12,9 @@ on:
         required: true
         default: HEAD^
       suite:
-        description: Container operations to pair
+        description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, connections, sessions, scale]
+        options: [all, direct, cli, daemon, postgres, large, connections, sessions, scale, workloads]
         default: all
       runner:
         description: Linux host
