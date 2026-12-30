@@ -87,7 +87,7 @@ static void pieces(piece p[PIECES]) {
 uint64_t wasm2blood_guest_save(int f, uint64_t at) {
     if (ready <= 0) return 0;
     memset(&head, 0, sizeof head);
-    head = (kept){"translated 7", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
+    head = (kept){"translated 8", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
     piece p[PIECES];
     pieces(p);
     uint64_t to = at + PART;
@@ -132,7 +132,7 @@ static int take(int f, uint64_t from, piece p, int runs) {
 void wasm2blood_guest_load(int f, uint64_t at) {
     const char *wanted = getenv("LINUX_JIT");
     if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
-        || strcmp(head.magic, "translated 7") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
+        || strcmp(head.magic, "translated 8") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
     void *memory[4];
     uint64_t size[4], from = at + PART;
     wasm2blood_guest_memory(memory, size);
@@ -464,9 +464,10 @@ int wasm2blood_guest_flush(uint64_t from, uint64_t to) {
     if (ready <= 0) return 0;
     uint64_t n = state[CHANGED], *change = state + CHANGES + 2 * n;
     if (n > MOST) return 1;
-    if (to >> 48) state[CHANGED] = MOST + 1;
-    else if (n && change[-1] == from) change[-1] = to;
-    else if (n == MOST) state[CHANGED] = MOST + 1;
+    // A range larger than 64 pages makes flush() drop both tables.
+    // No translated code runs between these queued notifications.
+    if (n && change[-1] == from) { change -= 2; from = change[0]; n--; }
+    if (to >> 48 || ((to + 4095) >> 12) - (from >> 12) > 64 || n == MOST) state[CHANGED] = MOST + 1;
     else { change[0] = from; change[1] = to; state[CHANGED] = n + 1; }
     return 1;
 }
