@@ -406,14 +406,21 @@ fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64) {
         put(mut c, mut b.o, 0x91400000 | high << 10 | ST << 5 | T1)
         jump_at(mut c, mut p, mut b, T0, low & 127)
     } else {
-        put(mut c, mut b.o, 0xd2800000 | at << 5 | T1)
-        add(mut c, mut b.o, T1, ST, T1, 3)
-        jump_at(mut c, mut p, mut b, T0, 0)
+        // Use the same base for two independent loads when the
+        // displacement would exceed the signed range of a pair.
+        put(mut c, mut b.o, 0x91400000 | at / 512 << 10 | ST << 5 | T1)
+        put(mut c, mut b.o, 0xf9400000 | low + 1 << 10 | T1 << 5 | T2)
+        put(mut c, mut b.o, 0xf9400000 | low << 10 | T1 << 5 | T1)
+        jump_if_equal(mut c, mut p, mut b, T0)
     }
 }
 
 fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
     put(mut c, mut b.o, 0xa9400000 | offset << 15 | T2 << 10 | T1 << 5 | T1)
+    jump_if_equal(mut c, mut p, mut b, to)
+}
+
+priv fn jump_if_equal(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
     sub(mut c, mut b.o, T1, T1, to)
     put(mut c, mut b.o, 0xb5000000 | T1)
     part(mut p, mut b, MISSING, 0, b.done, to, 0)
@@ -443,14 +450,6 @@ fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
         if there != 0 && aim(mut c, b.o.at - 1, there.to_u64()) { return }
     }
     part(mut p, mut b, GO, to, b.done, 0, 0)
-}
-
-/// Read both words of an indexed TLB entry directly from the scaled
-/// index. The last word must fit the unsigned 12-bit load displacement.
-priv fn page_pair(mut c: [u32], mut o: Out, half: u32) {
-    let offset = TLB / 8 + half * 2
-    put(mut c, mut o, 0xf9400000 | offset + 1 << 10 | T1 << 5 | T2)
-    put(mut c, mut o, 0xf9400000 | offset << 10 | T1 << 5 | T1)
 }
 
 /// Finds the page of the guest's address in `va`: T2 is then what to add to it. T1 is lost.
@@ -484,7 +483,8 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     } else if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
         number_of(mut c, mut b.o, T1, va)
         add(mut c, mut b.o, T1, ST, T1, 5)
-        page_pair(mut c, mut b.o, half)
+        put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
+        put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
         sub(mut c, mut b.o, T1, va, T1)
         if size > 1 {
             // Adjacent pages can have the same index. A negative offset
@@ -1156,7 +1156,8 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                 let half: u32 = if why == MISS_WRITE { 1 } else { 0 }
                 number_of(mut c, mut b.o, T1, va)
                 add(mut c, mut b.o, T1, ST, T1, 5)
-                page_pair(mut c, mut b.o, half)
+                put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
+                put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
                 sub(mut c, mut b.o, T1, va, T1)
                 if slot == STACK_PAIR / 8 + 1 {
                     let size = p[at + PART_SIZE] & 4095
