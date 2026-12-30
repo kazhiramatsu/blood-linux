@@ -67,6 +67,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
+      - name: Check for hardware counters before rebuilding
+        run: |
+          if [ ! -r /sys/bus/event_source/devices/cpu/type ]; then
+            echo "This runner has no CPU counters. Retry on a fresh runner."
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
