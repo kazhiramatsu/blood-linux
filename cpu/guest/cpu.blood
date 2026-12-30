@@ -2,6 +2,7 @@ namespace guest
 
 /// What the host does for the guest's processor, in C.
 pub extern service Machine {
+    fn labels(first: u64, end: u64, id: u32) = "wasm2blood_cpu_labels"
     /// Goes to the code at the word `at`, with the word `then` as an address in T2.
     fn enter(mut m: [u8], mut s: [u64], mut c: [u32], at: u64, then: u64) = "wasm2blood_cpu_enter"
     /// The kernel's own emulator.
@@ -360,11 +361,11 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
     p[LINES_AT + number * 2] = 0
     p[LINES_AT + number * 2 + 1] = 0
     let starts = (STARTS_AT + number * 1024).to_u64()
-    std.slice.fill(mut p[starts..starts + 1024], 0u32)
+    for i in starts..starts + 1024 { p[i] = 0 }
     let careful = (CAREFUL_AT + number * 32).to_u64()
-    std.slice.fill(mut p[careful..careful + 32], 0u32)
+    for i in careful..careful + 32 { p[i] = 0 }
     let wanders = (WANDERS_AT + number * 32).to_u64()
-    std.slice.fill(mut p[wanders..wanders + 32], 0u32)
+    for i in wanders..wanders + 32 { p[i] = 0 }
     number + 1
 }
 

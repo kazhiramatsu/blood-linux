@@ -1,40 +1,17 @@
-name: Profile
-
-# Where the time goes, for a branch whose name begins with "profile/". The numbers are in the log.
+name: PostgreSQL in blood-linux
 on:
   push:
-    branches: ['profile/**']
-  workflow_dispatch:
-    inputs:
-      baseline:
-        description: Earlier commit to build on the same runner
-        type: string
-        required: true
-        default: HEAD^
-      suite:
-        description: Container operations or guest workloads to pair
-        type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, interpreter, snapshots, imports, builds, copy, initdb]
-        default: all
-      runner:
-        description: Linux host
-        type: choice
-        options: [ubuntu-24.04-arm, ubuntu-24.04]
-        default: ubuntu-24.04-arm
-
+    branches: ['profile/postgres']
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
+  group: blood-linux-postgres
+  cancel-in-progress: false
 permissions:
   contents: read
-
 jobs:
-  profile:
-    if: github.event_name == 'push' && !startsWith(github.ref_name, 'profile/postgres')
-    name: Profile
+  test:
+    name: PostgreSQL 16 Alpine (linux/arm64)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
@@ -44,77 +21,24 @@ jobs:
             target/machine/libkernel.a
             target/machine/kernel.stamp
           key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - name: Install perf
+      - name: Build the guest machine
+        run: |
+          ./harness.sh build > "$RUNNER_TEMP/build.log" 2>&1 || {
+            grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
+            exit 1
+          }
+      - uses: ./.github/actions/postgres
+      - name: Attribute translated memory checks and misses by their purpose
         run: |
           sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
-          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-      - run: ./harness.sh build
-      - run: ./harness.sh profile starts
-      # These take their time. The message of the commit asks for them.
-      - name: Each workload
-        if: contains(github.event.head_commit.message, 'workloads')
-        run: for name in loop clock spawn file; do echo "Run ./harness.sh profile $name"; ./harness.sh profile $name; done
-      - name: The order of functions
-        if: contains(github.event.head_commit.message, 'order')
-        timeout-minutes: 3
-        run: |
-          time ./harness.sh profile order
-          echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
-
-  containers:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/postgres')
-    name: Paired container measurements
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Resolve both revisions
-        env:
-          BASELINE: d1b96a5001a07d77d3df178cf98e6fc0d52279b5
-        run: |
-          before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
-          git merge-base --is-ancestor "$before" HEAD
-          echo "Before $before"
-          echo "After  $GITHUB_SHA"
-          git worktree add --detach "$RUNNER_TEMP/before" "$before"
-      - uses: ./.github/actions/tools
-      - uses: actions/cache@v6
-        with:
-          path: |
-            target/machine/libkernel.a
-            target/machine/kernel.stamp
-          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - name: Build both machines on this runner
-        run: |
-          before="$RUNNER_TEMP/before"
-          build_machine() {
-            ./harness.sh build > "$RUNNER_TEMP/build-$1.log" 2>&1 || {
-              grep -aE '^(error|failed):' "$RUNNER_TEMP/build-$1.log" | cut -c1-160 | head
-              exit 1
-            }
-          }
-          build_machine after
-          # Only identical inputs can share the translated library. All files
-          # stay on this runner. Each checkout links its own machine.
-          if git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/host.blood harness/blood/kernel.blood harness/blood/tools.blood; then
-            mkdir -p "$before/target/machine"
-            cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
-          fi
-          (cd "$before" && ./harness.sh setup && build_machine before)
-      - uses: ./.github/actions/postgres
-        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'initdb'
-      - name: Native shell for x86-64 snapshot measurements
-        if: runner.arch == 'X64' && inputs.suite == 'snapshots'
-        run: sudo apt-get install -y --no-install-recommends busybox-static
-      - name: Measure interleaved trials and check outputs
-        env:
-          SUITE: initdb
-        run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0
-          ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
-          grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-          exit "$result"
+          perf record -q -F 3997 -e cycles:u,instructions:u,branch-misses:u -o "$RUNNER_TEMP/pg.data" -- ./harness.sh postgres --repeat 3 > "$RUNNER_TEMP/pg.log" 2>&1 || result=$?
+          grep -aE '^(postgres: (trial|median)|error:|failed:|perf|Error:|No permission)' "$RUNNER_TEMP/pg.log" |cut -c1-170 |tail -16 || true
+          if test "$result" -ne 0; then exit "$result"; fi
+          perf script -i "$RUNNER_TEMP/pg.data" -F comm,event,ip,sym 2>/dev/null | awk '
+            $1=="blood-linux" && $3 ~ /^0*29[0-9a-f]{8}$/ {
+              c=$4; ev=$2; if(c!~/^label_[a-z_]+$/)c="unlabeled"
+              count[c,ev]++; total[ev]++
+            }
+            END{for(key in count){split(key,x,SUBSEP); if (count[key]>10) printf("%-17s %-21s %.2f%% (%d)\n",x[2],x[1],100*count[key]/total[x[2]],count[key])}}' | sort
