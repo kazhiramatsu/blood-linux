@@ -312,10 +312,9 @@ fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: 
         return
     }
     if n == 0 { copy_to(mut c, mut b.o, to, from) } else { ins(mut c, mut b.o, LEA, true, to, near(from, n)) }
-    let pair = near(T1, 0)
     if p[guest.WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 {
         place(mut c, mut b.o, T1, to)
-        pair = state_by(T1, 0, guest.TLB + half * 16)
+        ins(mut c, mut b.o, LEA, true, T1, state_by(T1, 0, guest.TLB + half * 16))
     } else {
         let k = b.slot + ((b.slot ^ half) & 1)
         if k >= guest.SLOT_COUNT { k = half }
@@ -323,12 +322,11 @@ fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: 
         slot = guest.SLOTS / 8 + k
         load(mut c, mut b.o, T1, slot * 8)
     }
-    ins(mut c, mut b.o, SUB, true, to, pair)
+    ins(mut c, mut b.o, SUB, true, to, near(T1, 0))
     with_number(mut c, mut b.o, CMP, true, reg(to), 4096 - size.to_i64())
     let _at = jump_if(mut c, mut b.o, ABOVE, 0)
     part(mut p, mut b, if writes { guest.MISS_WRITE } else { guest.MISS_READ }, b.pc, b.done, from, n, size | slot << 16)
-    pair.disp += 8
-    ins(mut c, mut b.o, MOV, true, to, pair)
+    ins(mut c, mut b.o, MOV, true, to, near(T1, 8))
     if !split { ins(mut c, mut b.o, LEA, true, to, sum(to, from, 0, n)) }
 }
 

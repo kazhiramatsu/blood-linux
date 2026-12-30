@@ -116,6 +116,7 @@ __asm__(
 extern const uint8_t wasm2blood_pieces[];
 
 void wasm2blood_data(uint8_t *m, size_t len) {
+    wasm2blood_stamp("data");
     uint64_t n = get64(wasm2blood_pieces);
     const uint8_t *piece = wasm2blood_pieces + 8, *from = piece + 16 * n;
     for (; n; n--, piece += 16) {
@@ -125,6 +126,7 @@ void wasm2blood_data(uint8_t *m, size_t len) {
         from += size;
     }
     drop(wasm2blood_pieces, from);
+    wasm2blood_stamp("loaded");
 }
 
 int32_t wasm2blood_args_sizes_get(uint8_t *m, size_t len, uint32_t count, uint32_t size) {
@@ -244,6 +246,7 @@ int32_t wasm2blood_fd_read(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, ui
 
 int32_t wasm2blood_fd_close(int32_t fd) {
     if (fd != INITRD || !initrd_open) return BADF;
+    wasm2blood_stamp("unpacked");
     initrd_open = 0;
     drop(initrd, initrd + prefix_size);
     if (image) drop(image, image + (initrd_size - prefix_size));
@@ -275,6 +278,7 @@ int32_t wasm2blood_path_open(uint8_t *m, size_t len, int32_t dir, uint32_t path,
     }
     if (!initrd || size != 6 || memcmp(p, "initrd", 6)) return NOENT;
     if (flags & 2) return NOTDIR;
+    wasm2blood_stamp("initrd");
     initrd_open = 1;
     initrd_at = 0;
     put32(m + opened, INITRD);

@@ -482,6 +482,7 @@ static void *memory;
 static int memory_is_next;
 void *__wrap_calloc(size_t count, size_t size) {
     if (!memory_is_next || count * size < 64 << 20) return __real_calloc(count, size);
+    wasm2blood_stamp("memory");
     memory_is_next = 0;
     // It begins where a large page can. So the large pages hold the same parts of the guest's memory in every machine, and where the
     // guest's memory is full, so are they.
@@ -513,6 +514,8 @@ void __wrap__dl_init_paths(const char *path, const char *source, const char *fir
 // Clears a part of the kernel's memory. When it boots, whole large pages go back to the system instead, which has them ready as 0 if
 // they are ever needed.
 void wasm2blood_clear(uint8_t *m, size_t len, int64_t at, int64_t size) {
+    static unsigned pass;
+    wasm2blood_stamp(!pass ? "clear" : "setup");
     uint8_t *from = m + at, *to = from + size;
 #if defined(__linux__)
     const uintptr_t large = 2 << 20;
@@ -523,6 +526,7 @@ void wasm2blood_clear(uint8_t *m, size_t len, int64_t at, int64_t size) {
     }
 #endif
     memset(from, 0, (size_t)(to - from));
+    wasm2blood_stamp(!pass++ ? "cleared" : "prepared");
 }
 
 // The code that machines have translated which boot. `code_path`: where this one has to leave its own.
