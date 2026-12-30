@@ -786,21 +786,32 @@ static int nowhere(void) {
         code[4] = 0xa940ce30; // ldp x16,x19,[x17,#8]
         code[6] = 0xf8626821; // ldr x1,[x1,x2]
         code[8] = 0xf9000630; // str x16,[x17,#8]
-        for (int i = 1; i < 10; i += 2) code[i] = 0xd4000001;
+        code[10] = 0xa940c621; // ldp x1,x17,[x17,#8]
+        code[12] = 0xa900c221; // stp x1,x16,[x17,#8]
+        code[14] = 0xa9008620; // stp x0,x1,[x17,#8]
+        code[16] = 0xad408620; // ldp q0,q1,[x17,#16]
+        code[18] = 0xfc226a20; // str d0,[x17,x2]
+        for (int i = 1; i < 20; i += 2) code[i] = 0xd4000001;
         wasm2blood_guest_flush(GUEST, GUEST + 4096);
         for (int pass = 0; pass < 4; pass++) {
             u64 page = DATA + (pass & 1) * 4096, a = 111 + pass, b = 191 + pass;
             map_page(va, page, 0xd7);
             wasm2blood_guest_flush(va, va + 4096);
-            *q(page + 8) = a;
-            *q(page + 16) = b;
-            for (int i = 0; i < 5; i++) {
-                regs_t r = {.x = {[1] = va, [2] = 8, [16] = b, [17] = va}, .sp = STACK, .pc = GUEST + i * 8};
+            *q(page + 24) = 13; *q(page + 32) = 17; *q(page + 40) = 23;
+            const u64 first[]  = {a, a, a, a, 37, a, va, b,  a, 29};
+            const u64 second[] = {b, b, b, b, b,  b, 37, va, b, b};
+            for (int i = 0; i < 10; i++) {
+                *q(page + 8) = a;
+                *q(page + 16) = b;
+                regs_t r = {.x = {[0] = b, [1] = va, [2] = 8, [16] = 37, [17] = va}, .sp = STACK, .pc = GUEST + i * 8};
+                r.v[0][0] = 29;
                 done++;
                 if (guest_run(&r, 10) != 1 || r.pc != GUEST + i * 8 + 4
                     || ((i == 0 || i == 1 || i == 3) && r.x[1] != a)
                     || (i == 1 && r.x[2] != b) || (i == 2 && (r.x[16] != a || r.x[19] != b))
-                    || *q(page + 8) != (i == 4 ? b : a) || *q(page + 16) != b) {
+                    || (i == 5 && (r.x[1] != a || r.x[17] != b))
+                    || (i == 8 && (r.v[0][0] != b || r.v[0][1] != 13 || r.v[1][0] != 17 || r.v[1][1] != 23))
+                    || *q(page + 8) != first[i] || *q(page + 16) != second[i]) {
                     printf("faults: wrong address for %08x on pass %d\n", code[i * 2], pass);
                     return 1;
                 }
