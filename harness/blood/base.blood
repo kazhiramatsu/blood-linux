@@ -4,7 +4,7 @@ namespace harness
 @derive(Show)
 pub struct Failure { message: str }
 
-/// Files, processes, the environment and the terminal: everything here works with all of them.
+/// Host resources used to build and run the machine.
 pub layer Machine = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Threads.Live, Kernel }
 
 fn bad(message: str) -> Failure { Failure { message: message.clone() } }
