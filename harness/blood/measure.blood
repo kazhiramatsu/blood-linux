@@ -60,7 +60,7 @@ fn Program.reading(p: Program, path: str) -> Program {
     shell.set("INPUT", path)
 }
 
-priv fn Tools.engine(t: Tools, name: str, script: str) -> Program {
+fn Tools.engine(t: Tools, name: str, script: str) -> Program {
     match name {
         "golinux" => program(t.build("golinux"), [script.clone()])
         "unkernel" => program("node", [t.unkernel("dist/cli.mjs"), "--distro", "none", "--mem", "256"])
@@ -463,6 +463,11 @@ fn checksum(line: str) -> Option<str> {
     if head.is_empty() && !sum.is_empty() && sum.byte(0) >= '0' && sum.byte(0) <= '9' { .Some(sum) } else { .None }
 }
 
+/// Shared by the KPI and the interleaved memory profile.
+fn workload_script(body: str, rounds: u64) -> str {
+    "for r in $$(seq $rounds); do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $$(cksum < /tmp/out)\"; done\n"
+}
+
 /// Every workload in a machine of its own, for its memory and instructions; the time is taken between two marks in the output.
 priv fn Tools.work(t: Tools, engines: Vec<str>, mut r: Results) needs { Machine } fails { Failure } {
     let mismatches = 0u64
@@ -472,7 +477,7 @@ priv fn Tools.work(t: Tools, engines: Vec<str>, mut r: Results) needs { Machine 
         let rounds = if engine.ends_with("0") { 1u64 } else { 3 }
         let empty = t.session(engine, "true\n")?.minstr
         for (name, body) in WORK {
-            let u = t.session(engine, "for r in $$(seq $rounds); do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $$(cksum < /tmp/out)\"; done\n")?
+            let u = t.session(engine, workload_script(body, rounds))?
             let begin: Option<f64> = .None
             let times: Vec<f64> = []
             for l in u.lines {

@@ -563,7 +563,15 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                 s[WANDERED / 8] = 0
                 if stuck && (va & 4095) + (size & 4095) <= 4096 {
                     // Translate the block again, this access without a slot.
-                    take_care(mut s, mut c, mut p, made, WANDERS_AT, pc_page(p, s, s[PC / 8]), s[PC / 8], info >> 32 & 255)
+                    let page = pc_page(p, s, s[PC / 8])
+                    // An unaligned access lost its slot without a long sequence
+                    // of misses. Keep the full in-page test on the next attempt.
+                    if page != 0 && unit(s) == 4 && size > 1 && size <= 8 && va & (size - 1) != 0 {
+                        let at = (s[PC / 8] & 4095).to_u32() / 4
+                        let word = CAREFUL_AT + (page - 1) * 32 + at / 32
+                        p[word] = p[word] | 1 << (at & 31)
+                    }
+                    take_care(mut s, mut c, mut p, made, WANDERS_AT, page, s[PC / 8], info >> 32 & 255)
                     s[LIVE / 8] = 0
                     break
                 }
