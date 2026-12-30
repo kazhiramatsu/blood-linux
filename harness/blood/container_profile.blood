@@ -243,7 +243,8 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
     paired_report("Docker run -d", ImageTimes { ms: pg[0].mounted.clone() }, ImageTimes { ms: pg[1].mounted.clone() })?
     paired_report("TCP ready", ImageTimes { ms: pg[0].ready.clone() }, ImageTimes { ms: pg[1].ready.clone() })?
     paired_report("first query", ImageTimes { ms: pg[0].sql.clone() }, ImageTimes { ms: pg[1].sql.clone() })?
-    paired_report("new connection", ImageTimes { ms: pg[0].connect.clone() }, ImageTimes { ms: pg[1].connect.clone() })?
+    paired_report("first connection", ImageTimes { ms: pg[0].connect.clone() }, ImageTimes { ms: pg[1].connect.clone() })?
+    paired_report("reconnect", ImageTimes { ms: pg[0].reconnect.clone() }, ImageTimes { ms: pg[1].reconnect.clone() })?
 }
 
 /// Isolate image verification, mounting and guest startup from PostgreSQL

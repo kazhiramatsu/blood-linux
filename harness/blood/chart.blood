@@ -267,6 +267,7 @@ test "container charts need complete pairs and show a slower guest too" {
     r.set("image.start.golinux.end", 4.0)
     r.set("image.exec.blood.ms", 4.0)
     let svg = containers(t, r) ?? ""
+    assert svg.contains("First psql and SELECT") && svg.contains("psql reconnect and SELECT")
     assert svg.contains("1.333") && svg.contains("0.667") && svg.contains("4.0000")
     r.set("image.build.golinux.ms", 0.0)
     assert containers(t, r).is_none()
