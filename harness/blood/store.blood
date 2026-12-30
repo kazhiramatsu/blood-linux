@@ -100,18 +100,26 @@ fn Store.metadata(s: Store, id: str) -> (str, linux.Manifest) needs { std.sys.Fs
     (linux.text_of(doc, "source"), manifest)
 }
 
-fn Store.get(s: Store, given: str) -> linux.Image needs { std.sys.Fs } fails { Failure } {
-    let .Some(id) = s.resolve(given)? else { fail Failure { message: "no such image: $given" } }
+/// Creating a container needs the verified configuration only. A start or
+/// export must still read and authenticate each layer, even on a cache hit.
+fn Store.header(s: Store, id: str) -> (linux.Image, Vec<linux.Descriptor>) needs { std.sys.Fs } fails { Failure } {
     let (source, m) = s.metadata(id)?
     let cfg = s.blob(m.config)?
     let image = linux.Image.from_config(move cfg) catch { e => fail runtime_error(e) }
+    if image.diffs.len() != m.layers.len() { fail bad("layer count does not match rootfs.diff_ids") }
     image.source = source
+    (image, move m.layers)
+}
+
+fn Store.get(s: Store, given: str) -> linux.Image needs { std.sys.Fs } fails { Failure } {
+    let .Some(id) = s.resolve(given)? else { fail Failure { message: "no such image: $given" } }
+    let (image, layers) = s.header(id)?
     let refs = s.refs()?
     for tag in refs.keys() {
         if refs.lookup(tag) == .Some(id.clone()) { image.tags.push(tag.clone()) }
     }
     image.tags.sort()
-    for layer in m.layers { image.layers.push(s.blob(layer)?) }
+    for layer in layers { image.layers.push(s.blob(layer)?) }
     image
 }
 
@@ -133,4 +141,30 @@ fn Store.delete(s: Store, given: str) needs { std.sys.Fs } fails { Failure } {
 
 fn describe(image: linux.Image) -> str {
     "{\"Id\":\"${image.config.info.id}\",\"RepoTags\":${std.json.encode(image.tags)},\"Os\":\"linux\",\"Architecture\":\"arm64\",\"Size\":${image.size()},\"Config\":${image.spec.encode()},\"RootFS\":{\"Type\":\"layers\",\"Layers\":${std.json.encode(image.diffs)}}}"
+}
+
+test "creating a container checks its config and starting rechecks the stored layers" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let s = Store { root: dir.clone() }
+        let tar = linux.Tar {}
+        tar.file("answer", std.bytes.of_str("ready"), 420)?
+        let image = linux.Image.single(linux.Config { user: "1000" }, tar.finish())
+        s.put(image)?
+        let id = image.config.info.id.clone()
+        let (header, layers) = s.header(id)?
+        assert header.spec.user == "1000" && header.layers.is_empty() && layers.len() == 1
+        let _ = s.for_run(s.get(id)?, "/")?
+        let data = image.layers[0].bytes.clone()
+        data[0] ^= 1
+        atomic("$dir/${layers[0].path()}", data)?
+        let damaged = try { let _ = s.get(id)?; false } catch { _ => true }
+        assert damaged
+        let cfg = image.config.bytes.clone()
+        cfg[1] ^= 1
+        atomic("$dir/${image.config.info.path()}", cfg)?
+        let bad_config = try { let _ = s.header(id)?; false } catch { _ => true }
+        assert bad_config
+    }
 }

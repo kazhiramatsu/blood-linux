@@ -1,4 +1,4 @@
-name: Snapshot memory comparison
+name: PostgreSQL in blood-linux
 on:
   push:
     branches: ['profile/postgres']
@@ -9,14 +9,11 @@ permissions:
   contents: read
 jobs:
   test:
-    name: Snapshot vs 86387c1 (linux/arm64)
+    name: PostgreSQL 16 Alpine (linux/arm64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
       - uses: ./.github/actions/tools
       - uses: actions/cache@v6
         with:
@@ -30,16 +27,19 @@ jobs:
             grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
             exit 1
           }
-      - name: Prepare the previous kernel and link the matching machine
+      - name: PostgreSQL client on the host
         run: |
-          git worktree add --detach "$RUNNER_TEMP/before" 86387c161ed6ca4654b01c9d0550f84eef6e3dfb
-          ln -s "$GITHUB_WORKSPACE/.tools" "$RUNNER_TEMP/before/.tools"
-          cd "$RUNNER_TEMP/before"
-          ./harness.sh build > "$RUNNER_TEMP/old.log" 2>&1 || { grep -aE '^(error|failed):' "$RUNNER_TEMP/old.log" | cut -c1-160 | head; exit 1; }
-      - name: Compare peak RSS for four independent pairs of snapshots
+          command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
+          psql --version
+      - name: Profile PostgreSQL and print only aggregate user-mode costs
         run: |
-          result=0
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
           sudo sysctl -w kernel.perf_event_paranoid=2
-          ./harness.sh image-pairs "$RUNNER_TEMP/before" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
-          grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" |cut -c1-200 |head -55 || true
-          exit "$result"
+          result=0
+          perf record -q -F 999 -e cycles:u -o "$RUNNER_TEMP/pg.data" -- ./harness.sh postgres --repeat 3 > "$RUNNER_TEMP/pg.log" 2>&1 || result=$?
+          grep -aE '^(postgres: (trial|median)|error:|failed:|perf|Error:|No permission)' "$RUNNER_TEMP/pg.log" |cut -c1-170 |tail -16 || true
+          if test "$result" -ne 0; then exit "$result"; fi
+          for keys in comm comm,dso,symbol; do
+            perf report --stdio --no-children --percent-limit 0.25 --sort "$keys" -i "$RUNNER_TEMP/pg.data" > "$RUNNER_TEMP/samples"
+            grep -E '^[[:space:]]*[0-9]+\.' "$RUNNER_TEMP/samples" | sed -E 's/0x[[:xdigit:]]+/<address>/g' |cut -c1-175 |head -45 || true
+          done

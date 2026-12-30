@@ -80,7 +80,6 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         "docker-times" => { let r = Results.new(); t.docker_times(mut r)? }
         "image-build" => { if words.len() != 3 { return 2 }; t.image_build(words[1], words[2])? }
         "image-exec" => t.image_exec()?
-        "image-pairs" => t.pair_times(words[1])?
         "image-starts" => { let r = Results.new(); t.image_starts(mut r)? }
         "postgres" => { let r = Results.new(); t.postgres(whole(option(words, "--repeat") ?? "1")?, words.contains("--with-go-linux"), mut r)? }
         "serve-process" => { if words.len() != 2 { return 2 }; return serve_process(words[1])? }
