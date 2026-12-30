@@ -1,0 +1,93 @@
+namespace harness
+
+/// The immutable user image alone. Every launch adds a fresh machine prefix
+/// and gets its own writable root. RUN steps and working directory overrides
+/// never change this cache.
+struct Prepared { bytes: Vec<u8>, expanded: u64, accounts: linux.Accounts }
+
+fn prepare_image(image: linux.Image, dir: str) -> linux.Tree fails { Failure } {
+    let tree = image.files() catch { e => fail runtime_error(e) }
+    tree.prepare(dir) catch { e => fail runtime_error(e) }
+    tree
+}
+
+fn prepared(tree: linux.Tree) -> Prepared {
+    Prepared { bytes: tree.image_archive(), expanded: tree.bytes, accounts: tree.accounts() }
+}
+
+priv fn Prepared.seal(p: Prepared, image: linux.Image) -> str {
+    let inputs: Vec<str> = [
+        image.manifest_json(), "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone(), linux.digest(p.bytes)
+    ]
+    linux.hash_text(std.json.encode(inputs))
+}
+
+priv fn Store.prepared_path(s: Store, id: str) -> str { "${s.root}/prepared-v1/$id" }
+
+priv fn Store.read_prepared(s: Store, image: linux.Image) -> Prepared needs { Machine } fails { Failure } {
+    let path = s.prepared_path(image.config.info.id)
+    let meta = bounded("$path.json", 16777216)?
+    let fields: Vec<str> = std.json.decode(std.text.from_utf8_lossy(meta)) catch { _ => fail bad("invalid prepared image") }
+    if fields.len() != 4 { fail bad("incomplete prepared image") }
+    let size = whole(fields[1])?
+    if size > 536870912 { fail bad("invalid expanded size") }
+    let p = Prepared {
+        bytes: bounded("$path.files", 536870912)?, expanded: size
+        accounts: linux.Accounts { passwd: fields[2].clone(), groups: fields[3].clone() }
+    }
+    if p.seal(image) != fields[0] { fail bad("prepared image mismatch") }
+    p
+}
+
+priv fn Store.remember(s: Store, image: linux.Image, p: Prepared) needs { Machine } fails { Failure } {
+    if p.bytes.len() > 536870912 { return }
+    let path = s.prepared_path(image.config.info.id)
+    make_dir("${s.root}/prepared-v1")?
+    let fields: Vec<str> = [p.seal(image), "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone()]
+    atomic("$path.files", p.bytes)?
+    atomic("$path.json", std.bytes.of_str(std.json.encode(fields)))?
+}
+
+fn Store.forget_prepared(s: Store, id: str) needs { std.sys.Fs } {
+    let path = s.prepared_path(id)
+    for suffix in ["json", "files"] { remove("$path.$suffix") catch { _ => () } }
+}
+
+fn Store.for_run(s: Store, image: linux.Image, dir: str) -> Prepared needs { Machine } fails { Failure } {
+    let default_dir = if image.spec.workdir.is_empty() { "/" } else { image.spec.workdir.clone() }
+    if dir != default_dir { return prepared(prepare_image(image, dir)?) }
+    try { return s.read_prepared(image)? } catch { _ => () }
+    let p = prepared(prepare_image(image, dir)?)
+    // Failure to cache on a read-only or full disk cannot change the result.
+    s.remember(image, p) catch { _ => () }
+    p
+}
+
+test "only verified prepared files from the requested image can be reused" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let store = Store { root: dir.clone() }
+        let tar = linux.Tar {}
+        tar.file("etc/passwd", std.bytes.of_str("app:x:4:5::/home:/bin/sh\n"), 420)?
+        let image = linux.Image.single(linux.Config { user: "app" }, tar.finish())
+        image.tags = ["test:latest"]
+        store.put(image)?
+        let first = store.for_run(image, "/")?
+        let hit = store.read_prepared(image)?
+        assert hit.bytes == first.bytes && hit.accounts.passwd == first.accounts.passwd
+        let overridden = store.for_run(image, "/other")?
+        assert overridden.bytes != first.bytes && store.read_prepared(image)?.bytes == first.bytes
+        let path = store.prepared_path(image.config.info.id)
+        write_text("$path.files", "damaged")?
+        assert store.for_run(image, "/")?.bytes == first.bytes
+        write_text("$path.json", "[]")?
+        assert store.for_run(image, "/")?.accounts.passwd == first.accounts.passwd
+        let wrong = image.clone()
+        wrong.layers[0].info.id = linux.hash_text("different manifest")
+        let rejected = try { let _ = store.read_prepared(wrong)?; false } catch { _ => true }
+        assert rejected
+        store.delete("test")?
+        assert !exists("$path.json") && !exists("$path.files")
+    }
+}

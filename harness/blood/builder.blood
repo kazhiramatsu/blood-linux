@@ -52,7 +52,8 @@ priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, e
         let snapshot = bounded(path, 536870912)?
         return tree.changes(snapshot) catch { e => fail runtime_error(e) }
     }
-    let c = t.image_machine(tmp, image, cmd)?
+    let tree = prepare_image(image, cmd.dir)?
+    let c = t.image_tree(tmp, tree, Resources {})?
     defer c.close()
     trace.push(" ---> Running in ${linux.hash_text(tmp)[7..19]}")
     let done = c.exec(cmd)?
@@ -66,7 +67,7 @@ priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, e
         timeout_ms: 120000, max_output: 536870912
     }) catch { e => fail runtime_error(e) }
     if snapshot.status() != 0 { fail Failure { message: "cannot collect the RUN filesystem (exit ${snapshot.status()})" } }
-    c.tree.changes(snapshot.stdout) catch { e => fail runtime_error(e) }
+    tree.changes(snapshot.stdout) catch { e => fail runtime_error(e) }
 }
 
 priv fn Builder.copy_layer(b: Builder, step: linux.Instruction, vars: Vec<str>, ctx: Context) -> Vec<u8> fails { Failure } {
