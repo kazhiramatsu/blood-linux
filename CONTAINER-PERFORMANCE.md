@@ -12,7 +12,7 @@ A measured reference for the 11 operations is [`98237c4`](https://github.com/kaz
 | arm64 against Docker 28.0.4 | Seven wins. The four losses below give both `native.worst` and `container.worst` a ratio of 2.753. | Start with `initdb`, then verify both sockets with the normal KPI job. |
 | [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52851378411/job/163610618156) against go-linux | All 11 operations won. Import was closest at 0.563. No native Docker series or user instruction counters. | Select `ubuntu-24.04`. Repeat a pair if the host does not expose counters. |
 | Both hosts against unkernel and go-linux | All six machine workloads won against both on both hosts. The interpreter mean against unkernel missed on arm64 (0.63) and x86-64 (0.82). | Use `interpreter` for the translated kernel and `workloads` for the guest JIT. File and SHA-256 had the largest x86-64 JIT ratios against unkernel at 0.54 and 0.41. |
-| Startup | The arm64 snapshot ratio missed at 2.60. Boot time missed on x86-64 at 24.14 ms. | Use `snapshots` for the restored shell. Check ordinary boot separately in each KPI report. |
+| Startup | The arm64 snapshot ratio missed at 2.60. Boot time missed on x86-64 at 24.14 ms. | Use `snapshots` for the restored shell. Use `boots` to check the first and repeated boot separately. |
 
 | arm64 operation | blood-linux ms | Native Docker ms | Ratio |
 |---|---:|---:|---:|
@@ -90,6 +90,7 @@ gh run view RUN_ID --log | grep 'container:'
 | `workloads` | Compare the six standard machine workloads on seven independent machines per revision. Verify all three rounds in each VM and compare the fastest round. Instruction counts cover the full machine lifetime. |
 | `jit` | Run `workloads` and `initdb` together. This covers six machine workloads, then 11 cold databases and 55 fresh reconnects per revision. |
 | `interpreter` | Run the same six workloads with the guest JIT disabled. Check one round per VM, seven VMs per workload. |
+| `boots` | Pair 31 first boots and 61 boots with saved translations. Each revision primes its own file. Time to the same first shell reply as the KPI, count instructions through shutdown. |
 | `snapshots` | Compare four sets of 200 shell restores with native sh. Collect instruction counts separately from 60 more restores per revision. |
 
 A socket profile opens counters **before** spawning both daemons. Counts include the client, the two process trees and the idle peer. The native Docker KPI intentionally omits client-only instruction counts. A measured improvement should have a paired run, revision IDs, trial count, time and instructions in the commit. If counters are unavailable, repeat on a fresh runner. Confirm the full test workflow before merging. Keep regressions and cold costs visible.
