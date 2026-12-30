@@ -63,11 +63,18 @@ priv fn last_digest(move data: std.ReadMap) -> (std.ReadMap, str) {
     (move data, move value)
 }
 
-priv fn Prepared.tail_map(p: Prepared) -> Option<std.ReadMap> needs { std.os.Libc } {
+priv fn Prepared.tail_worker(p: Prepared) -> Option<std.sys.Thread<(std.ReadMap, str)>> needs { std.os.Libc, std.sys.Threads } {
     let start = first_part(p.bytes.len())
     if start == p.bytes.len() { return .None }
     let .Some(fd) = p.file else { return .None }
-    .Some(std.os.mmap_ro_fd_at(fd.borrow(), start, p.bytes.len() - start) catch { _ => return .None })
+    let data = std.os.mmap_ro_fd_at(fd.borrow(), start, p.bytes.len() - start) catch { _ => return .None }
+    match std.sys.Thread.spawn(move data, last_digest) {
+        .Ok(worker) => .Some(move worker)
+        .Err(failed) => {
+            std.ReadMap.close(move failed.arg) catch { _ => () }
+            .None
+        }
+    }
 }
 
 priv fn Prepared.tail_digest(p: Prepared) -> str {
@@ -82,33 +89,22 @@ priv fn Store.check_layers(s: Store, layers: [linux.Descriptor]) needs { Machine
 
 priv fn Store.check_prepared(s: Store, move p: Prepared, manifest: str, expected: str, layers: [linux.Descriptor]) -> Prepared needs { Machine, std.os.Libc } fails { Failure } {
     let error: Option<Failure> = .None
-    let pending = p.tail_map()
-    let (ready, first, last) = if move pending is .Some(tail) {
-        let a = std.sys.Thread.spawn(move p, first_digest)
-        let b = std.sys.Thread.spawn(move tail, last_digest)
+    // Each worker owns its mapping. The extra mapping refers to the
+    // same open file even if the path is replaced before either join.
+    let tail_job = p.tail_worker()
+    let (ready, first) = if layers.is_empty() { first_digest(move p) } else {
+        let pending = std.sys.Thread.spawn(move p, first_digest)
         s.check_layers(layers) catch { e => error = .Some(e) }
-        let (prepared, head) = match move a {
+        match move pending {
             .Ok(worker) => std.sys.Thread.join(move worker)
             .Err(failed) => first_digest(move failed.arg)
         }
-        let (mapping, end) = match move b {
-            .Ok(worker) => std.sys.Thread.join(move worker)
-            .Err(failed) => last_digest(move failed.arg)
-        }
-        std.ReadMap.close(move mapping) catch { _ => () }
-        (move prepared, move head, move end)
-    } else {
-        let (prepared, head) = if layers.is_empty() { first_digest(move p) } else {
-            let a = std.sys.Thread.spawn(move p, first_digest)
-            s.check_layers(layers) catch { e => error = .Some(e) }
-            match move a {
-                .Ok(worker) => std.sys.Thread.join(move worker)
-                .Err(failed) => first_digest(move failed.arg)
-            }
-        }
-        let end = prepared.tail_digest()
-        (move prepared, move head, move end)
     }
+    let last = if move tail_job is .Some(job) {
+        let (mapping, end) = std.sys.Thread.join(move job)
+        std.ReadMap.close(move mapping) catch { _ => () }
+        end
+    } else { ready.tail_digest() }
     let seal = ready.seal(manifest, first, last)
     if error is .Some(e) { Prepared.close(move ready); fail e }
     if seal != expected { Prepared.close(move ready); fail bad("prepared image mismatch") }
@@ -138,7 +134,8 @@ priv fn Store.remember(s: Store, image: linux.Image, p: Prepared) needs { Machin
     if p.bytes.len() > 536870912 { return }
     let path = s.prepared_path(image.config.info.id)
     make_dir("${s.root}/prepared-v1")?
-    let fields: Vec<str> = [p.seal(image.manifest_json(), linux.digest(p.bytes.view_of()[0..first_part(p.bytes.len())]), p.tail_digest()), "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone()]
+    let first = linux.digest(p.bytes.view_of()[0..first_part(p.bytes.len())])
+    let fields: Vec<str> = [p.seal(image.manifest_json(), first, p.tail_digest()), "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone()]
     atomic("$path.files", p.bytes.view_of())?
     atomic("$path.json", std.bytes.of_str(std.json.encode(fields)))?
 }
