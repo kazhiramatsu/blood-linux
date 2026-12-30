@@ -430,7 +430,7 @@ priv fn profile_initdb(t: Tools, base: str, revs: [Revision]) needs { Machine, s
             let machine = if j == 0 { before } else { t }
             let begin = hw.read().instructions
             let start = std.perf.now_ns()
-            machine.database_once(revs[j].store, "profile-postgres", 27632 + 2*i + j, mut pg[j], true)?
+            machine.database_once(revs[j].store, "profile-postgres", 27632 + 2*i + j, mut pg[j], .Timed)?
             whole[j].ms.push(elapsed_ms(start))
             if delta(begin, hw.read().instructions) is .Some(n) { whole[j].instructions.push(n) }
         }
