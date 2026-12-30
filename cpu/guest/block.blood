@@ -445,6 +445,22 @@ fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
     part(mut p, mut b, GO, to, b.done, 0, 0)
 }
 
+/// No slot lives at word one. This marker keeps the unaligned case
+/// out of line for these indexed TLB hits.
+priv const INDEXED_ALIGNED: u32 = 1
+
+priv fn check_span(mut c: [u32], mut o: Out, size: u32) {
+    if size > 1 {
+        // Adjacent pages can have the same index. A negative offset
+        // must not wrap into the page when we add the last byte.
+        // BIC leaves offsets below 4096 alone. For larger offsets it
+        // keeps the top set bit and prevents carry out of bit 63.
+        put(mut c, mut o, 0x8a600000 | T1 << 16 | 12 << 10 | T1 << 5 | T1) // bic T1, T1, T1, lsr #12
+        add_number(mut c, mut o, T1, T1, (size - 1).to_i64())
+    }
+    put(mut c, mut o, 0xd34cfc00 | T1 << 5 | T1)
+}
+
 /// Finds the page of the guest's address in `va`: T2 is then what to add to it. T1 is lost.
 /// Most accesses need the page they needed last, so each has a slot that remembers where that is in the TLB. Then the
 /// processor need not know the address to get there, and goes on with a guess while it computes one from the other.
@@ -479,15 +495,11 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
         put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
         put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
         sub(mut c, mut b.o, T1, va, T1)
-        if size > 1 {
-            // Adjacent pages can have the same index. A negative offset
-            // must not wrap into the page when we add the last byte.
-            // BIC leaves offsets below 4096 alone. For larger offsets it
-            // keeps the top set bit and prevents carry out of bit 63.
-            put(mut c, mut b.o, 0x8a600000 | T1 << 16 | 12 << 10 | T1 << 5 | T1) // bic T1, T1, T1, lsr #12
-            add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64())
-        }
-        put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
+        if !busy && size > 1 && size <= 8 && masked {
+            // Keep the unmasked displacement for a misaligned hit.
+            put(mut c, mut b.o, 0x92400000 | 52 << 16 | (51 + size.trailing_zeros()) << 10 | T1 << 5 | RUN)
+            slot = INDEXED_ALIGNED
+        } else { check_span(mut c, mut b.o, size) }
     } else if size == 1 {
         // A byte cannot cross a page. Cache its translation without
         // a dependent TLB lookup. A zeroed pair cannot match the
@@ -516,7 +528,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
             put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
         }
     }
-    put(mut c, mut b.o, 0xb5000000 | T1)
+    put(mut c, mut b.o, 0xb5000000 | (if slot == INDEXED_ALIGNED { RUN } else { T1 }))
     part(mut p, mut b, if writes { MISS_WRITE } else { MISS_READ }, b.pc, b.done, va, size | slot << 16)
 }
 
@@ -1142,6 +1154,12 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         MISS_READ | MISS_WRITE => {
             let va = p[at + PART_REGISTER]
             let slot = p[at + PART_SIZE] >> 16
+            if slot == INDEXED_ALIGNED {
+                check_span(mut c, mut b.o, p[at + PART_SIZE] & 4095)
+                put(mut c, mut b.o, 0xb4000000 | T1)
+                let _within = aim(mut c, b.o.at - 1, from + 1)
+                slot = 0
+            }
             let direct = slot >= SLOTS / 8 && slot < SLOTS / 8 + DIRECT_WORDS
             if direct || slot == STACK_PAIR / 8 || slot == STACK_PAIR / 8 + 1 {
                 // Populate the fast pair only after checking the primary
