@@ -103,16 +103,27 @@ fn now() -> u64 { std.perf.now_ns() / 1_000_000 }
 priv fn greeted(fd: std.os.Fd, until: u64) -> bool needs { std.os.Libc } fails { Error } {
     let request = std.bytes.of_str("CONNECT 1022\n")
     if (std.os.send(fd, request) ?? 0) != request.len() { return false }
-    let line = ""
-    while line.len() < 32 && now() < until {
+    // The session service waits for OPEN before sending its first frame.
+    // The only bytes it can send now are the vsock greeting.
+    let reply: [u8; 32] = [0u8; 32]
+    let n = 0u64
+    while n < 32 && now() < until {
         let p = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
         if poll(mut p, 1, 10)? == 0 { continue }
-        let one: [u8; 1] = [0]
-        if (std.os.recv(fd, mut one) ?? 0) != 1 { return false }
-        if one[0] == 10 { return line.starts_with("OK ") }
-        line.push(std.text.from_utf8_lossy(one))
+        let got = std.os.recv(fd, mut reply[n..32]) catch {
+            e => { if e.code == std.os.EINTR || e.code == std.os.EAGAIN { continue }; return false }
+        }
+        if got == 0 { return false }
+        n += got
+        if reply[n - 1] == 10 { return greeting(reply[0..n]) }
     }
     false
+}
+
+priv fn greeting(line: [u8]) -> bool {
+    if line.len() < 5 || line[0] != 'O' || line[1] != 'K' || line[2] != ' ' || line[line.len() - 1] != 10 { return false }
+    for i in 3..line.len() - 1 { if line[i] < '0' || line[i] > '9' { return false } }
+    true
 }
 
 fn Machine.connect(m: Machine, wait_ms: u64) -> std.os.Fd needs { std.os.Libc } fails { Error } {
@@ -358,5 +369,12 @@ test "a closed input pipe after OPEN can still have an exit status to read" {
         std.os.write_all(peer, answer)?
         let got = transfer(client, Command { args: ["true"], timeout_ms: 1000 }, [])?
         assert got.status() == 19 && got.stdout == std.bytes.of_str("ready\n")
+    }
+}
+
+test "a session starts only after a complete vsock port number" {
+    assert greeting(std.bytes.of_str("OK 1\n")) && greeting(std.bytes.of_str("OK 4294967295\n"))
+    for line in ["", "OK ", "OK \n", "OK 123", "OK text\n", "BAD 1\n", "OK 1\n2\n"] {
+        assert !greeting(std.bytes.of_str(line))
     }
 }
