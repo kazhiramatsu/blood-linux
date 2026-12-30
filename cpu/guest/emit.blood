@@ -54,6 +54,8 @@ const NOBODYS: u32 = 504
 /// For each access in the code, as long as there are enough: the address of the TLB's pair that it needed last.
 const SLOTS: u32 = 512
 const SLOT_COUNT: u32 = 4000
+/// On ARM, reserve the first 64 sets of four words for byte accesses.
+/// Each set holds a read pair and a write pair. Other accesses use pointers.
 const DIRECT_WORDS: u32 = 256
 /// Two checked mappings for aligned stack accesses, one for each direction.
 /// Each holds a guest page number and its host displacement.

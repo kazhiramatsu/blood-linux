@@ -149,9 +149,11 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
     empty_jumps(mut s)
 }
 
-/// Makes the first `count` slots lead somewhere.
+/// Initialize the pointer slots through `count`. ARM byte entries
+/// start empty on both a new machine and a restored one.
 priv fn ready_slots(mut s: [u64], count: u64) {
-    let start = if unit(s) == 1 && s[SLOTS_READY] < DIRECT_WORDS.to_u64() { DIRECT_WORDS.to_u64() } else { s[SLOTS_READY] }
+    let start = s[SLOTS_READY]
+    if unit(s) == 4 && start < DIRECT_WORDS.to_u64() { start = DIRECT_WORDS.to_u64() }
     if count <= start { return }
     for i in start..count { s[(SLOTS / 8).to_u64() + i] = s[ITSELF / 8] + TLB.to_u64() + (i & 1) * 16 }
     s[SLOTS_READY] = count
@@ -163,9 +165,6 @@ priv fn ready_slots(mut s: [u64], count: u64) {
 /// The TLB and the table of jumps are 0 here, and entries for the address 0 are only right in the place that belongs to it. So
 /// these are the only ones to empty.
 @export("wasm2blood_cpu_empty") pub fn empty(mut s: [u64]) {
-    if unit(s) == 1 {
-        for i in 0u64..DIRECT_WORDS.to_u64() / 2 { empty_pair(mut s, (SLOTS / 8).to_u64() + i * 2) }
-    }
     empty_pair(mut s, STACK_PAIR.to_u64() / 8)
     empty_pair(mut s, STACK_PAIR.to_u64() / 8 + 2)
     for page in [0u64, TLB_SECOND] {
@@ -223,10 +222,13 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
     let count = s[CHANGED]
     if count == 0 { return }
     s[CHANGED] = 0
-    // A remap or permission change can affect either stack mapping.
-    if unit(s) == 1 {
-        for i in 0u64..DIRECT_WORDS.to_u64() / 2 { empty_pair(mut s, (SLOTS / 8).to_u64() + i * 2) }
+    // Direct entries hold a copy of the mapping. A TLB flush alone
+    // cannot invalidate the copy when a guest changes permissions.
+    if unit(s) == 4 {
+        let start = (SLOTS / 8).to_u64()
+        std.slice.fill(mut s[start..start + DIRECT_WORDS.to_u64()], 0u64)
     }
+    // A remap or permission change can affect either stack mapping.
     empty_pair(mut s, STACK_PAIR.to_u64() / 8)
     empty_pair(mut s, STACK_PAIR.to_u64() / 8 + 2)
     if count > CHANGES_MOST {

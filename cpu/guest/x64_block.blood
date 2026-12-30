@@ -254,11 +254,25 @@ fn go_anywhere(mut c: [u32], mut p: [u32], mut b: guest.Block) {
     jump_to(mut c, mut b.o, state_by(T1, 3, guest.JUMPS + 8))
 }
 
+/// A low fixed address fits the signed immediate of a memory compare.
+/// A miss still needs the full address in T0 and the index in T1.
+priv fn go_fixed(mut c: [u32], mut p: [u32], mut b: guest.Block, pc: u64) {
+    if pc > 0x7fffffff {
+        number(mut c, mut b.o, T0, pc)
+        go_anywhere(mut c, mut p, mut b)
+        return
+    }
+    let entry = guest.JUMPS + (pc & JUMP_MASK.to_u64()).to_u32() * 8
+    with_number(mut c, mut b.o, CMP, true, state(entry), pc.to_i64())
+    let _at = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+    part(mut p, mut b, guest.MISSING, pc, b.done, T0, 0, entry)
+    jump_to(mut c, mut b.o, state(entry + 8))
+}
+
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
-        number(mut c, mut b.o, T0, to)
-        go_anywhere(mut c, mut p, mut b)
+        go_fixed(mut c, mut p, mut b, to)
         return guest.ENDED
     }
     let there = guest.start_of(p, b, to)
@@ -290,15 +304,14 @@ fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: 
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let half: u32 = if writes { 1 } else { 0 }
-    if from == SP || size == 1 {
+    if from == SP {
         // Within a group of 16 aligned bytes only the page tag
         // matters. Check both ends of every wider interval.
-        let key = ((b.pc >> 2 ^ b.pc >> 12) & (guest.DIRECT_WORDS / 4 - 1).to_u64()).to_u32()
-        slot = if from == SP { guest.STACK_PAIR / 8 } else { guest.SLOTS / 8 + key * 4 }
-        let pair = slot * 8 + half * 16
-        if n == 0 { copy_to(mut c, mut b.o, T1, from) }
-        else { ins(mut c, mut b.o, LEA, true, T1, near(from, n)) }
-        if size == 1 || from == SP && (n & 15) + size.to_i64() <= 16 {
+        let pair = guest.STACK_PAIR + half * 16
+        if n == 0 { copy_to(mut c, mut b.o, T1, SP) }
+        else { ins(mut c, mut b.o, LEA, true, T1, near(SP, n)) }
+        slot = guest.STACK_PAIR / 8
+        if (n & 15) + size.to_i64() <= 16 {
             with_number(mut c, mut b.o, AND, true, reg(T1), -4096)
             ins(mut c, mut b.o, CMP, true, T1, state(pair))
             let _miss = jump_if(mut c, mut b.o, NOT_ZERO, 0)
@@ -309,7 +322,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: 
         }
         part(mut p, mut b, if writes { guest.MISS_WRITE } else { guest.MISS_READ }, b.pc, b.done, from, n, size | slot << 16)
         load(mut c, mut b.o, to, pair + 8)
-        if !split { ins(mut c, mut b.o, LEA, true, to, sum(to, from, 0, n)) }
+        if !split { ins(mut c, mut b.o, LEA, true, to, sum(to, SP, 0, n)) }
         return
     }
     if n == 0 { copy_to(mut c, mut b.o, to, from) } else { ins(mut c, mut b.o, LEA, true, to, near(from, n)) }
@@ -318,7 +331,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: 
         ins(mut c, mut b.o, LEA, true, T1, state_by(T1, 0, guest.TLB + half * 16))
     } else {
         let k = b.slot + ((b.slot ^ half) & 1)
-        if k < guest.DIRECT_WORDS || k >= guest.SLOT_COUNT { k = guest.DIRECT_WORDS + half }
+        if k >= guest.SLOT_COUNT { k = half }
         b.slot = k + 1
         slot = guest.SLOTS / 8 + k
         load(mut c, mut b.o, T1, slot * 8)
@@ -886,11 +899,16 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
     match why {
         guest.GO => {
             if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, guest.LOOKUP.to_u64() | (from + 1) << 32) } else {
-                number(mut c, mut b.o, T0, pc)
-                go_anywhere(mut c, mut p, mut b)
+                go_fixed(mut c, mut p, mut b, pc)
             }
         }
-        guest.MISSING => { let _at = jump(mut c, mut b.o, b.common.second) }
+        guest.MISSING => {
+            if p[at + guest.PART_SIZE] != 0 {
+                number(mut c, mut b.o, T0, pc)
+                number(mut c, mut b.o, T1, pc & JUMP_MASK.to_u64())
+            }
+            let _at = jump(mut c, mut b.o, b.common.second)
+        }
         guest.VECTORS_NEEDED => {
             // T2 is where to go on.
             place_of(mut c, mut b.o, T2, from + 4)
@@ -905,7 +923,7 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
                 va = T0
             }
             let slot = p[at + guest.PART_SIZE] >> 16
-            if slot == guest.STACK_PAIR / 8 || slot >= guest.SLOTS / 8 && slot < guest.SLOTS / 8 + guest.DIRECT_WORDS {
+            if slot == guest.STACK_PAIR / 8 {
                 let half: u32 = if why == guest.MISS_WRITE { 16 } else { 0 }
                 place(mut c, mut b.o, T1, va)
                 copy_to(mut c, mut b.o, T2, va)
@@ -914,9 +932,9 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
                 with_number(mut c, mut b.o, CMP, true, reg(T2), 4096 - size.to_i64())
                 let miss = jump_if(mut c, mut b.o, ABOVE, 0)
                 ins(mut c, mut b.o, MOV, true, T2, state_by(T1, 0, guest.TLB + half))
-                store(mut c, mut b.o, T2, slot * 8 + half)
+                store(mut c, mut b.o, T2, guest.STACK_PAIR + half)
                 ins(mut c, mut b.o, MOV, true, T2, state_by(T1, 0, guest.TLB + half + 8))
-                store(mut c, mut b.o, T2, slot * 8 + half + 8)
+                store(mut c, mut b.o, T2, guest.STACK_PAIR + half + 8)
                 let _again = jump(mut c, mut b.o, back)
                 aim(mut c, miss, b.o.at)
                 slot = 0
