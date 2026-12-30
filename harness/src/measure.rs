@@ -4,7 +4,17 @@ use crate::{
     Result, check, fail, process,
     tools::{Tools, run},
 };
-use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::Path, process::Command};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    os::unix::fs::MetadataExt,
+    path::Path,
+    process::{Command, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 /// `group.engine.name.what` and its value.
 pub type Results = BTreeMap<String, f64>;
@@ -149,9 +159,49 @@ pub fn boots(tools: &Tools, results: &mut Results) -> Result<()> {
             }
         }
     }
+    if let Err(e) = unfinished_lines(tools) {
+        eprintln!("{e}");
+        failed += 1;
+    }
     println!("boots: {failed} of {BOOTS} failed");
     results.insert("boots.failed".into(), f64::from(failed));
     Ok(())
+}
+
+/// The machine keeps output back until a line is complete, but not while someone waits for it: what is typed shows before the line
+/// ends, and so does what a program writes before it sleeps.
+fn unfinished_lines(tools: &Tools) -> Result<()> {
+    let mut child = machine(tools).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let (mut input, mut output) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let (send, parts) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        while let Ok(n @ 1..) = output.read(&mut buffer) {
+            if send.send(buffer[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let (mut seen, mut from, mut late) = (String::new(), 0, None);
+    'steps: for (typed, answer) in
+        [("\nprintf 'half''way'; read -r line; echo \"$line\"\n", "halfway"), ("typed", "typed"), ("\necho 'the ''end'\n", "the end")]
+    {
+        input.write_all(typed.as_bytes())?;
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !seen[from..].contains(answer) {
+            match parts.recv_timeout(limit.saturating_duration_since(Instant::now())) {
+                Ok(part) => seen += &String::from_utf8_lossy(&part),
+                Err(_) => {
+                    late = Some(answer);
+                    break 'steps;
+                }
+            }
+        }
+        from = seen.len();
+    }
+    child.kill()?;
+    child.wait()?;
+    late.map_or(Ok(()), |answer| fail(format!("a machine kept \"{answer}\" back:\n{seen}")))
 }
 
 /// Writes a snapshot of a machine whose shell waits for its first command.

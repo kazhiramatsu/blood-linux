@@ -128,24 +128,43 @@ int32_t wasm2blood_random_get(uint8_t *m, size_t len, uint32_t buf, uint32_t n) 
     return OK;
 }
 
+static void put_out(int fd, const uint8_t *p, size_t left) {
+    while (left) {
+        ssize_t w = write(fd, p, left);
+        if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; break; }
+        p += w;
+        left -= (size_t)w;
+    }
+}
+
+// The kernel echoes its input byte by byte, and every write wakes who reads it, which takes longer than all that the kernel does for
+// the line. So output waits here until its line is complete, a program goes on, or the kernel has nothing to do.
+static uint8_t line[256];
+static uint32_t held;
+void wasm2blood_flush_output(void) {
+    if (!held) return;
+    put_out(1, line, held);
+    held = 0;
+}
+
 int32_t wasm2blood_fd_write(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, uint32_t n, uint32_t written) {
     if (fd != 1 && fd != 2) return BADF;
     wasm2blood_stamp("output");
     uint32_t total = 0;
     for (uint32_t i = 0; i < n; i++) {
         const uint8_t *p = m + get32(m + iovs + 8 * i);
-        uint32_t left = get32(m + iovs + 8 * i + 4);
-        total += left;
+        uint32_t size = get32(m + iovs + 8 * i + 4);
+        if (!size) continue;
+        total += size;
         uint64_t since = wasm2blood_timing() ? wasm2blood_now() : 0;
-        const uint8_t *text = p;
-        uint32_t size = left;
-        while (left) {
-            ssize_t w = write(fd, p, left);
-            if (w < 0) { if (errno == EINTR || errno == EAGAIN) continue; break; }
-            p += w;
-            left -= (uint32_t)w;
+        if (fd != 1 || size > sizeof line - held) wasm2blood_flush_output();
+        if (fd != 1 || size > sizeof line) put_out(fd, p, size);
+        else {
+            memcpy(line + held, p, size);
+            held += size;
+            if (p[size - 1] == '\n') wasm2blood_flush_output();
         }
-        if (since) wasm2blood_event("write", since, 0, text, size);
+        if (since) wasm2blood_event("write", since, 0, p, size);
     }
     put32(m + written, total);
     if (wasm2blood_watching && total) wasm2blood_output();
@@ -272,6 +291,7 @@ int32_t wasm2blood_poll_oneoff(uint8_t *m, size_t len, uint32_t in, uint32_t out
         if (s[8] == 1 && get32(s + 16) == 0) input = 1;
     }
     uint32_t found = ready(m, in, out, n, deadlines, &wait);
+    if (!found) wasm2blood_flush_output();
     if (!found && input_ended && wait > 1000000 && wasm2blood_learning()) wasm2blood_learn();
     if (!found && input_ended && wait > 20000000 && wasm2blood_ask_snapshot(m)) found = 0;
     else if (!found) {
@@ -289,6 +309,7 @@ int32_t wasm2blood_poll_oneoff(uint8_t *m, size_t len, uint32_t in, uint32_t out
 }
 
 void wasm2blood_proc_exit(int32_t code) {
+    wasm2blood_flush_output();
     if (wasm2blood_learning()) wasm2blood_learn();
     wasm2blood_leave_code();
     wasm2blood_stamps();

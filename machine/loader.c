@@ -15,7 +15,7 @@ int wasm2blood_timing(void);
 uint64_t wasm2blood_now(void);
 void wasm2blood_guest_begin(uint8_t *m);
 extern int wasm2blood_watching;
-void wasm2blood_called(uint64_t call);
+void wasm2blood_called(uint64_t call), wasm2blood_flush_output(void);
 static run_t *run;
 static int (*flush)(uint64_t from, uint64_t to);
 static uint64_t (*save)(int f, uint64_t at);
@@ -53,6 +53,7 @@ uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint
         wasm2blood_stamp("translator");
         began = 1;
     }
+    wasm2blood_flush_output();
     if (!wasm2blood_timing() && !wasm2blood_watching) return run(m, mn, g, cpu, regs);
     // Why the guest's program stopped, and its registers x8 and x0 to x2: which system call it makes.
     uint64_t since = wasm2blood_timing() ? wasm2blood_now() : 0, *x = (uint64_t *)(m + regs);
