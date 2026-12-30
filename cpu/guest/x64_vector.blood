@@ -1179,7 +1179,7 @@ priv fn one_lane(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 
     let size = guest.bits(w, 22, 2)
     let upper = guest.bits(w, 29, 1)
     if guest.bits(w, 21, 1) == 0 {
-        if guest.bits(w, 10, 2) != 1 { return guest.NOT_DONE } // SHA
+        if guest.bits(w, 10, 2) != 1 { return hash_three(mut c, mut b, w) }
         let lane = guest.bits(w, 16, 5)
         let each = lane.trailing_zeros()
         lane_to(mut c, mut b, rn, each, lane >> (each + 1) << each)
@@ -1208,6 +1208,7 @@ priv fn one_lane(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 
         vector_give(mut c, mut b, rd, X0, false)
         return guest.ON
     }
+    if guest.bits(w, 17, 4) == 4 { return hash_two(mut c, mut b, w) }
     let n = vector_value(mut c, mut b, rn, X1)
     let code = guest.bits(w, 12, 5)
     match guest.bits(w, 17, 4) {

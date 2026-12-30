@@ -391,7 +391,7 @@ fn common(mut c: [u32]) -> guest.Common {
     ins(mut c, mut o, MOV_TO, false, T0, state(CONTROL_NOW))
     ins(mut c, mut o, 0x1ae, false, 2, state(CONTROL_NOW))
     aim(mut c, skip, o.at)
-    bytes(mut c, mut o, 0x77f8c5, 3) // vzeroupper
+    forget_upper_halves(mut c, mut o)
     for i in 0u64..6u64 { pop(mut c, mut o, KEPT[5 - i]) }
     bytes(mut c, mut o, 0xc3, 1)
     // Loads the vector registers, then goes to T2.
@@ -419,7 +419,13 @@ priv fn move_vectors(mut c: [u32], mut o: guest.Out, in: bool) {
         vex(mut c, mut o, MOVUPS, false, true, 0, 0, if in { there } else { here }, 0)
         vex(mut c, mut o, MOVUPS_TO, false, true, 0, 0, if in { here } else { there }, 0)
     }
+    if in { forget_upper_halves(mut c, mut o) }
 }
+
+/// Clears the upper halves of the vector registers. As long as one has something there, some processors need a hundred cycles for each change
+/// between new and old vector instructions, and those for SHA exist only as old ones.
+priv fn forget_upper_halves(mut c: [u32], mut o: guest.Out) { bytes(mut c, mut o, 0x77f8c5, 3) } // vzeroupper
+
 /// The guest's v0 to v7 are the host's xmm8 to xmm15. The others stay in the state.
 const VECTOR_HOME: u32 = 8
 
@@ -557,6 +563,7 @@ priv fn walk_tables(mut c: [u32], mut o: guest.Out, writes: bool) -> u64 {
     vex(mut c, mut o, MOVUPS, false, true, 1, 0, state_by(T1, 0, guest.TLB), 0)
     vex(mut c, mut o, MOVUPS_TO, false, true, 0, 0, state_by(T1, 0, guest.TLB), 0)
     vex(mut c, mut o, MOVUPS_TO, false, true, 1, 0, state_by(first, 0, guest.TLB), 0)
+    forget_upper_halves(mut c, mut o)
     let there = jump(mut c, mut o, 0)
     aim(mut c, absent, o.at)
     // What is in the first place moves, if there is something.
@@ -566,6 +573,7 @@ priv fn walk_tables(mut c: [u32], mut o: guest.Out, writes: bool) -> u64 {
     let nothing = jump_if(mut c, mut o, NOT_ZERO, 0)
     vex(mut c, mut o, MOVUPS, false, true, 0, 0, state_by(first, 0, guest.TLB), 0)
     vex(mut c, mut o, MOVUPS_TO, false, true, 0, 0, state_by(T1, 0, guest.TLB), 0)
+    forget_upper_halves(mut c, mut o)
     note_entry(mut c, mut o, T1)
     aim(mut c, nothing, o.at)
     load(mut c, mut o, T0, guest.ROOT)

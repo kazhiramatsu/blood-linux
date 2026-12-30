@@ -1,0 +1,90 @@
+/// The guest's instructions for SHA-1 and SHA-256, for an x86-64 processor that has some of its own.
+namespace guest.x64
+
+const PSHUFD: u32 = 0x570
+const SHUFPS: u32 = 0x1c6
+const PALIGNR: u32 = 0x70f
+
+/// x with each lane of 32 bits turned to the left by `n`. X4 and X5 are lost, and d is not one of them.
+priv fn turned(mut c: [u32], mut b: guest.Block, d: u32, x: u32, n: u32) {
+    shift_lanes(mut c, mut b, SHIFT_LEFT, 2, X4, x, n)
+    shift_lanes(mut c, mut b, SHIFT_RIGHT, 2, X5, x, 32 - n)
+    op3(mut c, mut b, POR, d, X4, reg(X5))
+}
+
+/// SHA1C, SHA1P, SHA1M, SHA1SU0, SHA256H, SHA256H2 and SHA256SU1. The host's instructions have no form with three operands.
+fn hash_three(mut c: [u32], mut b: guest.Block, w: u32) -> u32 {
+    let rd = guest.bits(w, 0, 5)
+    let code = guest.bits(w, 12, 3)
+    let d = vector_value(mut c, mut b, rd, X1)
+    let n = vector_value(mut c, mut b, guest.bits(w, 5, 5), X2)
+    let m = vector_value(mut c, mut b, guest.bits(w, 16, 5), X3)
+    match code {
+        0 | 1 | 2 => {
+            // Four rounds. The host has the words the other way round, wants the fifth one with the first word of the message, and adds the
+            // constant itself, which the guest has done already.
+            op3_with(mut c, mut b, PSHUFD, false, X4, 0, reg(d), 0x1b)
+            op3_with(mut c, mut b, PSHUFD, false, X5, 0, reg(m), 0x1b)
+            splat(mut c, mut b, X0, match code { 0 => 0x5a8279995a827999, 1 => 0x6ed9eba16ed9eba1, _ => 0x8f1bbcdc8f1bbcdc })
+            op3(mut c, mut b, PSUB[2], X5, X5, reg(X0))
+            op3_with(mut c, mut b, 0x573, false, 7, X0, reg(n), 12)
+            op3(mut c, mut b, PADD[2], X5, X5, reg(X0))
+            long(mut c, mut b.o, 0x3cc, false, X4, reg(X5), 1)
+            bytes(mut c, mut b.o, code.to_u64(), 1)
+            op3_with(mut c, mut b, PSHUFD, false, X0, 0, reg(X4), 0x1b)
+        }
+        3 => {
+            op3_with(mut c, mut b, PALIGNR, false, X0, n, reg(d), 8)
+            op3(mut c, mut b, PXOR, X0, X0, reg(d))
+            op3(mut c, mut b, PXOR, X0, X0, reg(m))
+        }
+        4 | 5 => {
+            // Four rounds, of which the guest wants the first or the second half of the state. The host has them as ABEF and CDGH, and does
+            // two rounds at a time, with what xmm0 has.
+            let first = if code == 4 { d } else { n }
+            let second = if code == 4 { n } else { d }
+            op3_with(mut c, mut b, SHUFPS, false, X4, second, reg(first), 0x11)
+            op3_with(mut c, mut b, SHUFPS, false, X5, second, reg(first), 0xbb)
+            move_vector(mut c, mut b, X0, reg(m))
+            ins(mut c, mut b.o, 0x2cb, false, X5, reg(X4))
+            shift_down(mut c, mut b, X0, X0, 8)
+            ins(mut c, mut b.o, 0x2cb, false, X4, reg(X5))
+            op3_with(mut c, mut b, SHUFPS, false, X0, X4, reg(X5), if code == 4 { 0xbb } else { 0x11 })
+        }
+        _ => {
+            op3_with(mut c, mut b, PALIGNR, false, X0, m, reg(n), 4)
+            op3(mut c, mut b, PADD[2], X0, X0, reg(d))
+            ins(mut c, mut b.o, 0x2cd, false, X0, reg(m))
+        }
+    }
+    vector_give(mut c, mut b, rd, X0, true)
+    guest.ON
+}
+
+/// SHA1H, SHA1SU1 and SHA256SU0.
+fn hash_two(mut c: [u32], mut b: guest.Block, w: u32) -> u32 {
+    let rd = guest.bits(w, 0, 5)
+    let n = vector_value(mut c, mut b, guest.bits(w, 5, 5), X2)
+    match guest.bits(w, 12, 5) {
+        0 => {
+            turned(mut c, mut b, X0, n, 30)
+            scalar_give(mut c, mut b, rd, X0, false)
+            return guest.ON
+        }
+        1 => {
+            // The last word needs the first one that comes out.
+            shift_down(mut c, mut b, X0, n, 4)
+            op3(mut c, mut b, PXOR, X3, X0, vector_home(rd))
+            turned(mut c, mut b, X0, X3, 1)
+            op3_with(mut c, mut b, 0x573, false, 7, X3, reg(X0), 12)
+            turned(mut c, mut b, X3, X3, 1)
+            op3(mut c, mut b, PXOR, X0, X0, reg(X3))
+        }
+        _ => {
+            move_vector(mut c, mut b, X0, vector_home(rd))
+            ins(mut c, mut b.o, 0x2cc, false, X0, reg(n))
+        }
+    }
+    vector_give(mut c, mut b, rd, X0, true)
+    guest.ON
+}

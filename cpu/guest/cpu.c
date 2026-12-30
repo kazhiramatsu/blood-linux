@@ -245,7 +245,8 @@ static uint64_t features(void) {
     if (c >> 27 & 1) __asm__("xgetbv" : "=a"(saves), "=d"(d) : "c"(0)); // The system keeps the whole vector registers.
     int fits = (c >> 28 & c >> 20 & c >> 12 & 1) && (more >> 3 & more >> 5 & more >> 8 & 1) && (own & own >> 5 & 1) && (saves & 6) == 6; // AVX, SSE4.2, FMA; BMI1, AVX2, BMI2; LAHF, LZCNT.
     const char *trust = getenv("LINUX_X64"); // Rosetta runs all this, but does not say so.
-    return fits || (trust && *trust == '1') ? 1 | 2 | 4 | 8 | 16 | (c >> 1 & 1) << 5 | 256 : 0;
+    // PCLMULQDQ and SHA are not part of that. Without the second, the guest's instructions for hashes are the emulator's.
+    return fits || (trust && *trust == '1') ? 1 | 2 | 4 | (more >> 29 & 1) << 3 | 16 | (c >> 1 & 1) << 5 | 256 : 0;
 }
 #else
 static uint64_t features(void) { return 0; }
