@@ -1,0 +1,44 @@
+namespace linux
+
+/// Docker's attach protocol uses an eight-byte stream header outside TTY mode.
+fn multiplex(data: [u8], stderr: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8 + data.len())
+    b.push_byte(if stderr { 2 } else { 1 })
+    b.resize(4, 0)
+    b.push_u32_be(data.len().to_u32())
+    b.push_bytes(data)
+    b.into_vec()
+}
+
+fn relay_log(dir: str, bytes: [u8]) needs { std.os.Libc } fails { Error } {
+    let fd = std.os.open("$dir/log", std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CREAT, 384) catch { e => fail io(e) }
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, bytes) catch { e => fail io(e) }
+}
+
+fn relay_pid(dir: str, pid: u32) needs { std.os.Libc } fails { Error } {
+    std.os.replace_file("$dir/pid", std.bytes.of_str("$pid"), .RenameOnly) catch { e => fail io(e) }
+}
+
+fn relay_input(dir: str, offset: u64, mut bytes: [u8]) -> Option<u64> needs { std.os.Libc } fails { Error } {
+    let eof = std.os.exists("$dir/eof") ?? false
+    let fd = std.os.open("$dir/input", std.os.O_RDONLY, 0) catch { e => fail io(e) }
+    defer std.os.close_quiet(move fd)
+    let n = fd.pread(mut bytes, offset) catch { e => fail io(e) }
+    if n == 0 && !eof { return .None }
+    .Some(n)
+}
+
+fn relay_signal(dir: str) -> Option<str> needs { std.os.Libc } fails { Error } {
+    if !(std.os.exists("$dir/signal") ?? false) { return .None }
+    let b = std.bytes.Bytes.new()
+    std.os.read_file("$dir/signal", mut b) catch { e => fail io(e) }
+    std.os.unlink("$dir/signal") catch { e => fail io(e) }
+    .Some(std.text.from_utf8_lossy(b.view_of()))
+}
+
+test "Docker multiplexed stdout and stderr use network byte order" {
+    assert multiplex([0u8, 1], false) == [1u8, 0, 0, 0, 0, 0, 0, 2, 0, 1]
+    let bytes = multiplex(Vec.zeroed_u8(65537), true)
+    assert bytes[0] == 2 && bytes.len() == 65545 && std.bytes.load_u32_be(bytes, 4) == 65537
+}

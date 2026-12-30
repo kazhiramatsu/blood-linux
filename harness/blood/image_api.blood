@@ -1,0 +1,107 @@
+namespace harness
+
+fn names_of(obj: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if obj is .Object { keys, .. } { for i in 0..keys.len() { names.push(keys[i].clone()) } }
+    names
+}
+
+priv fn build_message(mut output: str, message: str) {
+    output.push("{\"stream\":${std.json.encode("$message\n")}}\n")
+}
+
+fn Engine.build_request(e: Engine, t: Tools, q: Request) needs { Machine, std.os.Libc } fails { Failure } {
+    if !q.param("remote").is_empty() || q.enabled("squash") || q.param("version") == "2" {
+        return api_error(501, "only local Dockerfile builds using the classic builder are supported")?
+    }
+    if !q.param("platform").is_empty() { check_platform(q.param("platform"))? }
+    let ctx = tar_context(q.body, q.param("dockerfile"))?
+    let options = BuildOptions { target: q.param("target"), quiet: true, pull: if q.enabled("pull") { "always" } else { "missing" } }
+    for tag in (q.query.get("t") ?? []) { options.tags.push(ref_of(tag)?.name()) }
+    if !q.param("buildargs").is_empty() {
+        let args = std.json.Value.parse(q.param("buildargs")) catch { _ => fail bad("invalid build arguments") }
+        for key in names_of(args) {
+            if linux.field_of(args, key).as_str() is .Some(value) { options.args.push("$key=$value") }
+        }
+    }
+    let trace: Vec<str> = []
+    let output = ""
+    let built = t.build_trace(e.store, ctx, options, mut trace) catch {
+        Failure { message } => {
+            for line in trace { build_message(mut output, line) }
+            let error = std.json.encode(message)
+            output.push("{\"errorDetail\":{\"message\":$error},\"error\":$error}\n")
+            return reply(200, output)?
+        }
+    }
+    let id = built.config.info.id.clone()
+    if !q.enabled("q") {
+        for line in trace { build_message(mut output, line) }
+        build_message(mut output, "Successfully built ${id[7..19]}")
+        for tag in built.tags { build_message(mut output, "Successfully tagged $tag") }
+    } else { build_message(mut output, id) }
+    output.push("{\"aux\":{\"ID\":\"$id\"}}\n")
+    reply(200, output)?
+}
+
+priv fn with_tag(name: str, tag: str) -> str {
+    if tag.is_empty() { name.clone() } else if linux.valid_digest(tag) { "$name@$tag" } else { "$name:$tag" }
+}
+
+fn Engine.images(e: Engine, q: Request) needs { Machine, std.os.Libc } fails { Failure } {
+    let store = e.store.clone()
+    let path = q.path.clone()
+    if path == "/images/json" && q.method == "GET" {
+        let result: Vec<str> = []
+        let refs = store.refs()?
+        for id in names("${store.root}/manifests") {
+            if !linux.valid_digest(id) { continue }
+            let (_, m) = store.metadata(id)?
+            let size = m.config.size
+            for d in m.layers { size += d.size }
+            let tags: Vec<str> = []
+            for tag in refs.keys() { if refs.lookup(tag) == .Some(id.clone()) { tags.push(tag.clone()) } }
+            tags.sort()
+            result.push("{\"Id\":\"$id\",\"RepoTags\":${std.json.encode(tags)},\"Created\":0,\"Size\":$size,\"SharedSize\":-1,\"Containers\":-1,\"Labels\":{}}")
+        }
+        return reply(200, "[${std.text.join(result, ",")}]")?
+    }
+    if path == "/images/load" && q.method == "POST" {
+        let images = linux.load(q.body) catch { err => fail runtime_error(err) }
+        let response = ""
+        for image in images {
+            store.put(image)?
+            for tag in image.tags { build_message(mut response, "Loaded image: $tag") }
+            if image.tags.is_empty() { build_message(mut response, "Loaded image ID: ${image.config.info.id}") }
+        }
+        return reply(200, response)?
+    }
+    if path == "/images/create" && q.method == "POST" {
+        if q.param("fromImage").is_empty() { return api_error(501, "only registry pulls are supported")? }
+        if !q.param("platform").is_empty() { check_platform(q.param("platform"))? }
+        let name = with_tag(q.param("fromImage"), q.param("tag"))
+        let image = store.pull(name)?
+        return reply(200, "{\"status\":\"Digest: ${image.source}\"}\n{\"status\":${std.json.encode("Status: Downloaded newer image for $name")}}\n")?
+    }
+    let item = path[8..path.len()].clone()
+    let target = if item == "get" { q.param("names") }
+        else if q.method == "GET" && item.ends_with("/json") { item[0..item.len() - 5].clone() }
+        else if q.method == "GET" && item.ends_with("/get") || q.method == "POST" && item.ends_with("/tag") { item[0..item.len() - 4].clone() }
+        else { item.clone() }
+    let .Some(id) = (store.resolve(target) ?? .None) else { return api_error(404, "No such image: $target")? }
+    if q.method == "GET" && (item == "get" || item.ends_with("/get")) {
+        let image = store.get(id)?
+        let data = image.save() catch { err => fail runtime_error(err) }
+        return reply_bytes(200, "application/x-tar", data)?
+    }
+    if q.method == "GET" && item.ends_with("/json") { return reply(200, describe(store.get(id)?))? }
+    if q.method == "POST" && item.ends_with("/tag") {
+        store.tag(id, with_tag(q.param("repo"), q.param("tag")))?
+        return reply(201, "")?
+    }
+    if q.method == "DELETE" {
+        store.delete(target)?
+        return reply(200, "[{\"Untagged\":${std.json.encode(target)}}]")?
+    }
+    api_error(404, "unsupported image operation")?
+}

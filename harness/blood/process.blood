@@ -19,6 +19,8 @@ extern service Kernel {
     fn write(fd: i32, @ptr from: [u8], size: u64) -> i64 fails { std.os.Errno } = "write"
     fn close(fd: i32) -> i32 = "close"
     fn poll(mut a: Awaited, count: u64, ms: i32) -> i32 = "poll"
+    fn wait_one(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid"
+    fn disconnect(fd: i32, how: i32) -> i32 = "shutdown"
     fn kill(pid: i32, signal: i32) -> i32 = "kill"
     fn signal(number: i32, handler: u64) -> u64 = "signal"
     fn begin(mut a: SpawnActions) -> i32 = "posix_spawn_file_actions_init"
@@ -28,6 +30,11 @@ extern service Kernel {
     fn drop(mut a: SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose"
     fn enter(mut a: SpawnActions, dir: std.ffi.CStr) -> i32 = "posix_spawn_file_actions_addchdir_np"
     fn spawn(mut pid: i32, path: std.ffi.CStr, actions: SpawnActions, attributes: u64, @ptr arguments: [u64], @ptr variables: [u64]) -> i32 = "posix_spawnp"
+}
+
+fn pause_ms(ms: i32) needs { Kernel } {
+    let p = Awaited { fd: -1, events: 0, happened: 0 }
+    let _ = Kernel.poll(mut p, 0, ms)
 }
 
 const READABLE: i16 = 1
@@ -70,7 +77,12 @@ fn launch(p: Program, on_terminal: bool) -> Child needs { std.sys.Env, Kernel } 
         let _ = Kernel.begin(mut actions)
         let _ = Kernel.enter(mut actions, dir)
         let (input, output) = (PipeEnds { read: -1, write: -1 }, PipeEnds { read: -1, write: -1 })
-        if p.isolated {
+        if p.connection >= 0 {
+            if Kernel.copy(mut actions, p.connection, 0) != 0 || Kernel.copy(mut actions, p.connection, 1) != 0 {
+                let _ = Kernel.end(mut actions)
+                fail Failure { message: "cannot pass client socket to handler" }
+            }
+        } else if p.isolated {
             // A session owns its own pipes. The kernel console must never fill a pipe,
             // consume caller stdin, or mix its messages with the command's output.
             let null = std.ffi.CStr.from_str("/dev/null") catch { _ => fail Failure { message: "invalid console path" } }

@@ -25,6 +25,7 @@ struct Net {
     listeners: Vec<Listener>
     /// The guest may use what listens at 127.0.0.1 on the host.
     loopback: bool
+    inbound_only: bool = false
     names: str
     names_read: u64
     /// The last port that somebody outside seemed to call from.
@@ -39,6 +40,7 @@ priv fn number(word: str) -> u32 {
 /// LINUX_NET is a list with `,` between its words:
 /// - `on`: the guest reaches other hosts, but not what this one offers only to itself, at 127.0.0.1
 /// - `loopback`: that as well, at the address of the gateway
+/// - `inbound`: accept forwarded connections only, do not open outbound sockets
 /// - `8080:80`: who connects to port 8080 at 127.0.0.1 gets to port 80 of the guest
 priv fn Net.new() -> Net needs { Host } {
     let n = Net { out: Vec.zeroed_u8(FRAME), connections: [], flows: [], listeners: [], loopback: false, names: "", names_read: 0, caller: 49151 }
@@ -47,6 +49,7 @@ priv fn Net.new() -> Net needs { Host } {
     if size == 0 { return n }
     for word in std.text.from_utf8_lossy(text[0..size]).split(",") {
         if word == "on" { continue }
+        if word == "inbound" { n.inbound_only = true; continue }
         if word == "loopback" {
             n.loopback = true
             continue
@@ -70,6 +73,7 @@ priv fn Net.beyond(n: Net, address: u32) -> u32 {
 
 /// A socket for what the guest wants to reach.
 priv fn Net.open(mut n: Net, kind: u8, address: u32, port: u32) -> i32 needs { Host } {
+    if n.inbound_only { return -1 }
     if address == NAMES && port == 53 {
         let now = Host.now()
         if n.names.is_empty() || now > n.names_read + 5 * SECOND { // The host may have moved to another network.

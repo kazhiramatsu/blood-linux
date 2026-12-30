@@ -9,7 +9,7 @@ fn host_path(path: str) -> str needs { std.sys.Env } {
 }
 
 fn Tools.store(t: Tools) -> Store needs { std.sys.Env } {
-    let root = std.sys.Env.var("BLOOD_IMAGE_STORE") ?? t.at("target/images")
+    let root = std.sys.Env.var("BLOOD_IMAGE_STORE") ?? t.at(".images")
     Store { root: host_path(root) }
 }
 

@@ -1,0 +1,125 @@
+namespace harness
+
+/// Anonymous pulls only. Curl verifies the registry and token service over TLS.
+/// Bearer tokens stay out of the command line and the persistent image store.
+struct Registry { dir: str, image: linux.Reference, authorized: bool = false }
+
+priv fn http_get(dir: str, url: str, size: u64, options: Vec<str>) -> str needs { Machine } fails { Failure } {
+    let args: Vec<str> = [
+        "-q", "-sS", "--location", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5"
+        "--connect-timeout", "10", "--max-time", "180", "--retry", "2", "--retry-max-time", "30"
+        "--max-filesize", "$size", "-D", "$dir/headers", "-o", "$dir/body", "-w", "%{http_code}"
+    ]
+    let result = finish(program("curl", args).with(options).with(["--url", url.clone()]))?
+    if !result.ok { fail Failure { message: "registry download failed or exceeded $size bytes" } }
+    result.out.trim().clone()
+}
+
+priv fn challenge(headers: str) -> (str, str) fails { Failure } {
+    let (realm, service) = ("", "")
+    for line in headers.lines() {
+        let .Some((name, value)) = cut(line, ":") else { continue }
+        if std.text.ascii_lower_str(name) != "www-authenticate" { continue }
+        let .Some((scheme, fields)) = cut(value.trim(), " ") else { continue }
+        if std.text.ascii_lower_str(scheme) != "bearer" { continue }
+        for field in fields.split(",") {
+            let .Some((key, quoted)) = cut(field.trim(), "=") else { continue }
+            let content = std.text.trim_matches(quoted.trim(), "\"")
+            if key == "realm" { realm = content.clone() }
+            if key == "service" { service = content.clone() }
+        }
+    }
+    if !realm.starts_with("https://") || realm.contains("@") || realm.contains(" ") || realm.contains("#") {
+        fail Failure { message: "the registry did not offer an HTTPS bearer token service" }
+    }
+    (realm, service)
+}
+
+priv fn Registry.authorize(mut r: Registry) needs { Machine } fails { Failure } {
+    let (url, service) = challenge(read_text("${r.dir}/headers")?)?
+    let scope = "repository:${r.image.repository}:pull"
+    let code = http_get(r.dir, url, 1048576, ["--get", "--data-urlencode", "service=$service", "--data-urlencode", "scope=$scope"])?
+    if code != "200" { fail Failure { message: "registry token service returned HTTP $code" } }
+    let data = bounded("${r.dir}/body", 1048576)?
+    let doc = linux.json(data) catch { e => fail runtime_error(e) }
+    let token = linux.text_of(doc, "token")
+    if token.is_empty() { token = linux.text_of(doc, "access_token") }
+    if token.is_empty() || token.contains("\r") || token.contains("\n") || token.contains("\0") {
+        fail Failure { message: "invalid registry bearer token" }
+    }
+    write_text("${r.dir}/auth", "Authorization: Bearer $token\n")?
+    r.authorized = true
+}
+
+priv fn Registry.fetch(mut r: Registry, part: str, size: u64) -> Vec<u8> needs { Machine } fails { Failure } {
+    let host = if r.image.registry == "docker.io" { "registry-1.docker.io" } else { r.image.registry.clone() }
+    let url = "https://$host/v2/${r.image.repository}/$part"
+    let headers: Vec<str> = []
+    if part.starts_with("manifests/") {
+        headers.push("-H")
+        headers.push("Accept: ${linux.OCI_INDEX}, ${linux.DOCKER_LIST}, ${linux.OCI_MANIFEST}, ${linux.DOCKER_MANIFEST}")
+    }
+    for attempt in 0..2 {
+        let args = headers.clone()
+        if r.authorized { args.push("-H"); args.push("@${r.dir}/auth") }
+        let code = http_get(r.dir, url, size, args)?
+        if code == "200" { return bounded("${r.dir}/body", size)? }
+        if code == "401" && attempt == 0 { r.authorize()?; continue }
+        fail Failure { message: "$host/${r.image.repository}: HTTP $code fetching $part" }
+    }
+    fail Failure { message: "authentication failed" }
+}
+
+priv fn Registry.blob(mut r: Registry, store: Store, d: linux.Descriptor) -> linux.Blob needs { Machine } fails { Failure } {
+    let path = "${store.root}/${d.path()}"
+    if exists(path) {
+        let bytes = bounded(path, d.size) ?? []
+        let valid = try { d.check(bytes)?; true } catch { _ => false }
+        if valid { return linux.Blob { info: d.clone(), bytes: move bytes } }
+    }
+    let bytes = r.fetch("blobs/${d.id}", d.size)?
+    d.check(bytes) catch { e => fail runtime_error(e) }
+    linux.Blob { info: d.clone(), bytes: move bytes }
+}
+
+fn Store.pull(store: Store, name: str) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
+    let dir = temporary()?
+    defer discard(dir)
+    let ref = ref_of(name)?
+    let registry = Registry { dir: dir.clone(), image: ref.clone() }
+    let data = registry.fetch("manifests/${ref.version}", 8388608)?
+    let source = linux.digest(data)
+    if ref.by_digest && source != ref.version { fail Failure { message: "registry manifest digest mismatch" } }
+    let doc = linux.json(data) catch { e => fail runtime_error(e) }
+    for depth in 0..5 {
+        if !linux.field_of(doc, "manifests").is_array() { break }
+        if depth == 4 { fail Failure { message: "too many nested indexes" } }
+        let indices = linux.image_index(doc) catch { e => fail runtime_error(e) }
+        let d = indices[0].clone()
+        let child = registry.fetch("manifests/${d.id}", std.num.min(8388608, d.size))?
+        d.check(child) catch { e => fail runtime_error(e) }
+        doc = linux.json(child) catch { e => fail runtime_error(e) }
+    }
+    let m = linux.manifest(doc) catch { e => fail runtime_error(e) }
+    let config = registry.blob(store, m.config)?
+    let image = linux.Image.from_config(move config) catch { e => fail runtime_error(e) }
+    image.source = source
+    image.tags = [ref.name()]
+    for desc in m.layers { image.layers.push(registry.blob(store, desc)?) }
+    let _ = image.files() catch { e => fail runtime_error(e) }
+    store.put(image)?
+    image
+}
+
+fn Store.obtain(store: Store, name: str, policy: str) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
+    if policy == "never" || policy == "missing" && store.resolve(name)? is .Some(_) { return store.get(name)? }
+    if policy != "always" && policy != "missing" { fail Failure { message: "expected --pull always, missing or never" } }
+    store.pull(name)?
+}
+
+test "registry authentication requires HTTPS and keeps the requested repository scope" {
+    let (realm, service) = challenge("WWW-Authenticate: Bearer realm=\"https://auth.example/token\",service=\"registry.example\",scope=\"ignored\"\r\n")?
+    assert realm == "https://auth.example/token" && service == "registry.example"
+    let refused = try { let _ = challenge("www-authenticate: Bearer realm=\"http://untrusted/\"")?; false } catch { _ => true }
+    assert refused
+}

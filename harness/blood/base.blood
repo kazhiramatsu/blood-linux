@@ -7,6 +7,8 @@ pub struct Failure { message: str }
 /// Files, processes, the environment and the terminal: everything here works with all of them.
 pub layer Machine = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Kernel }
 
+fn bad(message: str) -> Failure { Failure { message: message.clone() } }
+
 fn problem(e: std.sys.IoError) -> Failure { Failure { message: "${e.path}: ${e.kind}" } }
 
 fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
@@ -69,6 +71,8 @@ pub struct Program {
     environment: Vec<str> = []
     /// A runtime command controls the machine options itself.
     isolated: bool = false
+    /// A Unix socket passed as stdin and stdout to a single request handler.
+    connection: i32 = -1
 }
 
 fn program(path: str, arguments: Vec<str>) -> Program { Program { path: path.clone(), arguments: arguments.clone() } }

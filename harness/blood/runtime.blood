@@ -9,11 +9,19 @@ fn temporary() -> str needs { std.os.Libc } fails { Failure } {
 
 fn discard(dir: str) needs { std.os.Libc } { std.os.remove_all(dir) catch { _ => () } }
 
-fn Tools.start(t: Tools, dir: str, initrd: str) -> Running needs { Machine } fails { Failure } {
+struct Resources { memory_mib: u64 = 0, network: str = "" }
+
+fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources) -> Running needs { Machine } fails { Failure } {
     let socket = "$dir/vm"
     let p = program(t.machine(), []).set("LINUX_INITRD", initrd).set("LINUX_VSOCK", socket)
+    if resources.memory_mib > 0 { p = p.set("LINUX_MEMORY_MIB", "${resources.memory_mib}") }
+    if !resources.network.is_empty() { p = p.set("LINUX_NET", resources.network) }
     p.isolated = true
     Running { child: launch(p, false)?, guest: linux.Machine { socket } }
+}
+
+fn Tools.start(t: Tools, dir: str, initrd: str) -> Running needs { Machine } fails { Failure } {
+    t.start_with(dir, initrd, Resources {})?
 }
 
 fn Running.close(vm: Running) needs { Machine } {
@@ -33,12 +41,17 @@ fn next_word(words: Vec<str>, mut i: u64) -> str fails { Failure } {
     words[i - 1].clone()
 }
 
-fn process_flag(mut cmd: linux.Command, flag: str, words: Vec<str>, mut i: u64) -> bool fails { Failure } {
+fn process_flag(mut cmd: linux.Command, flag: str, words: Vec<str>, mut i: u64) -> bool needs { std.sys.Env } fails { Failure } {
     match flag {
         "-i" | "--interactive" => cmd.interactive = true
         "-t" | "--tty" => cmd.terminal = true
         "-it" | "-ti" => { cmd.interactive = true; cmd.terminal = true }
-        "-e" | "--env" => cmd.env.push(next_word(words, mut i)?)
+        "-e" | "--env" => {
+            let item = next_word(words, mut i)?
+            if item.contains("=") { cmd.env.push(item.clone()) }
+            else if std.sys.Env.var(item) is .Some(value) { cmd.env.push("$item=$value") }
+            else { fail bad("missing host environment variable: $item") }
+        }
         "-u" | "--user" => cmd.user = next_word(words, mut i)?
         "-w" | "--workdir" => cmd.dir = next_word(words, mut i)?
         "--timeout-ms" => cmd.timeout_ms = whole(next_word(words, mut i)?)?
@@ -97,4 +110,40 @@ fn Tools.sessions(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fails
     if end.signal != 15 || end.status() != 143 { failed += 1; warn("failed: guest signal") }
     say("sessions: $failed of 6 failed")
     r.set("sessions.failed", failed.to_f64())
+}
+
+fn Resources.publish(mut r: Resources, text: str) fails { Failure } {
+    let parts = text.split(":")
+    if parts.len() != 2 && !(parts.len() == 3 && parts[0] == "127.0.0.1") { fail bad("publish expects [127.0.0.1:]HOST_PORT:GUEST_PORT[/tcp]") }
+    let host = whole(parts[parts.len() - 2])?
+    let endpoint = parts[parts.len() - 1].split("/")
+    let guest = whole(endpoint[0])?
+    if endpoint.len() > 2 || endpoint.len() == 2 && endpoint[1] != "tcp" || host == 0 || host > 65535 || guest == 0 || guest > 65535 {
+        fail bad("only TCP ports from 1 to 65535 can be published")
+    }
+    if r.network.is_empty() { r.network = "inbound" }
+    r.network.push(",$host:$guest")
+    if r.network.len() > 1023 { fail bad("too many published ports") }
+}
+
+fn memory_size(text: str) -> u64 fails { Failure } {
+    if text.is_empty() { fail bad("expected a memory size") }
+    let last = std.text.ascii_lower(text.byte(text.len() - 1))
+    let factor = match last { 'k' => 1024u64, 'm' => 1048576u64, 'g' => 1073741824u64, _ => 1u64 }
+    let n = if factor == 1 { whole(text)? } else { whole(text[0..text.len() - 1])? }
+    if n > 4293918720 / factor || n * factor < 134217728 { fail bad("memory must be between 128 MiB and 4095 MiB") }
+    (n * factor + 1048575) / 1048576
+}
+
+test "memory is page sized and a published port only listens on localhost" {
+    assert memory_size("1024m")? == 1024 && memory_size("1G")? == 1024
+    assert (memory_size("4g") ?? 0) == 0 && (memory_size("1m") ?? 0) == 0
+    let r = Resources {}
+    r.publish("127.0.0.1:25432:5432/tcp")?
+    r.publish("18080:80")?
+    assert r.network == "inbound,25432:5432,18080:80"
+    for wrong in ["0:5432", "0.0.0.0:1:2", "1:2/udp", "1:65536"] {
+        let refused = try { r.publish(wrong)?; false } catch { _ => true }
+        assert refused
+    }
 }
