@@ -14,6 +14,7 @@ extern service Cable {
     /// The interrupts since the last time.
     fn interrupts() -> u32 = "wasm2blood_test_interrupts"
     fn looks() -> u32 = "wasm2blood_test_looks"
+    fn boot_replies() -> u32 = "wasm2blood_test_boot_replies"
     fn listen_at(port: u32) -> i32 = "wasm2blood_test_listen_at"
     /// Somebody begins to take what comes at a socket. `taken` waits until that has ended, and says how much it was.
     fn take(k: u32, socket: i32) = "wasm2blood_test_take"

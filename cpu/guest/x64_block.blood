@@ -254,11 +254,21 @@ fn go_anywhere(mut c: [u32], mut p: [u32], mut b: guest.Block) {
     jump_to(mut c, mut b.o, state_by(T1, 3, guest.JUMPS + 8))
 }
 
+/// Direct cross-page branches can address the first pair with a fixed
+/// displacement. Keep the full address check. Only a miss needs T1.
+priv fn go_known(mut c: [u32], mut p: [u32], mut b: guest.Block, pc: u64) {
+    let at = guest.JUMPS + (pc & JUMP_MASK.to_u64()).to_u32() * 8
+    number(mut c, mut b.o, T0, pc)
+    ins(mut c, mut b.o, CMP, true, T0, state(at))
+    let _at = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+    part(mut p, mut b, guest.MISSING, 0, b.done, T0, 0, at)
+    jump_to(mut c, mut b.o, state(at + 8))
+}
+
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
-        number(mut c, mut b.o, T0, to)
-        go_anywhere(mut c, mut p, mut b)
+        go_known(mut c, mut p, mut b, to)
         return guest.ENDED
     }
     let there = guest.start_of(p, b, to)
@@ -850,11 +860,14 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
     match why {
         guest.GO => {
             if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, guest.LOOKUP.to_u64() | (from + 1) << 32) } else {
-                number(mut c, mut b.o, T0, pc)
-                go_anywhere(mut c, mut p, mut b)
+                go_known(mut c, mut p, mut b, pc)
             }
         }
-        guest.MISSING => { let _at = jump(mut c, mut b.o, b.common.second) }
+        guest.MISSING => {
+            let entry = p[at + guest.PART_SIZE]
+            if entry != 0 { number(mut c, mut b.o, T1, ((entry - guest.JUMPS) / 8).to_u64()) }
+            let _at = jump(mut c, mut b.o, b.common.second)
+        }
         guest.VECTORS_NEEDED => {
             // T2 is where to go on.
             place_of(mut c, mut b.o, T2, from + 4)

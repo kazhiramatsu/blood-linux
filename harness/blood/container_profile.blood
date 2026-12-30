@@ -264,13 +264,56 @@ priv fn profile_large(revs: [Revision]) needs { Machine } fails { Failure } {
     paired_report("start echo in the PostgreSQL image", samples[0], samples[1])?
 }
 
+/// Check a translator change against all six regular workloads without
+/// relying on historical times. As in Tools.work each machine runs three
+/// rounds and the fastest complete round gives the sample.
+priv fn profile_workloads(t: Tools, base: str, dir: str) needs { Machine } fails { Failure } {
+    let before = Tools { root: host_path(base), width: t.width }
+    let pair = [before.fresh_machine().set("LINUX_CODE", "$dir/before"), t.fresh_machine().set("LINUX_CODE", "$dir/after")]
+    for p in pair {
+        let check = measure(p, "\n$ASK$POWER_OFF")?
+        if check.line("ready").is_none() { fail bad("comparison machine did not boot") }
+    }
+    say("container: workload time is the fastest of three rounds per VM. Instructions include the entire VM and all three rounds.")
+    for (name, body) in WORK {
+        let samples = [ImageTimes {}, ImageTimes {}]
+        let expected = ""
+        let script = "\nfor r in 1 2 3; do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $(cksum < /tmp/out)\"; done\n$POWER_OFF"
+        for i in 0..7 {
+            for k in 0..2 {
+                let j = (i + k) % 2
+                let u = measure(pair[j], script)?
+                let best = u.ms
+                let rounds = 0u64
+                let mark: Option<f64> = .None
+                for line in u.lines {
+                    if line.text == "@BEGIN" { mark = .Some(line.at) }
+                    else if checksum(line.text) is .Some(sum) {
+                        let .Some(start) = mark else { fail bad("extra end marker for $name") }
+                        if expected.is_empty() { expected = sum.clone() }
+                        if expected != sum { fail bad("different checksums for $name") }
+                        best = std.f64.min(best, line.at - start)
+                        rounds += 1
+                        mark = .None
+                    }
+                }
+                if rounds != 3 || mark.is_some() || best <= 0.0 { fail bad("incomplete timed output for $name") }
+                samples[j].ms.push(best)
+                if u.minstr is .Some(n) { samples[j].instructions.push(n) }
+            }
+        }
+        paired_report("workload $name", samples[0], samples[1])?
+    }
+}
+
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "connections", "sessions", "scale"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "connections", "sessions", "scale", "workloads"]
     if !suites.contains(suite) {
-        fail bad("choose all, direct, cli, daemon, postgres, large, connections, sessions or scale")
+        fail bad("choose all, direct, cli, daemon, postgres, large, connections, sessions, scale or workloads")
     }
     let dir = temporary()?
     defer discard(dir)
+    if suite == "workloads" { return profile_workloads(t, base, dir)? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
     let database_only = suite == "postgres" || suite == "connections" || suite == "large"
     if !database_only {
