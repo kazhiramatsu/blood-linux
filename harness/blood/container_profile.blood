@@ -133,7 +133,7 @@ priv fn profile_copy(revs: [Revision], dir: str) needs { Machine } fails { Failu
     payload[payload.len() - 1] = 23
     let digest = linux.digest(payload)
     write_bytes("$dir/context/payload", payload)?
-    write_text("$dir/context/Dockerfile", "FROM alpine:latest\nCOPY payload /payload\nCMD [\"/bin/sha256sum\",\"/payload\"]\n")?
+    write_text("$dir/context/Dockerfile", "FROM alpine:latest\nCOPY payload /payload\nCMD [\"/bin/busybox\",\"sha256sum\",\"/payload\"]\n")?
     let samples = [ImageTimes {}, ImageTimes {}]
     let expected = ""
     for i in 0..12 {
@@ -514,7 +514,6 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     }
     let dir = temporary()?
     defer discard(dir)
-    if suite == "initdb" { profile_workloads(t, base, dir, false)? }
     if suite == "snapshots" { return profile_snapshots(t, base)? }
     if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]

@@ -147,8 +147,9 @@ pub fn layer(move bytes: Vec<u8>) -> Blob {
 }
 
 pub fn Image.single(spec: Config, move tar: Vec<u8>) -> Image {
-    let id = digest(tar)
-    Image.new(spec, [layer(move tar)], [id])
+    let item = layer(move tar)
+    let id = item.info.id.clone()
+    Image.new(spec, [move item], [id])
 }
 
 priv const CACHE_BYTES: u64 = 64 * 1048576
