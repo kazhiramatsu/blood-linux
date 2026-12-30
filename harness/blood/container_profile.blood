@@ -37,15 +37,6 @@ priv fn Revision.direct(rev: Revision, dir: str, op: str, mut samples: ImageTime
         return ""
     }
     let u = match op {
-        "load" => {
-            let destination = temporary()?
-            defer discard(destination)
-            let loader = rev.runner.clone().with(["load", "-i", "$dir/alpine.tar"])
-            let usage = measure(loader.set("BLOOD_IMAGE_STORE", destination), "")?
-            let loaded = Store { root: destination.clone() }
-            if loaded.resolve("alpine")? != rev.store.resolve("alpine")? { fail bad("paired import changed the image ID") }
-            usage
-        }
         "build" => measure(p.with(["image-build", dir.clone(), "blood"]), "")?
         "exec" => measure(p.with(["image-exec"]), "")?
         _ => fail bad("invalid paired operation")
@@ -76,7 +67,27 @@ priv fn paired_report(label: str, a: ImageTimes, b: ImageTimes) needs { std.sys.
 }
 
 priv fn profile_direct(revs: [Revision], dir: str) needs { Machine, std.os.Libc } fails { Failure } {
-    for (op, count) in [("load", 13u64), ("start", 21u64), ("exec", 5u64), ("build", 9u64)] {
+    let samples = [Imports {}, Imports {}]
+    for i in 0..14 {
+        for k in 0..2 {
+            let j = (i + k) % 2
+            let destination = temporary()?
+            defer discard(destination)
+            let rev = revs[j]
+            let loader = rev.runner.clone().with(["load", "-i", "$dir/alpine.tar"])
+            let start = rev.runner.clone().with(["run", "--pull", "never", "alpine", "/bin/echo", "ready"])
+                .set("BLOOD_IMAGE_STORE", destination)
+            let usage = measure(loader.set("BLOOD_IMAGE_STORE", destination), "")?
+            let ignored = Imports {}
+            if i == 0 { ignored.record(usage, start)? } else { samples[j].record(usage, start)? }
+            let loaded = Store { root: destination.clone() }
+            if loaded.resolve("alpine")? != rev.store.resolve("alpine")? { fail bad("paired import changed the image ID") }
+        }
+    }
+    paired_report("direct load", samples[0].load, samples[1].load)?
+    paired_report("first local start", samples[0].first, samples[1].first)?
+    paired_report("load plus first start", samples[0].total, samples[1].total)?
+    for (op, count) in [("start", 21u64), ("exec", 5u64), ("build", 9u64)] {
         let samples = [ImageTimes {}, ImageTimes {}]
         let wanted = ""
         for i in 0..count+1 {
@@ -172,6 +183,7 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
             if delta(start, hw.read().instructions) is .Some(n) { whole[j].instructions.push(n) }
         }
     }
+    say("container: first PostgreSQL TCP ready before ${fixed(pg[0].ready[0], 1)} ms, after ${fixed(pg[1].ready[0], 1)} ms")
     paired_report("PostgreSQL CLI through cleanup", whole[0], whole[1])?
     paired_report("TCP ready", ImageTimes { ms: pg[0].ready.clone() }, ImageTimes { ms: pg[1].ready.clone() })?
     paired_report("first query", ImageTimes { ms: pg[0].sql.clone() }, ImageTimes { ms: pg[1].sql.clone() })?
