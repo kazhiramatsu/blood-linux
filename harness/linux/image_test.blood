@@ -8,6 +8,23 @@ fn sample_image() -> Image fails { Error } {
     image
 }
 
+test "generated raw layers keep their diff IDs after compression" {
+    let image = sample_image()?
+    let changes = Tar {}
+    changes.file("answer", std.bytes.of_str("ready"), 420)?
+    image.add_layer(changes.finish())?
+    image.add_layer([])?
+    assert image.diffs.len() == 2 && image.layers.len() == 2
+    for i in 0..image.layers.len() {
+        let raw = image.layers[i].bytes.clone()
+        assert image.diffs[i] == digest(raw) && image.layers[i].info.id == image.diffs[i]
+        image.layers[i] = layer(std.compress.gzip.compress(raw))
+        assert image.layers[i].info.id != image.diffs[i]
+    }
+    BuildTree {}.finish(image)?
+    assert image.files()?.text("answer") == "ready"
+}
+
 test "load and save OCI with tags, entrypoint, arguments and environment" {
     let image = sample_image()?
     let loaded = load(image.save()?)?

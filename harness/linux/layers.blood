@@ -18,8 +18,11 @@ pub fn Tree.has(t: Tree, path: str) -> bool { t.files.contains(path) }
 pub fn Image.add_layer(mut image: Image, move data: Vec<u8>) fails { Error } {
     if data.is_empty() { return }
     if image.layers.len() >= 256 || image.size() + data.len() > MAX_TAR { fail invalid("image exceeds the layer or size limit") }
-    image.diffs.push(digest(data))
-    image.layers.push(layer(move data))
+    // Build steps produce uncompressed tar. The digest of the new blob
+    // is also its diff ID. Validation still reads the completed image.
+    let item = layer(move data)
+    image.diffs.push(item.info.id.clone())
+    image.layers.push(move item)
 }
 
 /// Refresh derived metadata only after the build has completed.
