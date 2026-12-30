@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include <fcntl.h>
+#include <unistd.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -25,6 +27,7 @@ static u8 *m; static u64 tables_at = PGD + 4096; static u64 handed;
 static int program; // a whole program runs
 static int moving; // code may be missing
 static u32 one_instruction(u64 cpu, regs_t *r);
+u64 wasm2blood_guest_save(int f, u64 at); void wasm2blood_guest_load(int f, u64 at);
 u32 wasm2blood_kw_run(u8 *mm, size_t mn, void *g, u64 cpu, u64 regs) { handed++; return program ? one_instruction(cpu, (regs_t *)(mm + regs)) : 1; }
 static u64 *q(u64 at) { return (u64 *)(m + at); }
 static void map_page(u64 va, u64 pa, u64 flags) {
@@ -776,7 +779,12 @@ int wasm2blood_test_all(void) {
     for (int i = 0; i < 1024; i++) map_page((u64)m + STACK + i * 4096, STACK + i * 4096, 0xd7);
     map_page(0x3003000, DATA, 0x53);
     int pages = getenv("PAGES") ? atoi(getenv("PAGES")) : 40, bad = 0; const char *only = getenv("ONLY");
-    if (only && *only == 'p') { char *argv[20], *t = strdup(getenv("RUN")); int n = 0; for (char *a = strtok(t, "|"); a; a = strtok(NULL, "|")) argv[n++] = a; argv[n] = NULL; double t0 = now(); int e = run_program(argv); fprintf(stderr, "exit %d after %.1f ms, %llu left to the emulator, %.1f million instructions\n", e, now() - t0, (unsigned long long)handed, (double)*q(CPU + 32) / 1e6); return e; }
+    if (only && *only == 'p') { char *argv[20], *t = strdup(getenv("RUN")); int n = 0; for (char *a = strtok(t, "|"); a; a = strtok(NULL, "|")) argv[n++] = a; argv[n] = NULL; double t0 = now();
+        // TAKE=file: with the translated code that another run has left there, KEEP=file: leaves it there.
+        if (getenv("TAKE")) { int f = open(getenv("TAKE"), O_RDONLY); if (f < 0) { perror("TAKE"); return 1; } wasm2blood_guest_load(f, 0); }
+        int e = run_program(argv);
+        if (getenv("KEEP")) { int f = open(getenv("KEEP"), O_RDWR | O_CREAT | O_TRUNC, 0600); if (f < 0 || !wasm2blood_guest_save(f, 0) || close(f)) { perror("KEEP"); return 1; } }
+        fprintf(stderr, "exit %d after %.1f ms, %llu left to the emulator, %.1f million instructions\n", e, now() - t0, (unsigned long long)handed, (double)*q(CPU + 32) / 1e6); return e; }
     if (!only || *only == 'r') bad += registers(pages, host);
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();

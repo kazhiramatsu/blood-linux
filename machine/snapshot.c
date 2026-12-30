@@ -519,7 +519,6 @@ typedef struct { char magic[16]; uint8_t build[24]; } code_head;
 static const char CODE[16] = "linux code 1";
 static const char *code_path;
 static void take_code(void) {
-#if defined(__linux__)
     const char *path = getenv("LINUX_CODE");
     if (!path || !*path) return;
     code_head h;
@@ -530,7 +529,6 @@ static void take_code(void) {
     }
     if (f >= 0) close(f);
     code_path = path;
-#endif
 }
 
 void wasm2blood_leave_code(void) {

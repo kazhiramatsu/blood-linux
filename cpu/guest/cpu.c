@@ -59,7 +59,6 @@ static void *map_at(uint64_t place, size_t by, size_t size, int prot) {
     return p + (-(uintptr_t)p & (by - 1));
 }
 
-#if defined(__linux__)
 // Translated code kept in a file, each part at a multiple of PART: this head, then all the code, the tables up to where the code of
 // the last page starts, the copies of the pages, and the slots with what lies before them. Each is one mapping. The file has to be
 // from this build, which whoever names it sees to: then the code that all blocks share is what this one would make.
@@ -110,6 +109,25 @@ uint64_t wasm2blood_guest_save(int f, uint64_t at) {
 static uint64_t features(void);
 void wasm2blood_guest_memory(void *at[4], uint64_t size[4]);
 
+// The part of the file `f` at `from` becomes what is in `p`.
+static int take(int f, uint64_t from, piece p, int runs) {
+#if defined(__APPLE__)
+    // Memory for code cannot be a file's here, nor may the system write to it. So everything is copied, but for the holes.
+    static uint8_t part[PART];
+    int done = 1;
+    if (runs) pthread_jit_write_protect_np(0);
+    for (uint64_t at = 0; done && at < p.size; at += PART) {
+        static const uint8_t zero[PART];
+        done = pread(f, part, PART, (off_t)(from + at)) == PART;
+        if (done && memcmp(part, zero, PART)) memcpy((uint8_t *)p.to + at, part, PART);
+    }
+    if (runs) { pthread_jit_write_protect_np(1); sys_icache_invalidate(p.to, p.size); }
+    return done;
+#else
+    return mmap(p.to, p.size, PROT_READ | PROT_WRITE | (runs ? PROT_EXEC : 0), MAP_PRIVATE | MAP_FIXED, f, (off_t)from) != MAP_FAILED;
+#endif
+}
+
 /// Takes the translated code in the file `f` at `at`, if it is for a processor like this one. Before `begin`.
 void wasm2blood_guest_load(int f, uint64_t at) {
     const char *wanted = getenv("LINUX_JIT");
@@ -122,8 +140,7 @@ void wasm2blood_guest_load(int f, uint64_t at) {
     piece p[PIECES];
     pieces(p);
     for (int i = 0; i < PIECES; i++) {
-        if (p[i].size && (i < 3 || head.state == (uint64_t)state)
-            && mmap(p[i].to, p[i].size, PROT_READ | PROT_WRITE | (i ? 0 : PROT_EXEC), MAP_PRIVATE | MAP_FIXED, f, (off_t)from) == MAP_FAILED) { perror("translated code"); abort(); }
+        if (p[i].size && (i < 3 || head.state == (uint64_t)state) && !take(f, from, p[i], !i)) { perror("translated code"); abort(); }
         from += p[i].size;
     }
     close(f);
@@ -136,12 +153,6 @@ static void take_loaded(void) {
     if (head.state == (uint64_t)state) state[SLOTS_READY] = head.slots; else wasm2blood_cpu_slots(state, STATE_WORDS, head.slots);
     state[ROUND] = head.round + 1; // Every page is compared with its copy before its code runs.
 }
-#else // Memory for code cannot be a file's here.
-uint64_t wasm2blood_guest_save(int f, uint64_t at) { return 0; }
-void wasm2blood_guest_load(int f, uint64_t at) { close(f); }
-static int loaded;
-static void take_loaded(void) {}
-#endif
 
 // Asks for large pages for the code. Not before the code of a snapshot is in its place: the first words that are written
 // would clear a whole large page, only to lose it to the file.

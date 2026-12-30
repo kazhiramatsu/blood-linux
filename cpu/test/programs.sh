@@ -8,13 +8,21 @@ S2='awk|BEGIN{for(i=0;i<30;i++){s+=sin(i)*i; a[i%7]=s "x"}; for (k in a) print k
 seq 300 > in.txt
 limit() { perl -e 'alarm shift; exec @ARGV' "$@"; } # macOS has no `timeout`.
 for P in "$S1" "$S2" 'sort|-r' 'sha256sum' 'cksum'; do
-  if [ -n "$replay" ]; then want=$(sed -n "$((n/256+1))p" "$replay"); else want=$(REF=1 ONLY=p RUN="$B|$P" $T < in.txt 2>/dev/null | cksum); fi
+  if [ -n "$replay" ]; then want=$(sed -n "$((n/258+1))p" "$replay"); else want=$(REF=1 ONLY=p RUN="$B|$P" $T < in.txt 2>/dev/null | cksum); fi
   [ -z "$record" ] || echo "$want" >> "$record"
   [ "$want" = "4294967295 0" ] && { echo "no output from the emulation of ${P:0:9}"; exit 1; }
   one() { o=$(FLUSH=$3 ONLY=p SLICE=$((97+$1%5*40)) SHIFT=$1 NEAR=$(($1%7)) HIGH=$(($1*7919%60000000)) RUN="$B|$2" limit 9 $T < in.txt 2>/dev/null | cksum); [ "$o" = "$want" ] || echo "differs: $1 ${2:0:9}: $o not $want"; }
   export -f one limit; export T B want
   r=$(seq 0 255 | xargs -P $jobs -I{} bash -c 'one "$1" "$2" 1' _ {} "$P")
-  [ -z "$r" ] || { echo "$r" | head -3; bad=$((bad+$(echo "$r" | wc -l))); }; n=$((n+256))
+  # And with the translated code that another run of the same program has left in a file, which then needs none of its own.
+  for how in KEEP TAKE; do
+    o=$(LINUX_COUNTS=1 env $how=code.kept ONLY=p RUN="$B|$P" $T < in.txt 2>kept.txt | cksum); translated=$(sed -n 's/^cpu: .*translated \([0-9]*\),.*/\1/p' kept.txt)
+    [ "$o" = "$want" ] || r="$r
+differs with $how: ${P:0:9}: $o not $want"
+    if [ $how = KEEP ]; then all=$translated; elif [ $((translated * 4)) -gt "$all" ]; then r="$r
+code from a file is not used: ${P:0:9} translated $translated blocks, $all without it"; fi
+  done
+  [ -z "$r" ] || { echo "$r" | head -3; bad=$((bad+$(echo "$r" | wc -l))); }; n=$((n+258))
 done
 echo "programs: $n runs with moving pages, $bad differ from the emulation"
 [ $bad = 0 ]
