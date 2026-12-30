@@ -5,14 +5,15 @@ const T0: u32 = 16
 const T1: u32 = 17
 const T2: u32 = 27
 /// While a run of accesses lasts: the address of the host for the base register as it was at the start of the run.
-const RUN: u32 = 25
+const RUN: u32 = 14
 /// Points at the state.
 const ST: u32 = 28
 /// Instructions that may still run.
 const LEFT: u32 = 26
 /// Holds the guest's stack pointer.
 const HOST_SP: u32 = 15
-priv const AWAY: u32 = 0x1e078000
+// x18 is reserved by the platform. Keep x25 in the host register across calls.
+priv const AWAY: u32 = (1 << RUN) | (1 << HOST_SP) | (1 << T0) | (1 << T1) | (1 << 18) | (1 << LEFT) | (1 << T2) | (1 << ST)
 
 // The state: an array of 64-bit words, here as byte offsets. The registers x0 to x30 and sp come first.
 const PC: u32 = 256
@@ -183,6 +184,7 @@ struct Common { enter: u64 = 0, second: u64 = 0, walk_read: u64 = 0, walk_write:
 
 /// Places of the registers in pairs that can be moved at once.
 priv const PAIRS: [u32; 11] = [0, 2, 4, 6, 8, 10, 12, 19, 21, 23, 29]
+priv const SINGLE: u32 = 25
 
 /// The code to get in and out. It is the same for all blocks.
 fn common(mut c: [u32]) -> Common {
@@ -199,7 +201,7 @@ fn common(mut c: [u32]) -> Common {
     put(mut c, mut o, 0xd51b4200 | T1)
     load(mut c, mut o, LEFT, BUDGET)
     for r in PAIRS { put(mut c, mut o, 0xa9400000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
-    load(mut c, mut o, 14, 14 * 8)
+    load(mut c, mut o, SINGLE, SINGLE * 8)
     load(mut c, mut o, RUN, RUN_KEPT)
     load(mut c, mut o, HOST_SP, 31 * 8)
     put(mut c, mut o, 0xd61f0000 | T0 << 5)
@@ -223,7 +225,7 @@ fn common(mut c: [u32]) -> Common {
     put(mut c, mut o, 0xd53b4200 | T1)
     store(mut c, mut o, T1, FLAGS)
     for r in PAIRS { put(mut c, mut o, 0xa9000000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
-    store(mut c, mut o, 14, 14 * 8)
+    store(mut c, mut o, SINGLE, SINGLE * 8)
     store(mut c, mut o, RUN, RUN_KEPT)
     store(mut c, mut o, HOST_SP, 31 * 8)
     load(mut c, mut o, T1, LIVE)

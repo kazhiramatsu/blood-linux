@@ -136,7 +136,7 @@ priv fn profile_copy(revs: [Revision], dir: str) needs { Machine } fails { Failu
     write_text("$dir/context/Dockerfile", "FROM alpine:latest\nCOPY payload /payload\nCMD [\"/bin/busybox\",\"sha256sum\",\"/payload\"]\n")?
     let samples = [ImageTimes {}, ImageTimes {}]
     let expected = ""
-    for i in 0..24 {
+    for i in 0..12 {
         for k in 0..2 {
             let j = (i + k) % 2
             let cmd = revs[j].command().with(["build", "-q", "--no-cache", "-t", "profile-copy", "$dir/context"])
@@ -525,10 +525,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         make_dir("$dir/context")?
         write_text("$dir/context/Dockerfile", image_recipe("alpine:latest"))?
     }
-    if suite == "copy" {
-        profile_direct(revs, dir, "builds")?
-        return profile_copy(revs, dir)?
-    }
+    if suite == "copy" { return profile_copy(revs, dir)? }
     if suite == "direct" || suite == "sessions" || suite == "imports" || suite == "builds" {
         return profile_direct(revs, dir, suite)?
     }

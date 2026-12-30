@@ -87,7 +87,7 @@ static void pieces(piece p[PIECES]) {
 uint64_t wasm2blood_guest_save(int f, uint64_t at) {
     if (ready <= 0) return 0;
     memset(&head, 0, sizeof head);
-    head = (kept){"translated 9", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
+    head = (kept){"translated 11", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
     piece p[PIECES];
     pieces(p);
     uint64_t to = at + PART;
@@ -96,6 +96,11 @@ uint64_t wasm2blood_guest_save(int f, uint64_t at) {
             static const uint8_t zero[PART];
             static uint8_t first[PART];
             const uint8_t *part = (uint8_t *)p[i].to + done;
+            // Guards identify pages only in the process that assigned them.
+            // Their table occupies exactly one part. Its place in a new
+            // file stays empty, so a restore need not dirty those pages.
+            _Static_assert(PAGES * sizeof *tables == PART && GUARDS_AT * sizeof *tables % PART == 0, "guard table part");
+            if (i == 1 && done == GUARDS_AT * sizeof *tables) continue;
             if (i == 3 && !done) { // Only the slots matter: a machine begins without registers and the like.
                 memcpy(first + BEFORE_SLOTS, part + BEFORE_SLOTS, PART - BEFORE_SLOTS);
                 part = first;
@@ -132,7 +137,7 @@ static int take(int f, uint64_t from, piece p, int runs) {
 void wasm2blood_guest_load(int f, uint64_t at) {
     const char *wanted = getenv("LINUX_JIT");
     if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
-        || strcmp(head.magic, "translated 9") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
+        || strcmp(head.magic, "translated 11") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
     void *memory[4];
     uint64_t size[4], from = at + PART;
     wasm2blood_guest_memory(memory, size);
@@ -156,9 +161,6 @@ void wasm2blood_guest_load(int f, uint64_t at) {
 }
 
 static void take_loaded(void) {
-    // Guard numbers belong to the previous process. The new process may
-    // assign the same numbers to pages containing entirely different code.
-    memset(tables + GUARDS_AT, 0, head.next_page * sizeof *tables);
     state[NEXT_WORD] = head.next_word; state[NEXT_PAGE] = head.next_page; state[NEXT_SLOT] = head.next_slot;
     state[CODE] = head.common; state[WALKS] = head.walks; state[FINDS] = head.finds;
     if (head.state == (uint64_t)state) state[SLOTS_READY] = head.slots; else wasm2blood_cpu_slots(state, STATE_WORDS, head.slots);

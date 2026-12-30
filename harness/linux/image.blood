@@ -123,11 +123,16 @@ pub fn Image.files(image: Image) -> Tree fails { Error } {
 
 priv fn Image.extend(image: Image, move tree: Tree) -> Tree fails { Error } {
     for i in tree.layers.len()..image.layers.len() {
-        let raw = expand(image.layers[i].bytes, MAX_TAR - tree.bytes)?
-        if digest(raw) != image.diffs[i] { fail invalid("uncompressed layer digest mismatch at layer $i") }
-        tree.apply(move raw)?
+        tree.apply_layer(image.layers[i].bytes, image.diffs[i])?
     }
     tree
+}
+
+/// Check the diff ID and keep only the expanded tar in the tree.
+pub fn Tree.apply_layer(mut tree: Tree, bytes: [u8], diff: str) fails { Error } {
+    let raw = expand(bytes, MAX_TAR - tree.bytes)?
+    if digest(raw) != diff { fail invalid("uncompressed layer digest mismatch at layer ${tree.layers.len()}") }
+    tree.apply(move raw)?
 }
 
 pub fn Image.size(image: Image) -> u64 {
