@@ -788,12 +788,32 @@ static int nowhere(void) {
         code[5] = 0xd4000001;
         code[6] = 0xa90007e0; // stp x0,x1,[sp]
         code[7] = 0xd4000001;
+        code[8] = 0xf85f83e0; // ldur x0,[sp,#-8]
+        code[9] = 0xd4000001;
+        code[10] = 0xf85fc3e0; // ldur x0,[sp,#-4]
+        code[11] = 0xd4000001;
         wasm2blood_guest_flush(GUEST, GUEST + 4096);
         for (int pass = 0; pass < 4; pass++) {
             u64 physical = DATA + (pass & 1) * 4096;
             map_page(stack, physical, pass == 1 ? 0x53 : 0xd7);
             if (pass == 2) wasm2blood_guest_flush(0, ~0ull);
             else wasm2blood_guest_flush(stack, stack + 4096);
+            *q(physical + 4088) = 31 + pass;
+            regs_t end = {.sp = stack + 4096, .pc = GUEST + 32};
+            done++;
+            if (guest_run(&end, 10) != 1 || end.x[0] != 31u + pass) {
+                puts("faults: wrong page at a negative stack offset");
+                return 1;
+            }
+            // A nearby unaligned load spans the boundary. The checked
+            // stack mapping alone can never authorize its second half.
+            u64 before = handed;
+            end.pc = GUEST + 40;
+            done++;
+            if (guest_run(&end, 10) != 1 || end.pc != GUEST + 40 || handed != before + 1) {
+                puts("faults: a stack load crossed a page");
+                return 1;
+            }
             for (int pair = 0; pair < 2; pair++) {
                 for (int repeat = 0; repeat < 2; repeat++) {
                     regs_t r = {.sp = stack + 4080, .pc = GUEST + pair * 16};
