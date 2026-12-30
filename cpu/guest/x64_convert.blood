@@ -1,0 +1,273 @@
+/// Integers from numbers with floating point and the other way round, and rounding, for an x86-64 processor.
+namespace guest.x64
+
+const X6: u32 = 6
+const X7: u32 = 7
+
+// How to round to an integer: to the nearest one, and of two that are as near to the even one, up, down, towards 0, or of two that are as
+// near to the one that is further away from 0, which the host cannot do.
+const NEAREST: u32 = 0
+const UP: u32 = 1
+const DOWN: u32 = 2
+const TOWARDS_0: u32 = 3
+const AWAY: u32 = 4
+
+/// An instruction with floating point for all lanes or for the lowest one.
+priv fn sized(op: u32, double: bool, lanes: bool) -> u32 { op | (if lanes { if double { O66 } else { 0 } } else if double { OF2 } else { OF3 }) }
+
+/// d = x rounded, as the host's instruction wants to be told.
+fn round_to(mut c: [u32], mut b: guest.Block, d: u32, x: u32, double: bool, lanes: bool, how: u32) {
+    op3_with(mut c, mut b, (if lanes { 0x708 } else { 0x70a }) + (if double { 1 } else { 0 }), false, d, if lanes { 0 } else { x }, reg(x), how)
+}
+
+/// 2 to the power of n, for one double or two floats.
+priv fn power(n: i32, double: bool) -> u64 { if double { (n + 1023).to_u64() << 52 } else { (n + 127).to_u64() * 0x0080000000800000 } }
+
+/// X0 = x rounded to an integer, without telling whether that has changed it. X2 to X5 and T0 are lost.
+fn rounded(mut c: [u32], mut b: guest.Block, x: u32, double: bool, lanes: bool, how: u32) {
+    if how != AWAY { return round_to(mut c, mut b, X0, x, double, lanes, match how { NEAREST => 8, UP => 10, DOWN => 9, _ => 11 }) }
+    round_to(mut c, mut b, X0, x, double, lanes, 11)
+    // One more if at least a half has gone away. Numbers so large that they have no such part, and what is no number, count as 0 for that.
+    splat(mut c, mut b, X2, if double { 0x8000000000000000 } else { 0x8000000080000000 })
+    op3(mut c, mut b, PANDN, X3, X2, reg(x))
+    splat(mut c, mut b, X4, power(if double { 52 } else { 23 }, double))
+    op3_with(mut c, mut b, sized(0x1c2, double, lanes), false, X4, X3, reg(X4), 0x11)
+    op3(mut c, mut b, PAND, X5, x, reg(X4))
+    op3(mut c, mut b, PAND, X3, X0, reg(X4))
+    op3(mut c, mut b, sized(0x15c, double, lanes), X5, X5, reg(X3))
+    op3(mut c, mut b, PANDN, X5, X2, reg(X5))
+    splat(mut c, mut b, X3, power(-1, double))
+    op3_with(mut c, mut b, sized(0x1c2, double, lanes), false, X5, X3, reg(X5), 0x12)
+    splat(mut c, mut b, X3, power(0, double))
+    op3(mut c, mut b, PAND, X5, X5, reg(X3))
+    // What is added has the sign of x even if it is 0, for -0.
+    op3(mut c, mut b, PAND, X3, X2, reg(x))
+    op3(mut c, mut b, POR, X5, X5, reg(X3))
+    op3(mut c, mut b, sized(0x158, double, lanes), X0, X0, reg(X5))
+}
+
+/// T0 = the number in x, times 2 to the power of `fraction`, as an integer. What does not fit is left to the emulator, and nothing is told of
+/// it that the guest's processor would not tell. All but X1 and X7 are lost.
+fn to_integer(mut c: [u32], mut p: [u32], mut b: guest.Block, x: u32, double: bool, how: u32, wide: bool, unsigned: bool, fraction: u32) {
+    let from = x
+    let single = 0xffffffffu64
+    if fraction != 0 {
+        // Numbers that are much too large would become infinite.
+        vex(mut c, mut b.o, 0x57e, double, false, x, 0, reg(T0), 0)
+        shift(mut c, mut b.o, SHL, double, reg(T0), 1)
+        let most = power(64 - fraction.to_i32(), double)
+        number(mut c, mut b.o, T1, if double { most << 1 } else { (most & single) << 1 })
+        ins(mut c, mut b.o, CMP, double, T0, reg(T1))
+        need(mut c, mut p, mut b, BELOW)
+        splat(mut c, mut b, X6, power(fraction.to_i32(), double))
+        op3(mut c, mut b, sized(0x159, double, false), X6, X6, reg(x))
+        from = X6
+    }
+    let cut = 0x12c | (if double { OF2 } else { OF3 })
+    if how == TOWARDS_0 && !unsigned {
+        vex(mut c, mut b.o, cut, wide, false, T0, 0, reg(from), 0)
+        // Only the smallest number has an overflow here, and that stands for all that do not fit.
+        with_number(mut c, mut b.o, CMP, wide, reg(T0), 1)
+        need(mut c, mut p, mut b, 1)
+        return
+    }
+    rounded(mut c, mut b, from, double, false, how)
+    if !unsigned {
+        vex(mut c, mut b.o, cut, wide, false, T0, 0, reg(X0), 0)
+        with_number(mut c, mut b.o, CMP, wide, reg(T0), 1)
+        need(mut c, mut p, mut b, 1)
+    } else {
+        // Their bits taken as integers, numbers below 0 and what is no number are larger than all that fit.
+        let bits = power(if wide { 64 } else { 32 }, double)
+        vex(mut c, mut b.o, 0x57e, double, false, X0, 0, reg(T0), 0)
+        number(mut c, mut b.o, T1, if double { bits } else { bits & single })
+        ins(mut c, mut b.o, CMP, double, T0, reg(T1))
+        need(mut c, mut p, mut b, BELOW)
+        if wide {
+            // The host only knows integers with a sign. Beyond them the digits only have to be moved.
+            let large = power(63, double)
+            number(mut c, mut b.o, T1, if double { large } else { large & single })
+            ins(mut c, mut b.o, CMP, double, T0, reg(T1))
+            let small = skip_if(mut c, mut b.o, BELOW)
+            shift(mut c, mut b.o, SHL, true, reg(T0), if double { 11 } else { 40 })
+            number(mut c, mut b.o, T1, 0x8000000000000000)
+            ins(mut c, mut b.o, OR, true, T0, reg(T1))
+            let over = skip(mut c, mut b.o)
+            land(mut c, b.o, small)
+            vex(mut c, mut b.o, cut, true, false, T0, 0, reg(X0), 0)
+            land(mut c, b.o, over)
+        } else { vex(mut c, mut b.o, cut, true, false, T0, 0, reg(X0), 0) }
+    }
+    // Only this tells whether the number was an integer.
+    round_to(mut c, mut b, X5, from, double, false, 3)
+}
+
+/// X0 = the integer in T0, divided by 2 to the power of `fraction`, as a number, with zeros above. One of 32 bits without a sign has zeros
+/// above as well. T0, T1 and X5 are lost.
+fn from_integer(mut c: [u32], mut b: guest.Block, double: bool, wide: bool, unsigned: bool, fraction: u32) {
+    let op = sized(0x12a, double, false)
+    clear(mut c, mut b, X0)
+    if !unsigned || !wide { vex(mut c, mut b.o, op, wide || unsigned, false, X0, X0, reg(T0), 0) } else {
+        // The host only knows integers with a sign: half of a large one, whose lowest bit still says how to round, and twice that.
+        ins(mut c, mut b.o, TEST, true, T0, reg(T0))
+        let large = skip_if(mut c, mut b.o, 8)
+        vex(mut c, mut b.o, op, true, false, X0, X0, reg(T0), 0)
+        let over = skip(mut c, mut b.o)
+        land(mut c, b.o, large)
+        copy_to(mut c, mut b.o, T1, T0)
+        with_number(mut c, mut b.o, AND, false, reg(T1), 1)
+        shift(mut c, mut b.o, SHR, true, reg(T0), 1)
+        ins(mut c, mut b.o, OR, true, T0, reg(T1))
+        vex(mut c, mut b.o, op, true, false, X0, X0, reg(T0), 0)
+        op3(mut c, mut b, sized(0x158, double, false), X0, X0, reg(X0))
+        land(mut c, b.o, over)
+    }
+    if fraction != 0 {
+        splat(mut c, mut b, X5, power(-fraction.to_i32(), double))
+        op3(mut c, mut b, sized(0x159, double, false), X0, X0, reg(X5))
+    }
+}
+
+/// The lower half of n in X1, with zeros above, if only that counts.
+priv fn lower(mut c: [u32], mut b: guest.Block, n: u32, quad: bool) -> u32 {
+    if quad { return n }
+    op3(mut c, mut b, 0x17e | OF3, X1, 0, reg(n))
+    X1
+}
+
+/// Goes on if the bits of each of the four lanes of x, without a sign, are at most `most`. d and T0 are lost.
+priv fn need_at_most(mut c: [u32], mut p: [u32], mut b: guest.Block, d: u32, x: u32, most: u64) {
+    splat(mut c, mut b, d, most * 0x100000001)
+    op3(mut c, mut b, EXTREME[11], d, d, reg(x))
+    op3(mut c, mut b, PCMPEQ[2], d, d, reg(x))
+    op3(mut c, mut b, 0x150, T0, 0, reg(d))
+    with_number(mut c, mut b.o, CMP, false, reg(T0), 15)
+    need(mut c, mut p, mut b, ZERO)
+}
+
+/// X0 = the lanes of n, times 2 to the power of `fraction`, as integers.
+fn lanes_to_integers(mut c: [u32], mut p: [u32], mut b: guest.Block, n: u32, double: bool, how: u32, unsigned: bool, quad: bool, fraction: u32) {
+    if double {
+        // One after the other.
+        to_integer(mut c, mut p, mut b, n, true, how, true, unsigned, fraction)
+        vex(mut c, mut b.o, 0x56e, true, false, X7, 0, reg(T0), 0)
+        shift_down(mut c, mut b, X1, n, 8)
+        to_integer(mut c, mut p, mut b, X1, true, how, true, unsigned, fraction)
+        op3_with(mut c, mut b, 0x722, true, X0, X7, reg(T0), 1)
+        return
+    }
+    let from = lower(mut c, mut b, n, quad)
+    if fraction != 0 {
+        splat(mut c, mut b, X2, 0x8000000080000000)
+        op3(mut c, mut b, PANDN, X3, X2, reg(from))
+        need_at_most(mut c, mut p, mut b, X2, X3, (power(32 - fraction.to_i32(), false) & 0xffffffff) - 1)
+        splat(mut c, mut b, X6, power(fraction.to_i32(), false))
+        op3(mut c, mut b, 0x159, X6, X6, reg(from))
+        from = X6
+    }
+    let x = from
+    let direct = how == TOWARDS_0 && !unsigned
+    if !direct {
+        rounded(mut c, mut b, from, false, true, how)
+        x = X0
+    }
+    // Those from 2 to the power of 31 on are left to the emulator, as the host only knows integers with a sign.
+    if unsigned { need_at_most(mut c, mut p, mut b, X2, X0, 0x4effffff) }
+    op3(mut c, mut b, 0x15b | OF3, X0, 0, reg(x))
+    if !unsigned {
+        splat(mut c, mut b, X2, 0x8000000080000000)
+        op3(mut c, mut b, PCMPEQ[2], X2, X2, reg(X0))
+        op3(mut c, mut b, 0x5d7, T0, 0, reg(X2))
+        ins(mut c, mut b.o, TEST, false, T0, reg(T0))
+        need(mut c, mut p, mut b, ZERO)
+    }
+    if !direct { round_to(mut c, mut b, X5, from, false, true, 3) }
+}
+
+/// X0 = the integers in the lanes of n, divided by 2 to the power of `fraction`, as numbers.
+fn lanes_from_integers(mut c: [u32], mut b: guest.Block, n: u32, double: bool, unsigned: bool, quad: bool, fraction: u32) {
+    let from = lower(mut c, mut b, n, quad)
+    if double {
+        vex(mut c, mut b.o, 0x57e, true, false, from, 0, reg(T0), 0)
+        from_integer(mut c, mut b, true, true, unsigned, 0)
+        move_vector(mut c, mut b, X6, reg(X0))
+        op3_with(mut c, mut b, 0x716, true, from, 0, reg(T0), 1)
+        from_integer(mut c, mut b, true, true, unsigned, 0)
+        op3(mut c, mut b, UNPACK_LOW[3], X0, X6, reg(X0))
+    } else if unsigned {
+        // The upper and the lower 16 bits are numbers without rounding, so only their sum is rounded.
+        shift_lanes(mut c, mut b, SHIFT_RIGHT, 2, X2, from, 16)
+        op3(mut c, mut b, 0x15b, X2, 0, reg(X2))
+        splat(mut c, mut b, X3, power(16, false))
+        op3(mut c, mut b, 0x159, X2, X2, reg(X3))
+        splat(mut c, mut b, X3, 0x0000ffff0000ffff)
+        op3(mut c, mut b, PAND, X0, from, reg(X3))
+        op3(mut c, mut b, 0x15b, X0, 0, reg(X0))
+        op3(mut c, mut b, 0x158, X0, X0, reg(X2))
+    } else { op3(mut c, mut b, 0x15b, X0, 0, reg(from)) }
+    if fraction != 0 {
+        splat(mut c, mut b, X3, power(-fraction.to_i32(), double))
+        op3(mut c, mut b, sized(0x159, double, true), X0, X0, reg(X3))
+    }
+}
+
+/// Between a general register and a number, where the integer has `64 - scale` bits behind the point.
+fn convert_fixed(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, wide: bool, double: bool) -> u32 {
+    let rd = guest.bits(w, 0, 5)
+    let rn = guest.bits(w, 5, 5)
+    let mode = guest.bits(w, 16, 5)
+    let fraction = 64 - guest.bits(w, 10, 6)
+    if mode == 2 || mode == 3 {
+        let n = operand(mut c, mut b, rn, T0)
+        ins(mut c, mut b.o, MOV, wide, T0, n)
+        from_integer(mut c, mut b, double, wide, mode == 3, fraction)
+        vector_give(mut c, mut b, rd, X0, true)
+        return guest.ON
+    }
+    if mode != 24 && mode != 25 { return guest.NOT_DONE }
+    let n = vector_value(mut c, mut b, rn, X1)
+    to_integer(mut c, mut p, mut b, n, double, TOWARDS_0, wide, mode == 25, fraction)
+    give(mut c, mut b, rd, T0)
+    guest.ON
+}
+
+/// Between the integers and the numbers in vector registers, in all lanes or in `one`.
+fn convert_lanes(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, to_integers: bool, double: bool, how: u32, quad: bool, one: bool, fraction: u32) -> u32 {
+    let rd = guest.bits(w, 0, 5)
+    let n = vector_value(mut c, mut b, guest.bits(w, 5, 5), X1)
+    let unsigned = guest.bits(w, 29, 1) == 1
+    if !one {
+        if to_integers { lanes_to_integers(mut c, mut p, mut b, n, double, how, unsigned, quad, fraction) } else { lanes_from_integers(mut c, mut b, n, double, unsigned, quad, fraction) }
+        vector_give(mut c, mut b, rd, X0, quad)
+        return guest.ON
+    }
+    if to_integers {
+        to_integer(mut c, mut p, mut b, n, double, how, double, unsigned, fraction)
+        vex(mut c, mut b.o, 0x56e, double, false, vector_target(rd, X0), 0, reg(T0), 0)
+        vector_keep(mut c, mut b, rd, X0)
+    } else {
+        vex(mut c, mut b.o, 0x57e, double, false, n, 0, reg(T0), 0)
+        from_integer(mut c, mut b, double, double, unsigned, fraction)
+        vector_give(mut c, mut b, rd, X0, true)
+    }
+    guest.ON
+}
+
+/// The codes 24 to 29 of the instructions with two vector registers: rounding, and what has to do with integers.
+fn round_or_convert(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, code: u32, quad: bool, one: bool) -> u32 {
+    let upper = guest.bits(w, 29, 1)
+    let double = guest.bits(w, 22, 1) == 1
+    let second = guest.bits(w, 23, 1) == 1
+    if code < 26 {
+        let all = vector_value(mut c, mut b, guest.bits(w, 5, 5), X1)
+        let n = lower(mut c, mut b, all, quad)
+        if upper == 0 { rounded(mut c, mut b, n, double, true, if code == 24 { if second { UP } else { NEAREST } } else if second { TOWARDS_0 } else { DOWN }) } else if code == 24 {
+            rounded(mut c, mut b, n, double, true, AWAY)
+        } else { round_to(mut c, mut b, X0, n, double, true, if second { 12 } else { 4 }) }
+        vector_give(mut c, mut b, guest.bits(w, 0, 5), X0, quad)
+        return guest.ON
+    }
+    if code >= 28 && second { return guest.NOT_DONE } // Estimates.
+    let how = match code { 26 => if second { UP } else { NEAREST }, 27 => if second { TOWARDS_0 } else { DOWN }, _ => AWAY }
+    convert_lanes(mut c, mut p, mut b, w, code != 29, double, how, quad, one, 0)
+}

@@ -172,6 +172,10 @@ fn vector(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
         let code = guest.bits(w, 11, 5)
         if code <= 6 && code & 1 == 0 || code == 10 { return with_immediate(mut c, mut p, mut b, w, false) }
     }
+    if top == 31 && guest.bits(w, 11, 5) >= 28 {
+        let double = guest.bits(w, 22, 1) == 1
+        return convert_lanes(mut c, mut p, mut b, w, guest.bits(w, 11, 5) == 31, double, TOWARDS_0, false, true, (if double { 128 } else { 64 }) - guest.bits(w, 16, 7))
+    }
     guest.NOT_DONE
 }
 
@@ -216,7 +220,7 @@ priv fn scalar(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
     let rd = guest.bits(w, 0, 5)
     let rn = guest.bits(w, 5, 5)
     let rm = guest.bits(w, 16, 5)
-    if guest.bits(w, 21, 1) == 0 { return guest.NOT_DONE }
+    if guest.bits(w, 21, 1) == 0 { return if kind > 1 { guest.NOT_DONE } else { convert_fixed(mut c, mut p, mut b, w, wide, double) } }
     if guest.bits(w, 10, 6) == 0 { return convert(mut c, mut p, mut b, w, wide, kind) }
     if kind > 1 { return guest.NOT_DONE }
     let low = guest.bits(w, 10, 2)
@@ -242,11 +246,9 @@ priv fn scalar(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
                 scalar_give(mut c, mut b, rd, X0, code == 5)
                 return guest.ON
             }
-            8 | 9 | 10 | 11 | 14 | 15 => {
-                // To the nearest one, up, down, or towards 0; and as the control word says, telling whether that changed the number, or not.
-                let how: u32 = match code { 8 => 8, 9 => 10, 10 => 9, 11 => 11, 14 => 4, _ => 12 }
-                op3_with(mut c, mut b, if double { 0x70b } else { 0x70a }, false, X0, n, reg(n), how)
-            }
+            8 | 9 | 10 | 11 | 12 => rounded(mut c, mut b, n, double, false, code - 8)
+            // As the control word says, telling whether that changed the number, or not.
+            14 | 15 => round_to(mut c, mut b, X0, n, double, false, if code == 14 { 4 } else { 12 })
             _ => return guest.NOT_DONE
         }
         scalar_give(mut c, mut b, rd, X0, double)
@@ -349,26 +351,12 @@ priv fn convert(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, wide: bo
             vector_keep(mut c, mut b, rd, X0)
             return guest.ON
         }
-        let op = 0x12a | (if kind == 1 { OF2 } else { OF3 })
-        clear(mut c, mut b, X0)
-        if mode == 2 { vex(mut c, mut b.o, op, wide, false, X0, X0, from, 0) } else if !wide {
-            ins(mut c, mut b.o, MOV, false, T0, from)
-            vex(mut c, mut b.o, op, true, false, X0, X0, reg(T0), 0)
+        if mode == 2 {
+            clear(mut c, mut b, X0)
+            vex(mut c, mut b.o, 0x12a | (if kind == 1 { OF2 } else { OF3 }), wide, false, X0, X0, from, 0)
         } else {
-            // The host only knows numbers with a sign: half of a large one, whose lowest bit still says how to round, and twice that.
-            ins(mut c, mut b.o, MOV, true, T0, from)
-            ins(mut c, mut b.o, TEST, true, T0, reg(T0))
-            let large = skip_if(mut c, mut b.o, 8)
-            vex(mut c, mut b.o, op, true, false, X0, X0, reg(T0), 0)
-            let over = skip(mut c, mut b.o)
-            land(mut c, b.o, large)
-            copy_to(mut c, mut b.o, T1, T0)
-            with_number(mut c, mut b.o, AND, false, reg(T1), 1)
-            shift(mut c, mut b.o, SHR, true, reg(T0), 1)
-            ins(mut c, mut b.o, OR, true, T0, reg(T1))
-            vex(mut c, mut b.o, op, true, false, X0, X0, reg(T0), 0)
-            op3(mut c, mut b, 0x158 | (if kind == 1 { OF2 } else { OF3 }), X0, X0, reg(X0))
-            land(mut c, b.o, over)
+            ins(mut c, mut b.o, MOV, wide, T0, from)
+            from_integer(mut c, mut b, kind == 1, wide, true, 0)
         }
         vector_give(mut c, mut b, rd, X0, true)
         return guest.ON
@@ -378,34 +366,11 @@ priv fn convert(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, wide: bo
         give(mut c, mut b, rd, T0)
         return guest.ON
     }
-    if mode & 7 > 1 { return guest.NOT_DONE }
+    if mode & 7 > 1 && mode != 4 && mode != 5 { return guest.NOT_DONE }
     let n = vector_value(mut c, mut b, rn, X1)
-    to_integer(mut c, mut p, mut b, n, kind == 1, mode >> 3, wide, mode & 1 == 1)
+    to_integer(mut c, mut p, mut b, n, kind == 1, if mode & 4 != 0 { AWAY } else { mode >> 3 }, wide, mode & 1 == 1, 0)
     give(mut c, mut b, rd, T0)
     guest.ON
-}
-
-/// T0 = the number in x as an integer. What does not fit is left to the emulator.
-priv fn to_integer(mut c: [u32], mut p: [u32], mut b: guest.Block, x: u32, double: bool, round: u32, wide: bool, unsigned: bool) {
-    let from = x
-    if round != 3 {
-        // To the nearest one, up, or down.
-        op3_with(mut c, mut b, if double { 0x70b } else { 0x70a }, false, X0, x, reg(x), match round { 0 => 0, 1 => 2, _ => 1 })
-        from = X0
-    }
-    vex(mut c, mut b.o, 0x12c | (if double { OF2 } else { OF3 }), wide || unsigned, false, T0, 0, reg(from), 0)
-    if !unsigned {
-        // Only the smallest number has an overflow here, and that stands for all that do not fit.
-        with_number(mut c, mut b.o, CMP, wide, reg(T0), 1)
-        need(mut c, mut p, mut b, 1)
-    } else if wide {
-        ins(mut c, mut b.o, TEST, true, T0, reg(T0))
-        need(mut c, mut p, mut b, 9)
-    } else {
-        copy_to(mut c, mut b.o, T1, T0)
-        shift(mut c, mut b.o, SHR, true, reg(T1), 32)
-        need(mut c, mut p, mut b, ZERO)
-    }
 }
 
 // Lanes.
@@ -599,7 +564,7 @@ priv fn lanes(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, quad: bool
     if guest.bits(w, 11, 1) == 0 { return different(mut c, mut b, guest.bits(w, 12, 4), upper, size, quad, rd, rn, vector_home(rm)) }
     let code = guest.bits(w, 12, 5)
     match guest.bits(w, 17, 4) {
-        0 => two_vectors(mut c, mut p, mut b, code, upper, size, quad, rd, rn)
+        0 => two_vectors(mut c, mut p, mut b, w, code, upper, size, quad, rd, rn)
         8 => across(mut c, mut b, code, upper, size, quad, rd, rn)
         _ => {
             // AES. A round of the host has everything, so what the guest does alone takes two halves of them.
@@ -658,7 +623,8 @@ priv fn different(mut c: [u32], mut b: guest.Block, code: u32, upper: u32, size:
 }
 
 /// One vector in, one out.
-priv fn two_vectors(mut c: [u32], mut p: [u32], mut b: guest.Block, code: u32, upper: u32, size: u32, quad: bool, rd: u32, rn: u32) -> u32 {
+priv fn two_vectors(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, code: u32, upper: u32, size: u32, quad: bool, rd: u32, rn: u32) -> u32 {
+    if code >= 24 && code < 30 { return round_or_convert(mut c, mut p, mut b, w, code, quad, false) }
     let n = vector_value(mut c, mut b, rn, X1)
     let double = size & 1 == 1
     let packed = if double { O66 } else { 0 }
@@ -760,28 +726,6 @@ priv fn two_vectors(mut c: [u32], mut p: [u32], mut b: guest.Block, code: u32, u
             op3(mut c, mut b, 0x15a, X0, 0, reg(n))
             vector_give(mut c, mut b, rd, X0, true)
             return guest.ON
-        }
-        27 => {
-            // Floats to integers, towards 0. The host only has the one for 32 bits.
-            if upper == 1 || size != 2 { return guest.NOT_DONE }
-            if !quad {
-                op3(mut c, mut b, 0x17e | OF3, X1, 0, reg(n))
-                n = X1
-            }
-            op3(mut c, mut b, 0x15b | OF3, X0, 0, reg(n))
-            splat(mut c, mut b, X2, 0x8000000080000000)
-            op3(mut c, mut b, PCMPEQ[2], X2, X2, reg(X0))
-            op3(mut c, mut b, 0x5d7, T0, 0, reg(X2))
-            ins(mut c, mut b.o, TEST, false, T0, reg(T0))
-            need(mut c, mut p, mut b, ZERO)
-        }
-        29 => {
-            if upper == 1 || size != 0 { return guest.NOT_DONE }
-            if !quad {
-                op3(mut c, mut b, 0x17e | OF3, X1, 0, reg(n))
-                n = X1
-            }
-            op3(mut c, mut b, 0x15b, X0, 0, reg(n))
         }
         31 => {
             if !quad { return guest.NOT_DONE }
@@ -1119,6 +1063,7 @@ priv fn with_immediate(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, q
             vector_give(mut c, mut b, rd, X0, true)
             return guest.ON
         }
+        28 | 31 => return convert_lanes(mut c, mut p, mut b, w, code == 31, size == 3, TOWARDS_0, quad, false, right)
         _ => return guest.NOT_DONE
     }
     vector_give(mut c, mut b, rd, X0, quad)
@@ -1261,22 +1206,8 @@ priv fn one_lane(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 
     let code = guest.bits(w, 12, 5)
     match guest.bits(w, 17, 4) {
         0 => match code {
-            8 | 9 | 10 | 11 => return two_vectors(mut c, mut p, mut b, code, upper, size, false, rd, rn)
-            27 => {
-                if upper == 1 || size < 2 { return guest.NOT_DONE }
-                to_integer(mut c, mut p, mut b, n, double, 3, double, false)
-                vex(mut c, mut b.o, 0x56e, double, false, vector_target(rd, X0), 0, reg(T0), 0)
-                vector_keep(mut c, mut b, rd, X0)
-                return guest.ON
-            }
-            29 => {
-                if upper == 1 || size >= 2 { return guest.NOT_DONE }
-                vex(mut c, mut b.o, 0x57e, double, false, n, 0, reg(T0), 0)
-                clear(mut c, mut b, X0)
-                vex(mut c, mut b.o, 0x12a | (if double { OF2 } else { OF3 }), double, false, X0, X0, reg(T0), 0)
-                vector_give(mut c, mut b, rd, X0, true)
-                return guest.ON
-            }
+            8 | 9 | 10 | 11 => return two_vectors(mut c, mut p, mut b, w, code, upper, size, false, rd, rn)
+            26 | 27 | 28 | 29 => return round_or_convert(mut c, mut p, mut b, w, code, false, true)
             _ => return guest.NOT_DONE
         }
         8 => {

@@ -132,16 +132,17 @@ static u64 value(void) {
 }
 // Numbers at the borders of floating point: 0, 1 and what is next to it, the smallest one with all its digits and its neighbours, the
 // largest ones, infinity, and what is no number.
-static const u64 doubles[] = {0, 0x3ff0000000000000, 0x3fefffffffffffff, 0x3ff0000000000001, 0x0010000000000000, 0x0010000000000001, 0x000fffffffffffff, 1, 0x7fefffffffffffff, 0x7ff0000000000000, 0x7ff8000000000000, 0x43e0000000000000, 0x41dfffffffc00000, 0x3fe0000000000000};
-static const u32 floats[] = {0, 0x3f800000, 0x3f7fffff, 0x3f800001, 0x00800000, 0x00800001, 0x007fffff, 1, 0x7f7fffff, 0x7f800000, 0x7fc00000, 0x5f000000, 0x4f000000, 0x3f000000};
+static const u64 doubles[] = {0, 0x3ff0000000000000, 0x3fefffffffffffff, 0x3ff0000000000001, 0x0010000000000000, 0x0010000000000001, 0x000fffffffffffff, 1, 0x7fefffffffffffff, 0x7ff0000000000000, 0x7ff8000000000000, 0x43e0000000000000, 0x41dfffffffc00000, 0x3fe0000000000000,
+    0x43f0000000000000, 0x43efffffffffffff, 0x41f0000000000000, 0x41efffffffe00000, 0x41e0000000000000};
+static const u32 floats[] = {0, 0x3f800000, 0x3f7fffff, 0x3f800001, 0x00800000, 0x00800001, 0x007fffff, 1, 0x7f7fffff, 0x7f800000, 0x7fc00000, 0x5f000000, 0x4f000000, 0x3f000000, 0x5f800000, 0x5f7fffff, 0x4f800000, 0x4f7fffff, 0x4effffff};
 static void randomise(regs_t *r) {
     for (int i = 0; i < 31; i++) r->x[i] = value();
     r->sp = value() & ~15ull;
     r->nzcv = (u32)rnd() & 0xf0000000; r->fpcr = rnd() % 4 ? 0 : (u32)(rnd() % 4) << 22; r->fpsr = 0; r->pad = 0; r->tpidr = rnd();
     for (int i = 0; i < 32; i++) for (int j = 0; j < 2; j++) {
         u64 a = rnd() % 7; double d = (double)(int64_t)(rnd() % 2000) / 8 - 100; float f[2] = {(float)d, (float)(rnd() % 99)};
-        if (a == 0) memcpy(&r->v[i][j], &d, 8); else if (a == 1) memcpy(&r->v[i][j], f, 8); else if (a == 5) r->v[i][j] = doubles[rnd() % 14] | rnd() << 63;
-        else if (a == 6) r->v[i][j] = (u64)(floats[rnd() % 14] | (u32)rnd() << 31) << 32 | floats[rnd() % 14] | (u32)rnd() << 31; else r->v[i][j] = value();
+        if (a == 0) memcpy(&r->v[i][j], &d, 8); else if (a == 1) memcpy(&r->v[i][j], f, 8); else if (a == 5) r->v[i][j] = doubles[rnd() % 19] | rnd() << 63;
+        else if (a == 6) r->v[i][j] = (u64)(floats[rnd() % 19] | (u32)rnd() << 31) << 32 | floats[rnd() % 19] | (u32)rnd() << 31; else r->v[i][j] = value();
     }
 }
 static int differ(regs_t *a, regs_t *b, const char *what, u32 w) {
@@ -176,6 +177,10 @@ static int registers(int pages, u32 host) {
             static const struct { u32 word, open; } single[] = {{0x5e200c00, 0x20c003ff}, {0x5e202c00, 0x20c003ff}, {0x0e200c00, 0x60c003ff}, {0x0e202c00, 0x60c003ff},
                 {0x7ea0d400, 0x005f03ff}, {0x7e30d800, 0x004003ff}, {0x5f809000, 0x007f0bff}, {0x5f801000, 0x007f4bff}};
             if (rnd() % 8 == 0) { u32 k = rnd() % 8; w = single[k].word | (w & single[k].open) | (k < 4 ? rnd() % 32 << 16 : 0); }
+            // Rounding, and integers from numbers and the other way round: general registers, bits behind the point, all lanes and one.
+            static const struct { u32 word, open; } turned[] = {{0x1e200000, 0x805f03ff}, {0x1e000000, 0x805fffff}, {0x1e244000, 0x004383ff}, {0x0e218800, 0x60c053ff}, {0x0e21a800, 0x60c013ff},
+                {0x5e21a800, 0x20c013ff}, {0x5e21c800, 0x20c013ff}, {0x0f00e400, 0x607f1bff}, {0x5f00e400, 0x207f1bff}};
+            if (rnd() % 8 == 0) { u32 k = rnd() % 9; w = turned[k].word | (w & turned[k].open); }
             // One number to another register, which must not change where it came from.
             if (rnd() % 32 == 0) w = 0x1e204000 | (w & 0x4003ff);
             if (rnd() % 8 == 0) w |= 31; if (rnd() % 8 == 0) w |= 31 << 5;
@@ -198,7 +203,13 @@ static int registers(int pages, u32 host) {
             if (sd || sn) b.x[r] = a.x[r];
             b.pc += 4;
             regs_t c = a; guest_run(&c, 1000);
-            if (c.pc == a.pc) { left++; if (getenv("LEFT")) printf("left %08x\n", w); continue; }
+            if (c.pc == a.pc) {
+                // Nothing may have changed, and what the host's processor has told of an attempt has to be what the guest's one tells as well.
+                left++; if (getenv("LEFT")) printf("left %08x\n", w);
+                if (c.fpsr & ~b.fpsr) { printf("left %08x with fpsr %x, which has to be %x\n", w, c.fpsr, b.fpsr); bad++; }
+                c.fpsr = a.fpsr; if (differ(&c, &a, "left", w)) bad++;
+                continue;
+            }
             if (differ(&c, &b, "registers", w)) bad++;
             done++;
             if (bad > 60) return bad;
