@@ -488,7 +488,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
             add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64())
         }
         put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
-    } else if !busy && !masked {
+    } else if !busy && size == 1 {
         // Direct pairs cache an inverted page number, making zero an
         // invalid tag even before the first invalidation.
         let key = ((b.pc >> 2 ^ b.pc >> 12) & (DIRECT_WORDS / 4 - 1).to_u64()).to_u32()
