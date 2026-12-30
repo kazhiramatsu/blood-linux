@@ -154,20 +154,8 @@ priv fn ready_slots(mut s: [u64], count: u64) {
     if count > s[SLOTS_READY] { s[SLOTS_READY] = count }
 }
 
-/// A restored machine has no slots yet. Seed one read/write pair and
-/// double the initialized range up to the count the saved code uses.
-@export("wasm2blood_cpu_slots") pub fn slots(mut s: [u64], count: u64) {
-    let first = (SLOTS / 8).to_u64()
-    let size = std.num.min(count, SLOT_COUNT.to_u64())
-    let filled = std.num.min(2u64, size)
-    ready_slots(mut s, filled)
-    while filled < size {
-        let n = std.num.min(filled, size - filled)
-        std.slice.copy_within(mut s, first + filled, first, n)
-        filled += n
-    }
-    s[SLOTS_READY] = size
-}
+/// The same for code from a file.
+@export("wasm2blood_cpu_slots") pub fn slots(mut s: [u64], count: u64) { ready_slots(mut s, count) }
 
 /// The TLB and the table of jumps are 0 here, and entries for the address 0 are only right in the place that belongs to it. So
 /// these are the only ones to empty.
