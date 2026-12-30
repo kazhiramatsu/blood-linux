@@ -6,6 +6,21 @@ namespace harness
 /// The parts of a start, as the machine itself sees them, and what the processor did in many of them.
 fn Tools.profile_starts(t: Tools) needs { Machine } fails { Failure } {
     t.build_machine()?
+    let script = t.build("early.sh")
+    write_text(script, "\n$ASK$POWER_OFF")?
+    for (mode, file) in [("cold", ""), ("warm", t.build("early-code"))] {
+        let sample = t.fresh_machine().set("LINUX_CODE", file).reading(script)
+        if file != "" {
+            let _ = measure(t.fresh_machine().set("LINUX_CODE", file), "\n$ASK$POWER_OFF")?.boot_answer(mode)?
+            if !exists(file) { fail bad("missing early code") }
+        }
+        for _ in 0..5 {
+            let r = finish(sample.clone().set("LINUX_TIME", "1"))?
+            if !r.ok { fail bad("launch failed") }
+            for line in r.err.lines() { if line.starts_with("stamps: ") { say("$mode $line") } }
+        }
+        t.faults(file, script, true)?
+    }
     let snapshot = t.snapshot("snapshot", "")?
     // What the kernel wrote, read and waited for, once.
     let once = t.build("once.sh")
@@ -101,9 +116,9 @@ priv fn words(line: str) -> Vec<str> {
 }
 
 /// Which mappings one start touches by its page faults, and what touches them.
-priv fn Tools.faults(t: Tools, snapshot: str, input: str) needs { Machine } fails { Failure } {
+priv fn Tools.faults(t: Tools, snapshot: str, input: str, boots: bool = false) needs { Machine } fails { Failure } {
     let data = t.build("faults.data")
-    let machine = t.new_machine().set("LINUX_SNAPSHOT", snapshot).set("LINUX_TIME", "maps")
+    let machine = if boots { t.fresh_machine().set("LINUX_CODE", snapshot).set("LINUX_TIME", "maps") } else { t.new_machine().set("LINUX_SNAPSHOT", snapshot).set("LINUX_TIME", "maps") }
     let said = finish(perf(["record", "-q", "-e", "page-faults", "-c", "1", "-d", "-o", data.clone()], machine).reading(input))?
     let maps: Vec<Mapping> = []
     for line in said.err.lines() {

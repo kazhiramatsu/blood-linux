@@ -515,8 +515,8 @@ void __wrap__dl_init_paths(const char *path, const char *source, const char *fir
 void wasm2blood_clear(uint8_t *m, size_t len, int64_t at, int64_t size) {
     uint8_t *from = m + at, *to = from + size;
 #if defined(__linux__)
-    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
-    uint8_t *a = (uint8_t *)(((uintptr_t)from + page - 1) & -page), *b = (uint8_t *)((uintptr_t)to & -page);
+    const uintptr_t large = 2 << 20;
+    uint8_t *a = (uint8_t *)(((uintptr_t)from + large - 1) & -large), *b = (uint8_t *)((uintptr_t)to & -large);
     if (m == memory && a < b && !madvise(a, (size_t)(b - a), MADV_DONTNEED)) {
         memset(from, 0, (size_t)(a - from));
         from = b;
