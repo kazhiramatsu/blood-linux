@@ -2,12 +2,29 @@
 /// The guest itself unpacks the image under /image. Its startup code stays outside it.
 namespace linux
 
+/// Each newc field is exactly eight ASCII hex digits. All tar integers
+/// are checked against the 32-bit limit before they reach the tree.
+priv fn hex_field(mut header: [u8], index: u64, value: u64) {
+    let at = index * 8
+    for digit in 0..8 {
+        header[at + 7 - digit] = "0123456789abcdef".byte(value >> (4 * digit) & 15)
+    }
+}
+
 priv fn newc(mut b: std.bytes.Bytes, name: str, e: Entry, count: u64, data: [u8]) {
     let kind = match e.kind { DIRECTORY => 0x4000u64, LINK => 0xa000u64, FIFO => 0x1000u64, _ => 0x8000u64 }
     b.push_str("070701")
-    for field in [e.inode, kind | e.mode, e.uid, e.gid, count, e.mtime, data.len(), 0u64, 1u64, 0u64, 0u64, name.len() + 1, 0u64] {
-        b.push_str(std.text.fmt_hex_u64(field, 8))
-    }
+    let header: [u8; 104] = [48u8; 104]
+    hex_field(mut header, 0, e.inode)
+    hex_field(mut header, 1, kind | e.mode)
+    hex_field(mut header, 2, e.uid)
+    hex_field(mut header, 3, e.gid)
+    hex_field(mut header, 4, count)
+    hex_field(mut header, 5, e.mtime)
+    hex_field(mut header, 6, data.len())
+    header[8 * 8 + 7] = '1' // Device minor. The other device fields and checksum stay zero.
+    hex_field(mut header, 11, name.len() + 1)
+    b.push_bytes(header)
     b.push_str(name)
     b.push_byte(0)
     while b.len() % 4 != 0 { b.push_byte(0) }
@@ -64,4 +81,16 @@ pub fn Tree.image_archive(t: Tree) -> Vec<u8> {
     }
     newc(mut b, "TRAILER!!!", Entry { name: "" }, 1, [])
     b.into_vec()
+}
+
+test "newc fields have eight hex digits including the device and checksum" {
+    let b = std.bytes.Bytes.new()
+    let e = Entry { name: "file", inode: 0x12abcdef, uid: 0x80000000, gid: 0xffffffff, mode: 493, mtime: 0xabcdef }
+    newc(mut b, "file", e, 3, std.bytes.of_str("data"))
+    let expected = "070701"
+    for field in [e.inode, 0x81edu64, e.uid, e.gid, 3u64, e.mtime, 4u64, 0u64, 1u64, 0u64, 0u64, 5u64, 0u64] {
+        expected.push(std.text.fmt_hex_u64(field, 8))
+    }
+    assert b.view_of()[0..110] == std.bytes.of_str(expected)
+    assert b.view_of()[110..120] == std.bytes.of_str("file\0\0data")
 }
