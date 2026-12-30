@@ -464,8 +464,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
         put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
         put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
         sub(mut c, mut b.o, T1, va, T1)
-        // At a 16-byte boundary the first 16 bytes must share a page.
-        if size > 1 && !(stack && size <= 16) {
+        if size > 1 {
             // Adjacent pages can have the same index. A negative offset
             // must not wrap into the page when we add the last byte.
             // BIC leaves offsets below 4096 alone. For larger offsets it
@@ -1103,16 +1102,27 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
             jump(mut c, mut b.o, b.common.vectors)
         }
         MISS_READ | MISS_WRITE => {
-            store(mut c, mut b.o, p[at + PART_REGISTER], ADDRESS)
+            let va = p[at + PART_REGISTER]
             let here = b.o.at
             put(mut c, mut b.o, 0x10000000 | T2)
             let _ok = aim(mut c, here, back)
             let slot = p[at + PART_SIZE] >> 16
-            if slot != 0 { number(mut c, mut b.o, T1, slot.to_u64() * 8) }
-            // Its page may be known to the kernel already. If not, on behind the jump.
-            put(mut c, mut b.o, 0x10000040 | T0)
             let m = b.common
-            jump(mut c, mut b.o, if slot != 0 { if why == MISS_WRITE { m.find_write } else { m.find_read } } else if why == MISS_WRITE { m.walk_write } else { m.walk_read })
+            if slot != 0 {
+                // A wrong slot usually leads to a TLB hit. Keep the
+                // address in T0 and the retry site in T2 for that case.
+                if va != T0 { copy_to(mut c, mut b.o, T0, va) }
+                let failed = b.o.at
+                put(mut c, mut b.o, 0x10000000 | T1)
+                store(mut c, mut b.o, T1, FAILED)
+                number(mut c, mut b.o, T1, slot.to_u64() * 8)
+                jump(mut c, mut b.o, if why == MISS_WRITE { m.find_write } else { m.find_read })
+                let _close = aim(mut c, failed, b.o.at)
+            } else {
+                store(mut c, mut b.o, va, ADDRESS)
+                put(mut c, mut b.o, 0x10000040 | T0)
+                jump(mut c, mut b.o, if why == MISS_WRITE { m.walk_write } else { m.walk_read })
+            }
             leave(mut c, mut b, pc, why.to_u64() | left << 8 | (p[at + PART_SIZE] & 0xffff).to_u64() << 16 | done << 32)
         }
         _ => leave(mut c, mut b, pc, why.to_u64() | left << 8)

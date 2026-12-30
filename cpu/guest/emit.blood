@@ -487,57 +487,55 @@ priv fn note_entry(mut c: [u32], mut o: Out, va: u32, second: bool) {
     let _full = aim(mut c, full, o.at)
 }
 
-/// Points the slot at the pair for the address in ADDRESS. If the page is not there either, walks on `inside`.
+/// Points the slot at the pair for the address in T0. If the page is not there either, walks on `inside`.
 priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u64) -> u64 {
     let a: u32 = 9
     let b: u32 = 10
     let start = o.at
-    store(mut c, mut o, T0, FAILED)
-    store(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9000000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
-    load(mut c, mut o, a, ADDRESS)
-    put(mut c, mut o, 0xf8606800 | T1 << 16 | ST << 5 | T0) // ldr T0, [ST, T1]
     let found: [u64; 2] = [0; 2]
     for i in 0u64..2u64 {
-        place(mut c, mut o, b, a, i == 1)
+        place(mut c, mut o, b, T0, i == 1)
         if writes { add_number(mut c, mut o, b, b, 16) }
-        put(mut c, mut o, 0xf9400000 | b << 5 | T2)
-        sub(mut c, mut o, T2, a, T2)
-        put(mut c, mut o, 0xd34cfc00 | T2 << 5 | T2)
+        put(mut c, mut o, 0xf9400000 | b << 5 | a)
+        sub(mut c, mut o, a, T0, a)
+        put(mut c, mut o, 0xd34cfc00 | a << 5 | a)
         found[i] = o.at
-        put(mut c, mut o, 0xb4000000 | T2)
+        put(mut c, mut o, 0xb4000000 | a)
     }
-    // Nowhere yet. The walk fills the first place.
-    place(mut c, mut o, b, a, false)
+    // The walk needs both RESUME and ADDRESS.
+    put(mut c, mut o, 0xa9000000 | RESUME / 8 << 15 | T0 << 10 | ST << 5 | T2)
+    place(mut c, mut o, b, T0, false)
     if writes { add_number(mut c, mut o, b, b, 16) }
     put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b) // str b, [ST, T1]
     jump(mut c, mut o, inside)
     for i in 0u64..2u64 { let _found = aim(mut c, found[i], o.at) }
+    put(mut c, mut o, 0xf8606800 | T1 << 16 | ST << 5 | a)
     put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b)
-    sub(mut c, mut o, T0, T0, b)
+    sub(mut c, mut o, a, a, b)
     // The slot was right: the access goes on into the next page or is not a multiple of its size.
     let right = o.at
-    put(mut c, mut o, 0xb4000000 | T0)
+    put(mut c, mut o, 0xb4000000 | a)
     // From one page to the next is how it should be. Anything else counts.
-    add_number(mut c, mut o, T0, T0, 32)
+    add_number(mut c, mut o, a, a, 32)
     let next = o.at
-    put(mut c, mut o, 0xb4000000 | T0)
+    put(mut c, mut o, 0xb4000000 | a)
     put(mut c, mut o, 0x8b400000 | T1 << 16 | 2 << 10 | ST << 5 | T1) // add T1, ST, T1, lsr #2
     put(mut c, mut o, 0x91400000 | WRONG / 4096 << 10 | T1 << 5 | T1)
-    put(mut c, mut o, 0x79400000 | T1 << 5 | T0)
-    add_number(mut c, mut o, T0, T0, 1)
-    put(mut c, mut o, 0x79000000 | T1 << 5 | T0)
-    put(mut c, mut o, 0xd340fc00 | WRONG_BITS << 16 | T0 << 5 | T0)
+    put(mut c, mut o, 0x79400000 | T1 << 5 | a)
+    add_number(mut c, mut o, a, a, 1)
+    put(mut c, mut o, 0x79000000 | T1 << 5 | a)
+    put(mut c, mut o, 0xd340fc00 | WRONG_BITS << 16 | a << 5 | a)
     let limit = o.at
-    put(mut c, mut o, 0xb5000000 | T0)
+    put(mut c, mut o, 0xb5000000 | a)
     let _near = aim(mut c, next, o.at)
-    load(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
     let _limit = aim(mut c, limit, o.at)
     put(mut c, mut o, 0x79000000 | T1 << 5 | 31)
     let _right = aim(mut c, right, o.at)
     store(mut c, mut o, T1, WANDERED)
+    put(mut c, mut o, 0xa9000000 | RESUME / 8 << 15 | T0 << 10 | ST << 5 | T2)
     jump(mut c, mut o, failed)
     start
 }
