@@ -514,7 +514,6 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     }
     let dir = temporary()?
     defer discard(dir)
-    if suite == "initdb" { profile_workloads(t, base, dir, false)? }
     if suite == "snapshots" { return profile_snapshots(t, base)? }
     if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
