@@ -33,17 +33,17 @@ pub extern service Host {
 
 /// The kernel's own emulator of the guest's processor.
 @export("wasm2blood_kw_run") pub fn interpret(mut m: [u8], mut g: G, cpu: i64, regs: i64) -> i32 {
-    provide { Host } { RUN(mut m[0..LEN], mut g, cpu, regs) }
+    provide { Host } { RUN(move m, mut g, cpu, regs) }
 }
 
 /// Makes it forget all that it has found in page tables, and use those at `pgd`.
 @export("wasm2blood_kw_flush") pub fn flush(mut m: [u8], mut g: G, pgd: i64) {
-    provide { Host } { TABLES(mut m[0..LEN], mut g, pgd) }
+    provide { Host } { TABLES(move m, mut g, pgd) }
 }
 
 /// Makes it forget all it knows of the guest's code, for a snapshot.
 @export("wasm2blood_reset") pub fn reset(mut m: [u8], mut g: G, cpu: i64) {
-    provide { Host } { RESET(mut m[0..LEN], mut g, cpu) }
+    provide { Host } { RESET(move m, mut g, cpu) }
 }
 
 /// Where a kernel that was kept in a file goes on.

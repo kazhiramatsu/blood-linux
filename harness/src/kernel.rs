@@ -76,7 +76,8 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
     out.extend(body);
 }
 
-/// Replaces the imported memory by one of the module's own, `pages` of 64 KiB, and takes the custom sections out.
+/// Replaces the imported memory by one of the module's own, `pages` of 64 KiB, and takes the custom sections out. wasm2blood
+/// brings an implementation of WASI, but the kernel wants the one of `machine/`. So its imports get another module's name.
 pub fn prepare(module: &[u8], pages: u64) -> Result<Parts> {
     let mut r = Reader { bytes: module, at: 0 };
     if r.take(8)? != b"\0asm\x01\0\0\0" {
@@ -108,15 +109,16 @@ pub fn prepare(module: &[u8], pages: u64) -> Result<Parts> {
                 }
             }
             2 => {
-                let mut kept = vec![];
+                let mut kept: Vec<Vec<u8>> = vec![];
                 for _ in 0..b.number()? {
+                    let from = b.name()?;
+                    let from = if from == "wasi_snapshot_preview1" { "wasi" } else { &from };
                     let start = b.at;
-                    b.name()?;
                     b.name()?;
                     match b.byte()? {
                         0 => {
                             b.number()?;
-                            kept.push(&body[start..b.at]);
+                            kept.push([&number(from.len() as u64), from.as_bytes(), &body[start..b.at]].concat());
                         }
                         2 => {
                             let flags = b.byte()?;
@@ -130,7 +132,7 @@ pub fn prepare(module: &[u8], pages: u64) -> Result<Parts> {
                     }
                 }
                 let mut imports = number(kept.len() as u64);
-                kept.iter().for_each(|k| imports.extend(*k));
+                kept.iter().for_each(|k| imports.extend(k));
                 section(&mut parts.wasm, id, &imports);
             }
             _ => section(&mut parts.wasm, id, body),
@@ -188,7 +190,7 @@ fn needs_host(source: &str) -> String {
 /// What an import of the kernel does. Devices that the host does not have answer -19, "no such device".
 fn import(name: &str, result: Option<&str>) -> Result<String> {
     let zero = |value: &str| format!("{value}{}", result.unwrap_or(""));
-    if let Some(call) = name.strip_prefix("wasi_snapshot_preview1_") {
+    if let Some(call) = name.strip_prefix("wasi_") {
         // The parameters that the function in C takes; it gets the memory first.
         let parameters = match call {
             "proc_exit" => return Ok("Host.proc_exit(p0)".into()),
@@ -288,8 +290,9 @@ fn freezes(source: &mut String, at: usize, index: u64) -> Result<()> {
         return fail("kw_parkd_fn is not the function that blood-linux knows");
     }
     let behind = start + four.iter().map(|l| l.len() + 1).sum::<usize>();
-    let new =
-        format!("  if Host.freeze(mut m, mut g) != 0i32 {{\n   st32(mut m, {restored}i32, 0u64, 1i32)\n   return x{index}(mut m[0..LEN], mut g, 0i64)\n  }}\n");
+    let new = format!(
+        "  if Host.freeze(mut m, mut g) != 0i32 {{\n   st32(mut m, {restored}i32, 0u64, 1i32)\n   return x{index}(move pass(mut m), mut g, 0i64)\n  }}\n"
+    );
     source.insert_str(behind, &new);
     Ok(())
 }
@@ -332,7 +335,7 @@ fn clears(source: &mut String, at: usize) -> Result<()> {
     let stores: String = (0..9).map(|n| format!("  st64(mut m, {}.to_i32(), 0u64, 0i64)\n", place(n))).collect();
     let known = format!(" while true {{\n  v1 = (v0 + {base}i64)\n{stores}  v0 = (v0 + 72i64)\n  if v0 != {size}i64 {{ continue }}\n  break\n }}\n");
     // Before the loop, `v0` is only declared, as 0.
-    if !body[begin..].starts_with(&known) || body[..begin].contains("\n v0 = ") || !body.contains("\n let v0: i64 = 0i64\n") || size % 72 != 0 {
+    if !body[begin..].starts_with(&known) || body[..begin].contains("\n v0 = ") || !body.contains("\n let v0 = 0i64\n") || size % 72 != 0 {
         return fail("kw_cpu_setup is not the function that blood-linux knows");
     }
     let new = format!(" Host.clear(mut m, {base}i64, {size}i64)\n v0 = {size}i64\n v1 = {}i64\n", base + size - 72);
@@ -342,21 +345,22 @@ fn clears(source: &mut String, at: usize) -> Result<()> {
 
 /// Connects the translated kernel in `package` with `machine/`, which leads to the translator of the guest's code.
 fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
+    // Functions that get another body. What was `x12` is `o12` then.
     let calls = [
-        ("kw_run", "Host.guest_run(mut m, mut g, p0, p1)"),
+        ("kw_run", "Host.guest_run(mut w, mut g, p0, p1)"),
         // The emulator behind them need not know if translated code runs.
-        ("kw_flush_tlb_range", "if Host.guest_flush(p1, p2) == 0i32 { x#(mut m[0..LEN], mut g, p0, p1, p2) }"),
-        ("kw_flush_tlb_all", "if Host.guest_flush(0i64, -1i64) == 0i32 { x#(mut m[0..LEN], mut g) }"),
-        ("kw_set_pgd", "if Host.guest_tables(mut m, p0) == 0i32 { x#(mut m[0..LEN], mut g, p0) }"),
+        ("kw_flush_tlb_range", "if Host.guest_flush(p1, p2) == 0i32 { o#(move w, mut g, p0, p1, p2) }"),
+        ("kw_flush_tlb_all", "if Host.guest_flush(0i64, -1i64) == 0i32 { o#(move w, mut g) }"),
+        ("kw_set_pgd", "if Host.guest_tables(mut w, p0) == 0i32 { o#(move w, mut g, p0) }"),
     ];
     let index = |name: &str| parts.functions.iter().find(|f| f.0 == name).map(|f| f.1).ok_or(format!("no {name}"));
     let resume = format!("priv fn x{}(", index("kw_resume")?);
     let (parkd, setup, first) = (index("kw_parkd_fn")?, index("kw_cpu_setup")?, index("__wasm_init_memory")?);
     let (mut reset, mut frozen, mut cleared) = (String::new(), 0, 0);
-    let mut wrappers = vec![];
+    let mut replaced = vec![];
     for (name, call) in calls {
         let index = index(name)?;
-        wrappers.push((format!("@inline(always) priv fn f{index}("), call.replace('#', &index.to_string()), 0));
+        replaced.push((index, call.replace('#', &index.to_string()), 0));
     }
     for entry in fs::read_dir(package)? {
         let path = entry?.path();
@@ -364,13 +368,14 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
             continue;
         }
         let mut source = needs_host(&fs::read_to_string(&path)?);
-        for (head, call, found) in &mut wrappers {
-            let Some(start) = source.find(head.as_str()) else { continue };
-            let end = start + source[start..].find('\n').unwrap_or(source.len() - start);
-            let open = start + source[start..end].find(" { ").filter(|_| source[start..end].contains("needs { Host }")).ok_or("a wrapper of another shape")?;
-            // Behind the braces of `needs { Host }`.
-            let body = open + source[open..end].find("} {").ok_or("a wrapper of another shape")? + 3;
-            source.replace_range(body..end, &format!("\n  {call}\n}}"));
+        for (index, call, found) in &mut replaced {
+            let head = format!("priv fn x{index}(move w: [u8], mut g: G");
+            let Some(start) = source.find(&head) else { continue };
+            let line = source[start..].lines().next().filter(|l| l.ends_with(" needs { Host } {")).ok_or("a function of another shape")?;
+            let new = format!("@inline(always) {line}\n  {call}\n}}\n");
+            let end = start + source[start..].find("\n}\n").ok_or("a function without an end")? + 3;
+            source.insert_str(end, &new);
+            source.replace_range(start..start + "priv fn x".len(), "priv fn o");
             *found += 1;
         }
         if let Some(at) = source.find(&resume) {
@@ -393,8 +398,8 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     if frozen != 1 || cleared != 2 {
         return fail("kw_parkd_fn, kw_cpu_setup or __wasm_init_memory is not there");
     }
-    if let Some(w) = wrappers.iter().find(|w| w.2 != 1) {
-        return fail(format!("{} is there {} times", w.0, w.2));
+    if let Some(r) = replaced.iter().find(|r| r.2 != 1) {
+        return fail(format!("function {} is there {} times", r.0, r.2));
     }
     let library = fs::read_to_string(package.join("lib.blood"))?;
     let entry = |name: &str| -> Result<String> {
@@ -403,7 +408,7 @@ fn connect(package: &Path, machine: &Path, parts: &Parts) -> Result<()> {
     };
     let host = fs::read_to_string(machine.join("host.blood"))?;
     let host = host.replace("FORK", &entry("ret_from_fork")?).replace("RESUME", &entry("kw_resume")?);
-    let host = host.replace("RUN", &format!("x{}", index("kw_run")?)).replace("RESET", &reset).replace("TABLES", &format!("x{}", index("kw_set_pgd")?));
+    let host = host.replace("RUN", &format!("o{}", index("kw_run")?)).replace("RESET", &reset).replace("TABLES", &format!("o{}", index("kw_set_pgd")?));
     fs::write(package.join("host.blood"), host)?;
     let id: String = Sha256::digest(&parts.wasm).iter().map(|b| format!("{b:02x}")).collect();
     fs::write(package.join("kernel_id.h"), format!("#define KERNEL_ID \"{id}\"\n#define GLOBALS {}\n", globals_size(&library)?))?;
