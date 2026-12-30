@@ -207,50 +207,63 @@ priv fn Svg.panel(mut s: Svg, t: Theme, rows: Vec<Row>, left: f64, p: Panel) {
     }
 }
 
-/// One bar per operation. Raw times span several orders of magnitude, so
-/// compare each pair within its own row and show the two medians beside it.
+/// Different operations span several orders of magnitude. Compare each
+/// pair within its row and show both medians alongside the ratio.
 fn containers(t: Theme, r: Results) -> Option<str> {
-    let rows = [("build", "Build image"), ("start", "First output"), ("exec", "Live exec"), ("load", "OCI import")]
+    let native = r.number("docker.enabled") == .Some(1.0)
+    let svg = Svg.new(t, if native { 744.0 } else { 400.0 }, "Alpine and PostgreSQL containers (shorter is better)",
+        "Median times on one runner. The reference line marks equal time. A ratio below 1 means blood-linux is faster.")
+    if !svg.container_panel(t, r, "golinux", 68.0) { return .None }
+    if native && !svg.container_panel(t, r, "docker", 412.0) { return .None }
+    .Some(Svg.finish(move svg))
+}
+
+priv fn Svg.container_panel(mut svg: Svg, t: Theme, r: Results, base: str, y0: f64) -> bool {
     let most = 1.0f64
-    for (op, _) in rows {
-        let (a, b) = (r.number("image.$op.blood.ms")?, r.number("image.$op.golinux.ms")?)
-        if a <= 0.0 || b <= 0.0 { return .None }
+    for (op, _) in CONTAINER_OPS {
+        let .Some((a, b)) = container_times(r, base, op) else { return false }
         most = std.f64.max(most, a / b)
     }
-    let svg = Svg.new(t, 236.0, "Alpine containers compared with go-linux (shorter is better)",
-        "Median times on the same runner. Both builds use the Blood Dockerfile builder with different guests for RUN.")
-    let (left, top) = (142.0f64, 88.0f64)
-    let scale = 284.0 / most
-    let end = top + 34.0 * rows.len().to_f64()
-    svg.text(left, 71.0, 12, t.quiet, "start", "Time relative to go-linux")
-    svg.text(502.0, 71.0, 12, t.quiet, "end", "Ratio")
-    svg.text(635.0, 71.0, 12, t.quiet, "end", "blood-linux (ms)")
-    svg.text(760.0, 71.0, 12, t.quiet, "end", "go-linux (ms)")
+    let native = base == "docker"
+    let label = if native { "Docker" } else { "go-linux" }
+    let caption = if native { "Same Docker CLI on both sockets. Docker uses BuildKit for the uncached build." }
+        else { "Direct guest operations. Both builds use the Blood Dockerfile builder with different guests for RUN." }
+    svg.text(16.0, y0 + 4.0, 13, t.ink, "start", caption)
+    let (left, top) = (220.0f64, y0 + 50.0)
+    let scale = 205.0 / most
+    let end = top + 34.0 * CONTAINER_OPS.len().to_f64()
+    svg.text(16.0, top - 15.0, 12, t.quiet, "start", "Operation")
+    svg.text(left, top - 15.0, 12, t.quiet, "start", "Relative to $label")
+    svg.text(502.0, top - 15.0, 12, t.quiet, "end", "Ratio")
+    svg.text(635.0, top - 15.0, 12, t.quiet, "end", "blood-linux (ms)")
+    svg.text(760.0, top - 15.0, 12, t.quiet, "end", "$label (ms)")
     svg.line(left, top - 6.0, left, end - 4.0, t.grid, THIN)
     svg.line(left + scale, top - 6.0, left + scale, end - 4.0, t.quiet, REFERENCE)
-    for i in 0..rows.len() {
-        let (op, name) = rows[i]
-        let (a, b) = (r.number("image.$op.blood.ms")?, r.number("image.$op.golinux.ms")?)
+    for i in 0..CONTAINER_OPS.len() {
+        let (op, name) = CONTAINER_OPS[i]
+        let .Some((a, b)) = container_times(r, base, op) else { return false }
         let y = top + 34.0 * i.to_f64()
         let ratio = fixed(a / b, 3)
         let digits = if op == "exec" { 4u64 } else { 2u64 }
-        svg.text(16.0, y + 12.0, 13, t.ink, "start", name)
+        svg.text(16.0, y + 12.0, 12, t.ink, "start", name)
         svg.bar(left, y, a / b * scale, if a < b { t.series[0] } else { t.series[1] }, "$name $ratio")
         svg.text(502.0, y + 12.0, 13, t.ink, "end", ratio)
         svg.text(635.0, y + 12.0, 13, t.ink, "end", fixed(a, digits))
         svg.text(760.0, y + 12.0, 13, t.ink, "end", fixed(b, digits))
     }
-    .Some(Svg.finish(move svg))
+    true
 }
 
 test "container charts need complete pairs and show a slower guest too" {
     let r = Results.new()
     let t = themes()[0].clone()
     assert containers(t, r).is_none()
-    for op in ["build", "start", "exec", "load"] {
+    for (op, _) in CONTAINER_OPS {
         r.set("image.$op.blood.ms", 2.0)
         r.set("image.$op.golinux.ms", 3.0)
     }
+    r.set("image.start.blood.end", 3.0)
+    r.set("image.start.golinux.end", 4.0)
     r.set("image.exec.blood.ms", 4.0)
     let svg = containers(t, r) ?? ""
     assert svg.contains("1.333") && svg.contains("0.667") && svg.contains("4.0000")
