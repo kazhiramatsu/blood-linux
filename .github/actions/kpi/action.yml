@@ -4,6 +4,7 @@ description: Measure on one processor and keep its own history on the kpi branch
 runs:
   using: composite
   steps:
+    - uses: ./.github/actions/postgres
     - name: Measure
       id: measure
       shell: bash
@@ -22,7 +23,6 @@ runs:
         if git cat-file -e "origin/kpi:${prefix}history.tsv" 2>/dev/null; then
           git show "origin/kpi:${prefix}history.tsv" > "$out/history.tsv"
         fi
-        command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
         sudo sysctl -w kernel.perf_event_paranoid=2
         # A compiler diagnostic can quote the translated kernel.
         result=0

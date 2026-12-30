@@ -104,13 +104,12 @@ jobs:
             cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
           fi
           (cd "$before" && ./harness.sh setup && build_machine before)
+      - uses: ./.github/actions/postgres
+        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections'
       - name: Measure interleaved trials and check outputs
         env:
           SUITE: ${{ inputs.suite || 'all' }}
         run: |
-          if [[ "$SUITE" == all || "$SUITE" == postgres || "$SUITE" == connections ]]; then
-            command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
-          fi
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
