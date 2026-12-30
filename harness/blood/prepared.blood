@@ -349,6 +349,61 @@ test "local mapped layers require stored bytes and expanded diff IDs before cach
     }
 }
 
+test "checking a large layer early preserves order and fails closed without workers too" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let store = Store { root: dir.clone() }
+        let first = linux.Tar {}
+        first.file("marker", std.bytes.of_str("first"), 420)?
+        let image = linux.Image.single(linux.Config {}, first.finish())
+        let large = linux.Tar {}
+        large.file("pad", Vec.zeroed_u8(4 * 1048576), 420)?
+        large.file("marker", std.bytes.of_str("middle"), 420)?
+        image.add_layer(large.finish())?
+        let last = linux.Tar {}
+        last.file(".wh.pad", [], 0)?
+        last.file("marker", std.bytes.of_str("last"), 420)?
+        image.add_layer(last.finish())?
+        let complete = image.built([])
+        let id = complete.config.info.id.clone()
+        store.put(complete)?
+        let expected = prepare_image(complete, "/")?.image_archive()
+        let source = store.header(id)?
+        let big = source.pending[1].clone()
+        let path = "$dir/${big.path()}"
+        let parallel = store.expand_source(source, "/")?
+        defer Prepared.close(move parallel)
+        assert parallel.bytes.view_of() == expected.view_of()
+        provide { std.sys.Threads.Denied } {
+            let serial = store.expand_source(source, "/")?
+            defer Prepared.close(move serial)
+            assert serial.bytes.view_of() == expected.view_of()
+        }
+        // A prefix error must still join the worker and discard its result.
+        let prefix = store.header(id)?
+        prefix.pending[0].size -= 1
+        let rejected = try { Prepared.close(store.for_run(move prefix, "/")?); false } catch { _ => true }
+        assert rejected && !store.has_prepared(id)
+        let diff = store.header(id)?
+        diff.image.diffs[1] = diff.image.diffs[0].clone()
+        let wrong = try { Prepared.close(store.for_run(move diff, "/")?); false } catch { _ => true }
+        assert wrong && !store.has_prepared(id)
+        // Make the expanded digest agree with the altered bytes. Only
+        // checking the original descriptor can detect this substitution.
+        let tampered = complete.layers[1].bytes.clone()
+        tampered[513] = 42
+        atomic(path, tampered)?
+        source.image.diffs[1] = linux.digest(tampered)
+        let corrupt = try { Prepared.close(store.expand_source(source, "/")?); false } catch { _ => true }
+        assert corrupt
+        provide { std.sys.Threads.Denied } {
+            let refused = try { Prepared.close(store.expand_source(source, "/")?); false } catch { _ => true }
+            assert refused
+        }
+    }
+}
+
 test "a replacement for the exclusive writer cannot become the launch descriptor" {
     provide { Machine, std.os.Libc } {
         let dir = temporary()?
