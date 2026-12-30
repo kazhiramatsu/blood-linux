@@ -13,9 +13,11 @@ priv fn Tools.build_network(t: Tools) needs { Machine } fails { Failure } { t.bu
 
 /// Compiles a package to a library whose runtime has names of its own, so that several fit into one program.
 priv fn Tools.build_library(t: Tools, name: str, dir: str, package: str) needs { Machine } fails { Failure } {
-    run(t.blood([
+    let flags: Vec<str> = [
         "build", package.clone(), "--release", "--symbols", "--emit", "staticlib", "--rt-prefix", name.clone(), "-o", t.library(name)
-    ]).in_dir(dir))?
+    ]
+    if std.os.linux() && name == "kernel" { flags.push("--opt"); flags.push("s") }
+    run(t.blood(flags).in_dir(dir))?
 }
 
 /// The program, from its two libraries and the host in C. On Linux it depends on nothing and its addresses are fixed, so that
@@ -52,7 +54,7 @@ fn Tools.build_cpu_test(t: Tools) needs { Machine } fails { Failure } {
 priv fn Tools.build_kernel(t: Tools) needs { Machine } fails { Failure } {
     t.translate()?
     let stamp = t.build("kernel.stamp")
-    let now = "${t.version()?} ${fingerprint(t.build("kernel"))?}"
+    let now = "opts ${t.version()?} ${fingerprint(t.build("kernel"))?}"
     if exists(t.library("kernel")) && exists(stamp) && read_text(stamp)? == now { return }
     say("building the kernel, which takes several minutes")
     write_text(t.build("workspace.blood"), "Workspace {\n    members: [\"kernel\"]\n}\n")?
