@@ -73,13 +73,13 @@ fn Record.start(c: Record, t: Tools, store: Store, state: str) needs { Machine, 
     std.os.mkdir("$dir/started", 448) catch { _ => return reply(304, "")? }
     let code = 125u8
     defer { atomic("$dir/exit", std.bytes.of_str("$code")) catch { _ => () } }
-    let image = store.get(c.image)?
-    let cmd = container_command(image.spec, c.request)?
+    let source = store.header(c.image)?
+    let cmd = container_command(source.image.spec, c.request)?
     cmd.relay = dir.clone()
     if !exists(t.machine()) { fail bad("build the machine with ./harness.sh build before starting a container") }
     let resources = resources_for(c.host())?
     resources.boot_code = "$state/boot-code"
-    let current = t.image_with(dir, store, image, cmd, resources)?
+    let current = t.image_with(dir, store, move source, cmd, resources)?
     defer current.close()
     let enter = current.accounts.enter(cmd) catch { e => fail runtime_error(e) }
     c.save_exec_defaults(cmd, current.accounts)?

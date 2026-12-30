@@ -111,10 +111,16 @@ fn Store.pull(store: Store, name: str) -> linux.Image needs { Machine, std.os.Li
     image
 }
 
+fn Store.source(store: Store, name: str, policy: str) -> ImageSource needs { Machine, std.os.Libc } fails { Failure } {
+    if policy == "never" || policy == "missing" {
+        if store.resolve(name)? is .Some(id) { return store.header(id)? }
+        if policy == "never" { fail bad("no such image: $name") }
+    } else if policy != "always" { fail bad("expected --pull always, missing or never") }
+    ImageSource { image: store.pull(name)? }
+}
+
 fn Store.obtain(store: Store, name: str, policy: str) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
-    if policy == "never" || policy == "missing" && store.resolve(name)? is .Some(_) { return store.get(name)? }
-    if policy != "always" && policy != "missing" { fail Failure { message: "expected --pull always, missing or never" } }
-    store.pull(name)?
+    store.source(name, policy)?.materialize(store)?
 }
 
 test "registry authentication requires HTTPS and keeps the requested repository scope" {
