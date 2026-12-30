@@ -444,7 +444,7 @@ priv fn Starts.take(mut s: Starts, u: Usage) fails { Failure } {
 }
 
 /// The checksum in a line, if there is one. What is typed shows as well, without it.
-priv fn checksum(line: str) -> Option<str> {
+fn checksum(line: str) -> Option<str> {
     let (head, sum) = cut(line, "@END ")?
     if head.is_empty() && !sum.is_empty() && sum.byte(0) >= '0' && sum.byte(0) <= '9' { .Some(sum) } else { .None }
 }

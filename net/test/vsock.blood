@@ -202,6 +202,7 @@ fn Guest.sockets(mut g: Guest) needs { Cable, net.Host, std.sys.Stdio, std.sys.E
     let listener = Cable.listen_at(52)
     g.check(Cable.vsock_init(3, LARGEST) == 0 && listener >= 0, "there is no AF_VSOCK: LINUX_VSOCK has to be a path")
     if g.wrong > 0 { return }
+    g.check(Cable.boot_replies() == 0, "boot translations saved before a reply")
     // The guest calls: somebody who gives everything back, and nobody.
     let (talks, servers): (Vec<Talk>, Vec<Server>) = ([], [])
     let sizes = [0u64, 1, 300_000, 4_000_000, 7_000_000, 2_000_000]
@@ -214,6 +215,7 @@ fn Guest.sockets(mut g: Guest) needs { Cable, net.Host, std.sys.Stdio, std.sys.E
     talks.push(Talk.new(53, 2000, [], 65536, true))
     let (start, lost) = (net.Host.now(), g.lost)
     g.talk(mut talks, mut servers, listener, [], "the guest calls")
+    g.check(Cable.boot_replies() == 1, "expected one boot translation save across all streams")
     let bytes = 0u64
     for i in 0..sizes.len() {
         g.check(talks[i].open, "stream $i: nobody has answered")

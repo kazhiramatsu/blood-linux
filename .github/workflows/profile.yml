@@ -12,9 +12,9 @@ on:
         required: true
         default: HEAD^
       suite:
-        description: Container operations to pair
+        description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, postgres, connections, sessions, scale]
+        options: [all, direct, cli, daemon, postgres, large, connections, sessions, scale, workloads]
         default: all
       runner:
         description: Linux host
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 79dfed18a9480ffac988303e391f41ae81e85e0f
+          BASELINE: ec9aa740b866e5dde39da82573d1dec48b35427a
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD

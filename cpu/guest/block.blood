@@ -392,7 +392,28 @@ fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
     put(mut c, mut b.o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | to << 5 | T1)
     add(mut c, mut b.o, T1, ST, T1, 5)
     put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
-    put(mut c, mut b.o, 0xa9400000 | JUMPS % 4096 / 8 << 15 | T2 << 10 | T1 << 5 | T1)
+    jump_at(mut c, mut p, mut b, to, JUMPS % 4096 / 8)
+}
+
+/// A direct branch across pages needs the same address check, but its
+/// jump table index is known before the branch runs. T0 holds the target.
+fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64) {
+    let at = jump_entry(pc).to_u32()
+    let low = at % 512
+    if low < 64 || low >= 448 {
+        // The signed offset of LDP can fold the low part of the address.
+        let high = (at + 64) / 512
+        put(mut c, mut b.o, 0x91400000 | high << 10 | ST << 5 | T1)
+        jump_at(mut c, mut p, mut b, T0, low & 127)
+    } else {
+        put(mut c, mut b.o, 0xd2800000 | at << 5 | T1)
+        add(mut c, mut b.o, T1, ST, T1, 3)
+        jump_at(mut c, mut p, mut b, T0, 0)
+    }
+}
+
+fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
+    put(mut c, mut b.o, 0xa9400000 | offset << 15 | T2 << 10 | T1 << 5 | T1)
     sub(mut c, mut b.o, T1, T1, to)
     put(mut c, mut b.o, 0xb5000000 | T1)
     part(mut p, mut b, MISSING, 0, b.done, to, 0)
@@ -403,7 +424,7 @@ fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
 fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
         constant(mut c, mut p, mut b, T0, to)
-        go_anywhere(mut c, mut p, mut b, T0)
+        go_known(mut c, mut p, mut b, to)
         return ENDED
     }
     let there = start_of(p, b, to)
@@ -1057,7 +1078,7 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         GO => {
             if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, LOOKUP.to_u64() | (from + 1) << 32) } else {
                 number(mut c, mut b.o, T0, pc)
-                go_anywhere(mut c, mut p, mut b, T0)
+                go_known(mut c, mut p, mut b, pc)
             }
         }
         MISSING => {

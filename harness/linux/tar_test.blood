@@ -9,6 +9,17 @@ fn sample_layer() -> Vec<u8> fails { Error } {
     a.finish()
 }
 
+test "tar checksum counts unsigned bytes and ignores the whole checksum field" {
+    let block = [255u8; 512]
+    assert header_sum(block) == 504 * 255 + 256
+    for i in 0..512 { block[i] = (i % 251).to_u8() }
+    let sum = 0u64
+    for i in 0..512 { sum += if i >= 148 && i < 156 { 32 } else { block[i].to_u64() } }
+    assert header_sum(block) == sum
+    for i in 148..156 { block[i] = 0 }
+    assert header_sum(block) == sum
+}
+
 test "tar, gzip, zstd and integrity" {
     let plain = sample_layer()?
     assert expand(std.compress.gzip.compress(plain), MAX_TAR)? == plain
