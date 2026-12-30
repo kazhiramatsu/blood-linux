@@ -24,10 +24,10 @@ fn prepared(tree: linux.Tree) -> Prepared {
     Prepared { bytes: std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(tree.image_archive())), expanded: tree.bytes, accounts: tree.accounts() }
 }
 
-/// Keep each part at least 16 MiB and align its start to a mapping
+/// Keep each part at least 2 MiB and align its start to a mapping
 /// offset. The caller can still check the original OCI blobs.
 priv fn first_part(size: u64) -> u64 {
-    if size < 32 * 1048576 { size }
+    if size < 4 * 1048576 { size }
     else if size < 48 * 1048576 { (size / 2) & ~16383u64 }
     else { (size / 3) & ~16383u64 }
 }
@@ -197,10 +197,14 @@ priv fn Store.remember_archive(s: Store, id: str, manifest: str, mut p: Prepared
     if p.bytes.len() > 536870912 { return }
     let path = s.prepared_path(id)
     make_dir("${s.root}/prepared-v1")?
-    let seal = if launch { p.publish("$path.files", manifest)? } else {
-        let first = linux.digest(p.bytes.view_of()[0..first_part(p.bytes.len())])
+    // Imports can also check the tail on workers. A small import needs
+    // no second descriptor because the caller does not launch it here.
+    let seal = if launch || first_part(p.bytes.len()) < p.bytes.len() {
+        p.publish("$path.files", manifest)?
+    } else {
+        let first = linux.digest(p.bytes.view_of())
         atomic("$path.files", p.bytes.view_of())?
-        p.seal(manifest, first, p.finish_tail(ArchiveJobs {}))
+        p.seal(manifest, first, "")
     }
     let fields: Vec<str> = [seal, "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone()]
     atomic("$path.json", std.bytes.of_str(std.json.encode(fields)))?
@@ -510,7 +514,7 @@ test "the first run after import can consume the tree verified during load" {
     }
 }
 
-priv fn check_archive_parts(n: u64) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn check_archive_parts(n: u64, expected: u64) needs { Machine, std.os.Libc } fails { Failure } {
     let dir = temporary()?
     defer discard(dir)
     let store = Store { root: dir.clone() }
@@ -519,7 +523,7 @@ priv fn check_archive_parts(n: u64) needs { Machine, std.os.Libc } fails { Failu
     let manifest = image.manifest_json()
     let middle = first_part(n)
     let end = second_end(n)
-    assert middle == 16 * 1048576
+    assert middle == expected
     let copy = Vec.zeroed_u8(n)
     copy[0] = 12
     copy[middle + 1] = 23
@@ -530,8 +534,10 @@ priv fn check_archive_parts(n: u64) needs { Machine, std.os.Libc } fails { Failu
     }
     defer Prepared.close(move initial)
     let metadata = "${store.prepared_path(id)}.json"
-    store.remember(image, mut initial)?
+    provide { std.sys.Threads.Denied } { store.remember(image, mut initial)? }
     let reference = read_text(metadata)?
+    store.remember(image, mut initial)?
+    assert initial.descriptor() >= 0 && reference == read_text(metadata)?
     store.remember(image, mut initial, true)?
     assert reference == read_text(metadata)?
     Prepared.close(store.read_prepared(id, manifest)?)
@@ -558,11 +564,12 @@ priv fn check_archive_parts(n: u64) needs { Machine, std.os.Libc } fails { Failu
 
 test "all large archive parts are checked with workers and serial fallback" {
     let mib = 1048576u64
-    assert first_part(32 * mib - 1) == 32 * mib - 1
+    assert first_part(4 * mib - 1) == 4 * mib - 1
     assert second_end(48 * mib - 1) == 48 * mib - 1
     assert second_end(48 * mib) == 32 * mib
     provide { Machine, std.os.Libc } {
-        check_archive_parts(32 * mib + 23)?
-        check_archive_parts(48 * mib + 23)?
+        check_archive_parts(4 * mib + 23, 2 * mib)?
+        check_archive_parts(32 * mib + 23, 16 * mib)?
+        check_archive_parts(48 * mib + 23, 16 * mib)?
     }
 }

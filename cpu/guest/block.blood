@@ -1046,12 +1046,26 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         }
         blocks += 1
         if how != FOLLOW { break }
-        if blocks >= MOST_BLOCKS || b.parts > 1200 {
+        // TBZ and TBNZ have a signed 14-bit displacement. Stop following
+        // at half the forward range to leave room for a final block of
+        // 64 instructions and up to two short exits per block.
+        if blocks >= MOST_BLOCKS || b.parts > 1200 || b.o.at - start >= 4096 {
             put(mut c, mut b.o, 0x14000000)
             b.done = 0
             part(mut p, mut b, GO, b.pc, 0, 0, 0)
             break
         }
+    }
+    // An exit can take up to 32 words. On long translations put exits
+    // reached by bit tests first, before the memory miss handlers.
+    if b.o.at - start + b.parts.to_u64() * 32 >= 8192 {
+        for short in [true, false] {
+            for i in 0u32..b.parts {
+                let from = p[PARTS_AT + i * PART_WORDS + PART_FROM]
+                if (c[from] >> 25 & 63 == 27) == short { finish(mut c, mut p, mut b, i) }
+            }
+        }
+        return start
     }
     let i: u32 = 0
     while i < b.parts {
