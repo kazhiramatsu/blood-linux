@@ -7,14 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: Earlier commit to build on the same runner
+        description: Earlier commit for paired measurements (unused by database)
         type: string
         required: true
         default: HEAD^
       suite:
-        description: Container operations or guest workloads to pair
+        description: Select a paired suite or sample database CPU usage
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit, database]
         default: all
       runner:
         description: Linux host
@@ -61,10 +61,43 @@ jobs:
           time ./harness.sh profile order
           echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
 
-  containers:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/containers/mount')
-    name: Paired container measurements
+  database:
+    if: inputs.suite == 'database'
+    name: PostgreSQL CPU samples
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/tools
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            target/machine/libkernel.a
+            target/machine/kernel.stamp
+          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
+      - uses: ./.github/actions/postgres
+      - name: Collect aggregate samples for each phase
+        run: |
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          ./harness.sh build > "$RUNNER_TEMP/build.log" 2>&1 || {
+            grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
+            exit 1
+          }
+          for SUITE in jit connections; do
+            echo "container: suite $SUITE"
+            result=0
+          ./harness.sh profile database > "$RUNNER_TEMP/database.log" 2>&1 || result=$?
+          grep -aE '^(database|error|failed):' "$RUNNER_TEMP/database.log" | cut -c1-180 | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$result" -ne 0 ]; then exit "$result"; fi
+          done
+
+  containers:
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database') || startsWith(github.ref_name, 'profile/containers/mount')
+    name: Paired container measurements
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -73,7 +106,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 0dc1f3eea383cf36248d19d3e134920a875b6781
+          BASELINE: b4099717e5116539398731a9bd621f1342b3853e
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -111,7 +144,7 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: memory
+          SUITE: jit connections
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0
