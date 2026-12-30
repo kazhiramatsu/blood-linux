@@ -243,6 +243,10 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
     say("container: first PostgreSQL TCP ready before ${fixed(pg[0].ready[0], 1)} ms, after ${fixed(pg[1].ready[0], 1)} ms")
     paired_report("PostgreSQL CLI through cleanup", whole[0], whole[1])?
     paired_report("Docker run -d", ImageTimes { ms: pg[0].mounted.clone() }, ImageTimes { ms: pg[1].mounted.clone() })?
+    report_database(pg)?
+}
+
+priv fn report_database(pg: [PgTimes]) needs { std.sys.Stdio } fails { Failure } {
     paired_report("TCP ready", ImageTimes { ms: pg[0].ready.clone() }, ImageTimes { ms: pg[1].ready.clone() })?
     paired_report("first query", ImageTimes { ms: pg[0].sql.clone() }, ImageTimes { ms: pg[1].sql.clone() })?
     paired_report("first connection", ImageTimes { ms: pg[0].connect.clone() }, ImageTimes { ms: pg[1].connect.clone() })?
@@ -265,6 +269,83 @@ priv fn profile_large(revs: [Revision]) needs { Machine } fails { Failure } {
         }
     }
     paired_report("start echo in the PostgreSQL image", samples[0], samples[1])?
+}
+
+/// Parse only the three fixed progress messages of a fresh initdb with
+/// locale C. Each timestamp belongs to a multiplexed stdout/stderr frame.
+/// Preserve a partial match across frames without printing database logs.
+fn initdb_intervals(log: [u8], stamps: [u64]) -> (f64, f64) fails { Failure } {
+    let markers = ["running bootstrap", "post-bootstrap", "syncing data"]
+    let reached: [u64; 3] = [0; 3]
+    let (at, next) = (0u64, 0u64)
+    let pending = ""
+    for stamp in stamps {
+        if at + 8 > log.len() || (log[at] != 1 && log[at] != 2) { fail bad("invalid database output frame") }
+        let n = std.bytes.load_u32_be(log, at + 4).to_u64()
+        at += 8
+        if n > log.len() - at { fail bad("truncated database output frame") }
+        pending.push(std.text.from_utf8_lossy(log[at..at+n]))
+        at += n
+        while next < markers.len() {
+            let .Some((_, rest)) = cut(pending, markers[next]) else { break }
+            reached[next] = stamp
+            next += 1
+            pending = move rest
+        }
+        if next == markers.len() {
+            if reached[0] >= reached[1] || reached[1] >= reached[2] { fail bad("indistinguishable initdb milestones") }
+            return ((reached[1] - reached[0]).to_f64() / 1e6, (reached[2] - reached[1]).to_f64() / 1e6)
+        }
+        if pending.len() > 64 {
+            let start = std.text.floor_char_boundary(pending, pending.len() - 64)
+            pending = pending[start..pending.len()].clone()
+        }
+    }
+    fail bad("missing initdb progress messages")
+}
+
+test "time initdb progress across arbitrary boundaries and reject missing or malformed samples" {
+    let log = std.bytes.Bytes.new()
+    for part in ["running boo", "tstrap", "post-bootstrap", "syncing data"] {
+        log.push_u32_be(1 << 24)
+        log.push_u32_be(part.len().to_u32())
+        log.push_str(part)
+    }
+    let times = [1u64, 1000000, 3000000, 9000000]
+    assert initdb_intervals(log.view_of(), times)? == (2.0, 6.0)
+    for stamps in [[1u64, 2, 2, 4], [1u64, 2, 4, 3]] {
+        let rejected = try { let _ = initdb_intervals(log.view_of(), stamps)?; false } catch { _ => true }
+        assert rejected
+    }
+    let missing = try { let _ = initdb_intervals(log.view_of(), times[0..3])?; false } catch { _ => true }
+    let short = try { let _ = initdb_intervals(log.view_of()[0..log.len()-1], times)?; false } catch { _ => true }
+    assert missing && short
+}
+
+/// Isolate changes in the two machines with one instrumented harness.
+/// Time the stock entrypoint on a new database and retain the full checks.
+priv fn profile_initdb(t: Tools, base: str, revs: [Revision]) needs { Machine, std.os.Libc } fails { Failure } {
+    let before = Tools { root: host_path(base), width: t.width }
+    let hw = std.perf.HwCounters.open_inherited()
+    defer hw.close()
+    let pg = [PgTimes {}, PgTimes {}]
+    let whole = [ImageTimes {}, ImageTimes {}]
+    for i in 0..5 {
+        for k in 0..2 {
+            let j = (i + k) % 2
+            let machine = if j == 0 { before } else { t }
+            let begin = hw.read().instructions
+            let start = std.perf.now_ns()
+            machine.database_once(revs[j].store, "profile-postgres", 27632 + 2*i + j, mut pg[j], true)?
+            whole[j].ms.push(elapsed_ms(start))
+            if delta(begin, hw.read().instructions) is .Some(n) { whole[j].instructions.push(n) }
+        }
+    }
+    paired_report("database through cleanup", whole[0], whole[1])?
+    paired_report("mount", ImageTimes { ms: pg[0].mounted.clone() }, ImageTimes { ms: pg[1].mounted.clone() })?
+    paired_report("initdb bootstrap", ImageTimes { ms: pg[0].bootstrap.clone() }, ImageTimes { ms: pg[1].bootstrap.clone() })?
+    paired_report("initdb post-bootstrap", ImageTimes { ms: pg[0].post_bootstrap.clone() }, ImageTimes { ms: pg[1].post_bootstrap.clone() })?
+    report_database(pg)?
 }
 
 /// Use the small launcher from the KPI job for timing and RSS. Count
@@ -348,7 +429,7 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool) needs 
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "imports", "builds"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "imports", "builds", "initdb"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
@@ -357,7 +438,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     if suite == "snapshots" { return profile_snapshots(t, base)? }
     if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
-    let database_only = suite == "postgres" || suite == "connections" || suite == "large"
+    let database_only = suite == "initdb" || suite == "postgres" || suite == "connections" || suite == "large"
     if !database_only {
         let image = alpine(revs[0].store)?
         revs[1].store.put(image)?
@@ -374,6 +455,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         pg.tags = ["profile-postgres:latest"]
         for rev in revs { rev.store.put(pg)? }
     }
+    if suite == "initdb" { return profile_initdb(t, base, revs)? }
     if suite == "large" { return profile_large(revs)? }
     profile_sockets(revs, dir, suite)?
 }
