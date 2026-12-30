@@ -81,6 +81,7 @@ fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgT
         }
     }
     if accepted { fail bad("PostgreSQL accepted a wrong password") }
+    if port == 26432 || port == 26442 { trial_client(port, password)? }
 }
 
 priv fn query_database(c: Container, dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine, std.os.Libc } fails { Failure } {
@@ -189,4 +190,31 @@ priv fn Tools.go_database(t: Tools, archive: str, cache: str, port: u64, mut tim
     child.type_in("x")
     let (exit, _) = child.finish(false)?
     if exit != .Code(0) { fail bad("go-linux PostgreSQL did not shut down cleanly") }
+}
+
+fn trial_client(port: u64, password: str) needs { Machine } fails { Failure } {
+    let root = std.sys.Env.var("PG_BIN_DIR") ?? ""
+    for name in ["psql", "pg_isready"] {
+        let calls = [ImageTimes {}, ImageTimes {}]
+        let simple = name == "pg_isready"
+        for i in 0..32 {
+            for k in 0..2 {
+                let j = (i + k) % 2
+                let executable = if j == 0 { name.clone() } else { "$root/$name" }
+                let args = ["-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres"]
+                let p = program(executable, args)
+                if !simple {
+                    p = p.with(["-XqAtw", "-v", "ON_ERROR_STOP=1", "-c", "SELECT current_database(), current_user, current_setting('server_version_num')::int / 10000, inet_server_port();"])
+                        .set("PGPASSWORD", password).set("PGCONNECT_TIMEOUT", "5").set("PGSSLMODE", "disable")
+                }
+                let u = measure(p, "")?
+                if !simple && u.out.trim() != "postgres|postgres|16|5432" { fail bad("unexpected database identity") }
+                if i > 0 { calls[j].record(u, u.ms) }
+            }
+        }
+        let engine = if port == 26432 { "Docker" } else { "blood-linux" }
+        let r = Results.new()
+        calls[0].report("original", "$engine $name via PATH", mut r)
+        calls[1].report("direct", "$engine $name real binary", mut r)
+    }
 }
