@@ -59,3 +59,23 @@ test "RUN detects changes near both ends of a file with identical metadata" {
         bytes[i] = 0
     }
 }
+
+priv fn link_tree(linked: bool, text: str) -> Vec<u8> fails { Error } {
+    let tar = Tar {}
+    tar.file("one", std.bytes.of_str(text), 420)?
+    if linked { tar.append(Entry { name: "two", kind: HARD, link: "one" }, [])? }
+    else { tar.file("two", std.bytes.of_str(text), 420)? }
+    tar.finish()
+}
+
+test "RUN preserves joins and splits of identical files and changes to linked files" {
+    let tree = Tree.unpack(link_tree(false, "same")?)?
+    for (linked, text) in [(true, "same"), (true, "updated"), (false, "updated")] {
+        let delta = tree.changes(link_tree(linked, text)?)?
+        assert !delta.is_empty()
+        tree.apply(move delta)?
+        assert (tree.files.get("one")?.inode == tree.files.get("two")?.inode) == linked
+        assert tree.text("one") == text && tree.text("two") == text
+        assert tree.changes(link_tree(linked, text)?)?.is_empty()
+    }
+}

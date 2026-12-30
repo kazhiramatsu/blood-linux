@@ -6,6 +6,8 @@ pub struct Tree {
     layers: Vec<Vec<u8>> = []
     bytes: u64 = 0
     serial: u64 = 1
+    /// Once a hard link has been resolved, files may share an inode.
+    has_links: bool = false
 }
 
 pub fn Tree.empty() -> Tree { Tree { files: Map.new() } }
@@ -122,6 +124,7 @@ fn Tree.apply(mut t: Tree, move bytes: Vec<u8>) fails { Error } {
             if e.kind != FILE || t.files.contains(link.name) { fail invalid("invalid hard link") }
             e.name = link.name.clone()
             t.add(move e)?
+            t.has_links = true
         }
         if pending.len() == hard.len() { fail invalid("unresolved hard link in layer") }
         hard = move pending
