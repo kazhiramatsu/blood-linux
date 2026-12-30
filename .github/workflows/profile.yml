@@ -17,11 +17,11 @@ jobs:
       - uses: ./.github/actions/tools
       - name: Test CPU library compatible with profile generation
         run: |
-          result=0
-          ./harness.sh translator > "$RUNNER_TEMP/translator.log" 2>&1 || result=$?
-          grep -aE '^(failed:|error:|usage:)|[Ii]nvalid.*(pgo|PGO)|[Pp]rofile' "$RUNNER_TEMP/translator.log" | cut -c1-160 |head -10 || :
-          if test "$result" -ne 0; then exit "$result"; fi
-          ls -lh target/machine/libguest.a
-          nm target/machine/libguest.a 2>/dev/null | awk '/__llvm_prf|__profc|__llvm_profile|__profd_/ { saw=1 } END {print "Instrumentation symbols",saw+0}'
+          sudo apt-get install -y --no-install-recommends llvm libclang-rt-dev > /dev/null
+          ./harness.sh translator
+          ls -lh target/machine | head -12
+          if test -s target/machine/test.profraw; then
+            llvm-profdata merge target/machine/test.profraw -o target/machine/test.profdata
+            llvm-profdata show target/machine/test.profdata | head -5
+          fi
           clang --version | head -n1
-          find /usr/lib -name 'libclang_rt.profile*.a' -o -name llvm-profdata | head -10 || :

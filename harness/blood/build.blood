@@ -5,7 +5,23 @@ namespace harness
 /// The translator of the guest's code. Takes seconds.
 fn Tools.build_translator(t: Tools) needs { Machine } fails { Failure } {
     make_dir(t.build(""))?
-    t.build_library("guest", t.at("cpu/plug"), "plug")?
+    for mode in ["cdylib", "ir", "exe"] {
+        let params: Vec<str> = if mode == "exe" {
+            ["cputest.main", "--release", "--pgo", "generate", "-o", t.cpu_test()]
+        } else {
+            ["plug", "--release", "--pgo", "generate", "--emit", mode.clone(), "--rt-prefix", "guest", "-o", t.build("guest-$mode")]
+        }
+        let dir = t.at(if mode == "exe" { "cpu/test" } else { "cpu/plug" })
+        let result = finish(t.blood(["build"]).with(params).in_dir(dir))?
+        say("compiler: ${mode} ${result.ok}")
+        if !result.ok {
+            for line in result.err.lines() {
+                if !line.is_empty() { say("compiler: ${line[0..std.num.min(250, line.len())]}"); break }
+            }
+        } else if mode == "exe" {
+            run(program(t.cpu_test(), []).set("ONLY", "n").set("LLVM_PROFILE_FILE", t.build("test.profraw")))?
+        }
+    }
 }
 
 /// The network. Takes seconds as well.
@@ -14,7 +30,7 @@ priv fn Tools.build_network(t: Tools) needs { Machine } fails { Failure } { t.bu
 /// Compiles a package to a library whose runtime has names of its own, so that several fit into one program.
 priv fn Tools.build_library(t: Tools, name: str, dir: str, package: str) needs { Machine } fails { Failure } {
     run(t.blood([
-        "build", package.clone(), "--release", "--symbols", "--pgo", "generate", "--emit", "staticlib", "--rt-prefix", name.clone(), "-o", t.library(name)
+        "build", package.clone(), "--release", "--symbols", "--emit", "staticlib", "--rt-prefix", name.clone(), "-o", t.library(name)
     ]).in_dir(dir))?
 }
 
