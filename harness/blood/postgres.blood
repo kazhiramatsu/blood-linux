@@ -58,6 +58,11 @@ struct PgTimes { mounted: Vec<f64> = [], ready: Vec<f64> = [], sql: Vec<f64> = [
 
 fn elapsed_ms(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / 1e6 }
 
+fn verify_identity(password: str, port: u64) needs { Machine } fails { Failure } {
+    let result = host_query(password, port, "SELECT current_database(), current_user, current_setting('server_version_num')::int / 10000, inet_server_port();")?
+    if result != "postgres|postgres|16|5432" { fail bad("unexpected PostgreSQL server identity") }
+}
+
 fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine } fails { Failure } {
     let ready = program("pg_isready", ["-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres", "-t", "1"])
     let start = std.perf.now_ns()
@@ -69,8 +74,7 @@ fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgT
     times.ready.push(elapsed_ms(began))
     times.init.push(elapsed_ms(start))
     let connected = std.perf.now_ns()
-    let result = host_query(password, port, "SELECT current_database(), current_user, current_setting('server_version_num')::int / 10000, inet_server_port();")?
-    if result != "postgres|postgres|16|5432" { fail bad("unexpected PostgreSQL server identity") }
+    verify_identity(password, port)?
     times.connect.push(elapsed_ms(connected))
     times.sql.push(elapsed_ms(began))
     // A local relay must not silently bypass password authentication.

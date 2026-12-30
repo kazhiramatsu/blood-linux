@@ -22,7 +22,6 @@ fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image
         p = p.set("LINUX_IMAGE_FD", "$target:$size")
     }
     p.isolated = true
-    p = p.set("LINUX_COUNTS", "1")
     Running { child: launch(p, false)?, guest: linux.Machine { socket } }
 }
 
@@ -31,8 +30,7 @@ fn Tools.start(t: Tools, dir: str, initrd: str) -> Running needs { Machine } fai
 }
 
 fn Running.close(vm: Running) needs { Machine } {
-    let _ = Kernel.kill(vm.child.pid, 15)
-    let _ = vm.child.finish(false) catch { _ => return() }
+    let _ = vm.child.finish(true) catch { _ => return() }
 }
 
 fn Tools.ready(t: Tools) needs { Machine } fails { Failure } {

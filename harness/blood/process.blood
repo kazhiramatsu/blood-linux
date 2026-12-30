@@ -90,7 +90,7 @@ fn launch(p: Program, on_terminal: bool) -> Child needs { std.sys.Env, Kernel } 
                 let _ = Kernel.end(mut actions)
                 fail Failure { message: "cannot pass the prepared image to the machine" }
             }
-            for fd in 0..2 {
+            for fd in 0..3 {
                 if Kernel.redirect(mut actions, fd.to_i32(), null, 2, 0) != 0 {
                     let _ = Kernel.end(mut actions)
                     fail Failure { message: "cannot redirect the guest console" }

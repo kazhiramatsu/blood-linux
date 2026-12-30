@@ -1,4 +1,4 @@
-name: PostgreSQL in blood-linux
+name: Guard identity
 on:
   push:
     branches: ['profile/postgres']
@@ -9,31 +9,19 @@ permissions:
   contents: read
 jobs:
   test:
-    name: PostgreSQL 16 Alpine (linux/arm64)
+    name: Reload changed code under the same guard number
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
-      - uses: actions/cache@v6
-        with:
-          path: |
-            target/machine/libkernel.a
-            target/machine/kernel.stamp
-          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - name: Build the guest machine
+      - name: Reproduce and repair cross-process guard reuse
         run: |
-          ./harness.sh build > "$RUNNER_TEMP/build.log" 2>&1 || {
-            grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
+          sed -i '/memset(tables + GUARDS_AT/d' cpu/guest/cpu.c
+          if ./harness.sh translator > "$RUNNER_TEMP/bug.log" 2>&1; then
+            echo 'Regression did not reproduce'
             exit 1
-          }
-      - name: PostgreSQL client on the host
-        run: |
-          command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
-          psql --version
-      - name: Collect execution counts only
-        run: |
-          result=0
-          ./harness.sh postgres --repeat 2 > "$RUNNER_TEMP/postgres.log" 2>&1 || result=$?
-          grep -aE '^(postgres|error|failed|cpu|guards|handed over):' "$RUNNER_TEMP/postgres.log" | sed -E 's/, memory at.*//' | cut -c1-200 | awk '/^handed over:/{if(++n>20)next} /^cpu:/{n=0} {print}'
-          exit "$result"
+          fi
+          grep 'saved code returned 1 instead of 2' "$RUNNER_TEMP/bug.log" || { tail -10 "$RUNNER_TEMP/bug.log"; exit 1; }
+          git restore cpu/guest/cpu.c
+          ./harness.sh translator
