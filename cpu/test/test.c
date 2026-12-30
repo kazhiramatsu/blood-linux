@@ -183,9 +183,9 @@ static int registers(int pages, u32 host) {
             // Integers in all lanes and in one: three registers, lanes that become larger or smaller, two registers, sums of all, by a lane, by a number.
             static const struct { u32 word, open; } whole[] = {{0x0e200400, 0x60df7bff}, {0x0e208400, 0x60df3bff}, {0x0e200000, 0x60dff3ff}, {0x0e200800, 0x60c1f3ff}, {0x0e300800, 0x60c1f3ff},
                 {0x0f000000, 0x60fffbff}, {0x0f000400, 0x607ffbff}, {0x5e200400, 0x20df7bff}, {0x5e208400, 0x20df3bff}, {0x5e200800, 0x20c1f3ff}, {0x5f000400, 0x207ffbff},
-                // What SHA-512 and SHA-3 have.
-                {0xce608000, 0x001f0fff}, {0xcec08000, 0x3ff}, {0xce000000, 0x003f7fff}, {0xce800000, 0x001fffff}};
-            if (rnd() % 6 == 0) { u32 k = rnd() % 15; w = whole[k].word | (w & whole[k].open); }
+                // Products of four, and what SHA-512 and SHA-3 have.
+                {0x0e809400, 0x601f03ff}, {0x0f80e000, 0x603f0bff}, {0xce608000, 0x001f0fff}, {0xcec08000, 0x3ff}, {0xce000000, 0x003f7fff}, {0xce800000, 0x001fffff}};
+            if (rnd() % 6 == 0) { u32 k = rnd() % 17; w = whole[k].word | (w & whole[k].open); }
             // Rounding, and integers from numbers and the other way round: general registers, bits behind the point, all lanes and one.
             static const struct { u32 word, open; } turned[] = {{0x1e200000, 0x805f03ff}, {0x1e000000, 0x805fffff}, {0x1e244000, 0x004383ff}, {0x0e218800, 0x60c053ff}, {0x0e21a800, 0x60c013ff},
                 {0x5e21a800, 0x20c013ff}, {0x5e21c800, 0x20c013ff}, {0x0f00e400, 0x607f1bff}, {0x5f00e400, 0x207f1bff}};

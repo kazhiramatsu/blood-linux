@@ -133,7 +133,7 @@ priv fn vector(w: u32, wide: bool, host: u32) -> u32 {
     let quad = bits(w, 30, 1) == 1
     let top = bits(w, 24, 5)
     if top == 14 { return simd(w, quad, kind, host) }
-    if top == 15 { return simd_immediate(w, quad, kind) }
+    if top == 15 { return simd_immediate(w, quad, kind, host) }
     if quad && (top == 30 || top == 31) { return simd_scalar(w, top, kind, host) }
     0
 }
@@ -305,7 +305,7 @@ priv fn across_ok(code: u32, upper: u32, size: u32, quad: bool) -> bool {
 }
 
 /// Vectors with an immediate: MOVI and its kin, shifts, and one operand as a lane.
-priv fn simd_immediate(w: u32, quad: bool, size: u32) -> u32 {
+priv fn simd_immediate(w: u32, quad: bool, size: u32, host: u32) -> u32 {
     let all = COPIED | VECTOR
     let upper = bits(w, 29, 1)
     if bits(w, 10, 1) == 0 {
@@ -320,6 +320,7 @@ priv fn simd_immediate(w: u32, quad: bool, size: u32) -> u32 {
             12 | 13 => upper == 0 && whole
             1 | 5 => upper == 0 && float
             9 => float
+            14 => size == 2 && host & HAS_DOT != 0
             _ => false
         }
         return if ok { all } else { 0 }

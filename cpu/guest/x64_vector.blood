@@ -860,7 +860,10 @@ priv fn rearrange(mut c: [u32], mut b: guest.Block, w: u32, quad: bool, size: u3
     let rn = guest.bits(w, 5, 5)
     let rm = guest.bits(w, 16, 5)
     if guest.bits(w, 10, 1) == 1 {
-        if guest.bits(w, 15, 1) == 1 { return guest.NOT_DONE }
+        if guest.bits(w, 15, 1) == 1 {
+            let y = vector_value(mut c, mut b, rm, X2)
+            return dot_products(mut c, mut b, upper == 0, quad, rd, rn, y)
+        }
         let lane = guest.bits(w, 16, 5)
         let each = lane.trailing_zeros()
         let at = lane >> (each + 1) << each
@@ -1051,6 +1054,11 @@ priv fn with_immediate(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, q
         let high = guest.bits(w, 11, 1)
         let rm = guest.bits(w, 16, 5)
         let float = code == 1 || code == 5 || code == 9
+        if code == 14 {
+            let four = vector_value(mut c, mut b, rm, X2)
+            op3_with(mut c, mut b, PSHUFD, false, X2, 0, reg(four), (high * 2 + guest.bits(w, 21, 1)) * 0x55)
+            return dot_products(mut c, mut b, upper == 0, quad, rd, rn, X2)
+        }
         let each = if float { size } else { size }
         let at: u32 = if each == 1 { (high * 4 + guest.bits(w, 20, 2)) * 2 } else if each == 2 { (high * 2 + guest.bits(w, 21, 1)) * 4 } else { high * 8 }
         if each == 1 { rm = rm & 15 }

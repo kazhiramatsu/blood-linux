@@ -420,3 +420,24 @@ fn shift_32_rounded(mut c: [u32], mut b: guest.Block, signed: bool, n: u32, y: u
     op3(mut c, mut b, 0x647, X0, n, reg(X4))
     op3_with(mut c, mut b, BLENDVPS, false, X0, X0, reg(X6), X4 << 4)
 }
+
+/// UDOT and SDOT: to each lane of 32 bits the products of four neighbours with four of y.
+fn dot_products(mut c: [u32], mut b: guest.Block, signed: bool, quad: bool, rd: u32, rn: u32, y: u32) -> u32 {
+    let n = vector_value(mut c, mut b, rn, X1)
+    let how = if signed { SHIFT_SIGNED } else { SHIFT_RIGHT }
+    let from = [n, y]
+    let odd = [X4, X5]
+    let even = [X3, X0]
+    for i in 0u64..2u64 {
+        shift_lanes(mut c, mut b, SHIFT_LEFT, 1, even[i], from[i], 8)
+        shift_lanes(mut c, mut b, how, 1, even[i], even[i], 8)
+        shift_lanes(mut c, mut b, how, 1, odd[i], from[i], 8)
+    }
+    // Products of 16 bits, and the sums of two.
+    op3(mut c, mut b, 0x5f5, X3, X3, reg(X0))
+    op3(mut c, mut b, 0x5f5, X4, X4, reg(X5))
+    op3(mut c, mut b, PADD[2], X0, X3, reg(X4))
+    op3(mut c, mut b, PADD[2], X0, X0, vector_home(rd))
+    vector_give(mut c, mut b, rd, X0, quad)
+    guest.ON
+}
