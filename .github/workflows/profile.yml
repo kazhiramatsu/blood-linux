@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 08d7a4543efe7ffcd650dc670236d92bcd2e6314
+          BASELINE: 88ddb3f2bcb62e086a52e97c7980148d038243e7
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -111,7 +111,7 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: large
+          SUITE: preparation
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0
