@@ -56,7 +56,8 @@ pub fn Tree.image_archive(t: Tree) -> Vec<u8> {
     let paths = t.files.keys()
     paths.sort()
     let links: Map<u64, u64> = Map.new()
-    for e in t.files.values_view() {
+    for name in paths {
+        let e = t.files.get(name) catch { _ => continue() }
         if e.kind == FILE {
             let count = links.get(e.inode) ?? 0
             links.insert(e.inode, count + 1)
@@ -64,7 +65,7 @@ pub fn Tree.image_archive(t: Tree) -> Vec<u8> {
     }
     let left = links.clone()
     for name in paths {
-        let .Some(e) = t.files.get_view_str(name) else { continue }
+        let e = t.files.get(name) catch { _ => continue() }
         let path = "image/$name"
         if e.kind == LINK {
             newc(mut b, path, e, 1, std.bytes.of_str(e.link))

@@ -188,10 +188,13 @@ pub fn Tree.changes(before: Tree, move bytes: Vec<u8>) -> Vec<u8> fails { Error 
     if decompress(bytes, MAX_TAR)? is .Some(plain) { after.apply(move plain)? }
     else { after.apply(move bytes)? }
     let tar = Tar {}
-    let old = before.files.keys()
-    old.sort()
-    for path in old {
-        if after.has(path) || !after.is_dir(directory(path)) { continue }
+    // Keep whiteouts in path order. Usually very few old paths vanished.
+    let removed: Vec<str> = []
+    for path in before.files.keys_view() {
+        if !after.has(path) && after.is_dir(directory(path)) { removed.push(path.clone()) }
+    }
+    removed.sort()
+    for path in removed {
         tar.file(join(directory(path), ".wh.${basename(path)}"), [], 0)?
     }
     let paths = after.files.keys()
