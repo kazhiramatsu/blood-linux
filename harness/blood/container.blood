@@ -9,14 +9,21 @@ fn Tools.image_machine(t: Tools, dir: str, image: linux.Image, cmd: linux.Comman
     t.image_with(dir, image, cmd, Resources {})?
 }
 
-fn Tools.image_with(t: Tools, dir: str, image: linux.Image, cmd: linux.Command, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
-    let tree = image.files() catch { e => fail runtime_error(e) }
-    tree.prepare(cmd.dir) catch { e => fail runtime_error(e) }
+priv fn Tools.write_initrd(t: Tools, path: str, dir: str, payload: [u8]) needs { Machine, std.os.Libc } fails { Failure } {
     let base = read_bytes(t.initramfs())?
     let helper = t.build("blood-enter-v2")
     let enter = if exists(helper) { read_bytes(helper)? } else { t.enter_program(dir)? }
+    let fd = std.os.open(path, std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY, 384) catch { e => fail os_problem(e) }
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, linux.initrd_prefix(base, enter)) catch { e => fail os_problem(e) }
+    std.os.write_all(fd, payload) catch { e => fail os_problem(e) }
+}
+
+fn Tools.image_with(t: Tools, dir: str, image: linux.Image, cmd: linux.Command, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
+    let tree = image.files() catch { e => fail runtime_error(e) }
+    tree.prepare(cmd.dir) catch { e => fail runtime_error(e) }
     let initrd = "$dir/initrd"
-    write_bytes(initrd, tree.initrd(base, enter))?
+    t.write_initrd(initrd, dir, tree.image_archive())?
     let resources = limits.clone()
     if resources.memory_mib == 0 && tree.bytes > 64 * 1048576 {
         resources.memory_mib = 256 + 2 * ((tree.bytes + 1048575) / 1048576)

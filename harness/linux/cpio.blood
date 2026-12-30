@@ -23,11 +23,18 @@ pub fn Tree.prepare(mut t: Tree, dir: str) fails { Error } {
     if !name.is_empty() { t.ensure_dir(name, 493)? }
 }
 
-pub fn Tree.initrd(t: Tree, base: [u8], enter: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(base.len() + enter.len() + t.bytes + 4096)
+pub fn initrd_prefix(base: [u8], enter: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(base.len() + enter.len() + 128)
     b.push_bytes(base)
     while b.len() % 4 != 0 { b.push_byte(0) }
     newc(mut b, "blood-enter", Entry { name: "", inode: 0, mode: 493 }, 1, enter)
+    b.into_vec()
+}
+
+/// Only files from the image. This contains no guest kernel, base system,
+/// launcher, machine memory or writable runtime state.
+pub fn Tree.image_archive(t: Tree) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(t.bytes + 4096)
     newc(mut b, "image", Entry { name: "", inode: 1, kind: DIRECTORY, mode: 493 }, 2, [])
     let paths = t.files.keys()
     paths.sort()
