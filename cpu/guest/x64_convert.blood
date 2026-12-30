@@ -13,7 +13,7 @@ const TOWARDS_0: u32 = 3
 const AWAY: u32 = 4
 
 /// An instruction with floating point for all lanes or for the lowest one.
-priv fn sized(op: u32, double: bool, lanes: bool) -> u32 { op | (if lanes { if double { O66 } else { 0 } } else if double { OF2 } else { OF3 }) }
+fn sized(op: u32, double: bool, lanes: bool) -> u32 { op | (if lanes { if double { O66 } else { 0 } } else if double { OF2 } else { OF3 }) }
 
 /// d = x rounded, as the host's instruction wants to be told.
 fn round_to(mut c: [u32], mut b: guest.Block, d: u32, x: u32, double: bool, lanes: bool, how: u32) {
@@ -21,7 +21,7 @@ fn round_to(mut c: [u32], mut b: guest.Block, d: u32, x: u32, double: bool, lane
 }
 
 /// 2 to the power of n, for one double or two floats.
-priv fn power(n: i32, double: bool) -> u64 { if double { (n + 1023).to_u64() << 52 } else { (n + 127).to_u64() * 0x0080000000800000 } }
+fn power(n: i32, double: bool) -> u64 { if double { (n + 1023).to_u64() << 52 } else { (n + 127).to_u64() * 0x0080000000800000 } }
 
 /// X0 = x rounded to an integer, without telling whether that has changed it. X2 to X5 and T0 are lost.
 fn rounded(mut c: [u32], mut b: guest.Block, x: u32, double: bool, lanes: bool, how: u32) {
@@ -129,7 +129,7 @@ fn from_integer(mut c: [u32], mut b: guest.Block, double: bool, wide: bool, unsi
 }
 
 /// The lower half of n in X1, with zeros above, if only that counts.
-priv fn lower(mut c: [u32], mut b: guest.Block, n: u32, quad: bool) -> u32 {
+fn lower(mut c: [u32], mut b: guest.Block, n: u32, quad: bool) -> u32 {
     if quad { return n }
     op3(mut c, mut b, 0x17e | OF3, X1, 0, reg(n))
     X1

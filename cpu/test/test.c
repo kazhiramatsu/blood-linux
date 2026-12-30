@@ -176,8 +176,10 @@ static int registers(int pages, u32 host) {
             // One lane instead of all: sums that stay at the largest number, sums over a vector, distances, and products with a lane.
             static const struct { u32 word, open; } single[] = {{0x5e200c00, 0x20c003ff}, {0x5e202c00, 0x20c003ff}, {0x0e200c00, 0x60c003ff}, {0x0e202c00, 0x60c003ff},
                 {0x7ea0d400, 0x005f03ff}, {0x7e30d800, 0x004003ff}, {0x5f809000, 0x007f0bff}, {0x5f801000, 0x007f4bff}, {0x0ee0e000, 0x401f03ff},
-                {0x5e000000, 0x001f73ff}, {0x5e280800, 0x000033ff}};
-            if (rnd() % 8 == 0) { u32 k = rnd() % 11; w = single[k].word | (w & single[k].open) | (k < 4 ? rnd() % 32 << 16 : 0); }
+                {0x5e000000, 0x001f73ff}, {0x5e280800, 0x000033ff},
+                // Floating point in all lanes and in one: with three registers, with 0, and one number from all or from two.
+                {0x0e20c400, 0x60df3bff}, {0x0e20c400, 0x60df3bff}, {0x5e20c400, 0x20df3bff}, {0x0ea0c800, 0x604033ff}, {0x5ea0c800, 0x204033ff}, {0x6e30c800, 0x008033ff}, {0x7e30c800, 0x00c033ff}};
+            if (rnd() % 8 == 0) { u32 k = rnd() % 18; w = single[k].word | (w & single[k].open) | (k < 4 ? rnd() % 32 << 16 : 0); }
             // Rounding, and integers from numbers and the other way round: general registers, bits behind the point, all lanes and one.
             static const struct { u32 word, open; } turned[] = {{0x1e200000, 0x805f03ff}, {0x1e000000, 0x805fffff}, {0x1e244000, 0x004383ff}, {0x0e218800, 0x60c053ff}, {0x0e21a800, 0x60c013ff},
                 {0x5e21a800, 0x20c013ff}, {0x5e21c800, 0x20c013ff}, {0x0f00e400, 0x607f1bff}, {0x5f00e400, 0x207f1bff}};

@@ -376,7 +376,7 @@ priv fn convert(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, wide: bo
 // Lanes.
 
 /// d = the even lanes of a and then those of y, or the odd ones. X4 is lost.
-priv fn every_other(mut c: [u32], mut b: guest.Block, size: u32, odd: bool, d: u32, a: u32, y: u32) {
+fn every_other(mut c: [u32], mut b: guest.Block, size: u32, odd: bool, d: u32, a: u32, y: u32) {
     if size == 3 { return op3(mut c, mut b, if odd { UNPACK_HIGH[3] } else { UNPACK_LOW[3] }, d, a, reg(y)) }
     if size == 2 { return op3_with(mut c, mut b, 0x1c6, false, d, a, reg(y), if odd { 0xdd } else { 0x88 }) }
     // Each one at the bottom of a lane twice as large, and those packed.
@@ -507,6 +507,7 @@ priv fn lanes(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, quad: bool
     if guest.bits(w, 21, 1) == 0 { return rearrange(mut c, mut b, w, quad, size, upper) }
     if guest.bits(w, 10, 1) == 1 {
         let code = guest.bits(w, 11, 5)
+        if code == 24 || code == 29 || code == 30 || code == 26 && upper == 1 || code == 31 && !quad { return rare_floats(mut c, mut p, mut b, w, quad, code) }
         if code >= 24 { return float_lanes(mut c, mut p, mut b, w, quad, code, upper, size, vector_home(rm)) }
         if code == 1 || code == 5 { return saturate(mut c, mut b, w, quad, false) }
         let n = vector_value(mut c, mut b, rn, X1)
@@ -565,7 +566,7 @@ priv fn lanes(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, quad: bool
     let code = guest.bits(w, 12, 5)
     match guest.bits(w, 17, 4) {
         0 => two_vectors(mut c, mut p, mut b, w, code, upper, size, quad, rd, rn)
-        8 => across(mut c, mut b, code, upper, size, quad, rd, rn)
+        8 => if code == 12 || code == 15 { extreme_across(mut c, mut p, mut b, w, false) } else { across(mut c, mut b, code, upper, size, quad, rd, rn) }
         _ => {
             // AES. A round of the host has everything, so what the guest does alone takes two halves of them.
             let n = vector_value(mut c, mut b, rn, X1)
@@ -631,6 +632,7 @@ priv fn different(mut c: [u32], mut b: guest.Block, code: u32, upper: u32, size:
 /// One vector in, one out.
 priv fn two_vectors(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, code: u32, upper: u32, size: u32, quad: bool, rd: u32, rn: u32) -> u32 {
     if code >= 24 && code < 30 { return round_or_convert(mut c, mut p, mut b, w, code, quad, false) }
+    if code >= 12 && code <= 14 { return compare_with_0(mut c, mut b, w, quad, false) }
     let n = vector_value(mut c, mut b, rn, X1)
     let double = size & 1 == 1
     let packed = if double { O66 } else { 0 }
@@ -734,7 +736,7 @@ priv fn two_vectors(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, code
             return guest.ON
         }
         31 => {
-            if !quad { return guest.NOT_DONE }
+            n = lower(mut c, mut b, n, quad)
             op3(mut c, mut b, 0x151 | packed, X0, 0, reg(n))
             need_numbers(mut c, mut p, mut b, X0, double, true)
         }
@@ -1193,6 +1195,7 @@ priv fn one_lane(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 
     if low & 1 == 1 {
         let code = guest.bits(w, 11, 5)
         if code == 1 || code == 5 { return saturate(mut c, mut b, w, false, true) }
+        if code == 28 || code == 29 { return compare_two(mut c, mut b, w) }
         let n = vector_value(mut c, mut b, rn, X1)
         let y = vector_home(guest.bits(w, 16, 5))
         if code == 26 {
@@ -1214,13 +1217,14 @@ priv fn one_lane(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 
     match guest.bits(w, 17, 4) {
         0 => match code {
             8 | 9 | 10 | 11 => return two_vectors(mut c, mut p, mut b, w, code, upper, size, false, rd, rn)
+            12 | 13 | 14 => return compare_with_0(mut c, mut b, w, false, true)
             26 | 27 | 28 | 29 => return round_or_convert(mut c, mut p, mut b, w, code, false, true)
             _ => return guest.NOT_DONE
         }
         8 => {
             if upper == 1 {
                 // The sum of the two numbers of a vector.
-                if code != 13 { return guest.NOT_DONE }
+                if code != 13 { return extreme_across(mut c, mut p, mut b, w, true) }
                 shift_down(mut c, mut b, X0, n, if double { 8 } else { 4 })
                 op3(mut c, mut b, 0x158 | (if double { OF2 } else { OF3 }), X0, n, reg(X0))
                 need_numbers(mut c, mut p, mut b, X0, double, false)

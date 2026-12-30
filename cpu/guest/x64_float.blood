@@ -1,0 +1,134 @@
+/// The rarer instructions with floating point in all lanes, for an x86-64 processor: the larger and the smaller number, neighbours with each
+/// other, and comparisons.
+namespace guest.x64
+
+/// Goes on if no lane of n and y has something that is no number. T0 and X5 are lost.
+priv fn need_two_numbers(mut c: [u32], mut p: [u32], mut b: guest.Block, n: u32, y: u32, double: bool) {
+    let packed = if double { O66 } else { 0 }
+    op3_with(mut c, mut b, 0x1c2 | packed, false, X5, n, reg(y), 3)
+    op3(mut c, mut b, 0x150 | packed, T0, 0, reg(X5))
+    ins(mut c, mut b.o, TEST, false, T0, reg(T0))
+    need(mut c, mut p, mut b, ZERO)
+}
+
+/// d = the larger of a and y in each lane, or the smaller one. Of 0 and -0 the host takes the second one, so both ways round count. X4 is lost,
+/// and d is neither a nor y.
+priv fn extreme(mut c: [u32], mut b: guest.Block, larger: bool, double: bool, d: u32, a: u32, y: u32) {
+    let op = (if larger { 0x15fu32 } else { 0x15d }) | (if double { O66 } else { 0 })
+    op3(mut c, mut b, op, d, a, reg(y))
+    op3(mut c, mut b, op, X4, y, reg(a))
+    op3(mut c, mut b, if larger { PAND } else { POR }, d, d, reg(X4))
+}
+
+/// The instructions with three vectors of numbers that are not sums, products or comparisons of whole lanes, or guest.NOT_DONE.
+fn rare_floats(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, quad: bool, code: u32) -> u32 {
+    let upper = guest.bits(w, 29, 1) == 1
+    let double = guest.bits(w, 22, 1) == 1
+    let second = guest.bits(w, 23, 1) == 1
+    let packed = if double { O66 } else { 0 }
+    let rd = guest.bits(w, 0, 5)
+    let size: u32 = if double { 3 } else { 2 }
+    let extremes = code == 24 || code == 30
+    if !extremes && code != 26 && code != 29 && code != 31 { return guest.NOT_DONE }
+    let n = vector_value(mut c, mut b, guest.bits(w, 5, 5), X1)
+    let y = vector_value(mut c, mut b, guest.bits(w, 16, 5), X2)
+    if upper && (extremes || code == 26 && !second) {
+        // Neighbours with each other: those at even places, and the others.
+        if !quad {
+            op3(mut c, mut b, UNPACK_LOW[3], X2, n, reg(y))
+            n = X2
+            y = X2
+        }
+        every_other(mut c, mut b, size, false, X3, n, y)
+        every_other(mut c, mut b, size, true, X1, n, y)
+        n = X3
+        y = X1
+    } else if !quad {
+        // Nothing may come of what is above.
+        op3(mut c, mut b, 0x17e | OF3, X1, 0, reg(n))
+        op3(mut c, mut b, 0x17e | OF3, X2, 0, reg(y))
+        n = X1
+        y = X2
+    }
+    if extremes {
+        need_two_numbers(mut c, mut p, mut b, n, y, double)
+        extreme(mut c, mut b, !second, double, X0, n, y)
+    } else if code == 26 {
+        // FADDP, and FABD: how far two numbers are from each other.
+        op3(mut c, mut b, (if second { 0x15cu32 } else { 0x158 }) | packed, X0, n, reg(y))
+        need_numbers(mut c, mut p, mut b, X0, double, true)
+        if second {
+            splat(mut c, mut b, X3, if double { 0x7fffffffffffffff } else { 0x7fffffff7fffffff })
+            op3(mut c, mut b, PAND, X0, X0, reg(X3))
+        }
+    } else if code == 29 {
+        // FACGE and FACGT, without the signs.
+        splat(mut c, mut b, X3, if double { 0x7fffffffffffffff } else { 0x7fffffff7fffffff })
+        op3(mut c, mut b, PAND, X0, n, reg(X3))
+        op3(mut c, mut b, PAND, X3, y, reg(X3))
+        op3_with(mut c, mut b, 0x1c2 | packed, false, X0, X3, reg(X0), if second { 1 } else { 2 })
+    } else {
+        // FDIV of two floats. Above them 0 is divided by 1.
+        if !upper || second || quad { return guest.NOT_DONE }
+        splat(mut c, mut b, X3, power(0, false))
+        op3(mut c, mut b, UNPACK_LOW[3], X2, y, reg(X3))
+        op3(mut c, mut b, 0x15e, X0, n, reg(X2))
+        need_numbers(mut c, mut p, mut b, X0, false, true)
+        need_no_border(mut c, mut p, mut b, X0, false, true)
+    }
+    vector_give(mut c, mut b, rd, X0, quad)
+    guest.ON
+}
+
+/// FCMGT, FCMGE, FCMEQ, FCMLE and FCMLT with 0, in all lanes or in one.
+fn compare_with_0(mut c: [u32], mut b: guest.Block, w: u32, quad: bool, one: bool) -> u32 {
+    let double = guest.bits(w, 22, 1) == 1
+    let upper = guest.bits(w, 29, 1)
+    let all = vector_value(mut c, mut b, guest.bits(w, 5, 5), X1)
+    let n = lower(mut c, mut b, all, quad)
+    clear(mut c, mut b, X2)
+    // Equal; smaller or equal; smaller. The others the other way round.
+    let how: u32 = match guest.bits(w, 12, 5) * 2 + upper { 26 => 0, 24 | 28 => 1, _ => 2 }
+    let turned = guest.bits(w, 12, 5) == 12
+    op3_with(mut c, mut b, sized(0x1c2, double, !one), false, X0, if turned { X2 } else { n }, reg(if turned { n } else { X2 }), how)
+    if one { scalar_give(mut c, mut b, guest.bits(w, 0, 5), X0, double) } else { vector_give(mut c, mut b, guest.bits(w, 0, 5), X0, quad) }
+    guest.ON
+}
+
+/// FCMEQ, FCMGE, FCMGT, FACGE and FACGT for one number.
+fn compare_two(mut c: [u32], mut b: guest.Block, w: u32) -> u32 {
+    let double = guest.bits(w, 22, 1) == 1
+    let second = guest.bits(w, 23, 1) == 1
+    let n = vector_value(mut c, mut b, guest.bits(w, 5, 5), X1)
+    let y = vector_value(mut c, mut b, guest.bits(w, 16, 5), X2)
+    if guest.bits(w, 11, 5) == 29 {
+        splat(mut c, mut b, X3, if double { 0x7fffffffffffffff } else { 0x7fffffff7fffffff })
+        op3(mut c, mut b, PAND, X1, n, reg(X3))
+        op3(mut c, mut b, PAND, X2, y, reg(X3))
+        n = X1
+        y = X2
+    }
+    if guest.bits(w, 29, 1) == 0 { op3_with(mut c, mut b, sized(0x1c2, double, false), false, X0, n, reg(y), 0) } else {
+        op3_with(mut c, mut b, sized(0x1c2, double, false), false, X0, y, reg(n), if second { 1 } else { 2 })
+    }
+    scalar_give(mut c, mut b, guest.bits(w, 0, 5), X0, double)
+    guest.ON
+}
+
+/// FMAXV, FMINV, FMAXNMV and FMINNMV: one of four numbers. And FMAXP and its kin for `one`: one of two.
+fn extreme_across(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32, one: bool) -> u32 {
+    let double = one && guest.bits(w, 22, 1) == 1
+    let larger = guest.bits(w, 23, 1) == 0
+    let n = vector_value(mut c, mut b, guest.bits(w, 5, 5), X1)
+    if one && !double { n = lower(mut c, mut b, n, false) }
+    need_two_numbers(mut c, mut p, mut b, n, n, double)
+    if !one {
+        op3_with(mut c, mut b, PSHUFD, false, X2, 0, reg(n), 0x4e)
+        extreme(mut c, mut b, larger, false, X3, n, X2)
+        n = X3
+    }
+    op3_with(mut c, mut b, PSHUFD, false, X2, 0, reg(n), if double { 0x4e } else { 0xb1 })
+    extreme(mut c, mut b, larger, double, X0, n, X2)
+    scalar_give(mut c, mut b, guest.bits(w, 0, 5), X0, double)
+    guest.ON
+}
