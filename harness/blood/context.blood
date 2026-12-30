@@ -6,7 +6,7 @@ fn os_problem(e: std.os.Errno) -> Failure { Failure { message: e.message() } }
 
 /// Open each path component relative to its parent descriptor, without following
 /// symlinks. Record symlinks themselves and omit excluded files before reading.
-priv fn add_context(mut tar: linux.LocalFiles, dir: std.os.DirFd, prefix: str, ignore: linux.Ignore, depth: u64) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn add_context(mut files: linux.LocalFiles, dir: std.os.DirFd, prefix: str, ignore: linux.Ignore, depth: u64) needs { Machine, std.os.Libc } fails { Failure } {
     if depth > 128 { fail Failure { message: "build context too deep" } }
     let list = dir.list_dir() catch { e => fail os_problem(e) }
     let names: Vec<str> = []
@@ -23,25 +23,25 @@ priv fn add_context(mut tar: linux.LocalFiles, dir: std.os.DirFd, prefix: str, i
         let mode = stat.mode.to_u64() & 511
         match stat.kind {
             .Dir => {
-                if !skip { tar.index.directory(name, mode) catch { e => fail runtime_error(e) } }
+                if !skip { files.index.directory(name, mode) catch { e => fail runtime_error(e) } }
                 let child = dir.open_dir_at_nofollow(leaf) catch { e => fail os_problem(e) }
                 defer child.close_quiet()
-                add_context(mut tar, child, "$name/", ignore, depth + 1)?
+                add_context(mut files, child, "$name/", ignore, depth + 1)?
             }
             .File => {
                 let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
                 let fd = dir.open_at_bytes(std.bytes.of_str(leaf), flags, 0) catch { e => fail os_problem(e) }
                 defer std.os.close_quiet(move fd)
-                let max = tar.remaining() catch { e => fail runtime_error(e) }
+                let max = files.remaining() catch { e => fail runtime_error(e) }
                 let data = std.sys.Fs.read_regular_bounded_fd(fd, max) catch { e => fail problem(e) }
-                tar.file(name, move data, mode) catch { e => fail runtime_error(e) }
+                files.file(name, move data, mode) catch { e => fail runtime_error(e) }
             }
             .Symlink => {
                 let buf = Vec.zeroed_u8(4096)
                 let n = std.os.readlinkat(dir, leaf, mut buf) catch { e => fail os_problem(e) }
                 if n == buf.len() { fail Failure { message: "symlink too long: $name" } }
                 let target = std.text.from_utf8_slice(buf.view_of()[0..n]) catch { _ => fail Failure { message: "invalid symlink: $name" } }
-                tar.index.link(name, target) catch { e => fail runtime_error(e) }
+                files.index.link(name, target) catch { e => fail runtime_error(e) }
             }
             .Other => fail Failure { message: "special file in build context: $name" }
         }
@@ -51,9 +51,9 @@ priv fn add_context(mut tar: linux.LocalFiles, dir: std.os.DirFd, prefix: str, i
 fn context_files(root: str, ignore: linux.Ignore) -> linux.Tree needs { Machine, std.os.Libc } fails { Failure } {
     let dir = std.os.DirFd.open_dir(root) catch { e => fail os_problem(e) }
     defer dir.close_quiet()
-    let tar = linux.LocalFiles {}
-    add_context(mut tar, dir, "", ignore, 0)?
-    tar.finish() catch { e => fail runtime_error(e) }
+    let files = linux.LocalFiles {}
+    add_context(mut files, dir, "", ignore, 0)?
+    files.finish() catch { e => fail runtime_error(e) }
 }
 
 priv fn build_text(path: str) -> str needs { Machine, std.os.Libc } fails { Failure } {

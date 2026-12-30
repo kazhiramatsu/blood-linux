@@ -79,3 +79,38 @@ test "RUN preserves joins and splits of identical files and changes to linked fi
         assert tree.changes(link_tree(linked, text)?)?.is_empty()
     }
 }
+
+test "separate local file buffers produce the same COPY layer as a full tar" {
+    let inputs = LocalFiles {}
+    let archive = Tar {}
+    let long = "src/${std.text.repeat("a", 123)}"
+    for (name, size) in [("small", 262143u64), ("exact", 262144u64), (long.clone(), 262145u64), (".wh.old", 262144u64)] {
+        let data = Vec.zeroed_u8(size)
+        data[4] = 17
+        data[size - 1] = (size % 251).to_u8()
+        archive.file(name, data, 489)?
+        inputs.file(name, std.bytes.Bytes.from_vec(move data), 489)?
+    }
+    inputs.index.link("symlink", long)?
+    archive.link("symlink", long)?
+    assert inputs.pending.len() == 2 && inputs.omitted == 2 * 262144 + 512
+    let local = inputs.finish()?
+    let expected = Tree.from_tar(archive.finish())?
+    assert local.bytes == expected.bytes && !local.has(".wh.old")
+    let copy = CopySpec { sources: [""], destination: "/" }
+    assert copy.layer_from(local, Tree.empty(), Ignore {})? == copy.layer_from(expected, Tree.empty(), Ignore {})?
+}
+
+test "local file accounting includes omitted padding and end blocks" {
+    let files = LocalFiles { omitted: MAX_TAR - 262144 - 1536 }
+    files.file("last", std.bytes.Bytes.from_vec(Vec.zeroed_u8(262144)), 420)?
+    assert files.remaining()? == 0
+    let larger = LocalFiles { omitted: MAX_TAR - 262144 - 1536 }
+    let refused = try { larger.file("last", std.bytes.Bytes.from_vec(Vec.zeroed_u8(262145)), 420)?; false } catch { _ => true }
+    assert refused
+    let duplicate = LocalFiles {}
+    duplicate.index.file("file", [], 420)?
+    duplicate.file("file", std.bytes.Bytes.from_vec(Vec.zeroed_u8(262144)), 420)?
+    let rejected = try { let _ = duplicate.finish()?; false } catch { _ => true }
+    assert rejected
+}
