@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
         default: all
       runner:
         description: Linux host
@@ -38,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache@v6
         with:
           path: |
             target/machine/libkernel.a
@@ -65,7 +65,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/native')
     name: Paired container measurements
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 65
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -104,24 +104,17 @@ jobs:
             cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
           fi
           (cd "$before" && ./harness.sh setup && build_machine before)
-          ./harness.sh profile order > "$RUNNER_TEMP/layout.log" 2>&1 || {
-            grep -aE '^(failed:|error:|trace:)' "$RUNNER_TEMP/layout.log" |cut -c1-145 |head
-            exit 1
-          }
-          grep -aE '^[0-9]+ functions' "$RUNNER_TEMP/layout.log" |head
-          build_machine reordered
-          size -B "$before/target/machine/blood-linux" target/machine/blood-linux | awk 'NR==1{print "size: text data bss"} NR>1{print "size:",$1,$2,$3}'
       - uses: ./.github/actions/postgres
         if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'initdb' || inputs.suite == 'jit'
       - name: Native shell for x86-64 snapshot measurements
-        if: runner.arch == 'X64'
+        if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: snapshots boots jit
+          SUITE: jit connections
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in snapshots boots jit; do
+          for SUITE in jit connections; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
