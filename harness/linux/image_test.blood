@@ -92,3 +92,34 @@ test "image size includes the config and metadata has a separate bound" {
         assert refused
     }
 }
+
+test "builds reuse only a verified prefix and keep the base isolated from each stage" {
+    let cache = BuildTree {}
+    let base = sample_image()?
+    let run = cache.files(base)?
+    run.prepare("/runtime")?
+    let upper = Tar {}
+    upper.file("etc/.wh.old", [], 420)?
+    upper.file("answer", std.bytes.of_str("ready"), 420)?
+    let next = base.clone()
+    next.add_layer(upper.finish())?
+    let built = cache.files(next)?
+    assert built.document("answer")? == "ready" && !built.has("etc/old") && !built.has("runtime")
+    let fresh = cache.files(base)?
+    assert fresh.document("etc/old")? == "old" && !fresh.has("answer") && !fresh.has("runtime")
+    let bad = base.clone()
+    bad.layers[0].bytes[0] ^= 1
+    let damaged = try { let _ = cache.files(bad)?; false } catch { _ => true }
+    assert damaged
+    let other = base.clone()
+    other.diffs[0] = hash_text("another diff")
+    let wrong = try { let _ = cache.files(other)?; false } catch { _ => true }
+    assert wrong
+    next.diffs[1] = hash_text("another upper layer")
+    let wrong_upper = try { let _ = cache.files(next)?; false } catch { _ => true }
+    assert wrong_upper
+    let tar = Tar {}
+    tar.file("different", [], 420)?
+    let replaced = Image.single(Config {}, tar.finish())
+    assert cache.files(replaced)?.has("different") && !cache.files(replaced)?.has("etc/old")
+}
