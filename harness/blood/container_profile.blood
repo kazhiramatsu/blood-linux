@@ -438,6 +438,35 @@ priv fn profile_initdb(t: Tools, base: str, revs: [Revision]) needs { Machine, s
 
 /// Use the small launcher from the KPI job for timing and RSS. Count
 /// instructions separately so the counters do not perturb the launch.
+/// Match the KPI's boot input and answer. Use a separate file per revision,
+/// and exclude the priming boot from the samples that reuse translations.
+priv fn profile_boots(t: Tools, base: str, dir: str) needs { Machine } fails { Failure } {
+    let before = Tools { root: host_path(base), width: t.width }
+    let pair = [before.fresh_machine(), t.fresh_machine()]
+    for p in mut pair { p.isolated = true }
+    let input = "\n$ASK$POWER_OFF"
+    for (reuse, count) in [(false, 31u64), (true, 61)] {
+        let label = if reuse { "boot with saved code" } else { "first boot" }
+        if reuse {
+            for j in 0..2 {
+                let file = "$dir/boot-$j"
+                pair[j] = pair[j].clone().set("LINUX_CODE", file)
+                let _ = measure(pair[j], input)?.boot_answer(label)?
+                if !exists(file) { fail bad("machine $j did not save the boot translations") }
+            }
+        }
+        let samples = [ImageTimes {}, ImageTimes {}]
+        for trial in 0..count {
+            for k in 0..2 {
+                let j = (trial + k) % 2
+                let usage = measure(pair[j], input)?
+                samples[j].record(usage, usage.boot_answer(label)?)
+            }
+        }
+        paired_report(label, samples[0], samples[1])?
+    }
+}
+
 priv fn profile_snapshots(t: Tools, base: str) needs { Machine } fails { Failure } {
     let before = Tools { root: host_path(base), width: t.width }
     let all = [ImageTimes {}, ImageTimes {}]
@@ -517,13 +546,14 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool) needs 
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "imports", "builds", "copy", "initdb", "jit"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "boots", "imports", "builds", "copy", "initdb", "jit"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
     let dir = temporary()?
     defer discard(dir)
     if suite == "jit" { profile_workloads(t, base, dir, false)? }
+    if suite == "boots" { return profile_boots(t, base, dir)? }
     if suite == "snapshots" { return profile_snapshots(t, base)? }
     if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
