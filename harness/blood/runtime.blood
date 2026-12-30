@@ -41,12 +41,17 @@ fn next_word(words: Vec<str>, mut i: u64) -> str fails { Failure } {
     words[i - 1].clone()
 }
 
-fn process_flag(mut cmd: linux.Command, flag: str, words: Vec<str>, mut i: u64) -> bool fails { Failure } {
+fn process_flag(mut cmd: linux.Command, flag: str, words: Vec<str>, mut i: u64) -> bool needs { std.sys.Env } fails { Failure } {
     match flag {
         "-i" | "--interactive" => cmd.interactive = true
         "-t" | "--tty" => cmd.terminal = true
         "-it" | "-ti" => { cmd.interactive = true; cmd.terminal = true }
-        "-e" | "--env" => cmd.env.push(next_word(words, mut i)?)
+        "-e" | "--env" => {
+            let item = next_word(words, mut i)?
+            if item.contains("=") { cmd.env.push(item.clone()) }
+            else if std.sys.Env.var(item) is .Some(value) { cmd.env.push("$item=$value") }
+            else { fail bad("missing host environment variable: $item") }
+        }
         "-u" | "--user" => cmd.user = next_word(words, mut i)?
         "-w" | "--workdir" => cmd.dir = next_word(words, mut i)?
         "--timeout-ms" => cmd.timeout_ms = whole(next_word(words, mut i)?)?

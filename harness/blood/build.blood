@@ -66,6 +66,8 @@ fn Tools.build_machine(t: Tools) needs { Machine } fails { Failure } {
     t.build_network()?
     t.build_kernel()?
     t.link()?
+    // Guest-only helper shared by fresh starts and Dockerfile RUN.
+    atomic(t.build("blood-enter"), t.enter_program(t.build(""))?)?
 }
 
 priv fn sha256(bytes: Vec<u8>) -> str {

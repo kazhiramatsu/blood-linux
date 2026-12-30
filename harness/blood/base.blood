@@ -7,6 +7,8 @@ pub struct Failure { message: str }
 /// Files, processes, the environment and the terminal: everything here works with all of them.
 pub layer Machine = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, Kernel }
 
+fn bad(message: str) -> Failure { Failure { message: message.clone() } }
+
 fn problem(e: std.sys.IoError) -> Failure { Failure { message: "${e.path}: ${e.kind}" } }
 
 fn read_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {

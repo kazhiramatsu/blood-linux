@@ -23,6 +23,17 @@ priv fn Archive.read_blob(a: Archive, d: Descriptor) -> Blob fails { Error } {
     Blob { info: d.clone(), bytes: data.to_vec() }
 }
 
+/// Limit the copies as they are made. An archive may refer to the same
+/// layer many times, so the compressed size alone does not bound memory.
+priv fn available(result: Vec<Image>, config: Blob) -> u64 fails { Error } {
+    let total = config.info.size
+    for other in result {
+        if other.config.info.id != config.info.id { total += other.size() }
+    }
+    if total > MAX_TAR { fail invalid("images exceed the size limit") }
+    MAX_TAR - total
+}
+
 priv fn keep(mut result: Vec<Image>, move image: Image) {
     for i in 0..result.len() {
         if result[i].config.info.id == image.config.info.id {
@@ -40,6 +51,7 @@ priv fn Archive.oci(a: Archive, doc: std.json.Value, inherited: str, depth: u64,
     for d in image_index(doc)? {
         if remaining == 0 { fail invalid("too many manifests in OCI archive") }
         remaining -= 1
+        if d.size > 8388608 { fail invalid("image manifest is too large") }
         let child = a.read_blob(d)?
         let obj = json(child.bytes)?
         let tag = if inherited.is_empty() { d.tag } else { inherited }
@@ -53,7 +65,12 @@ priv fn Archive.oci(a: Archive, doc: std.json.Value, inherited: str, depth: u64,
         let image = Image.from_config(move cfg)?
         image.source = d.id.clone()
         if !tag.is_empty() { image.tags.push(reference(tag)?.name()) }
-        for desc in m.layers { image.layers.push(a.read_blob(desc)?) }
+        let left = available(result, image.config)?
+        for desc in m.layers {
+            if desc.size > left { fail invalid("images exceed the size limit") }
+            left -= desc.size
+            image.layers.push(a.read_blob(desc)?)
+        }
         keep(mut result, move image)
     }
 }
@@ -72,8 +89,12 @@ priv fn Archive.docker(a: Archive, doc: std.json.Value, mut result: Vec<Image>) 
         image.tags = strings(row, "RepoTags")?
         let names = strings(row, "Layers")?
         if names.len() > 256 { fail invalid("too many layers") }
+        let left = available(result, image.config)?
         for name in names {
-            let item = layer(a.get(name)?.to_vec())
+            let data = a.get(name)?
+            if data.len() > left { fail invalid("images exceed the size limit") }
+            left -= data.len()
+            let item = layer(data.to_vec())
             if name.starts_with("blobs/sha256/") && item.info.path() != name { fail invalid("docker save layer digest mismatch") }
             image.layers.push(move item)
         }
@@ -93,12 +114,7 @@ pub fn load(archive: [u8]) -> Vec<Image> fails { Error } {
         a.docker(json(a.get("manifest.json")?)?, mut result)?
     }
     if result.is_empty() { fail invalid(PLATFORM) }
-    let size = 0u64
-    for image in result {
-        size += image.size()
-        if size > MAX_TAR { fail invalid("images exceed the size limit") }
-        let _ = image.files()?
-    }
+    for image in result { let _ = image.files()? }
     result
 }
 

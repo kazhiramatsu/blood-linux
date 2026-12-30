@@ -4,11 +4,6 @@ namespace harness
 // Docker Official Image postgres:16-alpine, Linux arm64 manifest.
 const POSTGRES: str = "sha256:0c39272ad29a6727398a3544a91ccdcc54752fd9224c56c9554638a8c02b8fac"
 
-fn pause_ms(ms: i32) needs { Kernel } {
-    let p = Awaited { fd: -1, events: 0, happened: 0 }
-    let _ = Kernel.poll(mut p, 0, ms)
-}
-
 /// An independent session keeps the server running while probes use other
 /// sessions. The arguments live only under the private VM directory.
 fn serve_process(dir: str) -> u8 needs { Machine, std.os.Libc } fails { Failure } {

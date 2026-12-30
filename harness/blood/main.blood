@@ -19,7 +19,7 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   exec [OPTIONS] PROGRAM [ARG...]  run a command in a fresh machine (-i, -t, -u USER, -w DIR, -e KEY=VALUE)
   check [--notes DIR]              types, lints, and the guest's processor against the host's. On ARM, DIR gets what the
                                    processor did, and on another host it has to hold that
-  measure [--out DIR]              measure the KPIs, judge them, add this commit to the history, draw the charts. Takes
+  measure [--out DIR] [--docker]   measure the KPIs, judge them, add this commit to the history, draw the charts. Takes
                                    --notes as well
   record --results FILE --out DIR  add measured results to the history in DIR, draw the charts
   render --out DIR                 draw the charts again from the data in DIR
@@ -79,6 +79,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         "docker-times" => { let r = Results.new(); t.docker_times(mut r)? }
         "image-build" => { if words.len() != 3 { return 2 }; t.image_build(words[1], words[2])? }
         "image-exec" => t.image_exec()?
+        "image-pairs" => t.pair_times(words[1])?
         "image-starts" => { let r = Results.new(); t.image_starts(mut r)? }
         "postgres" => { let r = Results.new(); t.postgres(whole(option(words, "--repeat") ?? "1")?, mut r)? }
         "serve-process" => { if words.len() != 2 { return 2 }; return serve_process(words[1])? }
@@ -97,7 +98,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         "check" => return verdict(t.check(notes)?)
         "measure" => {
             t.require()?
-            let r = t.measure_all(notes)?
+            let r = t.measure_all(notes, words.contains("--docker"))?
             write_results(t.build("results.tsv"), r)?
             make_dir(out)?
             return verdict(t.record(out, r)?)

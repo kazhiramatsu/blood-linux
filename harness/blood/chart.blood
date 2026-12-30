@@ -206,3 +206,54 @@ priv fn Svg.panel(mut s: Svg, t: Theme, rows: Vec<Row>, left: f64, p: Panel) {
         s.text(right + 14.0, at + 4.0, 12, t.ink, "start", l.text)
     }
 }
+
+/// One bar per operation. Raw times span several orders of magnitude, so
+/// compare each pair within its own row and show the two medians beside it.
+fn containers(t: Theme, r: Results) -> Option<str> {
+    let rows = [("build", "Build image"), ("start", "First output"), ("exec", "Live exec"), ("load", "OCI import")]
+    let most = 1.0f64
+    for (op, _) in rows {
+        let (a, b) = (r.number("image.$op.blood.ms")?, r.number("image.$op.golinux.ms")?)
+        if a <= 0.0 || b <= 0.0 { return .None }
+        most = std.f64.max(most, a / b)
+    }
+    let svg = Svg.new(t, 236.0, "Alpine containers compared with go-linux (shorter is better)",
+        "Median times on the same runner. Both builds use the Blood Dockerfile builder with different guests for RUN.")
+    let (left, top) = (142.0f64, 88.0f64)
+    let scale = 284.0 / most
+    let end = top + 34.0 * rows.len().to_f64()
+    svg.text(left, 71.0, 12, t.quiet, "start", "Time relative to go-linux")
+    svg.text(502.0, 71.0, 12, t.quiet, "end", "Ratio")
+    svg.text(635.0, 71.0, 12, t.quiet, "end", "blood-linux (ms)")
+    svg.text(760.0, 71.0, 12, t.quiet, "end", "go-linux (ms)")
+    svg.line(left, top - 6.0, left, end - 4.0, t.grid, THIN)
+    svg.line(left + scale, top - 6.0, left + scale, end - 4.0, t.quiet, REFERENCE)
+    for i in 0..rows.len() {
+        let (op, name) = rows[i]
+        let (a, b) = (r.number("image.$op.blood.ms")?, r.number("image.$op.golinux.ms")?)
+        let y = top + 34.0 * i.to_f64()
+        let ratio = fixed(a / b, 3)
+        let digits = if op == "exec" { 4u64 } else { 2u64 }
+        svg.text(16.0, y + 12.0, 13, t.ink, "start", name)
+        svg.bar(left, y, a / b * scale, if a < b { t.series[0] } else { t.series[1] }, "$name $ratio")
+        svg.text(502.0, y + 12.0, 13, t.ink, "end", ratio)
+        svg.text(635.0, y + 12.0, 13, t.ink, "end", fixed(a, digits))
+        svg.text(760.0, y + 12.0, 13, t.ink, "end", fixed(b, digits))
+    }
+    .Some(Svg.finish(move svg))
+}
+
+test "container charts need complete pairs and show a slower guest too" {
+    let r = Results.new()
+    let t = themes()[0].clone()
+    assert containers(t, r).is_none()
+    for op in ["build", "start", "exec", "load"] {
+        r.set("image.$op.blood.ms", 2.0)
+        r.set("image.$op.golinux.ms", 3.0)
+    }
+    r.set("image.exec.blood.ms", 4.0)
+    let svg = containers(t, r) ?? ""
+    assert svg.contains("1.333") && svg.contains("0.667") && svg.contains("4.0000")
+    r.set("image.build.golinux.ms", 0.0)
+    assert containers(t, r).is_none()
+}

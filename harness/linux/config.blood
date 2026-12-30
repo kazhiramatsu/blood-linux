@@ -54,6 +54,10 @@ pub struct Config {
 
 pub fn config_of(value: std.json.Value) -> Config fails { Error } {
     if !value.is_object() && !value.is_null() { fail invalid("invalid image config") }
+    for key in ["User", "WorkingDir", "StopSignal"] {
+        let field = field_of(value, key)
+        if !field.is_null() && field.as_str().is_none() { fail invalid("expected a string in $key") }
+    }
     let conf = Config {
         entrypoint: strings(value, "Entrypoint")?
         cmd: strings(value, "Cmd")?
@@ -95,13 +99,22 @@ priv fn numeric(value: str) -> Option<u64> {
     .Some(n)
 }
 
-fn Tree.identity(t: Tree, who: str) -> Identity fails { Error } {
+/// The only image files consulted when opening a process in a running VM.
+pub struct Accounts { passwd: str, groups: str }
+
+pub fn Tree.accounts(t: Tree) -> Accounts {
+    Accounts { passwd: t.text("etc/passwd"), groups: t.text("etc/group") }
+}
+
+fn Tree.identity(t: Tree, who: str) -> Identity fails { Error } { t.accounts().identity(who)? }
+
+priv fn Accounts.identity(t: Accounts, who: str) -> Identity fails { Error } {
     let user = if who.is_empty() { "0" } else { who.clone() }
     let pieces = user.split(":")
     if pieces.len() > 2 || pieces[0].is_empty() { fail invalid("invalid user") }
     let number = numeric(pieces[0])
     let id = Identity { uid: number ?? 0 }
-    for line in t.text("etc/passwd").split("\n") {
+    for line in t.passwd.split("\n") {
         let a = line.split(":")
         if a.len() < 7 { continue }
         let .Some(uid) = numeric(a[2]) else { continue }
@@ -118,7 +131,7 @@ fn Tree.identity(t: Tree, who: str) -> Identity fails { Error } {
     if explicit {
         if numeric(pieces[1]) is .Some(gid) { id.gid = gid; return id }
     }
-    for line in t.text("etc/group").split("\n") {
+    for line in t.groups.split("\n") {
         let a = line.split(":")
         if a.len() < 4 { continue }
         let .Some(gid) = numeric(a[2]) else { continue }
@@ -135,7 +148,9 @@ fn Tree.identity(t: Tree, who: str) -> Identity fails { Error } {
 
 /// Take only the image's environment into execve. In particular, no variables
 /// supplied by the base system, the session service or the host are inherited.
-pub fn Tree.enter(t: Tree, cmd: Command) -> Command fails { Error } {
+pub fn Tree.enter(t: Tree, cmd: Command) -> Command fails { Error } { t.accounts().enter(cmd)? }
+
+pub fn Accounts.enter(t: Accounts, cmd: Command) -> Command fails { Error } {
     if cmd.args.is_empty() || cmd.args[0].is_empty() { fail invalid("missing executable") }
     if !cmd.dir.starts_with("/") { fail invalid("the working directory must be absolute") }
     let id = t.identity(cmd.user)?

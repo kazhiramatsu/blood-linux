@@ -1,0 +1,171 @@
+namespace linux
+
+pub fn json(bytes: [u8]) -> std.json.Value fails { Error } {
+    if bytes.len() > 8388608 { fail invalid("image metadata is too large") }
+    std.json.Value.parse_bytes(bytes) catch { _ => fail invalid("invalid JSON document") }
+}
+
+pub fn field_of(obj: std.json.Value, key: str) -> std.json.Value { obj.get(key) ?? .Null }
+
+pub fn text_of(obj: std.json.Value, key: str) -> str { field_of(obj, key).as_str() ?? "" }
+
+pub fn at(obj: std.json.Value, i: u64) -> std.json.Value { obj.at(i) ?? .Null }
+
+pub fn strings(obj: std.json.Value, key: str) -> Vec<str> fails { Error } {
+    let v = field_of(obj, key)
+    if v.is_null() { return [] }
+    if !v.is_array() { fail invalid("expected an array in $key") }
+    let values: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(s) = at(v, i).as_str() else { fail invalid("expected strings in $key") }
+        values.push(s)
+    }
+    values
+}
+
+pub fn setting(values: Vec<str>, key: str) -> Option<str> {
+    for value in values {
+        if value.starts_with("$key=") { return .Some(value[key.len() + 1..value.len()].clone()) }
+    }
+    .None
+}
+
+pub fn set_env(mut values: Vec<str>, pair: str) fails { Error } {
+    let split = std.text.splitn(pair, "=", 2)
+    if split.len() != 2 || split[0].is_empty() || pair.contains("\0") { fail invalid("expected KEY=VALUE") }
+    for i in 0..values.len() {
+        if values[i].starts_with("${split[0]}=") { values[i] = pair.clone(); return }
+    }
+    values.push(pair.clone())
+}
+
+pub struct Config {
+    env: Vec<str> = []
+    entrypoint: Vec<str> = []
+    cmd: Vec<str> = []
+    workdir: str = ""
+    user: str = ""
+    stop_signal: str = ""
+    shell: Vec<str> = []
+    labels: std.json.Value = .Null
+    ports: std.json.Value = .Null
+    volumes: std.json.Value = .Null
+}
+
+pub fn config_of(value: std.json.Value) -> Config fails { Error } {
+    if !value.is_object() && !value.is_null() { fail invalid("invalid image config") }
+    for key in ["User", "WorkingDir", "StopSignal"] {
+        let field = field_of(value, key)
+        if !field.is_null() && field.as_str().is_none() { fail invalid("expected a string in $key") }
+    }
+    let conf = Config {
+        entrypoint: strings(value, "Entrypoint")?
+        cmd: strings(value, "Cmd")?
+        user: text_of(value, "User")
+        workdir: text_of(value, "WorkingDir")
+        shell: strings(value, "Shell")?
+        stop_signal: text_of(value, "StopSignal")
+        labels: field_of(value, "Labels"), ports: field_of(value, "ExposedPorts"), volumes: field_of(value, "Volumes")
+    }
+    for v in strings(value, "Env")? { set_env(mut conf.env, v)? }
+    conf
+}
+
+pub fn Config.encode(c: Config) -> str {
+    "{\"Env\":${std.json.encode(c.env)},\"Entrypoint\":${std.json.encode(c.entrypoint)},\"Cmd\":${std.json.encode(c.cmd)},\"WorkingDir\":${std.json.encode(c.workdir)},\"User\":${std.json.encode(c.user)},\"StopSignal\":${std.json.encode(c.stop_signal)},\"Shell\":${std.json.encode(c.shell)},\"Labels\":${c.labels.encode()},\"ExposedPorts\":${c.ports.encode()},\"Volumes\":${c.volumes.encode()}}"
+}
+
+pub fn Config.command(c: Config, overrides: Command, entrypoint: Option<Vec<str>>) -> Command fails { Error } {
+    let result = overrides.clone()
+    result.args = entrypoint.clone() ?? c.entrypoint.clone()
+    if overrides.args.is_empty() && entrypoint is .None {
+        for arg in c.cmd { result.args.push(arg.clone()) }
+    } else {
+        for arg in overrides.args { result.args.push(arg.clone()) }
+    }
+    if result.args.is_empty() || result.args[0].is_empty() { fail invalid("the image has no command, supply one after its name") }
+    result.env = c.env.clone()
+    for v in overrides.env { set_env(mut result.env, v)? }
+    if result.dir.is_empty() { result.dir = if c.workdir.is_empty() { "/" } else { c.workdir.clone() } }
+    if result.user.is_empty() { result.user = c.user.clone() }
+    result
+}
+
+struct Identity { uid: u64 = 0, gid: u64 = 0, groups: Vec<u64> = [], home: str = "/", name: str = "" }
+
+priv fn numeric(value: str) -> Option<u64> {
+    let n = std.num.parse_u64(value) catch { _ => return .None }
+    if n >= 0xffffffff { return .None }
+    .Some(n)
+}
+
+fn Tree.identity(t: Tree, who: str) -> Identity fails { Error } {
+    let user = if who.is_empty() { "0" } else { who.clone() }
+    let pieces = user.split(":")
+    if pieces.len() > 2 || pieces[0].is_empty() { fail invalid("invalid user") }
+    let number = numeric(pieces[0])
+    let id = Identity { uid: number ?? 0 }
+    for line in t.text("etc/passwd").split("\n") {
+        let a = line.split(":")
+        if a.len() < 7 { continue }
+        let .Some(uid) = numeric(a[2]) else { continue }
+        if (number is .Some(_) && uid == id.uid) || (number is .None && a[0] == pieces[0]) {
+            id.name = a[0].clone()
+            id.uid = uid
+            id.gid = numeric(a[3]) ?? 0
+            if !a[5].is_empty() { id.home = a[5].clone() }
+            break
+        }
+    }
+    if number is .None && id.name.is_empty() { fail invalid("unknown image user: ${pieces[0]}") }
+    let explicit = pieces.len() == 2 && !pieces[1].is_empty()
+    if explicit {
+        if numeric(pieces[1]) is .Some(gid) { id.gid = gid; return id }
+    }
+    for line in t.text("etc/group").split("\n") {
+        let a = line.split(":")
+        if a.len() < 4 { continue }
+        let .Some(gid) = numeric(a[2]) else { continue }
+        if explicit {
+            if a[0] == pieces[1] { id.gid = gid; return id }
+        } else if !id.name.is_empty() && a[3].split(",").contains(id.name) && gid != id.gid {
+            id.groups.push(gid)
+        }
+    }
+    if explicit { fail invalid("unknown image group: ${pieces[1]}") }
+    if id.groups.len() > 256 { fail invalid("too many supplementary groups") }
+    id
+}
+
+/// Take only the image's environment into execve. In particular, no variables
+/// supplied by the base system, the session service or the host are inherited.
+pub fn Tree.enter(t: Tree, cmd: Command) -> Command fails { Error } {
+    if cmd.args.is_empty() || cmd.args[0].is_empty() { fail invalid("missing executable") }
+    if !cmd.dir.starts_with("/") { fail invalid("the working directory must be absolute") }
+    let id = t.identity(cmd.user)?
+    let env = cmd.env.clone()
+    let path = setting(env, "PATH") ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    if setting(env, "PATH") is .None { env.push("PATH=$path") }
+    if setting(env, "HOME") is .None { env.push("HOME=${id.home}") }
+    if cmd.terminal && setting(env, "TERM") is .None { env.push("TERM=xterm") }
+    let args: Vec<str> = ["/blood-enter", "/image", cmd.dir.clone(), "${id.uid}", "${id.gid}", "${id.groups.len()}"]
+    for gid in id.groups { args.push("$gid") }
+    args.push("${env.len()}")
+    for v in env { args.push(v.clone()) }
+    let exe = cmd.args[0].clone()
+    if exe.contains("/") {
+        args.push("1")
+        args.push(exe.clone())
+    } else {
+        let dirs = path.split(":")
+        args.push("${dirs.len()}")
+        for dir in dirs { args.push(join(dir, exe)) }
+    }
+    for arg in cmd.args { args.push(arg.clone()) }
+    let c = cmd.clone()
+    c.args = move args
+    c.dir = "/"
+    c.user = "root"
+    c.env = []
+    c
+}
