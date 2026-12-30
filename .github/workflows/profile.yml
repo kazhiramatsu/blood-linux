@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: f2b627d0672768caebe4a0746909fdf97a8d2989
+          BASELINE: b690b06096cbbaf8dc5f540cae04c791c1ec3208
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD

@@ -462,8 +462,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
         // SP and this offset are multiples of 16. The whole access lies
         // on one page, so the page number alone checks both ends.
         let pair = STACK_PAIR + half * 16
-        load(mut c, mut b.o, T1, pair)
-        load(mut c, mut b.o, T2, pair + 8)
+        put(mut c, mut b.o, 0xa9400000 | pair / 8 << 15 | T2 << 10 | ST << 5 | T1)
         put(mut c, mut b.o, 0xcb400000 | va << 16 | 12 << 10 | T1 << 5 | T1)
         slot = STACK_PAIR / 8
     } else if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
@@ -1125,8 +1124,7 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                 let miss = b.o.at
                 put(mut c, mut b.o, 0xb5000000 | T1)
                 put(mut c, mut b.o, 0xd34cfc00 | va << 5 | T1)
-                store(mut c, mut b.o, T1, STACK_PAIR + half * 16)
-                store(mut c, mut b.o, T2, STACK_PAIR + half * 16 + 8)
+                put(mut c, mut b.o, 0xa9000000 | (STACK_PAIR / 8 + half * 2) << 15 | T2 << 10 | ST << 5 | T1)
                 jump(mut c, mut b.o, from + 1)
                 let _other = aim(mut c, miss, b.o.at)
                 slot = 0
