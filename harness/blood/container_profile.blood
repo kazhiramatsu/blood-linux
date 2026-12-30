@@ -290,20 +290,31 @@ priv fn report_database(pg: [PgTimes]) needs { std.sys.Stdio } fails { Failure }
 
 /// Isolate image verification, mounting and guest startup from PostgreSQL
 /// initialization. Both revisions start a fresh machine for every sample.
-priv fn profile_large(revs: [Revision]) needs { Machine } fails { Failure } {
+priv fn profile_large(revs: [Revision], cold: bool) needs { Machine } fails { Failure } {
     let samples = [ImageTimes {}, ImageTimes {}]
-    for i in 0..16 {
+    let count: u64 = if cold { 11 } else { 16 }
+    for i in 0..count {
         for k in 0..2 {
             let j = (i + k) % 2
             let p = revs[j].command().with(["run", "--pull", "never", "-m", "1g", "--entrypoint", "/bin/echo", "profile-postgres", "ready"])
-            if i == 0 {
-                let cold = ImageTimes {}
-                cold.start(p)?
-                say("container: revision $j initial start from unprepared PostgreSQL image ${fixed(cold.ms[0], 2)} ms")
+            if cold {
+                // Clear only derived files in this private profile store.
+                // Leave the original layer blobs in place on both sides.
+                let store = revs[j].store
+                let .Some(id) = store.resolve("profile-postgres")? else { fail bad("missing PostgreSQL image") }
+                store.forget_prepared(id)
+                if store.has_prepared(id) { fail bad("cannot clear prepared archive") }
+                samples[j].start(p)?
+                if !store.has_prepared(id) { fail bad("missing freshly prepared archive") }
+            } else if i == 0 {
+                let first = ImageTimes {}
+                first.start(p)?
+                say("container: revision $j initial start from unprepared PostgreSQL image ${fixed(first.ms[0], 2)} ms")
             } else { samples[j].start(p)? }
         }
     }
-    paired_report("start echo in the PostgreSQL image", samples[0], samples[1])?
+    let label = if cold { "prepare PostgreSQL image and start echo" } else { "start echo in the PostgreSQL image" }
+    paired_report(label, samples[0], samples[1])?
 }
 
 /// Parse only the three fixed progress messages of a fresh initdb with
@@ -464,7 +475,7 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool) needs 
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "imports", "builds", "initdb"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "interpreter", "snapshots", "imports", "builds", "initdb"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
@@ -473,7 +484,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     if suite == "snapshots" { return profile_snapshots(t, base)? }
     if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
-    let database_only = suite == "initdb" || suite == "postgres" || suite == "connections" || suite == "large"
+    let database_only = suite == "initdb" || suite == "postgres" || suite == "connections" || suite == "large" || suite == "preparation"
     if !database_only {
         let image = alpine(revs[0].store)?
         revs[1].store.put(image)?
@@ -491,6 +502,6 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         for rev in revs { rev.store.put(pg)? }
     }
     if suite == "initdb" { return profile_initdb(t, base, revs)? }
-    if suite == "large" { return profile_large(revs)? }
+    if suite == "large" || suite == "preparation" { return profile_large(revs, suite == "preparation")? }
     profile_sockets(revs, dir, suite)?
 }
