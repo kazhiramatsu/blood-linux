@@ -13,7 +13,7 @@ fn Tools.profile_starts(t: Tools) needs { Machine } fails { Failure } {
     say(finish(t.new_machine().set("LINUX_SNAPSHOT", snapshot).set("LINUX_TIME", "1").set("LINUX_COUNTS", "1").reading(once))?.err)
     // Snapshots that learned the pages of a start from other input, by turns, and one without these pages. Each machine answers
     // and ends in one of two ways: `echo` and a program that switches off, or a program and the shell itself switches off.
-    let all: Vec<Starter> = [Starter { name: "native", program: program(t.busybox()?, ["sh"]), input: ANSWER }]
+    let all: Vec<Starter> = [Starter { name: "native", program: program(t.native_busybox()?, ["sh"]), input: ANSWER }]
     for (name, learned) in [("nothing", ""), ("line", "\n"), ("uname", "uname -a\n"), ("uname-end", "uname -a\npoweroff -f\n")] {
         let known = name == "nothing"
         let from = if known { "$snapshot" } else { t.snapshot("snapshot-$name", learned)? }

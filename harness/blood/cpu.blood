@@ -14,14 +14,28 @@ fn Tools.busybox(t: Tools) -> str needs { Machine } fails { Failure } {
     path
 }
 
+/// A BusyBox that runs without a machine, to compare with: the guest's own on ARM, and the host's anywhere else.
+fn Tools.native_busybox(t: Tools) -> str needs { Machine } fails { Failure } {
+    if std.os.linux() && std.os.host_cpu() is .Aarch64 { return t.busybox()? }
+    let found = finish(program("/bin/sh", ["-c", "command -v busybox"]))?
+    if !found.ok { fail Failure { message: "this host has no busybox to compare with" } }
+    found.out.trim().clone()
+}
+
 /// Every instruction, alone and in sequences, and whole programs, each compared with the processor or with one instruction at a
-/// time. Returns what failed.
-fn Tools.processor(t: Tools) -> Vec<str> needs { Machine } fails { Failure } {
+/// time. Returns what failed. A host with another processor compares with what one on ARM has written down: `notes` is the
+/// directory for that, and may be empty on ARM.
+fn Tools.processor(t: Tools, notes: str) -> Vec<str> needs { Machine } fails { Failure } {
+    let knows = std.os.host_cpu() is .Aarch64
+    if !knows && notes.is_empty() { fail Failure { message: "this processor does not know the guest's instructions: `--notes DIR` has to say what one on ARM made of them" } }
+    if !notes.is_empty() && knows { make_dir(notes)? }
     t.build_cpu_test()?
-    let parts = [("registers", "r"), ("faults", "n"), ("moved code", "c"), ("memory", "m"), ("sequences", "s"), ("functions", "f"), ("programs", "")]
+    let parts = [("registers", "r"), ("faults", "n"), ("moved code", "c"), ("memory", "m"), ("sequences", "s"), ("flags", "z"), ("functions", "f"), ("programs", "")]
     let runs: Vec<Program> = []
-    for (_, only) in parts { if !only.is_empty() { runs.push(program(t.cpu_test(), []).set("ONLY", only).set("PAGES", "300")) } }
-    runs.push(program("bash", [t.at("cpu/test/programs.sh"), t.cpu_test(), t.busybox()?]).in_dir(t.build("")))
+    for (_, only) in parts {
+        let run = if only.is_empty() { program("bash", [t.at("cpu/test/programs.sh"), t.cpu_test(), t.busybox()?]).in_dir(t.build("")) } else { program(t.cpu_test(), []).set("ONLY", only).set("PAGES", "300") }
+        runs.push(if notes.is_empty() { run } else { run.set(if knows { "RECORD" } else { "REPLAY" }, "$notes/${if only.is_empty() { "p" } else { only }}") })
+    }
     let done = t.batch(runs)?
     let failed: Vec<str> = []
     for i in 0..done.len() {
@@ -45,7 +59,7 @@ priv fn Tools.batch(t: Tools, programs: Vec<Program>) -> Vec<Finished> needs { s
 }
 
 /// Types, lints, and the guest's processor against the host's. Returns what failed.
-fn Tools.check(t: Tools) -> Vec<str> needs { Machine } fails { Failure } {
+fn Tools.check(t: Tools, notes: str) -> Vec<str> needs { Machine } fails { Failure } {
     t.require()?
     let failed: Vec<str> = []
     for package in ["harness", "cpu/guest", "cpu/plug", "cpu/test"] {
@@ -56,9 +70,7 @@ fn Tools.check(t: Tools) -> Vec<str> needs { Machine } fails { Failure } {
     if !watch(t.blood(["lint", "."]).in_dir(t.at("harness")))? { failed.push("lint") }
     say("== blood test, in harness")
     if !watch(t.blood(["test"]).in_dir(t.at("harness")))? { failed.push("tests") }
-    if std.os.host_cpu() is .Aarch64 {
-        t.translate()?
-        for name in t.processor()? { failed.push(name.clone()) }
-    }
+    t.translate()?
+    for name in t.processor(notes)? { failed.push(name.clone()) }
     failed
 }

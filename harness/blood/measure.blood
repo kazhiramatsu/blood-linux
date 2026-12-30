@@ -98,12 +98,12 @@ fn Tools.other(t: Tools, arguments: Vec<str>) -> Program needs { std.sys.Process
     program(this, arguments).in_dir(t.root)
 }
 
-fn Tools.measure_all(t: Tools) -> Results needs { Machine } fails { Failure } {
+fn Tools.measure_all(t: Tools, notes: str) -> Results needs { Machine } fails { Failure } {
     let r = Results.new()
     if processor_part() is .Some(part) { r.set("host.cpu", part.to_f64()) }
     // In processes of their own: the peak memory of a child is at least that of the process that starts it.
     run(t.other(["build"])?)?
-    let _ = watch(t.other(["processor"])?)?
+    let _ = watch(t.other(if notes.is_empty() { ["processor"] } else { ["processor", "--notes", notes.clone()] })?)?
     r.read(read_text(t.build("processor.tsv"))?)?
     t.boots(mut r)?
     let others = t.others()?
@@ -242,7 +242,7 @@ priv fn Tools.starts(t: Tools, engines: Vec<str>, mut r: Results) needs { Machin
     write_text(script, ASK)?
     let all = t.take_turns([
         Starter { name: "true", program: program("/bin/true", []) }
-        Starter { name: "sh", program: program(t.busybox()?, ["sh"]), input: ANSWER }
+        Starter { name: "sh", program: program(t.native_busybox()?, ["sh"]), input: ANSWER }
         Starter { name: "snapshot", program: t.new_machine().set("LINUX_SNAPSHOT", snapshot), input: "$ASK$POWER_OFF" }
     ], 200)?
     for (name, _) in STARTS {

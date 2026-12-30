@@ -7,8 +7,10 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   build                            translate the kernel and build the machine into target/machine
   translator                       build only the translator of the guest's code
   run                              boot to a shell on this terminal
-  check                            types, lints, and the guest's processor against the host's
-  measure [--out DIR]              measure the KPIs, judge them, add this commit to the history, draw the charts
+  check [--notes DIR]              types, lints, and the guest's processor against the host's. On ARM, DIR gets what the
+                                   processor did, and on another host it has to hold that
+  measure [--out DIR]              measure the KPIs, judge them, add this commit to the history, draw the charts. Takes
+                                   --notes as well
   record --results FILE --out DIR  add measured results to the history in DIR, draw the charts
   render --out DIR                 draw the charts again from the data in DIR
   definitions                      print what each KPI means
@@ -40,6 +42,8 @@ priv fn verdict(failed: Vec<str>) -> u8 needs { std.sys.Stdio } {
 priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
     let t = Tools { root: std.sys.Env.var("HARNESS_ROOT") ?? ".", width: std.num.min(std.os.cpu_count(), 8) }
     let command = if words.is_empty() { "" } else { words[0].clone() }
+    let given = option(words, "--notes") ?? ""
+    let notes = if given.is_empty() || given.starts_with("/") { given } else { t.at(given) }
     let out = option(words, "--out") ?? t.at("target/kpi")
     t.trim()?
     match command {
@@ -56,10 +60,10 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { F
             t.build_machine()?
             return if hand_over(t.new_machine())? { 0 } else { 1 }
         }
-        "check" => return verdict(t.check()?)
+        "check" => return verdict(t.check(notes)?)
         "measure" => {
             t.require()?
-            let r = t.measure_all()?
+            let r = t.measure_all(notes)?
             write_results(t.build("results.tsv"), r)?
             make_dir(out)?
             return verdict(t.record(out, r)?)
@@ -82,7 +86,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { F
         }
         // Steps of `measure` and `profile` that run as separate processes.
         "processor" => {
-            let failed = t.processor()?
+            let failed = t.processor(notes)?
             let r = Results.new()
             r.set("cpu.failed", failed.len().to_f64())
             write_results(t.build("processor.tsv"), r)?
