@@ -216,9 +216,6 @@ priv fn Tar.ustar(mut t: Tar, entry: Entry, data: [u8]) fails { Error } {
     b[155] = ' '
     let sum = header_sum(b)
     octal(mut b, 148, 7, sum)
-    // Leave room for this entry and the two end blocks. A final large
-    // file should not need a second allocation just to close the tar.
-    t.bytes.reserve(1536 + (data.len() + 511) / 512 * 512)
     t.bytes.push_bytes(b)
     t.bytes.push_bytes(data)
     t.bytes.resize_u8((t.bytes.len() + 511) / 512 * 512, 0)
