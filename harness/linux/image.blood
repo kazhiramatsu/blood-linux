@@ -128,9 +128,18 @@ priv fn Image.extend(image: Image, move tree: Tree) -> Tree fails { Error } {
     tree
 }
 
+/// Expand with the remaining byte budget before interpreting any tar entries.
+pub fn Tree.expand_layer(tree: Tree, bytes: [u8]) -> Vec<u8> fails { Error } {
+    expand(bytes, MAX_TAR - tree.bytes)?
+}
+
 /// Check the diff ID and keep only the expanded tar in the tree.
 pub fn Tree.apply_layer(mut tree: Tree, bytes: [u8], diff: str) fails { Error } {
-    let raw = expand(bytes, MAX_TAR - tree.bytes)?
+    let raw = tree.expand_layer(bytes)?
+    tree.apply_expanded(move raw, diff)?
+}
+
+pub fn Tree.apply_expanded(mut tree: Tree, move raw: Vec<u8>, diff: str) fails { Error } {
     if digest(raw) != diff { fail invalid("uncompressed layer digest mismatch at layer ${tree.layers.len()}") }
     tree.apply(move raw)?
 }
