@@ -1,0 +1,364 @@
+namespace net
+
+/// A UDP port of the guest that sends to a port outside, or an echo that it asks for: a socket of its own.
+struct Flow {
+    /// UDP or ICMP, or 0 if the place is free.
+    kind: u8
+    socket: i32
+    address: u32
+    port: u32
+    /// For an echo, the number that the guest has given it.
+    guest_port: u32
+    used: u64
+}
+const FLOWS: u64 = 256
+/// Nobody waits for longer than this without looking whether something is too old.
+const LONG: u64 = 60_000_000_000
+
+struct Listener { socket: i32, guest_port: u32 }
+
+struct Net {
+    /// The frame that is being made for the guest.
+    out: Vec<u8>
+    connections: Vec<Connection>
+    flows: Vec<Flow>
+    listeners: Vec<Listener>
+    /// The guest may use what listens at 127.0.0.1 on the host.
+    loopback: bool
+    names: str
+    names_read: u64
+    /// The last port that somebody outside seemed to call from.
+    caller: u32
+}
+
+priv fn number(word: str) -> u32 {
+    let n = std.num.parse_u64(word) catch { _ => return 0 }
+    if n > 65535 { 0 } else { n.to_u32() }
+}
+
+/// LINUX_NET is a list with `,` between its words:
+/// - `on`: the guest reaches other hosts, but not what this one offers only to itself, at 127.0.0.1
+/// - `loopback`: that as well, at the address of the gateway
+/// - `8080:80`: who connects to port 8080 at 127.0.0.1 gets to port 80 of the guest
+priv fn Net.new() -> Net needs { Host } {
+    let n = Net { out: Vec.zeroed_u8(FRAME), connections: [], flows: [], listeners: [], loopback: false, names: "", names_read: 0, caller: 49151 }
+    let text = Vec.zeroed_u8(1024)
+    let size = Host.words(mut text)
+    if size == 0 { return n }
+    for word in std.text.from_utf8_lossy(text[0..size]).split(",") {
+        if word == "on" { continue }
+        if word == "loopback" {
+            n.loopback = true
+            continue
+        }
+        let ports = word.split(":")
+        let (outside, guest_port): (u32, u32) = if ports.len() == 2 { (number(ports[0]), number(ports[1])) } else { (0, 0) }
+        if outside == 0 || guest_port == 0 { Host.refuse(std.bytes.of_str("\"$word\" is neither \"on\" nor \"loopback\" nor two ports with \":\" between them")) }
+        let socket = Host.listen(outside)
+        if socket < 0 { Host.refuse(std.bytes.of_str("the host's port $outside is not free")) }
+        n.listeners.push(Listener { socket, guest_port })
+    }
+    n
+}
+
+/// Where the gateway goes for a guest that wants to reach `address`, or 0 if it may not.
+priv fn Net.beyond(n: Net, address: u32) -> u32 {
+    if address == GATEWAY { return if n.loopback { LOOPBACK } else { 0 } }
+    let first = address >> 24
+    if address & 0xffffff00 == NETWORK || first == 0 || first == 127 || first >= 224 { 0 } else { address }
+}
+
+/// A socket for what the guest wants to reach.
+priv fn Net.open(mut n: Net, kind: u8, address: u32, port: u32) -> i32 needs { Host } {
+    if address == NAMES && port == 53 {
+        let now = Host.now()
+        if n.names.is_empty() || now > n.names_read + 5 * SECOND { // The host may have moved to another network.
+            let text = Vec.zeroed_u8(4096)
+            let size = Host.names(mut text)
+            n.names = name_server(std.text.from_utf8_lossy(text[0..size]))
+            n.names_read = now
+        }
+        if n.names.is_empty() { return -1 }
+        return Host.open(kind.to_u32(), 0, 53, std.bytes.of_str(n.names))
+    }
+    let to = n.beyond(address)
+    if to == 0 { return -1 }
+    Host.open(kind.to_u32(), to, port, [])
+}
+
+/// A place for a connection, or none if there are too many.
+priv fn Net.place(mut n: Net, move c: Connection) -> Option<u64> needs { Host } {
+    for i in 0..n.connections.len() {
+        if n.connections[i].state == .Free {
+            n.connections[i] = move c
+            return .Some(i)
+        }
+    }
+    if n.connections.len() == CONNECTIONS {
+        c.forget(true)
+        return .None
+    }
+    n.connections.push(move c)
+    .Some(n.connections.len() - 1)
+}
+
+priv fn Net.find(n: Net, address: u32, port: u32, guest_port: u32) -> Option<u64> {
+    for i in 0..n.connections.len() {
+        let c = n.connections[i]
+        if c.guest_port == guest_port && c.port == port && c.address == address && c.state != .Free { return .Some(i) }
+    }
+    .None
+}
+
+/// A segment from the guest, in the packet `p` whose data begins at `at`.
+priv fn Net.tcp(mut n: Net, p: [u8], at: u64) needs { Host } {
+    let q = p[at..p.len()]
+    if q.len() < TCP_HEAD { return }
+    let head = (q[12] >> 4).to_u64() * 4
+    if head < TCP_HEAD || head > q.len() { return }
+    let (to, port, guest_port, flags, number) = (get32(p, 16), get16(q, 2), get16(q, 0), get16(q, 12) & 63, get32(q, 4))
+    let begins = flags & (SYN | ACK | RST) == SYN
+    if n.find(to, port, guest_port) is .Some(i) {
+        let state = n.connections[i].state
+        // A new connection from the same port: the guest has forgotten the old one.
+        if !(begins && (state == .Answered || state == .Open) && plus(number, 1) != n.connections[i].received) {
+            n.connections[i].arrived(mut n.out, q, head)
+            return
+        }
+        n.connections[i].forget(true)
+    }
+    if flags & RST != 0 { return }
+    if !begins {
+        let length = q.len() - head + (if flags & SYN != 0 { 1 } else { 0 }) + (if flags & FIN != 0 { 1 } else { 0 })
+        if flags & ACK != 0 { lone_segment(mut n.out, to, port, guest_port, RST, get32(q, 8), 0) } else { lone_segment(mut n.out, to, port, guest_port, RST | ACK, 0, plus(number, length)) }
+        return
+    }
+    let socket = n.open(TCP, to, port)
+    if socket == UNREACHABLE { undelivered(mut n.out, p, HOST_OUT_OF_REACH) } else if socket < 0 { lone_segment(mut n.out, to, port, guest_port, RST | ACK, 0, plus(number, 1)) }
+    if socket < 0 { return }
+    let c = Connection.new(.Connecting, socket, to, port, guest_port)
+    c.received = plus(number, 1)
+    c.window = get16(q, 14)
+    c.options(q, head)
+    let _ = n.place(move c)
+}
+
+/// Somebody has connected to a port of the host that leads to the guest.
+priv fn Net.call(mut n: Net, i: u64) needs { Host } {
+    let (socket, guest_port) = (Host.accept(n.listeners[i].socket), n.listeners[i].guest_port)
+    if socket < 0 { return }
+    for _ in 0..=CONNECTIONS {
+        n.caller = if n.caller == 65535 { 49152 } else { n.caller + 1 }
+        if n.find(GATEWAY, n.caller, guest_port).is_none() { break }
+    }
+    if n.place(Connection.new(.Calling, socket, GATEWAY, n.caller, guest_port)) is .Some(k) { n.connections[k].greet(mut n.out) }
+}
+
+/// The flow from a port of the guest to one outside. There is a new one if there was none, in place of the oldest if there are too
+/// many.
+priv fn Net.flow(mut n: Net, kind: u8, address: u32, port: u32, guest_port: u32) -> Option<u64> needs { Host } {
+    let place = n.flows.len()
+    for i in 0..n.flows.len() {
+        let f = n.flows[i]
+        if f.kind == kind && f.guest_port == guest_port && f.port == port && f.address == address { return .Some(i) }
+        if f.kind == 0 { place = i }
+    }
+    let socket = n.open(kind, address, port)
+    if socket < 0 { return .None }
+    let new = Flow { kind, socket, address, port, guest_port, used: Host.now() }
+    if place < n.flows.len() { n.flows[place] = move new } else if place < FLOWS { n.flows.push(move new) } else {
+        place = 0
+        for i in 1..n.flows.len() { if n.flows[i].used < n.flows[place].used { place = i } }
+        Host.close(n.flows[place].socket, false)
+        n.flows[place] = move new
+    }
+    .Some(place)
+}
+
+priv fn Net.end_flow(mut n: Net, i: u64) needs { Host } {
+    Host.close(n.flows[i].socket, false)
+    n.flows[i].kind = 0
+}
+
+priv fn Net.udp(mut n: Net, p: [u8], at: u64) needs { Host } {
+    if p.len() < at + UDP_HEAD { return }
+    let (guest_port, port, size, to) = (get16(p, at), get16(p, at + 2), get16(p, at + 4).to_u64(), get32(p, 16))
+    if size < UDP_HEAD || at + size > p.len() { return }
+    let data = p[at + UDP_HEAD..at + size]
+    if port == 67 {
+        lease(mut n.out, data)
+        return
+    }
+    if get32(p, 12) != GUEST || to >> 28 == 14 || to == 0xffffffff { return }
+    if n.flow(UDP, to, port, guest_port) is .Some(i) {
+        n.flows[i].used = Host.now()
+        // Linux says here that nobody was there for the one before, and macOS where it would receive.
+        if Host.send(n.flows[i].socket, data) >= LATER { return }
+        n.end_flow(i)
+    }
+    undelivered(mut n.out, p, NO_SUCH_PORT)
+}
+
+/// The guest asks somebody for an echo.
+priv fn Net.echo(mut n: Net, p: [u8], at: u64) needs { Host } {
+    let (to, q) = (get32(p, 16), p[at..p.len()])
+    if q.len() < 8 || q[0] != 8 { return }
+    if to == GATEWAY || to == NAMES {
+        copy(mut n.out, DATA, q)
+        n.out[DATA] = 0
+        heads(mut n.out, ICMP, to, q.len(), 2)
+        let _ = Host.give(n.out[0..DATA + q.len()])
+    } else if n.flow(ICMP, to, 0, get16(q, 4)) is .Some(i) {
+        n.flows[i].used = Host.now()
+        let _ = Host.send(n.flows[i].socket, q)
+    } else {
+        undelivered(mut n.out, p, HOST_OUT_OF_REACH)
+    }
+}
+
+/// Passes on what has come for a flow.
+priv fn Net.answers(mut n: Net, i: u64) needs { Host } {
+    while Host.room() {
+        let (kind, socket, from, port, guest_port) = (n.flows[i].kind, n.flows[i].socket, n.flows[i].address, n.flows[i].port, n.flows[i].guest_port)
+        let at = if kind == UDP { DATA + UDP_HEAD } else { DATA }
+        let got = Host.recv(socket, mut n.out.slice_mut(at, at + PACKET - IP - UDP_HEAD))
+        if got < 0 {
+            if got != LATER { // Nobody is at that port.
+                undelivered(mut n.out, sent_by_guest(UDP, from, port, guest_port, UDP_HEAD.to_u32() << 16), NO_SUCH_PORT)
+                n.end_flow(i)
+            }
+            return
+        }
+        n.flows[i].used = Host.now()
+        let size = got.to_u64()
+        if kind == UDP {
+            let all = datagram(mut n.out, from, port, guest_port, size)
+            let _ = Host.give(n.out[0..all])
+            continue
+        }
+        // macOS has the head of the packet in front of it.
+        let skip = if size > IP && n.out[at] >> 4 == 4 { (n.out[at] & 15).to_u64() * 4 } else { 0 }
+        if size < skip + 8 || n.out[at + skip] != 0 { continue }
+        for k in at..at + size - skip { n.out[k] = n.out[k + skip] }
+        put16(mut n.out, at + 4, guest_port)
+        heads(mut n.out, ICMP, from, size - skip, 2)
+        let _ = Host.give(n.out[0..at + size - skip])
+    }
+}
+
+/// A frame from the guest. It may hold anything.
+priv fn Net.arrived(mut n: Net, f: [u8]) needs { Host } {
+    if f.len() < DATA { return }
+    let p = f[ETHERNET..f.len()]
+    if get16(f, 12) == 0x0806 {
+        who_has(mut n.out, p)
+        return
+    }
+    let (head, size) = ((p[0] & 15).to_u64() * 4, get16(p, 2).to_u64())
+    if get16(f, 12) != 0x0800 || p[0] >> 4 != 4 || head < IP || size < head || size > p.len() { return }
+    if get16(p, 6) & 0x3fff != 0 { return } // A part of a larger packet. Nothing here puts them together.
+    let all = p[0..size]
+    if p[9] == UDP { n.udp(all, head) } else if get32(p, 12) == GUEST {
+        if p[9] == TCP { n.tcp(all, head) } else if p[9] == ICMP { n.echo(all, head) }
+    }
+}
+
+/// What has to be done without anything having arrived. Returns when there is more of that.
+priv fn Net.look_after(mut n: Net) -> u64 needs { Host } {
+    let now = Host.now()
+    let next = now + LONG
+    for i in 0..n.connections.len() {
+        if n.connections[i].state == .Free { continue }
+        n.connections[i].late(mut n.out, now)
+        n.connections[i].send_more(mut n.out)
+        if n.connections[i].finished() { n.connections[i].forget(false) }
+        if n.connections[i].waits() { next = std.num.min(next, n.connections[i].due) }
+    }
+    while n.connections.len() > 0 && n.connections[n.connections.len() - 1].state == .Free { n.connections.truncate(n.connections.len() - 1) }
+    for i in 0..n.flows.len() {
+        let patience = if n.flows[i].address == NAMES || n.flows[i].kind == ICMP { 20 * SECOND } else { 120 * SECOND }
+        if n.flows[i].kind != 0 && now > n.flows[i].used + patience { n.end_flow(i) }
+    }
+    if next > now { next - now } else { 0 }
+}
+
+/// Whether something from the guest waits here for the host.
+priv fn Net.holds(n: Net) -> bool {
+    for c in n.connections { if c.state != .Free && c.up.size > 0 { return true } }
+    false
+}
+
+/// What a connection waits for at its socket.
+priv fn Connection.events(c: Connection) -> i16 {
+    match c.state {
+        .Connecting => WRITABLE
+        .Open => (if c.up.size > 0 { WRITABLE } else { 0 }) | (if !c.host_ended && c.down.size < BUFFER { READABLE } else { 0 })
+        .Free | .Answered | .Calling => 0
+    }
+}
+
+/// All that the network does, in a thread of its own.
+@export("wasm2blood_net_work") pub fn work() needs { Host } {
+    let (n, v) = (Net.new(), Vsock.new())
+    let frame = Vec.zeroed_u8(std.num.max(FRAME, VSOCK_PACKET))
+    // The sockets to wait for: those of the listeners, then connections, then flows, then AF_VSOCK, and whose they are.
+    let (waits, whose): (Vec<Awaited>, Vec<u64>) = ([], [])
+    while true {
+        for _ in 0..256 { // Not all, if the guest sends without an end: others wait as well.
+            let size = Host.next(mut frame)
+            if size == 0 { break }
+            n.arrived(frame[0..size])
+        }
+        for _ in 0..256 {
+            let size = Host.next_packet(mut frame)
+            if size == 0 { break }
+            v.arrived(frame[0..size])
+        }
+        let ns = std.num.min(n.look_after(), v.look_after())
+        waits.clear()
+        whose.clear()
+        waits.push(Awaited { socket: -1, events: 0, happened: 0 })
+        whose.push(0)
+        for i in 0..n.listeners.len() {
+            waits.push(Awaited { socket: n.listeners[i].socket, events: READABLE, happened: 0 })
+            whose.push(i)
+        }
+        let first = waits.len()
+        for i in 0..n.connections.len() {
+            let events = n.connections[i].events()
+            if events == 0 { continue }
+            waits.push(Awaited { socket: n.connections[i].socket, events, happened: 0 })
+            whose.push(i)
+        }
+        let second = waits.len()
+        // What comes for the guest stays with the host until there is room for it, and `wait` returns as soon as there is.
+        let room = Host.room()
+        for i in 0..n.flows.len() {
+            if n.flows[i].kind == 0 || !room { continue }
+            waits.push(Awaited { socket: n.flows[i].socket, events: READABLE, happened: 0 })
+            whose.push(i)
+        }
+        let third = waits.len()
+        if v.on {
+            waits.push(Awaited { socket: v.listener, events: READABLE, happened: 0 })
+            whose.push(0)
+        }
+        let room_for_packet = !v.on || Host.room_for_packet()
+        for i in 0..v.streams.len() {
+            let events = v.streams[i].events(room_for_packet)
+            if events == 0 { continue }
+            waits.push(Awaited { socket: v.streams[i].socket, events, happened: 0 })
+            whose.push(i)
+        }
+        if Host.leaving() && !n.holds() && !v.holds() { Host.left() }
+        if Host.wait(mut waits, ((ns + 999_999) / 1_000_000).to_i32()) <= 0 { continue }
+        for k in 1..waits.len() {
+            if waits[k].happened == 0 { continue }
+            let i = whose[k]
+            if k == third { v.call() } else if k > third { v.happened(i) } else if k < first { n.call(i) } else if k >= second { n.answers(i) } else if n.connections[i].state == .Connecting { n.connections[i].connected(mut n.out) } else {
+                n.connections[i].send_up(mut n.out)
+                n.connections[i].get_down(mut n.out)
+            }
+        }
+    }
+}

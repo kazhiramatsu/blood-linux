@@ -1,0 +1,232 @@
+/// The network that a guest is in, when LINUX_NET asks for one: 10.0.2.0/24, as in unkernel and QEMU, with the guest at .15, a
+/// gateway at .2 and a name server at .3. The gateway ends the guest's connections itself and goes on with sockets of the host. So
+/// it may do what any other program may do, and needs no rights of its own.
+namespace net
+
+/// What the host does for it, in C (`machine/net.c`).
+pub extern service Host {
+    /// Takes the next frame from the guest. Returns its size, or 0 if there is none.
+    fn next(mut to: [u8]) -> u64 = "wasm2blood_net_host_next"
+    /// Whether there is room for a frame for the guest.
+    fn room() -> bool = "wasm2blood_net_host_room"
+    fn give(frame: [u8]) -> bool = "wasm2blood_net_host_give"
+    /// The same for the packets of AF_VSOCK.
+    fn next_packet(mut to: [u8]) -> u64 = "wasm2blood_net_host_next_packet"
+    fn room_for_packet() -> bool = "wasm2blood_net_host_room_for_packet"
+    fn give_packet(packet: [u8]) -> bool = "wasm2blood_net_host_give_packet"
+    /// The largest that the guest takes.
+    fn largest_packet() -> u32 = "wasm2blood_net_host_largest_packet"
+    /// Waits for sockets, for frames and packets from the guest, and for room for one if there was none. `all[0]` is for the
+    /// latter two.
+    fn wait(mut all: [Awaited], ms: i32) -> i32 = "wasm2blood_net_host_wait"
+    /// Nanoseconds.
+    fn now() -> u64 = "wasm2blood_net_host_now"
+    fn random() -> u32 = "wasm2blood_net_host_random"
+    /// LINUX_NET.
+    fn words(mut to: [u8]) -> u64 = "wasm2blood_net_host_words"
+    /// LINUX_VSOCK.
+    fn vsock(mut to: [u8]) -> u64 = "wasm2blood_net_host_vsock"
+    /// Ends the machine, as one of them makes no sense.
+    fn refuse(why: [u8]) = "wasm2blood_net_host_refuse"
+    /// The host's /etc/resolv.conf.
+    fn names(mut to: [u8]) -> u64 = "wasm2blood_net_host_names"
+    /// A socket that connects to `name`, or to `address` if that is empty; or REFUSED or UNREACHABLE.
+    fn open(kind: u32, address: u32, port: u32, name: [u8]) -> i32 = "wasm2blood_net_host_open"
+    /// Whether it has connected: 0, REFUSED or UNREACHABLE.
+    fn outcome(socket: i32) -> i32 = "wasm2blood_net_host_outcome"
+    fn listen(port: u32) -> i32 = "wasm2blood_net_host_listen"
+    fn accept(socket: i32) -> i32 = "wasm2blood_net_host_accept"
+    /// The same for a Unix socket at a path of the host.
+    fn listen_at(path: [u8]) -> i32 = "wasm2blood_net_host_listen_at"
+    fn open_at(path: [u8]) -> i32 = "wasm2blood_net_host_open_at"
+    /// How many bytes, or LATER or GONE.
+    fn send(socket: i32, data: [u8]) -> i64 = "wasm2blood_net_host_send"
+    fn recv(socket: i32, mut to: [u8]) -> i64 = "wasm2blood_net_host_recv"
+    /// Nothing more will be sent.
+    fn finish(socket: i32) = "wasm2blood_net_host_finish"
+    /// `at_once`: the other end sees that something went wrong.
+    fn close(socket: i32, at_once: bool) = "wasm2blood_net_host_close"
+    /// The guest is switched off, and all that it has sent is here. `left`: and has gone on.
+    fn leaving() -> bool = "wasm2blood_net_host_leaving"
+    fn left() = "wasm2blood_net_host_left"
+}
+
+const UNREACHABLE: i32 = -2
+const LATER: i64 = -1
+
+/// What `poll` takes.
+@repr(C) @derive(Copy)
+pub struct Awaited { socket: i32, events: i16, happened: i16 }
+const READABLE: i16 = 1
+const WRITABLE: i16 = 4
+
+const NETWORK: u32 = 0x0a000200
+const GATEWAY: u32 = 0x0a000202
+const NAMES: u32 = 0x0a000203
+const GUEST: u32 = 0x0a00020f
+const LOOPBACK: u32 = 0x7f000001
+
+// Protocols in IP.
+const ICMP: u8 = 1
+const TCP: u8 = 6
+const UDP: u8 = 17
+
+// The sizes of the heads.
+const ETHERNET: u64 = 14
+const IP: u64 = 20
+const TCP_HEAD: u64 = 20
+const UDP_HEAD: u64 = 8
+/// Where the packet's own data begins in a frame.
+const DATA: u64 = 34
+/// The largest frame.
+const FRAME: u64 = 65550
+/// The largest packet.
+const PACKET: u64 = 65535
+
+/// The guest's address in Ethernet, and the one of everybody else, as `machine/net.c` tells the kernel.
+const GUEST_CARD: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56]
+const OUR_CARD: [u8; 6] = [0x52, 0x55, 10, 0, 2, 2]
+
+@inline priv fn get16(p: [u8], at: u64) -> u32 { std.bytes.load_u16_be(p, at).to_u32() }
+@inline priv fn get32(p: [u8], at: u64) -> u32 { std.bytes.load_u32_be(p, at) }
+@inline priv fn put16(mut p: [u8], at: u64, v: u32) { std.bytes.store_u16_be_slice(mut p, at, v.to_u16()) }
+@inline priv fn put32(mut p: [u8], at: u64, v: u32) { std.bytes.store_u32_be_slice(mut p, at, v) }
+priv fn copy(mut to: [u8], at: u64, from: [u8]) { let _ = std.slice.copy_from(mut to[at..at + from.len()], from) }
+
+/// Adds up the 16-bit words of `p` in the order that they have in memory: for this sum, one order is as good as another.
+priv fn add(p: [u8], start: u64) -> u64 {
+    let (sum, at) = (start, 0u64)
+    while at + 8 <= p.len() {
+        let v = std.bytes.load_u64_le(p, at)
+        sum += (v & 0xffffffff) + (v >> 32)
+        at += 8
+    }
+    for i in at..p.len() { sum += p[i].to_u64() << ((i & 1) * 8) }
+    sum
+}
+
+/// Puts the sum where a head has it.
+priv fn put_sum(mut p: [u8], at: u64, sum: u64) {
+    let rest = sum
+    while rest >> 16 != 0 { rest = (rest & 0xffff) + (rest >> 16) }
+    std.bytes.store_u16_le_slice(mut p, at, (rest ^ 0xffff).to_u16())
+}
+
+/// Begins a frame for the guest.
+priv fn ethernet(mut f: [u8], kind: u32) {
+    copy(mut f, 0, GUEST_CARD)
+    copy(mut f, 6, OUR_CARD)
+    put16(mut f, 12, kind)
+}
+
+/// Writes the heads in front of `size` bytes of `kind` from the address `from`, and the sum of those bytes at `sum_at` in them.
+priv fn heads(mut f: [u8], kind: u8, from: u32, size: u64, sum_at: u64) {
+    ethernet(mut f, 0x0800)
+    put16(mut f, 14, 0x4500)
+    put16(mut f, 16, (IP + size).to_u32())
+    put32(mut f, 18, 0x4000) // Not to be cut into parts.
+    put16(mut f, 22, 0x4000 | kind.to_u32())
+    put16(mut f, 24, 0)
+    put32(mut f, 26, from)
+    put32(mut f, 30, GUEST)
+    let sum = add(f[14..34], 0)
+    put_sum(mut f, 24, sum)
+    put16(mut f, DATA + sum_at, 0)
+    // The addresses, the protocol and the size count as well, but not for ICMP.
+    let more = if kind == ICMP { 0u64 } else { add(f[26..34], 0) + (kind.to_u64() << 8) + (size >> 8) + ((size & 255) << 8) }
+    let all = add(f[DATA..DATA + size], more)
+    put_sum(mut f, DATA + sum_at, all)
+    if kind == UDP && f[DATA + sum_at] == 0 && f[DATA + sum_at + 1] == 0 { put16(mut f, DATA + sum_at, 0xffff) } // 0 means that there is none.
+}
+
+/// A frame with the `size` bytes that are behind the head for UDP. Returns its size.
+priv fn datagram(mut f: [u8], from: u32, port: u32, guest_port: u32, size: u64) -> u64 {
+    put16(mut f, DATA, port)
+    put16(mut f, DATA + 2, guest_port)
+    put16(mut f, DATA + 4, (UDP_HEAD + size).to_u32())
+    heads(mut f, UDP, from, UDP_HEAD + size, 6)
+    DATA + UDP_HEAD + size
+}
+
+/// The first bytes of a packet that the guest has sent, as an answer quotes them.
+priv fn sent_by_guest(kind: u8, to: u32, port: u32, guest_port: u32, number: u32) -> [u8; 28] {
+    let p = [0u8; 28]
+    put16(mut p, 0, 0x4500)
+    put16(mut p, 2, 40)
+    put16(mut p, 8, 0x4000 | kind.to_u32())
+    put32(mut p, 12, GUEST)
+    put32(mut p, 16, to)
+    put16(mut p, 20, guest_port)
+    put16(mut p, 22, port)
+    put32(mut p, 24, number)
+    p
+}
+
+const HOST_OUT_OF_REACH: u8 = 1
+const NO_SUCH_PORT: u8 = 3
+/// Tells the guest that what begins with `quoted` did not arrive.
+priv fn undelivered(mut f: [u8], quoted: [u8], why: u8) needs { Host } {
+    if quoted.len() < 28 { return }
+    copy(mut f, DATA, [3, why, 0, 0, 0, 0, 0, 0])
+    copy(mut f, DATA + 8, quoted[0..28])
+    heads(mut f, ICMP, get32(quoted, 16), 36, 2)
+    let _ = Host.give(f[0..DATA + 36])
+}
+
+/// Answers who has the address that the guest asks for, if it is one of ours.
+priv fn who_has(mut f: [u8], p: [u8]) needs { Host } {
+    if p.len() < 28 || get16(p, 6) != 1 { return }
+    let wanted = get32(p, 24)
+    if wanted != GATEWAY && wanted != NAMES { return }
+    ethernet(mut f, 0x0806)
+    copy(mut f, 14, p[0..6])
+    put16(mut f, 20, 2)
+    copy(mut f, 22, OUR_CARD)
+    put32(mut f, 28, wanted)
+    copy(mut f, 32, p[8..18])
+    let _ = Host.give(f[0..42])
+}
+
+/// Tells DHCP from what is older.
+const MAGIC: u32 = 0x63825363
+
+/// Gives the guest its address, by DHCP.
+priv fn lease(mut f: [u8], d: [u8]) needs { Host } {
+    if d.len() < 240 || d[0] != 1 || get32(d, 236) != MAGIC { return }
+    let (kind, at) = (0u8, 240u64)
+    while at + 2 < d.len() && d[at] != 255 {
+        if d[at] == 53 { kind = d[at + 2] }
+        at += if d[at] == 0 { 1 } else { 2 + d[at + 1].to_u64() }
+    }
+    if kind != 1 && kind != 3 { return } // It looks for a server, or wants what one has offered.
+    let body = DATA + UDP_HEAD
+    for i in body..body + 300 { f[i] = 0 }
+    copy(mut f, body, [2, 1, 6])
+    copy(mut f, body + 4, d[4..8])
+    copy(mut f, body + 10, d[10..12])
+    put32(mut f, body + 16, GUEST)
+    put32(mut f, body + 20, GATEWAY)
+    copy(mut f, body + 28, d[28..44])
+    put32(mut f, body + 236, MAGIC)
+    copy(mut f, body + 240, [53, 1, if kind == 1 { 2 } else { 5 }])
+    let to = body + 243
+    // Who says so, the mask, the gateway, the name server, the address of all, and for how long.
+    for (option, value) in [(54u8, GATEWAY), (1, 0xffffff00), (3, GATEWAY), (6, NAMES), (28, NETWORK | 255), (51, 86400)] {
+        copy(mut f, to, [option, 4])
+        put32(mut f, to + 2, value)
+        to += 6
+    }
+    f[to] = 255
+    let size = datagram(mut f, GATEWAY, 67, 68, 300)
+    let _ = Host.give(f[0..size])
+}
+
+/// The host's own name server, as text. Empty if it has none.
+priv fn name_server(conf: str) -> str {
+    for line in conf.lines() {
+        let words = line.trim().split(" ")
+        if words[0] != "nameserver" { continue }
+        for i in 1..words.len() { if !words[i].is_empty() { return words[i].clone() } }
+    }
+    ""
+}

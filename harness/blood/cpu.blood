@@ -62,7 +62,7 @@ priv fn Tools.batch(t: Tools, programs: Vec<Program>) -> Vec<Finished> needs { s
 fn Tools.check(t: Tools, notes: str) -> Vec<str> needs { Machine } fails { Failure } {
     t.require()?
     let failed: Vec<str> = []
-    for package in ["harness", "cpu/guest", "cpu/plug", "cpu/test"] {
+    for package in ["harness", "cpu/guest", "cpu/plug", "cpu/test", "net/stack", "net/test"] {
         say("== blood check, in $package")
         if !watch(t.blood(["check", "."]).in_dir(t.at(package)))? { failed.push("check of $package") }
     }
@@ -70,7 +70,29 @@ fn Tools.check(t: Tools, notes: str) -> Vec<str> needs { Machine } fails { Failu
     if !watch(t.blood(["lint", "."]).in_dir(t.at("harness")))? { failed.push("lint") }
     say("== blood test, in harness")
     if !watch(t.blood(["test"]).in_dir(t.at("harness")))? { failed.push("tests") }
+    for name in t.network()? { failed.push(name.clone()) }
     t.translate()?
     for name in t.processor(notes)? { failed.push(name.clone()) }
+    failed
+}
+
+/// The network against a guest that is made up, over a cable that loses frames, and with frames that make no sense. Nothing of it
+/// leaves the host. Returns what failed.
+fn Tools.network(t: Tools) -> Vec<str> needs { Machine } fails { Failure } {
+    let path = t.build("nettest")
+    make_dir(t.build(""))?
+    run(t.blood(["build", "nettest.main", "--release", "-o", path.clone()]).in_dir(t.at("net/test")))?
+    let parts = ["small", "whole", "few", "many", "calls", "nonsense", "sockets", "silence", "end", "end of sockets"]
+    let runs: Vec<Program> = []
+    for i in 0..parts.len() {
+        let port = 40100 + 4 * i
+        runs.push(program(path, []).set("PART", parts[i]).set("PORT", "$port").set("LINUX_NET", "loopback,${port + 2}:80").set("LINUX_VSOCK", t.build("test-vsock-$i")).set("SPEED", if parts[i] == "silence" { "50" } else { "1" }))
+    }
+    let done = t.batch(runs)?
+    let failed: Vec<str> = []
+    for i in 0..done.len() {
+        say(done[i].err.trim_end())
+        if !done[i].ok { failed.push("network, ${parts[i]}") }
+    }
     failed
 }

@@ -35,6 +35,9 @@ void wasm2blood_stamp(const char *what), wasm2blood_stamps(void), wasm2blood_eve
 int wasm2blood_timing(void), wasm2blood_learning(void);
 void wasm2blood_learn(void), wasm2blood_leave_code(void), wasm2blood_output(void);
 extern int wasm2blood_watching;
+int wasm2blood_net(void);
+void wasm2blood_net_leave(void);
+void wasm2blood_net_wait(uint64_t ns, int input);
 uint64_t wasm2blood_now(void);
 
 static uint32_t get32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -295,11 +298,12 @@ int32_t wasm2blood_poll_oneoff(uint8_t *m, size_t len, uint32_t in, uint32_t out
     if (!found && input_ended && wait > 1000000 && wasm2blood_learning()) wasm2blood_learn();
     if (!found && input_ended && wait > 20000000 && wasm2blood_ask_snapshot(m)) found = 0;
     else if (!found) {
-        if (wait == UINT64_MAX && (!input || input_ended)) { fprintf(stderr, "the kernel waits for something that cannot come\n"); exit(3); }
+        if (wait == UINT64_MAX && (!input || input_ended) && !wasm2blood_net()) { fprintf(stderr, "the kernel waits for something that cannot come\n"); exit(3); }
         // Whole milliseconds for poll, the rest with nanosleep, so that short timers stay short. Input that the kernel
         // does not wait for may be there already, and must not end this.
         uint64_t since = wasm2blood_timing() ? wasm2blood_now() : 0;
-        if (wait >= 1000000 && input) input_ready(wait == UINT64_MAX ? -1 : wait / 1000000 > 1000000 ? 1000000 : (int)(wait / 1000000));
+        if (wasm2blood_net()) wasm2blood_net_wait(wait, input && !input_ended);
+        else if (wait >= 1000000 && input) input_ready(wait == UINT64_MAX ? -1 : wait / 1000000 > 1000000 ? 1000000 : (int)(wait / 1000000));
         else { struct timespec t = {(time_t)(wait / 1000000000), (long)(wait % 1000000000)}; nanosleep(&t, NULL); }
         if (since) wasm2blood_event(input ? "input" : "wait", since, wait, NULL, 0);
         found = ready(m, in, out, n, deadlines, &wait);
@@ -310,6 +314,7 @@ int32_t wasm2blood_poll_oneoff(uint8_t *m, size_t len, uint32_t in, uint32_t out
 
 void wasm2blood_proc_exit(int32_t code) {
     wasm2blood_flush_output();
+    wasm2blood_net_leave();
     if (wasm2blood_learning()) wasm2blood_learn();
     wasm2blood_leave_code();
     wasm2blood_stamps();

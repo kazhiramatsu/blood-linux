@@ -1,0 +1,349 @@
+namespace nettest
+
+// AF_VSOCK, against the guest's side of it as Linux has that.
+
+const SOCKETS: u32 = 64
+const REQUEST: u32 = 1
+const RESPONSE: u32 = 2
+const RESET: u32 = 3
+const SHUTDOWN: u32 = 4
+const TRANSFER: u32 = 5
+const CREDIT: u32 = 6
+const DEAF: u32 = 1
+const SILENT: u32 = 2
+/// Where a packet's head and data lie in the memory, and the largest packet that this guest takes.
+const HEAD_AT: u64 = 65536
+const LARGEST: u32 = 5000
+
+/// The guest's end of a stream.
+struct Talk {
+    host_port: u32
+    own: u32
+    data: Vec<u8>
+    sent: u64
+    got: Vec<u8>
+    /// How much it has room for, how many bytes its program has taken, and how many of those the host knows of.
+    space: u32
+    taken: u32
+    said: u32
+    /// The same of the host.
+    host_space: u32
+    host_taken: u32
+    /// Its program does nothing for half of the time.
+    slow: bool
+    /// It sends in packets of at most this size.
+    most: u64
+    calls: bool
+    open: bool
+    /// The program has said all, or closed it at once in both directions.
+    silent: bool
+    ended: bool
+    they_are_silent: bool
+    refused: bool
+    waiting: u32
+}
+
+priv fn Talk.new(host_port: u32, own: u32, move data: Vec<u8>, space: u32, calls: bool) -> Talk {
+    Talk { host_port, own, data: move data, sent: 0, got: [], space, taken: 0, said: 0, host_space: 0, host_taken: 0, slow: false, most: 65536, calls, open: false, silent: false, ended: false, they_are_silent: false, refused: false, waiting: 0 }
+}
+
+/// Sends a packet with `size` bytes that lie in the memory already. False: later.
+priv fn Guest.says(mut g: Guest, kind: u32, flags: u32, host_port: u32, own: u32, size: u64, space: u32, taken: u32) -> bool needs { Cable } {
+    for (at, v) in [(0u64, 3u32), (4, 0), (8, 2), (12, 0), (16, own), (20, host_port), (24, size.to_u32()), (28, 1 | kind << 16), (32, flags), (36, space), (40, taken)] {
+        std.bytes.store_u32_le_slice(mut g.m, HEAD_AT + at, v)
+    }
+    if g.refused { return false }
+    g.refused = Cable.vsock_send(mut g.m, HEAD_AT, HEAD_AT + 64, size.to_u32()) != 0
+    if g.refused { g.lost += 1 }
+    !g.refused
+}
+
+priv fn Talk.says(mut t: Talk, mut g: Guest, kind: u32, flags: u32, size: u64) -> bool needs { Cable } {
+    if !g.says(kind, flags, t.host_port, t.own, size, t.space, t.taken) { return false }
+    t.said = t.taken
+    true
+}
+
+/// What the program and the kernel of the guest do about it. False: there is no room for the packet now.
+priv fn Talk.step(mut t: Talk, mut g: Guest, now: u64) -> bool needs { Cable } {
+    if t.ended { return true }
+    if t.waiting != 0 {
+        if !t.says(mut g, t.waiting, 0, 0) { return false }
+        t.waiting = 0
+    }
+    if !t.open || t.slow && now / (5 * MS) % 2 == 0 { return true }
+    t.taken = plus(0, t.got.len()) // The program reads all.
+    if minus(t.taken, t.said) >= t.space.to_u64() / 4 { if !t.says(mut g, CREDIT, 0, 0) { return false } }
+    while t.sent < t.data.len() {
+        let there = minus(plus(0, t.sent), t.host_taken)
+        let size = std.num.min(std.num.min(t.data.len() - t.sent, 1 + g.pick(t.most)), t.host_space.to_u64() - there)
+        if size == 0 { return true }
+        let _ = std.slice.copy_from(mut g.m.slice_mut(HEAD_AT + 64, HEAD_AT + 64 + size), t.data[t.sent..t.sent + size])
+        if !t.says(mut g, TRANSFER, 0, size) { return false }
+        t.sent += size
+    }
+    if !t.silent {
+        if !t.says(mut g, SHUTDOWN, SILENT, 0) { return false }
+        t.silent = true
+    }
+    if t.they_are_silent && !t.refused { // Both have said all: it closes, and does not wait until the host has read the rest.
+        if !t.says(mut g, SHUTDOWN, DEAF | SILENT, 0) { return false }
+        t.refused = true
+    }
+    true
+}
+
+priv fn Guest.hears(mut g: Guest, mut talks: Vec<Talk>, answer: Vec<u8>) needs { Cable, net.Host, std.sys.Stdio } {
+    while true {
+        g.irqs = g.irqs | Cable.interrupts()
+        if g.irqs & SOCKETS == 0 { return }
+        g.refused = false
+        let size = Cable.vsock_recv(mut g.m, HERE, 131072).to_u32()
+        if size == 0 {
+            g.irqs = g.irqs & ~SOCKETS
+            return
+        }
+        let p = g.m[HERE..HERE + size.to_u64()].to_vec()
+        let (host_port, own, kind, flags) = (std.bytes.load_u32_le(p, 16), std.bytes.load_u32_le(p, 20), std.bytes.load_u32_le(p, 28) >> 16, std.bytes.load_u32_le(p, 32))
+        g.check(size <= LARGEST && std.bytes.load_u32_le(p, 0) == 2 && std.bytes.load_u32_le(p, 8) == 3 && std.bytes.load_u32_le(p, 24).to_u64() == p.len() - 44 && std.bytes.load_u32_le(p, 28) & 65535 == 1, "a packet of AF_VSOCK makes no sense")
+        let found = false
+        for t in mut talks {
+            if t.host_port != host_port || t.own != own || t.ended { continue }
+            found = true
+            t.host_space = std.bytes.load_u32_le(p, 36)
+            t.host_taken = std.bytes.load_u32_le(p, 40)
+            match kind {
+                RESPONSE => t.open = true
+                RESET => {
+                    if !t.open { t.refused = true }
+                    t.ended = true
+                }
+                SHUTDOWN => { if flags & SILENT != 0 { t.they_are_silent = true } }
+                TRANSFER => {
+                    g.check(minus(plus(0, t.got.len()), t.taken) + p.len() - 44 <= t.space.to_u64(), "the host sends more than there is room for")
+                    t.got.push_bytes(p[44..p.len()])
+                }
+                CREDIT => {}
+                _ => g.check(false, "a packet of the kind $kind")
+            }
+        }
+        if !found && kind == REQUEST {
+            if own != 80 {
+                g.check(g.says(RESET, 0, host_port, own, 0, 0, 0), "there is no room for a word")
+                continue
+            }
+            let t = Talk.new(host_port, own, answer.clone(), 70000, false)
+            t.open = true
+            t.host_space = std.bytes.load_u32_le(p, 36)
+            t.waiting = RESPONSE
+            talks.push(move t)
+        }
+    }
+}
+
+/// Runs all streams until they have ended.
+priv fn Guest.talk(mut g: Guest, mut talks: Vec<Talk>, mut servers: Vec<Server>, listener: i32, answer: Vec<u8>, what: str) needs { Cable, net.Host, std.sys.Stdio } {
+    let (some, start) = (Vec.zeroed_u8(65536), net.Host.now())
+    for t in mut talks { if t.calls { t.waiting = REQUEST } }
+    while net.Host.now() < start + 15 * 1000 * MS {
+        g.hears(mut talks, answer)
+        let now = net.Host.now()
+        let left = 0u64
+        for t in mut talks {
+            if !t.step(mut g, now) { break } // The kernel keeps the order: nothing goes in front of what waits.
+        }
+        for t in talks { if !t.ended { left += 1 } }
+        let new = net.Host.accept(listener)
+        if new >= 0 { servers.push(Server.new(new, true, [], 0)) }
+        for s in mut servers {
+            s.step(mut some)
+            if !s.ended { left += 1 }
+        }
+        if left == 0 && !talks.is_empty() { return }
+        Cable.wait(MS / 4)
+    }
+    g.check(false, "$what: not all streams have ended")
+}
+
+/// Opens a stream from port 5001 to port 52 and sends some packets there.
+fn Guest.sends_at_once(mut g: Guest, packets: u64, size: u64) -> Vec<u8> needs { Cable, net.Host, std.sys.Stdio } {
+    let sent = g.bytes(packets * size)
+    g.insists(REQUEST, 5001, 0)
+    for k in 0..packets {
+        let _ = std.slice.copy_from(mut g.m.slice_mut(HEAD_AT + 64, HEAD_AT + 64 + size), sent[k * size..(k + 1) * size])
+        g.insists(TRANSFER, 5001, size)
+    }
+    sent
+}
+
+/// A guest that is switched off right after it has sent something. Somebody on the host takes that later.
+fn Guest.leaves_sockets(mut g: Guest) needs { Cable, net.Host, std.sys.Stdio } {
+    let path = Cable.listen_at(52)
+    g.check(Cable.vsock_init(3, LARGEST) == 0 && path >= 0, "there is no AF_VSOCK: LINUX_VSOCK has to be a path")
+    if g.wrong > 0 { return }
+    let (sent, stream) = (g.sends_at_once(4, 50_000), -1i32)
+    for _ in 0..400 {
+        if stream < 0 { stream = net.Host.accept(path) }
+        Cable.wait(MS / 4)
+    }
+    Cable.take(0, stream)
+    let start = net.Host.now()
+    Cable.leave()
+    let ms = (net.Host.now() - start) / MS
+    g.check(ms < 1500, "the machine waits for $ms ms, though all has gone on")
+    let got = Vec.zeroed_u8(1 << 20)
+    let size = Cable.taken(0, mut got)
+    g.same(got[0..size].to_vec(), sent, "what went through AF_VSOCK before the guest was switched off")
+}
+
+/// All of AF_VSOCK.
+fn Guest.sockets(mut g: Guest) needs { Cable, net.Host, std.sys.Stdio, std.sys.Env } {
+    let path = std.sys.Env.var("LINUX_VSOCK") ?? ""
+    let listener = Cable.listen_at(52)
+    g.check(Cable.vsock_init(3, LARGEST) == 0 && listener >= 0, "there is no AF_VSOCK: LINUX_VSOCK has to be a path")
+    if g.wrong > 0 { return }
+    // The guest calls: somebody who gives everything back, and nobody.
+    let (talks, servers): (Vec<Talk>, Vec<Server>) = ([], [])
+    let sizes = [0u64, 1, 300_000, 4_000_000, 7_000_000, 2_000_000]
+    for i in 0..sizes.len() {
+        let t = Talk.new(52, 1000 + i.to_u32(), g.bytes(sizes[i]), [262144u32, 65536, 1000, 262144, 100_000, 262144][i], true)
+        t.slow = i >= 4
+        if i == 2 { t.most = 16 }
+        talks.push(move t)
+    }
+    talks.push(Talk.new(53, 2000, [], 65536, true))
+    let (start, lost) = (net.Host.now(), g.lost)
+    g.talk(mut talks, mut servers, listener, [], "the guest calls")
+    let bytes = 0u64
+    for i in 0..sizes.len() {
+        g.check(talks[i].open, "stream $i: nobody has answered")
+        bytes += talks[i].got.len()
+        g.same(talks[i].got, talks[i].data, "stream $i")
+    }
+    g.check(!talks[sizes.len()].open && talks[sizes.len()].ended, "a stream to a port where nobody is has not been refused")
+    std.sys.Stdio.eprintln("AF_VSOCK: $bytes bytes each way in ${(net.Host.now() - start) / MS} ms, ${g.lost - lost} packets had to wait")
+    // What a guest has sent before it is done with a stream is still there for somebody who listens late.
+    let (sent, late): (Vec<u8>, Vec<Server>) = (g.sends_at_once(4, 50_000), [])
+    g.insists(RESET, 5001, 0)
+    for _ in 0..50 { Cable.wait(MS) }
+    let last = net.Host.accept(listener)
+    g.check(last >= 0, "nobody has called")
+    if last >= 0 { late.push(Server.new(last, false, [], 0)) }
+    let (piece, end) = (Vec.zeroed_u8(65536), net.Host.now() + 3000 * MS)
+    for s in mut late { while !s.ended && net.Host.now() < end { s.step(mut piece) } }
+    for s in late { g.same(s.got, sent, "what the guest sent before it was done") }
+    g.drains()
+    // A guest that does not take what has come.
+    let talkers: Vec<Server> = []
+    g.insists(REQUEST, 5000, 0)
+    for _ in 0..200 {
+        let new = net.Host.accept(listener)
+        if new >= 0 { talkers.push(Server.new(new, false, g.bytes(4_000_000), 0)) }
+        Cable.wait(MS)
+        if !talkers.is_empty() { break }
+    }
+    let _ = g.says(CREDIT, 0, 52, 5000, 0, 1 << 26, 0)
+    let some = Vec.zeroed_u8(65536)
+    for _ in 0..4000 {
+        for s in mut talkers { s.step(mut some) }
+        Cable.wait(MS / 20)
+    }
+    for s in talkers { g.check(s.sent > 1_000_000 && s.sent < s.data.len(), "the guest should have had no more room at some time") }
+    g.rests()
+    g.insists(RESET, 5000, 0)
+    for _ in 0..50 {
+        g.drains()
+        Cable.wait(MS)
+    }
+    // The host calls.
+    let (question, answer) = (g.bytes(1_000_000), g.bytes(1_500_000))
+    let (called, callers): (Vec<Talk>, Vec<Server>) = ([], [])
+    for i in 0..3 {
+        let hello = std.bytes.of_str("CONNECT 80\n")
+        hello.push_bytes(question)
+        callers.push(Server.new(net.Host.open_at(std.bytes.of_str(path)), false, move hello, 0))
+        g.check(callers[i].socket >= 0, "nobody listens at LINUX_VSOCK")
+    }
+    for word in ["CONNECT 81\n", "HELLO\n", "CONNECT 99999999999\n", "0123456789012345678901234567890123456789"] {
+        callers.push(Server.new(net.Host.open_at(std.bytes.of_str(path)), false, std.bytes.of_str(word), 0))
+    }
+    g.talk(mut called, mut callers, listener, answer, "the host calls")
+    g.check(called.len() == 3, "the guest has not got all calls")
+    for t in called { g.same(t.got, question, "what the guest gets from the host") }
+    for i in 0..callers.len() {
+        if i >= 3 {
+            g.check(callers[i].got.is_empty(), "caller $i has got an answer")
+            continue
+        }
+        let got = callers[i].got
+        let end = 0u64
+        while end < got.len() && got[end] != 10 { end += 1 }
+        g.check(end > 3 && got[0] == 79 && got[1] == 75 && end < got.len(), "caller $i has not heard OK")
+        if end < got.len() { g.same(got[end + 1..got.len()], answer, "what caller $i gets") }
+    }
+    // Packets that make no sense. None of them opens a stream to somewhere else than here.
+    for round in 0..100_000 {
+        for i in 0..44 { g.m[HEAD_AT + i] = g.pick(256).to_u8() }
+        let size = if g.pick(3) == 0 { g.pick(3000) } else { 0 }
+        if g.pick(16) != 0 {
+            let _ = g.says(g.pick(9).to_u32(), g.pick(4).to_u32(), 52 + g.pick(2).to_u32(), 3000 + g.pick(8).to_u32(), size, g.pick(1 << 32).to_u32(), g.pick(1 << 32).to_u32())
+        } else { let _ = Cable.vsock_send(mut g.m, HEAD_AT, HEAD_AT + 64, size.to_u32()) }
+        g.refused = false // It does not matter which of them arrive.
+        if round % 32 == 0 {
+            g.drains()
+            g.hangs_up(listener, 0)
+        }
+    }
+    for _ in 0..50 {
+        g.drains()
+        g.hangs_up(listener, 1)
+    }
+    for port in 3000u32..3008 { g.insists(RESET, port, 0) }
+    // Nobody answers these. When there is no room for one, the only word that comes is that it may try again.
+    g.insists(REQUEST, 3200, 0)
+    g.hangs_up(listener, 20)
+    g.insists(REQUEST, 3201, 0)
+    for _ in 0..10 { Cable.wait(2 * MS) }
+    g.drains()
+    let _ = Cable.interrupts()
+    let before = g.lost
+    for _ in 0..3000 { g.insists(TRANSFER, 3201, 16) }
+    g.check(g.lost > before, "there was always room, so this has tested nothing")
+    g.insists(RESET, 3201, 0)
+    // One that sends more than there is room for, to somebody who does not listen.
+    g.insists(REQUEST, 3100, 0)
+    let refused = false
+    for _ in 0..400 {
+        g.insists(TRANSFER, 3100, 60000)
+        g.irqs = g.irqs | Cable.interrupts()
+        while true {
+            let size = Cable.vsock_recv(mut g.m, HERE, 131072)
+            if size == 0 { break }
+            if std.bytes.load_u32_le(g.m, HERE + 20) == 3100 && std.bytes.load_u32_le(g.m, HERE + 28) >> 16 == RESET { refused = true }
+        }
+        if refused { break }
+    }
+    g.check(refused, "a stream may send more than there is room for")
+    g.hangs_up(listener, 50)
+    g.drains()
+    let (last, others): (Vec<Talk>, Vec<Server>) = ([Talk.new(52, 4000, g.bytes(500_000), 65536, true)], [])
+    g.talk(mut last, mut others, listener, [], "after nonsense")
+    g.same(last[0].got, last[0].data, "a stream after nonsense")
+}
+
+/// Sends a packet to port 52, as soon as there is room.
+priv fn Guest.insists(mut g: Guest, kind: u32, own: u32, size: u64) needs { Cable, net.Host, std.sys.Stdio } {
+    let end = net.Host.now() + 3000 * MS
+    while !g.says(kind, 0, 52, own, size, 0, 0) {
+        if net.Host.now() > end {
+            g.check(false, "nobody has said that there is room again")
+            g.refused = false
+            return
+        }
+        Cable.wait(MS)
+        if Cable.interrupts() & SOCKETS != 0 { g.refused = false }
+    }
+}
+
+/// Drops all packets.
+priv fn Guest.drains(mut g: Guest) needs { Cable } { while Cable.vsock_recv(mut g.m, 0, 0) != 0 {} }

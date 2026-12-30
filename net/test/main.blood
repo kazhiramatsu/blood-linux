@@ -1,0 +1,745 @@
+/// Tests the network without a kernel. A made-up guest sends and takes frames, with a small TCP of its own. The cable between the
+/// two loses some of them. What the guest talks to are real sockets of this host.
+namespace nettest
+
+/// What the kernel calls.
+extern service Cable {
+    fn plug_in(mut m: [u8], card: u64) -> i64 = "wasm2blood_net_init"
+    fn send(mut m: [u8], at: u64, size: u64) -> i64 = "wasm2blood_net_send"
+    fn recv(mut m: [u8], at: u64, most: u64) -> i64 = "wasm2blood_net_recv"
+    fn wait(ns: u64) = "wasm2blood_test_wait"
+    fn vsock_init(guest: u32, most: u32) -> i32 = "wasm2blood_vsock_init"
+    fn vsock_send(mut m: [u8], head: u64, data: u64, size: u32) -> i32 = "wasm2blood_vsock_send"
+    fn vsock_recv(mut m: [u8], at: u64, most: u32) -> i32 = "wasm2blood_vsock_recv"
+    /// The interrupts since the last time.
+    fn interrupts() -> u32 = "wasm2blood_test_interrupts"
+    fn looks() -> u32 = "wasm2blood_test_looks"
+    fn listen_at(port: u32) -> i32 = "wasm2blood_test_listen_at"
+    /// Somebody begins to take what comes at a socket. `taken` waits until that has ended, and says how much it was.
+    fn take(k: u32, socket: i32) = "wasm2blood_test_take"
+    fn taken(k: u32, mut to: [u8]) -> u64 = "wasm2blood_test_taken"
+    fn leave() = "wasm2blood_test_leave"
+    fn datagrams(port: u32) -> i32 = "wasm2blood_test_datagrams"
+    fn give_back(socket: i32) = "wasm2blood_test_return"
+}
+
+const GATEWAY: u32 = 0x0a000202
+const NAMES: u32 = 0x0a000203
+const GUEST: u32 = 0x0a00020f
+const LOOPBACK: u32 = 0x7f000001
+// Where this host's servers listen, from the port on that this run has got: one gives back all it gets, one does so for UDP. Then
+// the port that leads to the guest, and one that nobody has.
+const ECHO: u32 = 0
+const ECHO_UDP: u32 = 1
+const FORWARD: u32 = 2
+const NOBODY: u32 = 3
+
+const FIN: u32 = 1
+const SYN: u32 = 2
+const RST: u32 = 4
+const ACK: u32 = 16
+const MS: u64 = 1_000_000
+const FRAMES: u32 = 4
+/// Where a frame arrives in the memory. The address 0 would mean that nobody wants it.
+const HERE: u64 = 131072
+
+struct Guest {
+    m: Vec<u8>
+    random: u64
+    /// One of so many frames gets lost, in each direction. 0: none.
+    loses: u64
+    lost: u64
+    wrong: u64
+    /// The first port of this run.
+    ports: u32
+    /// Servers give nothing back, and begin to listen late.
+    only_hears: bool
+    /// The interrupts that it has not dealt with. It looks for frames only after one, until there are no more.
+    irqs: u32
+    /// There was no room for a packet of AF_VSOCK. It tries again after the next interrupt.
+    refused: bool
+}
+
+priv fn get16(p: [u8], at: u64) -> u32 { p[at].to_u32() << 8 | p[at + 1].to_u32() }
+priv fn get32(p: [u8], at: u64) -> u32 { get16(p, at) << 16 | get16(p, at + 2) }
+priv fn put16(mut p: [u8], at: u64, v: u32) {
+    p[at] = (v >> 8 & 255).to_u8()
+    p[at + 1] = (v & 255).to_u8()
+}
+priv fn put32(mut p: [u8], at: u64, v: u32) {
+    put16(mut p, at, v >> 16)
+    put16(mut p, at + 2, v & 65535)
+}
+
+/// The sum as RFC 1071 has it, word by word. 0 if the sum inside is right.
+priv fn sum(p: [u8], start: u32) -> u32 {
+    let s = start
+    for i in 0..p.len() {
+        s += if i % 2 == 0 { p[i].to_u32() << 8 } else { p[i].to_u32() }
+        if s > 0xffffff { s = (s & 0xffff) + (s >> 16) }
+    }
+    while s > 0xffff { s = (s & 0xffff) + (s >> 16) }
+    s ^ 0xffff
+}
+priv fn pseudo(p: [u8]) -> u32 { get16(p, 12) + get16(p, 14) + get16(p, 16) + get16(p, 18) + p[9].to_u32() + get16(p, 2) - 20 }
+
+@overflow(wrap)
+fn Guest.pick(mut g: Guest, n: u64) -> u64 {
+    g.random = g.random ^ g.random << 13
+    g.random = g.random ^ g.random >> 7
+    g.random = g.random ^ g.random << 17
+    (g.random >> 11) % n
+}
+
+priv fn Guest.loses_one(mut g: Guest) -> bool {
+    if g.loses == 0 || g.pick(g.loses) != 0 { return false }
+    g.lost += 1
+    true
+}
+
+fn Guest.check(mut g: Guest, ok: bool, what: str) needs { std.sys.Stdio } {
+    if ok { return }
+    g.wrong += 1
+    if g.wrong < 20 { std.sys.Stdio.eprintln("wrong: $what") }
+}
+
+/// Sends the frame that lies in the memory.
+priv fn Guest.send(mut g: Guest, size: u64) needs { Cable } {
+    if g.loses_one() { return }
+    let _ = Cable.send(mut g.m, 0, size)
+}
+
+/// Puts the heads in front of `size` bytes of `kind`, and the sum into them.
+priv fn Guest.packet(mut g: Guest, kind: u32, to: u32, size: u64, sum_at: u64) needs { Cable } {
+    let _ = std.slice.copy_from(mut g.m.slice_mut(0, 14), [0x52, 0x55, 10, 0, 2, 2, 0x52, 0x54, 0, 0x12, 0x34, 0x56, 8, 0])
+    for i in 14..34 { g.m[i] = 0 }
+    let n = (size + 20).to_u32()
+    put16(mut g.m, 14, 0x4500)
+    put16(mut g.m, 16, n)
+    put16(mut g.m, 22, 0x4000 | kind)
+    put32(mut g.m, 26, GUEST)
+    put32(mut g.m, 30, to)
+    let head = sum(g.m[14..34], 0)
+    put16(mut g.m, 24, head)
+    put16(mut g.m, 34 + sum_at, 0)
+    let start = if kind == 1 { 0 } else { pseudo(g.m[14..34]) }
+    let all = sum(g.m[34..34 + size], start)
+    put16(mut g.m, 34 + sum_at, all)
+    g.send(34 + size)
+}
+
+/// The next packet for the guest, whose sums are right. Waits for it for some ms.
+priv fn Guest.next(mut g: Guest, ms: u64) -> Option<Vec<u8>> needs { Cable, net.Host, std.sys.Stdio } {
+    let end = net.Host.now() + ms * MS
+    while true {
+        g.irqs = g.irqs | Cable.interrupts()
+        let got = if g.irqs & FRAMES != 0 { Cable.recv(mut g.m, HERE, 65550).to_u64() } else { 0 }
+        if got == 0 {
+            g.irqs = g.irqs & ~FRAMES
+            let now = net.Host.now()
+            if now >= end { return .None }
+            Cable.wait(std.num.min(end - now, MS))
+            continue
+        }
+        if g.loses_one() { continue }
+        let p = g.m[HERE + 14..HERE + got].to_vec()
+        if get16(g.m, HERE + 12) == 0x0800 {
+            let right = sum(p[0..20], 0) == 0 && get16(p, 2).to_u64() == p.len() && sum(p[20..p.len()], if p[9] == 1 { 0 } else { pseudo(p) }) == 0
+            g.check(right, "a packet for the guest has a wrong sum or size")
+        }
+        return .Some(p)
+    }
+    .None
+}
+
+/// A connection, as the guest sees it.
+struct Peer {
+    address: u32
+    port: u32
+    own: u32
+    /// What it sends, and what it has got.
+    data: Vec<u8>
+    got: Vec<u8>
+    /// The number of the first byte, of the next one to send, and of the one that nobody has confirmed yet.
+    start: u32
+    next: u32
+    confirmed: u32
+    received: u32
+    window: u64
+    /// Its largest segment, and what it has room for. A slow one has none at all for half of the time, and says so when it has some
+    /// again, which may get lost.
+    segment: u64
+    room: u32
+    scale: u32
+    slow: bool
+    closed: bool
+    /// It never asks whether there is room now, and has to be told.
+    patient: bool
+    /// It does not end its side.
+    stays: bool
+    open: bool
+    called: bool
+    ended: bool
+    they_ended: bool
+    reset: bool
+    same: u32
+    due: u64
+}
+
+@overflow(wrap) fn plus(a: u32, b: u64) -> u32 { a + b.to_u32() }
+@overflow(wrap) fn minus(a: u32, b: u32) -> u64 { (a - b).to_u64() }
+
+priv fn Peer.new(address: u32, port: u32, own: u32, move data: Vec<u8>, start: u32) -> Peer {
+    Peer {
+        address, port, own, data: move data, got: [], start, next: start, confirmed: start, received: 0, window: 0
+        segment: 1460, room: 64000, scale: 0, slow: false, closed: false, patient: false, stays: false, open: false, called: false, ended: false, they_ended: false, reset: false, same: 0, due: 0
+    }
+}
+
+priv fn Peer.finished(p: Peer) -> bool { p.reset || p.ended && p.they_ended }
+
+/// Sends `size` bytes of its data, from the number `at` on.
+priv fn Peer.send(mut p: Peer, mut g: Guest, flags: u32, at: u32, size: u64, now: u64) needs { Cable } {
+    let options = if flags & SYN != 0 { 8u64 } else { 0 }
+    for i in 34..54 { g.m[i] = 0 }
+    put16(mut g.m, 34, p.own)
+    put16(mut g.m, 36, p.port)
+    put32(mut g.m, 38, at)
+    put32(mut g.m, 42, if flags & ACK != 0 { p.received } else { 0 })
+    put16(mut g.m, 46, ((20 + options) / 4).to_u32() << 12 | flags)
+    let closed = p.slow && now / (60 * MS) % 2 == 0
+    put16(mut g.m, 48, if closed { 0 } else { p.room })
+    if options > 0 {
+        put32(mut g.m, 54, 0x02040000 | p.segment.to_u32())
+        put32(mut g.m, 58, 0x01030300 | p.scale)
+    }
+    if size > 0 {
+        let from = minus(at, p.start) - 1
+        let _ = std.slice.copy_from(mut g.m.slice_mut(54, 54 + size), p.data[from..from + size])
+    }
+    g.packet(6, p.address, 20 + options + size, 16)
+}
+
+/// Sends what it may, and again what nobody has confirmed for a while.
+priv fn Peer.step(mut p: Peer, mut g: Guest, now: u64) needs { Cable } {
+    if p.finished() { return }
+    if !p.open {
+        if now < p.due { return }
+        p.due = now + 100 * MS
+        p.send(mut g, if p.called { SYN | ACK } else { SYN }, p.start, 0, now)
+        return
+    }
+    let closed = p.slow && now / (60 * MS) % 2 == 0
+    // Where nothing gets lost it says nothing, as if this had been lost: then the network has to ask.
+    if p.closed && !closed && g.loses > 0 { p.send(mut g, ACK, p.next, 0, now) }
+    p.closed = closed
+    if p.confirmed != p.next && now >= p.due {
+        p.next = p.confirmed
+        p.due = now + 150 * MS
+    }
+    let end = plus(p.start, 1 + p.data.len())
+    let may = if p.patient { p.window } else { std.num.max(p.window, 1) }
+    for _ in 0..16 {
+        let ahead = minus(p.next, p.confirmed)
+        let left = minus(end, p.next)
+        if ahead >= may || left == 0 || left > p.data.len() { break } // The last is for the end that is on its way.
+        if p.next == p.confirmed { p.due = now + 150 * MS }
+        let size = std.num.min(std.num.min(left, p.segment), may - ahead)
+        // Sent again, a segment need not end where it did.
+        if g.loses > 0 && g.pick(3) == 0 { size = 1 + g.pick(size) }
+        // Some of them begin with bytes that have been sent before.
+        let back = if g.pick(4) == 0 { std.num.min(std.num.min(ahead, 50), p.segment - size) } else { 0 }
+        p.send(mut g, ACK, plus(p.next, 0x100000000 - back), size + back, now)
+        p.next = plus(p.next, size)
+    }
+    if p.next == end && !p.ended && !p.stays && minus(p.next, p.confirmed) <= p.window {
+        if p.next == p.confirmed { p.due = now + 150 * MS }
+        p.send(mut g, FIN | ACK, p.next, 0, now)
+        p.next = plus(p.next, 1)
+    }
+}
+
+/// Takes a segment, which is all of `q`.
+priv fn Peer.take(mut p: Peer, mut g: Guest, q: [u8], now: u64) needs { Cable } {
+    let (flags, at, confirms) = (get16(q, 12) & 63, get32(q, 4), get32(q, 8))
+    if flags & RST != 0 {
+        p.reset = true
+        return
+    }
+    if flags & SYN != 0 {
+        if !p.open && (p.called || confirms == plus(p.start, 1)) {
+            p.received = plus(at, 1)
+            if !p.called { p.open = true }
+        }
+        if p.open {
+            p.window = get16(q, 14).to_u64()
+            if p.next == p.start {
+                p.next = confirms
+                p.confirmed = confirms
+            }
+            p.send(mut g, ACK, p.next, 0, now)
+        }
+        return
+    }
+    let fresh = minus(confirms, p.confirmed)
+    if fresh > 0 && fresh <= p.data.len() + 2 {
+        if p.called && !p.open { p.open = true }
+        p.confirmed = confirms
+        if minus(p.next, confirms) > p.data.len() + 2 { p.next = confirms }
+        p.due = now + 150 * MS
+        p.same = 0
+        if minus(confirms, p.start) == p.data.len() + 2 { p.ended = true }
+    } else if q.len() == 20 && fresh == 0 && p.next != p.confirmed {
+        p.same += 1
+        if p.same == 3 { p.next = p.confirmed }
+    }
+    if !p.open { return }
+    p.window = get16(q, 14).to_u64() << 4
+    if q.len() == 20 && flags & FIN == 0 { return }
+    // Only what fits exactly behind the rest. A slow one takes a part, as it has said that it has no room.
+    let closed = p.slow && now / (60 * MS) % 2 == 0
+    let known = minus(p.received, at)
+    if known <= q.len() - 20 && !p.they_ended && !closed {
+        p.got.push_bytes(q[20 + known..q.len()])
+        p.received = plus(p.received, q.len() - 20 - known)
+        if flags & FIN != 0 {
+            p.received = plus(p.received, 1)
+            p.they_ended = true
+        }
+    }
+    p.send(mut g, ACK, p.next, 0, now)
+}
+
+/// The host's end of a connection. It gives everything back, or sends `data` and keeps what it gets.
+struct Server { socket: i32, echo: bool, data: Vec<u8>, sent: u64, got: Vec<u8>, heard_all: bool, ended: bool, listens_from: u64 }
+
+fn Server.new(socket: i32, echo: bool, move data: Vec<u8>, listens_from: u64) -> Server { Server { socket, echo, data: move data, sent: 0, got: [], heard_all: false, ended: false, listens_from } }
+
+fn Server.step(mut s: Server, mut some: [u8]) needs { net.Host } {
+    if s.ended { return }
+    if !s.heard_all && s.data.len() - s.sent < 100_000 && net.Host.now() >= s.listens_from {
+        let n = net.Host.recv(s.socket, mut some)
+        if n == 0 { s.heard_all = true }
+        if n > 0 && s.echo { s.data.push_bytes(some[0..n.to_u64()]) } else if n > 0 { s.got.push_bytes(some[0..n.to_u64()]) }
+        if n < -1 { s.ended = true }
+    }
+    if s.sent < s.data.len() {
+        let n = net.Host.send(s.socket, s.data[s.sent..std.num.min(s.sent + 100_000, s.data.len())])
+        if n > 0 { s.sent += n.to_u64() }
+    }
+    if s.sent == s.data.len() && (s.heard_all || !s.echo) {
+        if s.heard_all {
+            net.Host.close(s.socket, false)
+            s.ended = true
+        } else { net.Host.finish(s.socket) }
+    }
+}
+
+fn Guest.bytes(mut g: Guest, n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(g.pick(256).to_u8()) }
+    v
+}
+
+/// Runs all connections until they have ended, or for so many seconds. New ones from outside get `answer`.
+priv fn Guest.run(mut g: Guest, mut peers: Vec<Peer>, mut servers: Vec<Server>, listener: i32, seconds: u64, answer: Vec<u8>) -> bool needs { Cable, net.Host, std.sys.Stdio } {
+    let some = Vec.zeroed_u8(65536)
+    let start = net.Host.now()
+    while net.Host.now() < start + seconds * 1000 * MS {
+        for _ in 0..64 {
+            let .Some(p) = g.next(0) else { break }
+            if p.len() < 40 || p[0] != 0x45 || p[9] != 6 { continue }
+            let (from, port, own) = (get32(p, 12), get16(p, 20), get16(p, 22))
+            let now = net.Host.now()
+            let found = false
+            for x in mut peers {
+                if x.address != from || x.port != port || x.own != own { continue }
+                found = true
+                if !x.finished() || get16(p, 32) & RST == 0 { x.take(mut g, p[20..p.len()], now) }
+            }
+            if !found && get16(p, 32) & 63 == SYN {
+                let begin = g.pick(1 << 32).to_u32()
+                let x = Peer.new(from, port, own, answer.clone(), begin)
+                x.called = true
+                x.received = plus(get32(p, 24), 1)
+                peers.push(move x)
+            }
+        }
+        let now = net.Host.now()
+        let left = 0u64
+        for x in mut peers {
+            x.step(mut g, now)
+            if !x.finished() { left += 1 }
+        }
+        let new = net.Host.accept(listener)
+        if new >= 0 { servers.push(Server.new(new, !g.only_hears, [], if g.only_hears { now + 300 * MS } else { 0 })) }
+        for s in mut servers {
+            s.step(mut some)
+            if !s.ended { left += 1 }
+        }
+        if left == 0 && !peers.is_empty() { return true }
+        Cable.wait(MS / 4)
+    }
+    false
+}
+
+/// Asks for an address, and who has it, and for echoes.
+priv fn Guest.small_things(mut g: Guest, udp: i32) needs { Cable, net.Host, std.sys.Stdio } {
+    // DHCP.
+    for i in 34..342 { g.m[i] = 0 }
+    put32(mut g.m, 34, 68 << 16 | 67)
+    put16(mut g.m, 38, 308)
+    put32(mut g.m, 42, 0x01010600)
+    put32(mut g.m, 46, 0x12345678)
+    put32(mut g.m, 278, 0x63825363)
+    put32(mut g.m, 282, 0x350101ff)
+    g.packet(17, 0xffffffff, 308, 6)
+    if g.next(2000) is .Some(p) {
+        let options = p[268..p.len()].to_vec()
+        g.check(get32(p, 28 + 4) == 0x12345678 && get32(p, 28 + 16) == GUEST && options[0] == 53 && options[2] == 2, "DHCP makes another offer")
+        g.check(options[9] == 1 && get32(options, 11) == 0xffffff00 && options[15] == 3 && get32(options, 17) == GATEWAY && options[21] == 6 && get32(options, 23) == NAMES, "DHCP says something else")
+    } else { g.check(false, "no answer from DHCP") }
+    // ARP.
+    let _ = std.slice.copy_from(mut g.m.slice_mut(0, 42), [
+        255, 255, 255, 255, 255, 255, 0x52, 0x54, 0, 0x12, 0x34, 0x56, 8, 6, 0, 1, 8, 0, 6, 4, 0, 1, 0x52, 0x54, 0, 0x12, 0x34, 0x56, 10, 0, 2, 15, 0, 0, 0, 0, 0, 0, 10, 0, 2, 2
+    ])
+    g.send(42)
+    if g.next(2000) is .Some(p) { g.check(get16(p, 6) == 2 && get32(p, 14) == GATEWAY && get32(p, 24) == GUEST && get32(p, 8) == 0x52550a00, "another answer to ARP") } else { g.check(false, "no answer to ARP") }
+    // An echo of the gateway.
+    for i in 34..98 { g.m[i] = (i & 255).to_u8() }
+    put32(mut g.m, 34, 0x08000000)
+    g.packet(1, GATEWAY, 64, 2)
+    if g.next(2000) is .Some(p) { g.check(p.len() == 84 && p[20] == 0 && p[83] == 97 && get32(p, 12) == GATEWAY, "another echo") } else { g.check(false, "no echo") }
+    // The second one is answered at any time while the guest deals with the first answer. Nobody sends that again.
+    let missing = 0u64
+    for _ in 0..3000 {
+        g.packet(1, GATEWAY, 64, 2)
+        let end = net.Host.now() + g.pick(20_000)
+        while net.Host.now() < end {}
+        g.packet(1, GATEWAY, 64, 2)
+        for _ in 0..2 { if missing < 3 && g.next(300).is_none() { missing += 1 } }
+    }
+    g.check(missing == 0, "the guest does not hear of an answer")
+    // UDP, small and large, from two ports.
+    for (own, size) in [(5000u32, 5u64), (5001, 9000), (5000, 1)] {
+        for i in 42..42 + size { g.m[i] = (i % 251).to_u8() }
+        put32(mut g.m, 34, own << 16 | g.ports + ECHO_UDP)
+        put16(mut g.m, 38, (size + 8).to_u32())
+        g.packet(17, GATEWAY, size + 8, 6)
+        for _ in 0..100 {
+            Cable.give_back(udp)
+            Cable.wait(MS)
+        }
+        let right = false
+        if g.next(2000) is .Some(p) {
+            right = p.len() == 28 + size && get16(p, 20) == g.ports + ECHO_UDP && get16(p, 22) == own && get32(p, 12) == GATEWAY
+            for i in 28..p.len() { if p[i].to_u64() != (i + 14) % 251 { right = false } }
+        }
+        g.check(right, "UDP brings something else back")
+    }
+    // A question for the name server, which is this test's own socket for UDP.
+    for i in 42..80 { g.m[i] = (i * 3 & 255).to_u8() }
+    put32(mut g.m, 34, 5003 << 16 | 53)
+    put16(mut g.m, 38, 46)
+    g.packet(17, NAMES, 46, 6)
+    for _ in 0..20 {
+        Cable.give_back(udp)
+        Cable.wait(MS)
+    }
+    if g.next(2000) is .Some(p) { g.check(p.len() == 66 && get32(p, 12) == NAMES && get16(p, 20) == 53 && get16(p, 22) == 5003 && p[28] == 126, "another answer from the name server") } else { g.check(false, "no answer from the name server") }
+    // A guest that does not take what has come. The network must not keep looking whether it does.
+    for _ in 0..400 {
+        put32(mut g.m, 34, 5004 << 16 | g.ports + ECHO_UDP)
+        put16(mut g.m, 38, 9)
+        g.packet(17, GATEWAY, 9, 6)
+        let end = net.Host.now() + MS / 10
+        while net.Host.now() < end { Cable.give_back(udp) }
+    }
+    g.rests()
+    while g.next(50).is_some() {}
+    // Where nobody is: the host says so at the next try.
+    for to in [GATEWAY, 0x7f000001u32, 0x0a00024d] {
+        for _ in 0..2 {
+            put32(mut g.m, 34, 5002 << 16 | g.ports + NOBODY)
+            put16(mut g.m, 38, 8)
+            g.packet(17, to, 8, 6)
+        }
+        if g.next(2000) is .Some(p) { g.check(p[9] == 1 && p[20] == 3 && p[21] == 3 && get32(p, 44) == to && get16(p, 50) == g.ports + NOBODY, "another answer for a port where nobody is") } else { g.check(false, "no answer for a port where nobody is") }
+        while g.next(20).is_some() {}
+    }
+}
+
+/// Whether the network sleeps while the guest does nothing.
+fn Guest.rests(mut g: Guest) needs { Cable, net.Host, std.sys.Stdio } {
+    let (looks, end) = (Cable.looks(), net.Host.now() + 200 * MS)
+    while net.Host.now() < end { Cable.wait(5 * MS) }
+    let more = minus(Cable.looks(), looks)
+    g.check(more < 500, "the network has looked $more times in 200 ms whether there is something to do")
+}
+
+/// Drops all that comes, and all connections that have been opened by accident.
+fn Guest.hangs_up(mut g: Guest, listener: i32, ms: u64) needs { Cable, net.Host, std.sys.Stdio } {
+    while g.next(ms).is_some() {}
+    while true {
+        let new = net.Host.accept(listener)
+        if new < 0 { break }
+        net.Host.close(new, new % 2 == 0)
+    }
+}
+
+/// Frames that make no sense, or nearly make some.
+priv fn Guest.nonsense(mut g: Guest, listener: i32, n: u64) needs { Cable, net.Host, std.sys.Stdio } {
+    for round in 0..n {
+        let size = if g.pick(4) == 0 { g.pick(100) } else { 14 + g.pick(400) }
+        for i in 0..size { g.m[i] = g.pick(256).to_u8() }
+        let kind = [6u32, 17, 1, 6][g.pick(4)]
+        if size >= 74 && g.pick(8) != 0 { // With heads that look right, up to somewhere.
+            // Never an address outside: whatever this sends would really go there.
+            let to = if g.pick(8) == 0 { [0x0a000200u32, LOOPBACK, 0, 0xe0000000][g.pick(4)] | g.pick(256).to_u32() } else { GATEWAY + g.pick(2).to_u32() }
+            if kind == 6 {
+                let ports = (7000 + g.pick(4).to_u32()) << 16 | (g.ports + (if g.pick(2) == 0 { ECHO } else { NOBODY }))
+                let flags = (4 + g.pick(12).to_u32()) << 12 | [SYN, ACK, SYN | ACK, FIN | ACK, RST, 63, 24, ACK][g.pick(8)]
+                put32(mut g.m, 34, ports)
+                put16(mut g.m, 46, flags)
+            } else if kind == 17 {
+                let port = [67u32, 53, g.ports + NOBODY, g.ports + ECHO_UDP][g.pick(4)]
+                put32(mut g.m, 34, 7000 << 16 | port)
+                if g.pick(3) != 0 { put16(mut g.m, 38, (size - 34).to_u32()) }
+                if size > 290 { put32(mut g.m, 278, 0x63825363) }
+                g.m[42] = 1
+            }
+            g.packet(kind, to, size - 34, if kind == 6 { 16 } else if kind == 17 { 6 } else { 2 })
+        } else { g.send(size) }
+        if round % 64 == 0 { g.hangs_up(listener, 0) }
+    }
+    g.hangs_up(listener, 50)
+}
+
+fn Guest.same(mut g: Guest, a: [u8], b: [u8], what: str) needs { std.sys.Stdio } {
+    let right = a.len() == b.len()
+    if right { for i in 0..a.len() { if a[i] != b[i] { right = false } } }
+    g.check(right, "$what: ${a.len()} bytes in place of ${b.len()}, or others")
+}
+
+/// Connections to a server that gives everything back, all at once.
+priv fn Guest.echoes(mut g: Guest, listener: i32, name: str, loses: u64, size: u64, segments: [u64]) needs { Cable, net.Host, std.sys.Stdio } {
+    let (start, lost) = (net.Host.now(), g.lost)
+    g.loses = loses
+    let (peers, servers): (Vec<Peer>, Vec<Server>) = ([], [])
+    for i in 0..segments.len() {
+        let data = g.bytes(if i == 2 { 0 } else if i == 3 { size * 3 } else { size + g.pick(1000) })
+        let begin = if i % 2 == 0 { 0xffffff00 + i.to_u32() } else { g.pick(1 << 32).to_u32() } // Some numbers wrap at once.
+        let p = Peer.new(GATEWAY, g.ports + ECHO, 10000 + (g.pick(20000)).to_u32() * 2 + i.to_u32(), move data, begin)
+        p.segment = segments[i]
+        p.scale = (i % 3).to_u32() * 3
+        p.room = [64000u32, 5000, 32000][i % 3]
+        p.slow = i % 4 == 3
+        p.patient = p.slow && loses == 0
+        peers.push(move p)
+    }
+    let done = g.run(mut peers, mut servers, listener, 20, [])
+    g.loses = 0
+    g.check(done, "$name: not all connections have ended")
+    let bytes = 0u64
+    for i in 0..peers.len() {
+        if peers[i].reset { g.check(false, "$name: connection $i was reset") }
+        let (got, data) = (std.mem.take(mut peers[i].got), std.mem.take(mut peers[i].data))
+        bytes += got.len()
+        g.same(got, data, "$name, connection $i")
+    }
+    let ms = (net.Host.now() - start) / MS
+    std.sys.Stdio.eprintln("$name: ${peers.len()} connections, $bytes bytes each way in $ms ms, ${g.lost - lost} frames lost")
+    while g.next(30).is_some() {}
+}
+
+/// To somebody who does not listen for a while, and says nothing. When there is room again, the guest has to be told.
+priv fn Guest.speaks(mut g: Guest, listener: i32) needs { Cable, net.Host, std.sys.Stdio } {
+    let (peers, servers): (Vec<Peer>, Vec<Server>) = ([Peer.new(GATEWAY, g.ports + ECHO, 9200, g.bytes(16_000_000), 1)], [])
+    peers[0].patient = true
+    peers[0].segment = 65480
+    g.only_hears = true
+    let done = g.run(mut peers, mut servers, listener, 20, [])
+    g.only_hears = false
+    g.check(done && servers.len() == 1, "a connection to somebody who listens late has not ended")
+    if servers.len() == 1 {
+        let (got, data) = (std.mem.take(mut servers[0].got), std.mem.take(mut peers[0].data))
+        g.same(got, data, "to somebody who listens late")
+    }
+}
+
+/// Somebody outside connects to the port that leads to the guest.
+priv fn Guest.is_called(mut g: Guest, listener: i32, loses: u64) needs { Cable, net.Host, std.sys.Stdio } {
+    g.loses = loses
+    let (peers, servers): (Vec<Peer>, Vec<Server>) = ([], [])
+    let (question, answer) = (g.bytes(300_000), g.bytes(400_000))
+    for _ in 0..3 {
+        let socket = -1i32
+        for _ in 0..400 { // The network may not have begun to listen there.
+            socket = net.Host.open(6, LOOPBACK, g.ports + FORWARD, [])
+            Cable.wait(5 * MS)
+            if socket >= 0 && net.Host.outcome(socket) == 0 { break }
+            if socket >= 0 { net.Host.close(socket, true) }
+            socket = -1
+        }
+        g.check(socket >= 0, "nobody listens at the port that leads to the guest")
+        servers.push(Server.new(socket, false, question.clone(), 0))
+    }
+    let done = g.run(mut peers, mut servers, listener, 20, answer)
+    g.loses = 0
+    g.check(done && peers.len() == 3, "calls from outside: not all have come and ended")
+    for i in 0..peers.len() {
+        let got = std.mem.take(mut peers[i].got)
+        g.same(got, question, "what the guest gets from outside")
+    }
+    for i in 0..servers.len() {
+        let got = std.mem.take(mut servers[i].got)
+        g.same(got, answer, "what the guest answers")
+    }
+    while g.next(30).is_some() {}
+}
+
+/// A guest that starts anew does not know of its connections any more, and uses their ports again.
+priv fn Guest.forgets(mut g: Guest, listener: i32) needs { Cable, net.Host, std.sys.Stdio } {
+    let servers: Vec<Server> = []
+    for start in [5000u32, 900_000_000, 3_000_000_000] {
+        let peers: Vec<Peer> = [Peer.new(GATEWAY, g.ports + ECHO, 9100, g.bytes(1000), start)]
+        peers[0].stays = start != 3_000_000_000
+        let done = g.run(mut peers, mut servers, listener, if peers[0].stays { 1 } else { 5 }, [])
+        let (got, data) = (std.mem.take(mut peers[0].got), std.mem.take(mut peers[0].data))
+        g.same(got, data, "a connection from a port that is used again")
+        g.check(done != peers[0].stays, "a connection from a port that is used again has not ended")
+    }
+}
+
+/// A guest that is switched off as soon as all it has sent is confirmed. Somebody on the host takes that later, and somebody else
+/// never takes it.
+priv fn Guest.leaves(mut g: Guest, listener: i32) needs { Cable, net.Host, std.sys.Stdio } {
+    let peers: Vec<Peer> = []
+    let sockets: Vec<i32> = []
+    for i in 0u32..2 {
+        let p = Peer.new(GATEWAY, g.ports + ECHO, 9400 + i, g.bytes(8_000_000), 1)
+        p.patient = true
+        p.segment = 1460
+        peers.push(move p)
+    }
+    let end = net.Host.now() + 700 * MS
+    while net.Host.now() < end { // Until nothing more fits anywhere.
+        let now = net.Host.now()
+        for p in mut peers { p.step(mut g, now) }
+        while g.next(0) is .Some(q) { for p in mut peers { if get16(q, 22) == p.own { p.take(mut g, q[20..q.len()], now) } } }
+        let new = net.Host.accept(listener)
+        if new >= 0 { sockets.push(new) }
+        Cable.wait(MS / 4)
+    }
+    g.check(sockets.len() == 2, "no connections for a guest that is switched off")
+    if g.wrong > 0 { return }
+    Cable.take(0, sockets[0])
+    let start = net.Host.now()
+    Cable.leave()
+    let ms = (net.Host.now() - start) / MS
+    g.check(ms > 1000 && ms < 6000, "the machine waits for $ms ms for somebody who takes nothing")
+    let got = Vec.zeroed_u8(8_000_000)
+    let (size, confirmed) = (Cable.taken(0, mut got), minus(peers[0].confirmed, peers[0].start) - 1)
+    g.check(size >= confirmed && confirmed > 300_000, "$size bytes have arrived, and $confirmed were confirmed")
+    g.same(got[0..size].to_vec(), peers[0].data[0..size].to_vec(), "what was sent before the guest was switched off")
+}
+
+/// Somebody outside connects to the port that leads to the guest, where nobody listens yet.
+priv fn Guest.refuses(mut g: Guest) needs { Cable, net.Host, std.sys.Stdio } {
+    let (refused, piece) = (0u64, Vec.zeroed_u8(100))
+    for _ in 0..200 {
+        let socket = net.Host.open(6, LOOPBACK, g.ports + FORWARD, [])
+        if socket < 0 {
+            Cable.wait(5 * MS) // The network may not have begun to listen there.
+            continue
+        }
+        let (end, ended) = (net.Host.now() + 1000 * MS, false)
+        while !ended && net.Host.now() < end {
+            if g.next(1) is .Some(q) {
+                if q.len() < 40 || q[9] != 6 || get16(q, 32) & 63 != SYN { continue }
+                let p = Peer.new(get32(q, 12), get16(q, 20), get16(q, 22), [], 0)
+                p.received = plus(get32(q, 24), 1)
+                p.send(mut g, RST | ACK, 0, 0, 0)
+            }
+            ended = net.Host.recv(socket, mut piece) != net.LATER
+        }
+        net.Host.close(socket, true)
+        if !ended { break }
+        refused += 1
+        if refused == 20 { break }
+    }
+    g.check(refused == 20, "who calls a guest that does not listen hears of it $refused times of 20")
+}
+
+/// A guest that stops in the middle of a connection. For its time, the clock of this part has to go faster.
+priv fn Guest.falls_silent(mut g: Guest, listener: i32) needs { Cable, net.Host, std.sys.Stdio } {
+    let p = Peer.new(GATEWAY, g.ports + ECHO, 9300, [], 1)
+    let (socket, data) = (-1i32, g.bytes(100_000))
+    let end = net.Host.now() + 10 * net.SECOND
+    while (socket < 0 || !p.open) && net.Host.now() < end {
+        let now = net.Host.now()
+        p.step(mut g, now)
+        if g.next(20) is .Some(q) { p.take(mut g, q[20..q.len()], now) }
+        if socket < 0 { socket = net.Host.accept(listener) }
+    }
+    g.check(socket >= 0 && net.Host.send(socket, data) > 0, "no connection for a guest that falls silent")
+    let (start, piece, ended) = (net.Host.now(), Vec.zeroed_u8(100), false)
+    while !ended && net.Host.now() < start + 200 * net.SECOND {
+        let _ = g.next(500)
+        ended = net.Host.recv(socket, mut piece) != net.LATER
+    }
+    let s = (net.Host.now() - start) / net.SECOND
+    g.check(ended && s >= 100 && s < 150, "the network gives up a guest that has fallen silent after $s s")
+}
+
+/// Connections that cannot be: to a port where nobody listens, and to places where the guest must not get.
+priv fn Guest.refusals(mut g: Guest, listener: i32) needs { Cable, net.Host, std.sys.Stdio } {
+    for (to, port) in [(GATEWAY, NOBODY), (LOOPBACK, ECHO), (0x0a00024du32, ECHO), (0u32, ECHO), (0xe0000001u32, ECHO)] {
+        let (peers, servers): (Vec<Peer>, Vec<Server>) = ([Peer.new(to, g.ports + port, 9000, [], 7)], [])
+        let done = g.run(mut peers, mut servers, listener, 3, [])
+        g.check(done && peers[0].reset, "a connection to $to, port $port is not refused")
+    }
+}
+
+priv fn setting(name: str, other: u64) -> u64 needs { std.sys.Env } { std.num.parse_u64(std.sys.Env.var(name) ?? "") ?? other }
+
+/// The parts, each a process of its own: PART says which, PORT the first of four ports for it, and SEED how the cable loses frames.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let ports = setting("PORT", 40071).to_u32()
+    let part = std.sys.Env.var("PART") ?? ""
+    provide { Cable, net.Host } {
+        let g = Guest { m: Vec.zeroed_u8(1 << 18), random: 88172645463325252 + setting("SEED", 0), loses: 0, lost: 0, wrong: 0, ports, only_hears: false, irqs: 0, refused: false }
+        let (listener, udp) = (net.Host.listen(ports + ECHO), Cable.datagrams(ports + ECHO_UDP))
+        g.check(listener >= 0 && udp >= 0, "the ports of this test are not free")
+        g.check(Cable.plug_in(mut g.m, 0) == 0 && get32(g.m, 0) == 0x52540012, "there is no network: LINUX_NET has to be loopback,${ports + FORWARD}:80")
+        match part {
+            "small" => {
+                g.small_things(udp)
+                g.refusals(listener)
+                g.forgets(listener)
+            }
+            "whole" => {
+                g.echoes(listener, "without losses", 0, 3_000_000, [1460, 65480, 1460, 9000])
+                g.speaks(listener)
+            }
+            "few" => g.echoes(listener, "one frame of 50 lost", 50, 400_000, [1460, 65480, 536, 9000, 1460, 1460, 4000, 1460])
+            "many" => g.echoes(listener, "one frame of 8 lost", 8, 30_000, [1460, 65480, 536, 9000, 1460, 1460])
+            "calls" => {
+                g.refuses()
+                g.is_called(listener, 0)
+                g.is_called(listener, 50)
+            }
+            "nonsense" => {
+                g.nonsense(listener, 200_000)
+                g.echoes(listener, "after nonsense", 0, 300_000, [1460, 65480, 1460])
+            }
+            "sockets" => g.sockets()
+            "silence" => g.falls_silent(listener)
+            "end" => g.leaves(listener)
+            "end of sockets" => g.leaves_sockets()
+            _ => g.check(false, "PART has to be small, whole, few, many, calls, nonsense, sockets, silence, end or end of sockets")
+        }
+        std.sys.Stdio.eprintln(if g.wrong == 0 { "network, $part: all right" } else { "network, $part: ${g.wrong} things are wrong" })
+        if g.wrong == 0 { 0 } else { 1 }
+    }
+}

@@ -8,6 +8,9 @@ fn Tools.build_translator(t: Tools) needs { Machine } fails { Failure } {
     t.build_library("guest", t.at("cpu/plug"), "plug")?
 }
 
+/// The network. Takes seconds as well.
+priv fn Tools.build_network(t: Tools) needs { Machine } fails { Failure } { t.build_library("net", t.at("net/stack"), "net")? }
+
 /// Compiles a package to a library whose runtime has names of its own, so that several fit into one program.
 priv fn Tools.build_library(t: Tools, name: str, dir: str, package: str) needs { Machine } fails { Failure } {
     run(t.blood([
@@ -21,9 +24,10 @@ priv fn Tools.link(t: Tools) needs { Machine } fails { Failure } {
     let words = ["-O2", "-Wall", "-fno-stack-protector", "-I", t.build("kernel"), "-I", t.build("")]
     let arguments: Vec<str> = []
     for w in words { arguments.push(w.clone()) }
-    for file in ["main.c", "tasks.c", "host.c", "snapshot.c", "disk.c", "loader.c"] { arguments.push(t.at("machine/$file")) }
+    for file in ["main.c", "tasks.c", "host.c", "snapshot.c", "disk.c", "net.c", "loader.c"] { arguments.push(t.at("machine/$file")) }
     arguments.push(t.library("kernel"))
     arguments.push(t.library("guest"))
+    arguments.push(t.library("net"))
     if std.os.linux() {
         // Without the compiler's start files: they go through all tables for exceptions, which nothing here throws.
         for a in ["-static", "-no-pie", "-fuse-ld=lld", "-pthread", "-lm", "-nostartfiles"] { arguments.push(a.clone()) }
@@ -59,6 +63,7 @@ priv fn Tools.build_kernel(t: Tools) needs { Machine } fails { Failure } {
 /// The whole machine.
 fn Tools.build_machine(t: Tools) needs { Machine } fails { Failure } {
     t.build_translator()?
+    t.build_network()?
     t.build_kernel()?
     t.link()?
 }

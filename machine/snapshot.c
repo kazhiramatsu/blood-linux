@@ -64,6 +64,7 @@ typedef struct {
     uint64_t until[PHASES]; // Where the pages of each phase end in the list.
     span span[SPANS]; // The pages that a machine writes, each in the first phase that needs it.
     uint64_t disks[16][2]; // As disk.c tells them apart.
+    uint64_t network[2]; // As net.c tells it.
     uint64_t stacks, stacks_size, stacks_from; // How many stacks there are, or 0; how much memory for them, and where that is.
     int64_t stack[STACKS][3];
 } head;
@@ -88,6 +89,8 @@ uint64_t wasm2blood_stack_end(int64_t stack);
 _Noreturn void wasm2blood_stacks_go(int64_t (*at)[3], int n, uint64_t size);
 void wasm2blood_aside(void (*then)(void)), wasm2blood_run(void (*first)(void));
 void wasm2blood_disks(int kept), wasm2blood_disks_known(uint64_t known[16][2]);
+void wasm2blood_net_known(uint64_t known[2]);
+int wasm2blood_net_again(const uint64_t known[2]);
 // Where a machine has its memory that goes on from a snapshot. Its stacks refer to these addresses.
 #define MEMORY 0x3000000000u
 
@@ -230,6 +233,7 @@ static uint64_t put_memory(int f, const uint8_t *m, size_t len, const void *g, c
     memcpy(h->build, build(), sizeof h->build);
     h->length = len;
     wasm2blood_disks_known(h->disks);
+    wasm2blood_net_known(h->network);
     h->clock = now() - wasm2blood_start;
     memcpy(h->globals, g, GLOBALS);
     static uint8_t part[PART];
@@ -570,6 +574,7 @@ void wasm2blood_restore(void) {
     uint64_t disks[16][2];
     wasm2blood_disks_known(disks);
     if (memcmp(h->disks, disks, sizeof disks)) { fprintf(stderr, "snapshot: %s was made with other disks, or they have changed\n", path); exit(5); }
+    if (!wasm2blood_net_again(h->network)) { fprintf(stderr, "snapshot: %s was made with%s a network and with%s AF_VSOCK\n", path, h->network[0] & 1 ? "" : "out", h->network[0] & 2 ? "" : "out"); exit(5); }
     uint8_t *m = mmap((void *)MEMORY, h->length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (m == MAP_FAILED) fail("memory");
     if (h->stacks) {

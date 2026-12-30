@@ -1,0 +1,410 @@
+namespace net
+
+// Connections. The guest's end of each is here; what it sends goes on through a socket of the host, and the other way round.
+
+const FIN: u32 = 1
+const SYN: u32 = 2
+const RST: u32 = 4
+const PSH: u32 = 8
+const ACK: u32 = 16
+
+/// How much waits here at most, in each direction.
+const BUFFER: u64 = 262144
+/// Our windows are in units of 1 << SCALE.
+const SCALE: u32 = 4
+const CONNECTIONS: u64 = 1024
+/// The most data in one segment.
+const SEGMENT: u64 = 65480
+const SECOND: u64 = 1_000_000_000
+const FIRST_WAIT: u64 = 200_000_000
+const LONGEST_WAIT: u64 = 5_000_000_000
+
+/// Bytes on their way, in a ring.
+struct Queue { bytes: Vec<u8>, from: u64, size: u64 }
+
+fn Queue.new() -> Queue { Queue { bytes: Vec.zeroed_u8(BUFFER), from: 0, size: 0 } }
+fn Queue.put(mut q: Queue, p: [u8]) {
+    let at = (q.from + q.size) % BUFFER
+    let first = std.num.min(p.len(), BUFFER - at)
+    q.bytes.copy_from_slice(at, p, 0, first)
+    q.bytes.copy_from_slice(0, p, first, p.len() - first)
+    q.size += p.len()
+}
+/// Copies `size` bytes to `f`, those behind the first `skip`.
+priv fn Queue.show(q: Queue, skip: u64, mut f: [u8], to: u64, size: u64) {
+    let at = (q.from + skip) % BUFFER
+    let first = std.num.min(size, BUFFER - at)
+    copy(mut f, to, q.bytes[at..at + first])
+    copy(mut f, to + first, q.bytes[0..size - first])
+}
+fn Queue.drop(mut q: Queue, size: u64) {
+    q.from = (q.from + size) % BUFFER
+    q.size -= size
+}
+
+@derive(Copy, Eq)
+enum State {
+    /// The place in the list is free.
+    Free
+    /// The host connects.
+    Connecting
+    /// It has, and the guest has been told.
+    Answered
+    /// Somebody outside wants to reach the guest, which has been asked.
+    Calling
+    Open
+}
+
+/// Numbers of bytes begin anywhere and wrap, so only their differences mean something.
+struct Connection {
+    state: State
+    socket: i32
+    /// The other end, as the guest knows it.
+    address: u32
+    port: u32
+    guest_port: u32
+    /// The number of the byte that comes next from the guest, and up to where it has been told that it may send.
+    received: u32
+    allowed: u32
+    /// Up to where the guest has confirmed what it got, the number of what it gets next, and the highest that it ever got.
+    confirmed: u32
+    sent: u32
+    most: u32
+    /// What the guest has room for, the unit of that, and its largest segment.
+    window: u32
+    scale: u32
+    largest: u64
+    /// Whether both sides have such units.
+    scales: bool
+    guest_ended: bool
+    /// The host's socket knows that the guest has ended.
+    passed_on: bool
+    host_ended: bool
+    /// The guest knows that the host has ended.
+    over: bool
+    /// The guest waits for a confirmation.
+    owes: bool
+    /// How often the guest has confirmed the same, and up to where what was lost has been sent again.
+    same: u32
+    again: u32
+    up: Queue
+    down: Queue
+    /// When to send again, how long to wait then, and when the guest last got on.
+    due: u64
+    wait: u64
+    since: u64
+}
+
+/// Whether `a` comes after `b`.
+@overflow(wrap) @inline
+priv fn after(a: u32, b: u32) -> bool { (a - b).to_i32() > 0 }
+@overflow(wrap) @inline
+priv fn plus(a: u32, b: u64) -> u32 { a + b.to_u32() }
+@overflow(wrap) @inline
+fn minus(a: u32, b: u32) -> u64 { (a - b).to_u64() }
+
+fn Connection.new(state: State, socket: i32, address: u32, port: u32, guest_port: u32) -> Connection needs { Host } {
+    let start = Host.random()
+    Connection {
+        state, socket, address, port, guest_port
+        received: 0, allowed: 0, confirmed: start, sent: start, most: start
+        window: 0, scale: 0, largest: 536, scales: true
+        guest_ended: false, passed_on: false, host_ended: false, over: false, owes: false
+        same: 0, again: start
+        up: Queue.new(), down: Queue.new()
+        due: 0, wait: FIRST_WAIT, since: Host.now()
+    }
+}
+
+/// Frees the place and closes the socket. `at_once`: as something went wrong at the guest's end.
+fn Connection.forget(mut c: Connection, at_once: bool) needs { Host } {
+    Host.close(c.socket, at_once)
+    c.state = .Free
+    c.socket = -1
+    c.up = Queue { bytes: Vec.new(), from: 0, size: 0 }
+    c.down = Queue { bytes: Vec.new(), from: 0, size: 0 }
+}
+
+/// Sends a segment that belongs to no connection.
+priv fn lone_segment(mut f: [u8], address: u32, port: u32, guest_port: u32, flags: u32, number: u32, next: u32) needs { Host } {
+    segment_head(mut f, port, guest_port, flags, number, next, 0, 0)
+    heads(mut f, TCP, address, TCP_HEAD, 16)
+    let _ = Host.give(f[0..DATA + TCP_HEAD])
+}
+
+priv fn segment_head(mut f: [u8], port: u32, guest_port: u32, flags: u32, number: u32, next: u32, window: u32, options: u64) {
+    put16(mut f, DATA, port)
+    put16(mut f, DATA + 2, guest_port)
+    put32(mut f, DATA + 4, number)
+    put32(mut f, DATA + 8, if flags & ACK != 0 { next } else { 0 })
+    put16(mut f, DATA + 12, ((TCP_HEAD + options) / 4).to_u32() << 12 | flags)
+    put16(mut f, DATA + 14, window)
+    put32(mut f, DATA + 16, 0)
+}
+
+/// Sends a segment with `size` bytes of what waits for the guest, those behind the first `skip`. False if there is no room for it.
+priv fn Connection.segment(mut c: Connection, mut f: [u8], flags: u32, number: u32, skip: u64, size: u64) -> bool needs { Host } {
+    if !Host.room() { return false }
+    let options = if flags & SYN == 0 { 0u64 } else if c.scales { 8 } else { 4 }
+    let unit = if c.scales && flags & SYN == 0 { SCALE } else { 0 }
+    let window = std.num.min((BUFFER - c.up.size) >> unit.to_u64(), 65535).to_u32()
+    segment_head(mut f, c.port, c.guest_port, flags, number, c.received, window, options)
+    let at = DATA + TCP_HEAD
+    if options > 0 {
+        copy(mut f, at, [2, 4, (SEGMENT >> 8).to_u8(), (SEGMENT & 255).to_u8()])
+        if options > 4 { copy(mut f, at + 4, [1, 3, 3, SCALE.to_u8()]) }
+    }
+    c.down.show(skip, mut f, at + options, size)
+    let all = TCP_HEAD + options + size
+    heads(mut f, TCP, c.address, all, 16)
+    if !Host.give(f[0..DATA + all]) { return false }
+    if flags & ACK != 0 {
+        c.owes = false
+        c.allowed = plus(c.received, window.to_u64() << unit.to_u64())
+    }
+    true
+}
+
+/// Ends it for the guest, as if the other end had.
+priv fn Connection.refuse(mut c: Connection, mut f: [u8]) needs { Host } {
+    lone_segment(mut f, c.address, c.port, c.guest_port, RST | ACK, c.most, c.received) // The guest does not listen to one from before `most`.
+    c.forget(false)
+}
+
+/// What the first segment from the guest says about its end.
+fn Connection.options(mut c: Connection, q: [u8], head: u64) {
+    let (at, scales) = (TCP_HEAD, false)
+    while at < head && q[at] != 0 {
+        if q[at] == 1 {
+            at += 1
+            continue
+        }
+        if at + 1 >= head || q[at + 1] < 2 || at + q[at + 1].to_u64() > head { break }
+        if q[at] == 2 && q[at + 1] == 4 { c.largest = get16(q, at + 2).to_u64() }
+        if q[at] == 3 && q[at + 1] == 3 {
+            scales = true
+            c.scale = std.num.min(q[at + 2].to_u32(), 14)
+        }
+        at += q[at + 1].to_u64()
+    }
+    c.largest = std.num.clamp(c.largest, 64, SEGMENT)
+    if !scales {
+        c.scales = false
+        c.scale = 0
+    }
+}
+
+priv fn Connection.expect(mut c: Connection) needs { Host } { c.due = Host.now() + c.wait }
+
+/// Whether something that was sent, or could be, waits for the guest.
+fn Connection.waits(c: Connection) -> bool {
+    match c.state {
+        .Free | .Connecting => false
+        .Answered | .Calling => true
+        .Open => c.most != c.confirmed || c.down.size > 0 && c.window == 0
+    }
+}
+
+/// Sends the first segment, for the first time or again.
+fn Connection.greet(mut c: Connection, mut f: [u8]) needs { Host } {
+    if c.segment(mut f, if c.state == .Calling { SYN } else { SYN | ACK }, c.confirmed, 0, 0) {
+        c.sent = plus(c.confirmed, 1)
+        c.most = c.sent
+    }
+    c.expect()
+}
+
+/// Notes that everything up to `sent` is on its way.
+priv fn Connection.went(mut c: Connection, size: u64) needs { Host } {
+    if c.sent == c.confirmed {
+        if c.most == c.confirmed { c.since = Host.now() } // Not again for what is sent again, or it would never give up.
+        c.expect()
+    }
+    c.sent = plus(c.sent, size)
+    if after(c.sent, c.most) { c.most = c.sent }
+}
+
+/// Sends what the guest may get now, and a confirmation if it waits for one and nothing else brought it.
+fn Connection.send_more(mut c: Connection, mut f: [u8]) needs { Host } {
+    if c.state != .Open { return }
+    while minus(c.sent, c.confirmed) < c.down.size {
+        let ahead = minus(c.sent, c.confirmed)
+        let left = c.down.size - ahead
+        let window = c.window.to_u64()
+        let size = std.num.min(std.num.min(left, c.largest), if window > ahead { window - ahead } else { 0 })
+        // Not a small part, if there is more and the window will open when what is on its way arrives.
+        if size == 0 || size < left && size < c.largest && ahead > 0 { break }
+        let number = c.sent
+        if !c.segment(mut f, if size == left { ACK | PSH } else { ACK }, number, ahead, size) { return }
+        c.went(size)
+    }
+    if c.host_ended && !c.over && minus(c.sent, c.confirmed) == c.down.size {
+        let number = c.sent
+        if !c.segment(mut f, FIN | ACK, number, 0, 0) { return }
+        c.went(1)
+    }
+    if c.owes {
+        let number = c.sent
+        let _ = c.segment(mut f, ACK, number, 0, 0)
+    }
+}
+
+/// Gives the host what the guest has sent.
+fn Connection.send_up(mut c: Connection, mut f: [u8]) needs { Host } {
+    if c.state != .Open { return }
+    while c.up.size > 0 {
+        let size = std.num.min(c.up.size, BUFFER - c.up.from)
+        let sent = Host.send(c.socket, c.up.bytes[c.up.from..c.up.from + size])
+        if sent == LATER { break }
+        if sent < 0 {
+            c.refuse(mut f)
+            return
+        }
+        c.up.drop(sent.to_u64())
+    }
+    // The guest has had to stop, or would have to soon, and may go on.
+    let may = minus(c.allowed, c.received)
+    if may < BUFFER / 2 && BUFFER - c.up.size >= may + BUFFER / 4 { c.owes = true }
+    if c.guest_ended && c.up.size == 0 && !c.passed_on {
+        Host.finish(c.socket)
+        c.passed_on = true
+    }
+}
+
+/// Gets from the host what there is room for.
+fn Connection.get_down(mut c: Connection, mut f: [u8]) needs { Host } {
+    if c.state != .Open { return }
+    while !c.host_ended && c.down.size < BUFFER {
+        let at = (c.down.from + c.down.size) % BUFFER
+        let size = std.num.min(BUFFER - c.down.size, BUFFER - at)
+        let got = Host.recv(c.socket, mut c.down.bytes.slice_mut(at, at + size))
+        if got == LATER { break }
+        if got < 0 {
+            c.refuse(mut f)
+            return
+        }
+        if got == 0 { c.host_ended = true }
+        c.down.size += got.to_u64()
+    }
+}
+
+/// The host has connected, or cannot.
+fn Connection.connected(mut c: Connection, mut f: [u8]) needs { Host } {
+    let outcome = Host.outcome(c.socket)
+    if outcome == 0 {
+        c.state = .Answered
+        c.greet(mut f)
+    } else if outcome == UNREACHABLE {
+        undelivered(mut f, sent_by_guest(TCP, c.address, c.port, c.guest_port, plus(c.received, 0xffffffff)), HOST_OUT_OF_REACH)
+        c.forget(false)
+    } else {
+        c.refuse(mut f)
+    }
+}
+
+/// The guest confirms what it has got up to `number`. False if that makes no sense.
+priv fn Connection.confirm(mut c: Connection, number: u32, window: u32, empty: bool) -> bool needs { Host } {
+    let fresh = minus(number, c.confirmed)
+    if fresh > minus(c.most, c.confirmed) { return false }
+    if fresh > 0 {
+        if c.state == .Answered {
+            c.state = .Open
+            fresh -= 1
+        }
+        let data = std.num.min(fresh, c.down.size)
+        c.down.drop(data)
+        if fresh > data { c.over = true }
+        c.confirmed = number
+        if after(number, c.sent) { c.sent = number }
+        c.same = 0
+        c.wait = FIRST_WAIT
+        c.since = Host.now()
+        c.expect()
+    } else if empty && window == c.window && c.most != c.confirmed {
+        c.same += 1
+        // The third time, so something was lost. Once for all that was on its way then.
+        if c.same == 3 && !after(c.again, c.confirmed) {
+            c.again = c.most
+            c.sent = c.confirmed
+        }
+    }
+    if window == 0 { c.since = Host.now() } // It is there, but has no room.
+    c.window = window
+    true
+}
+
+/// A segment from the guest that belongs to this connection. `q` is all of it, with a head of `head` bytes.
+fn Connection.arrived(mut c: Connection, mut f: [u8], q: [u8], head: u64) needs { Host } {
+    let (flags, number, confirms) = (get16(q, 12) & 63, get32(q, 4), get32(q, 8))
+    let data = q[head..q.len()]
+    if flags & RST != 0 {
+        if if c.state == .Calling { confirms == c.sent } else { minus(number, c.received) < BUFFER } { c.forget(true) }
+        return
+    }
+    if c.state == .Connecting { return }
+    if c.state == .Calling {
+        if flags & (SYN | ACK) != SYN | ACK || confirms != c.sent { return }
+        c.received = plus(number, 1)
+        c.options(q, head)
+        c.window = get16(q, 14) // Not in larger units yet.
+        c.confirmed = confirms
+        c.again = confirms
+        c.state = .Open
+        c.wait = FIRST_WAIT
+        c.owes = true
+        c.get_down(mut f)
+        return
+    }
+    if flags & SYN != 0 {
+        if c.state == .Answered { c.greet(mut f) }
+        return
+    }
+    if flags & ACK == 0 { return }
+    if !c.confirm(confirms, get16(q, 14) << c.scale, data.is_empty() && flags & FIN == 0) {
+        c.owes = true
+        return
+    }
+    if c.state != .Open { return }
+    if !data.is_empty() || flags & FIN != 0 {
+        c.owes = true
+        // How much of it is here already. A very large number: something in front of it is missing.
+        let known = minus(c.received, number)
+        if known <= data.len() && !c.guest_ended {
+            let size = std.num.min(data.len() - known, BUFFER - c.up.size)
+            c.up.put(data[known..known + size])
+            c.received = plus(c.received, size)
+            if flags & FIN != 0 && known + size == data.len() {
+                c.received = plus(c.received, 1)
+                c.guest_ended = true
+            }
+        }
+    }
+    c.send_up(mut f)
+    c.get_down(mut f)
+}
+
+/// Sends again what is late, or gives up.
+fn Connection.late(mut c: Connection, mut f: [u8], now: u64) needs { Host } {
+    if !c.waits() || now < c.due { return }
+    if now > c.since + (if c.state == .Open { 120 * SECOND } else { 15 * SECOND }) {
+        c.forget(true)
+        return
+    }
+    c.wait = std.num.min(c.wait * 2, LONGEST_WAIT)
+    if c.state != .Open {
+        c.greet(mut f)
+        return
+    }
+    c.expect()
+    c.sent = c.confirmed
+    if c.window == 0 && c.down.size > 0 { // One byte more than it has room for, to hear whether it has some now.
+        let number = c.sent
+        if c.segment(mut f, ACK, number, 0, 1) {
+            c.sent = plus(c.sent, 1)
+            if after(c.sent, c.most) { c.most = c.sent }
+        }
+    }
+}
+
+/// Both sides have ended, and know it.
+fn Connection.finished(c: Connection) -> bool { c.state == .Open && c.passed_on && c.over && !c.owes }

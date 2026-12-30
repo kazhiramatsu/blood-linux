@@ -43,6 +43,8 @@ The machine is `target/machine/blood-linux`. `poweroff -f` ends it, and `echo o 
 | `LINUX_INITRD` | the initramfs, `target/machine/initrd` |
 | `LINUX_CMDLINE` | the kernel's command line, `console=hvc0 rdinit=/init norandmaps`. As in unkernel, programs get the same addresses every time, and find the code again that was translated for earlier ones; `kw.aslr=1` in place of `norandmaps` gives them random ones |
 | `LINUX_DISKS` | files for the guest's disks `/dev/wda`, `/dev/wdb` and so on, with `:` between them. The guest can only read a disk with `,ro` behind its name. A snapshot can only have disks of that kind, and goes on with the same ones |
+| `LINUX_NET` | gives the guest a network, `eth0`. A list with `,` between its words: `on` lets it reach other hosts, `loopback` also what listens at 127.0.0.1 on this one, and `8080:80` leads who connects to port 8080 of 127.0.0.1 to port 80 of the guest |
+| `LINUX_VSOCK` | gives the guest `AF_VSOCK`, with Unix sockets on the host that are named as in Firecracker. With `/tmp/vm`, a program in the guest that connects to port 52 of the host reaches `/tmp/vm_52`. Who connects to `/tmp/vm` and writes the line `CONNECT 80` reaches port 80 in the guest, and reads a line with `OK` first |
 | `LINUX_JIT` | `0`: interpret the guest's code instead of translating it |
 | `LINUX_CODE` | file for the translated code of machines that boot: the first one writes it when it ends, later ones use it |
 | `LINUX_SAVE` | keep the machine in this file once its console input has ended and it has nothing left to do |
@@ -74,7 +76,7 @@ Three machines work on each new snapshot before it is ready:
 ## How it works
 
 1. **The kernel** (`harness/blood/kernel.blood`): takes unkernel's Wasm module, gives it a memory of its own, translates it with wasm2blood and connects it to the host.
-2. **The host** (`machine/`): what the kernel asks of the outside. A console, clocks, random numbers, a stack for each task, and snapshots.
+2. **The host** (`machine/`): what the kernel asks of the outside. A console, disks, clocks, random numbers, a stack for each task, and snapshots.
 3. **The guest's processor** (`cpu/guest/`): programs in the machine are ordinary arm64 programs for Linux. unkernel has an emulator for them, which was the slowest part by far. blood-linux translates their code while it runs.
 
 ### The guest's processor
@@ -91,11 +93,21 @@ An x86-64 host has another translator for the instructions themselves (`cpu/gues
 
 Mistakes here show up as random crashes in the guest, so `cpu/test` compares translated code with the processor itself: each instruction, random sequences, compiled C functions, and whole BusyBox programs whose pages move while they run. An x86-64 processor cannot say what is right, so there the tests compare with what one on ARM has written down.
 
+### The network and AF_VSOCK
+
+The guest is alone in a network of its own, 10.0.2.0/24, with the same addresses as in unkernel: it is 10.0.2.15, the gateway 10.0.2.2, the name server 10.0.2.3. It takes no rights on the host and no settings there. `net/stack`, in Blood, answers ARP and DHCP, and makes a socket of the host for every TCP connection, UDP port and echo that the guest begins. The name server is the host's own.
+
+It runs in a thread of its own, which exists only with `LINUX_NET`. TCP ends there: what the guest sends is confirmed once it is in memory here, and goes on through the host's own TCP. So when the guest is switched off, the machine passes on what is left before it ends, and gives up only if the host takes nothing for two seconds. The guest cannot reach what this host offers only to itself unless `loopback` allows it. Parts of larger IP packets are dropped, and there is no IPv6.
+
+`./harness.sh network` tests it without a kernel, against a small TCP written for that, over a cable that loses one frame in 8 or 50, and with 200,000 frames that make no sense.
+
+`AF_VSOCK` works without a network, in the same thread (`net/stack/vsock.blood`). Streams do not go on after a start from a snapshot; the guest sees them end.
+
 ## What works
 
 - **Hosts**: Linux on ARM and on x86-64. The translator of the guest's code also passes its tests on macOS on ARM, but the whole machine has not been tried there. On x86-64 processors without AVX2, BMI2 or FMA the guest's code is interpreted.
-- **The guest**: one processor, a console, disks, an initramfs with BusyBox, and 256 MB of memory.
-- **Missing**: network, more than one processor, x86-64 programs. unkernel and go-linux have all of these.
+- **The guest**: one processor, a console, disks, a network, `AF_VSOCK`, an initramfs with BusyBox, and 256 MB of memory.
+- **Missing**: more than one processor, x86-64 programs. unkernel and go-linux have all of these.
 
 ## Development
 
@@ -110,6 +122,8 @@ Beyond that, a machine should start almost like a process: within 2.5 times the 
 ```sh
 ./harness.sh check            # types, lints, and the guest's processor against the host's; x86-64 needs --notes
 ./harness.sh translator       # build only the translator of the guest's code (seconds)
+./harness.sh network          # test the network without a kernel (seconds)
+./harness.sh boots            # boot many times, try disks, network and snapshots, measure nothing
 ./harness.sh measure          # measure and judge the KPIs, draw the charts
 ./harness.sh definitions      # how each KPI is measured
 ./harness.sh profile starts   # where the time of a start goes; also `order` or the name of a workload

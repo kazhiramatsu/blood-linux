@@ -15,7 +15,8 @@ int wasm2blood_timing(void);
 uint64_t wasm2blood_now(void);
 void wasm2blood_guest_begin(uint8_t *m);
 extern int wasm2blood_watching;
-void wasm2blood_called(uint64_t call), wasm2blood_flush_output(void);
+void wasm2blood_called(uint64_t call), wasm2blood_flush_output(void), wasm2blood_net_interrupts(uint32_t *word);
+int wasm2blood_net(void);
 static run_t *run;
 static int (*flush)(uint64_t from, uint64_t to);
 static uint64_t (*save)(int f, uint64_t at);
@@ -42,10 +43,12 @@ static void plug(void) {
     memory = (void (*)(void **, uint64_t *))table[6];
 }
 uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
+    static uint32_t *word; // The kernel's interrupts, if the machine has a network.
     if (!began) {
         wasm2blood_stamp("guest");
         wasm2blood_guest_begin(m);
         wasm2blood_irq_word = *(uint64_t *)(m + cpu + 16);
+        if (wasm2blood_irq_word && wasm2blood_net()) wasm2blood_net_interrupts(word = (uint32_t *)(m + wasm2blood_irq_word));
         wasm2blood_processor = cpu;
         // With those of another process, most programs would only fail to find a page, and the kernel would put it right without a
         // word. But one at the same addresses would read and write what is not its own.
@@ -54,10 +57,11 @@ uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint
         began = 1;
     }
     wasm2blood_flush_output();
-    if (!wasm2blood_timing() && !wasm2blood_watching) return run(m, mn, g, cpu, regs);
+    if (!wasm2blood_timing() && !wasm2blood_watching && !word) return run(m, mn, g, cpu, regs);
     // Why the guest's program stopped, and its registers x8 and x0 to x2: which system call it makes.
     uint64_t since = wasm2blood_timing() ? wasm2blood_now() : 0, *x = (uint64_t *)(m + regs);
     uint32_t why = run(m, mn, g, cpu, regs);
+    if (word) wasm2blood_net_interrupts(word);
     if (wasm2blood_watching && why == 1) wasm2blood_called(x[8]);
     if (!wasm2blood_timing()) return why;
     char text[41];

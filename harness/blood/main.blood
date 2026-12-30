@@ -6,6 +6,8 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   setup                            download the pinned wasm2blood and unkernel into .tools
   build                            translate the kernel and build the machine into target/machine
   translator                       build only the translator of the guest's code
+  network                          test the network, without a kernel
+  boots                            boot the machine many times, and try its disks, its network and its snapshots
   run                              boot to a shell on this terminal
   check [--notes DIR]              types, lints, and the guest's processor against the host's. On ARM, DIR gets what the
                                    processor did, and on another host it has to hold that
@@ -55,6 +57,12 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { F
         }
         "translate" => t.translate()?
         "translator" => t.build_translator()?
+        "network" => return verdict(t.network()?)
+        "boots" => {
+            t.require()?
+            t.build_machine()?
+            return verdict(t.try_out()?)
+        }
         "run" => {
             t.require()?
             t.build_machine()?

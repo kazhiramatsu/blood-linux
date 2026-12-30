@@ -1,0 +1,360 @@
+/// Sockets between the guest and the host that need no network: AF_VSOCK, where the guest has the number 3 and the host 2. On the
+/// host they are Unix sockets, named as Firecracker names them. When the guest connects to port 52, that goes on to the socket at
+/// `LINUX_VSOCK` with `_52` behind it. Who connects to `LINUX_VSOCK` itself says `CONNECT 52` in a line, and hears `OK` and a number
+/// in another one as soon as somebody in the guest has accepted.
+namespace net
+
+const HOST_ID: u64 = 2
+const GUEST_ID: u64 = 3
+/// The size of a packet's head, and of the largest packet.
+const VSOCK_HEAD: u64 = 44
+const VSOCK_PACKET: u64 = 65580
+
+// What a packet is.
+const REQUEST: u32 = 1
+const RESPONSE: u32 = 2
+const RESET: u32 = 3
+const SHUTDOWN: u32 = 4
+const TRANSFER: u32 = 5
+const CREDIT: u32 = 6
+const CREDIT_WANTED: u32 = 7
+// The flags of SHUTDOWN: whoever sends it takes or sends nothing more.
+const DEAF: u32 = 1
+const SILENT: u32 = 2
+
+const STREAMS: u64 = 1024
+/// How long somebody may take to say which port, or the guest to answer.
+const PATIENCE: u64 = 10_000_000_000
+
+@derive(Copy, Eq)
+enum Phase {
+    Free
+    /// Somebody on the host has connected, but not said yet to which port.
+    Greeting
+    /// The guest has been asked.
+    Asked
+    Open
+    /// The guest is done with it, but the host has not taken all that it had sent.
+    Leaving
+}
+
+/// Numbers of bytes wrap, so only their differences mean something.
+struct Stream {
+    phase: Phase
+    socket: i32
+    host_port: u32
+    guest_port: u32
+    /// What the host has said so far, while it greets.
+    line: str
+    since: u64
+    /// From the guest, on its way to the host.
+    up: Queue
+    /// How many bytes of the guest's have gone on, and how many it knows of.
+    passed: u32
+    told: u32
+    /// How many the guest got, how many of them its program has taken, and how many may wait there.
+    sent: u32
+    taken: u32
+    space: u32
+    guest_deaf: bool
+    guest_silent: bool
+    host_deaf: bool
+    host_silent: bool
+    /// The host's socket knows that the guest sends nothing more.
+    passed_on: bool
+    /// The guest waits for a packet of this kind, or 0.
+    owes: u32
+    /// It has to hear that the host has become deaf or silent.
+    owes_end: bool
+}
+
+priv fn Stream.new(phase: Phase, socket: i32, host_port: u32, guest_port: u32) -> Stream needs { Host } {
+    Stream {
+        phase, socket, host_port, guest_port, line: "", since: Host.now(), up: Queue.new(), passed: 0, told: 0, sent: 0, taken: 0, space: 0
+        guest_deaf: false, guest_silent: false, host_deaf: false, host_silent: false, passed_on: false, owes: 0, owes_end: false
+    }
+}
+
+struct Vsock {
+    on: bool
+    path: str
+    listener: i32
+    streams: Vec<Stream>
+    /// Ports of the host and the guest between which there is nothing, and the guest has to hear it.
+    resets: Vec<(u32, u32)>
+    out: Vec<u8>
+    next_port: u32
+}
+
+fn Vsock.new() -> Vsock needs { Host } {
+    let text = Vec.zeroed_u8(256)
+    let size = Host.vsock(mut text)
+    let v = Vsock { on: size > 0, path: std.text.from_utf8_lossy(text[0..size]), listener: -1, streams: [], resets: [], out: [], next_port: 1 << 30 }
+    if v.on {
+        v.out = Vec.zeroed_u8(VSOCK_PACKET)
+        v.listener = Host.listen_at(std.bytes.of_str(v.path))
+        if v.listener < 0 { Host.refuse(std.bytes.of_str("there cannot be a socket at \"${v.path}\"")) }
+    }
+    v
+}
+
+/// Gives the guest a packet whose data, if any, is in `out` already. False: there is no room.
+priv fn packet(mut out: [u8], kind: u32, flags: u32, host_port: u32, guest_port: u32, size: u64, passed: u32) -> bool needs { Host } {
+    std.bytes.store_u64_le_slice(mut out, 0, HOST_ID)
+    std.bytes.store_u64_le_slice(mut out, 8, GUEST_ID)
+    std.bytes.store_u32_le_slice(mut out, 16, host_port)
+    std.bytes.store_u32_le_slice(mut out, 20, guest_port)
+    std.bytes.store_u32_le_slice(mut out, 24, size.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 28, 1 | kind << 16) // A stream.
+    std.bytes.store_u32_le_slice(mut out, 32, flags)
+    std.bytes.store_u32_le_slice(mut out, 36, BUFFER.to_u32())
+    std.bytes.store_u32_le_slice(mut out, 40, passed)
+    Host.give_packet(out[0..VSOCK_HEAD + size])
+}
+
+/// Says something to the guest about a stream. False: later.
+priv fn Stream.say(mut s: Stream, mut out: [u8], kind: u32, flags: u32) -> bool needs { Host } {
+    if !packet(mut out, kind, flags, s.host_port, s.guest_port, 0, s.passed) { return false }
+    s.told = s.passed
+    true
+}
+
+/// How much more the guest has room for.
+priv fn Stream.credit(s: Stream) -> u64 {
+    let there = minus(s.sent, s.taken)
+    if there < s.space.to_u64() { s.space.to_u64() - there } else { 0 }
+}
+
+/// Ends a stream here and for the host. The guest hears it unless it was the one to say so.
+priv fn Vsock.end(mut v: Vsock, i: u64, tell: bool, at_once: bool) needs { Host } {
+    if tell { v.reset(v.streams[i].host_port, v.streams[i].guest_port) }
+    Host.close(v.streams[i].socket, at_once)
+    v.streams[i].phase = .Free
+    v.streams[i].up = Queue { bytes: [], from: 0, size: 0 }
+}
+
+/// A guest that asks for thousands of streams and never reads the answers gets no more than this many of them.
+priv fn Vsock.reset(mut v: Vsock, host_port: u32, guest_port: u32) { if v.resets.len() < STREAMS { v.resets.push((host_port, guest_port)) } }
+
+priv fn Vsock.place(mut v: Vsock, move s: Stream) -> bool {
+    for i in 0..v.streams.len() {
+        if v.streams[i].phase == .Free {
+            v.streams[i] = move s
+            return true
+        }
+    }
+    if v.streams.len() == STREAMS { return false }
+    v.streams.push(move s)
+    true
+}
+
+priv fn Vsock.find(v: Vsock, host_port: u32, guest_port: u32) -> Option<u64> {
+    for i in 0..v.streams.len() {
+        let s = v.streams[i]
+        if (s.phase == .Asked || s.phase == .Open) && s.host_port == host_port && s.guest_port == guest_port { return .Some(i) }
+    }
+    .None
+}
+
+/// A packet from the guest. It may hold anything.
+fn Vsock.arrived(mut v: Vsock, p: [u8]) needs { Host } {
+    if p.len() < VSOCK_HEAD { return }
+    let (guest_port, host_port) = (std.bytes.load_u32_le(p, 16), std.bytes.load_u32_le(p, 20))
+    let (kind, flags) = (std.bytes.load_u32_le(p, 28) >> 16, std.bytes.load_u32_le(p, 32))
+    let data = p[VSOCK_HEAD..p.len()]
+    let known = std.bytes.load_u64_le(p, 0) == GUEST_ID && std.bytes.load_u64_le(p, 8) == HOST_ID && std.bytes.load_u32_le(p, 28) & 65535 == 1
+    let stream: Option<u64> = if known { v.find(host_port, guest_port) } else { .None }
+    let .Some(i) = stream else {
+        if !known || kind != REQUEST {
+            if kind != RESET { v.reset(host_port, guest_port) }
+            return
+        }
+        let socket = Host.open_at(std.bytes.of_str("${v.path}_$host_port"))
+        let s = Stream.new(.Open, socket, host_port, guest_port)
+        s.owes = RESPONSE
+        s.space = std.bytes.load_u32_le(p, 36)
+        s.taken = std.bytes.load_u32_le(p, 40)
+        s.sent = s.taken
+        if socket < 0 || !v.place(move s) {
+            if socket >= 0 { Host.close(socket, true) }
+            v.reset(host_port, guest_port)
+        }
+        return
+    }
+    if kind == RESET {
+        if v.streams[i].phase == .Asked { v.end(i, false, true) } else { v.streams[i].phase = .Leaving }
+        return
+    }
+    v.streams[i].space = std.bytes.load_u32_le(p, 36)
+    v.streams[i].taken = std.bytes.load_u32_le(p, 40)
+    if !v.streams[i].took(kind, flags, data) { v.end(i, true, true) }
+}
+
+/// Takes a packet of a stream that there is. False: it breaks the rules.
+priv fn Stream.took(mut s: Stream, kind: u32, flags: u32, data: [u8]) -> bool needs { Host } {
+    match kind {
+        RESPONSE => {
+            if s.phase != .Asked { return false }
+            s.phase = .Open
+            let _ = Host.send(s.socket, std.bytes.of_str("OK ${s.host_port}\n"))
+        }
+        TRANSFER => {
+            if s.phase != .Open || data.len() > BUFFER - s.up.size { return false } // More than it may send.
+            s.up.put(data)
+            s.send_up()
+        }
+        SHUTDOWN => {
+            if flags & DEAF != 0 { s.guest_deaf = true }
+            if flags & SILENT != 0 { s.guest_silent = true }
+        }
+        CREDIT_WANTED => { if s.owes == 0 { s.owes = CREDIT } }
+        CREDIT => {}
+        _ => return false
+    }
+    true
+}
+
+/// Passes on what the guest has sent.
+@overflow(wrap)
+priv fn Stream.send_up(mut s: Stream) needs { Host } {
+    while s.up.size > 0 {
+        let size = std.num.min(s.up.size, BUFFER - s.up.from)
+        let sent = if s.host_deaf { size.to_i64() } else { Host.send(s.socket, s.up.bytes[s.up.from..s.up.from + size]) }
+        if sent == LATER { return }
+        if sent < 0 { // Nobody takes it any more. The host may still have something to say.
+            s.host_deaf = true
+            s.owes_end = true
+            continue
+        }
+        s.up.drop(sent.to_u64())
+        s.passed = s.passed + sent.to_u32()
+    }
+}
+
+/// Gives the guest what the host has sent, as far as it has room.
+@overflow(wrap)
+priv fn Stream.get_down(mut s: Stream, mut out: [u8]) needs { Host } {
+    while s.phase == .Open && s.owes == 0 && !s.host_silent && s.credit() > 0 && Host.room_for_packet() {
+        let most = std.num.min(s.credit(), Host.largest_packet().to_u64() - VSOCK_HEAD)
+        let got = Host.recv(s.socket, mut out[VSOCK_HEAD..VSOCK_HEAD + most])
+        if got == LATER { return }
+        if got <= 0 {
+            s.host_silent = true
+            s.owes_end = true
+            return
+        }
+        let _ = packet(mut out, TRANSFER, 0, s.host_port, s.guest_port, got.to_u64(), s.passed) // There is room.
+        s.told = s.passed
+        s.sent = s.sent + got.to_u32()
+    }
+}
+
+/// Reads on in the line in which the host says where it wants to go.
+priv fn Stream.greeted(mut s: Stream) -> bool needs { Host } {
+    let one = Vec.zeroed_u8(1)
+    while s.line.len() < 32 {
+        let got = Host.recv(s.socket, mut one) // Not more: what comes behind the line is for the guest.
+        if got == LATER { return true }
+        if got <= 0 { return false }
+        if one[0] != 10 {
+            s.line.push(std.text.from_utf8_lossy(one))
+            continue
+        }
+        let words = s.line.trim().split(" ")
+        if words.len() != 2 || words[0] != "CONNECT" { return false }
+        let port = std.num.parse_u64(words[1]) catch { _ => return false }
+        if port >= 0xffffffff { return false }
+        s.guest_port = port.to_u32()
+        s.phase = .Asked
+        s.owes = REQUEST
+        s.since = Host.now()
+        return true
+    }
+    false
+}
+
+/// Somebody on the host has connected.
+fn Vsock.call(mut v: Vsock) needs { Host } {
+    let socket = Host.accept(v.listener)
+    if socket < 0 { return }
+    v.next_port = if v.next_port == 0x7fffffff { 1 << 30 } else { v.next_port + 1 }
+    if !v.place(Stream.new(.Greeting, socket, v.next_port, 0)) { Host.close(socket, true) }
+}
+
+/// Something has happened at the socket of a stream.
+fn Vsock.happened(mut v: Vsock, i: u64) needs { Host } {
+    if v.streams[i].phase == .Greeting {
+        if !v.streams[i].greeted() { v.end(i, false, false) }
+        return
+    }
+    v.streams[i].send_up()
+    v.streams[i].get_down(mut v.out)
+}
+
+/// What comes of looking after a stream: nothing more for now, the guest has no room for a packet, or it is over.
+enum Settled { Later, Full, Over { tell: bool, at_once: bool } }
+
+/// Says what the guest has to hear about a stream.
+priv fn Stream.settle(mut s: Stream, mut out: [u8], now: u64) -> Settled needs { Host } {
+    if s.phase == .Free { return .Later }
+    if (s.phase == .Greeting || s.phase == .Asked) && now > s.since + PATIENCE { return .Over { tell: s.phase == .Asked, at_once: true } }
+    if s.phase == .Greeting { return .Later }
+    if s.phase == .Leaving {
+        s.send_up()
+        return if s.up.size == 0 { .Over { tell: false, at_once: false } } else { .Later }
+    }
+    // A quarter of the room is worth a word of its own.
+    if s.owes == 0 && s.phase == .Open && minus(s.passed, s.told) >= BUFFER / 4 { s.owes = CREDIT }
+    if s.owes != 0 {
+        if !s.say(mut out, s.owes, 0) { return .Full }
+        s.owes = 0
+    }
+    if s.phase != .Open { return .Later }
+    s.get_down(mut out)
+    if s.owes_end {
+        if !s.say(mut out, SHUTDOWN, (if s.host_deaf { DEAF } else { 0 }) | (if s.host_silent { SILENT } else { 0 })) { return .Full }
+        s.owes_end = false
+    }
+    if s.guest_silent && s.up.size == 0 {
+        if !s.passed_on { Host.finish(s.socket) }
+        s.passed_on = true
+    }
+    let nothing_up = (s.guest_silent || s.host_deaf) && s.up.size == 0
+    if nothing_up && (s.guest_deaf || s.host_silent) { .Over { tell: true, at_once: false } } else { .Later }
+}
+
+/// Says what the guest has to hear, and ends what has ended. Returns how long that may wait the next time.
+fn Vsock.look_after(mut v: Vsock) -> u64 needs { Host } {
+    if !v.on { return LONG }
+    let (now, wait) = (Host.now(), LONG)
+    for i in 0..v.streams.len() {
+        match v.streams[i].settle(mut v.out, now) {
+            .Later => { if v.streams[i].phase == .Greeting || v.streams[i].phase == .Asked { wait = PATIENCE } }
+            .Full => return LONG // There will be something to do as soon as there is room.
+            .Over { tell, at_once } => v.end(i, tell, at_once)
+        }
+    }
+    while v.streams.len() > 0 && v.streams[v.streams.len() - 1].phase == .Free { v.streams.truncate(v.streams.len() - 1) }
+    while !v.resets.is_empty() {
+        let (host_port, guest_port) = v.resets[v.resets.len() - 1]
+        if !packet(mut v.out, RESET, 0, host_port, guest_port, 0, 0) { break }
+        v.resets.truncate(v.resets.len() - 1)
+    }
+    wait
+}
+
+/// Whether something from the guest waits here for the host.
+fn Vsock.holds(v: Vsock) -> bool {
+    for s in v.streams { if s.phase != .Free && s.up.size > 0 { return true } }
+    false
+}
+
+/// What a stream waits for at its socket, if there is `room` for a packet for the guest.
+fn Stream.events(s: Stream, room: bool) -> i16 {
+    match s.phase {
+        .Greeting => READABLE
+        .Open => (if s.up.size > 0 { WRITABLE } else { 0 }) | (if room && !s.host_silent && s.credit() > 0 { READABLE } else { 0 })
+        .Leaving => WRITABLE
+        .Free | .Asked => 0
+    }
+}

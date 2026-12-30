@@ -1,0 +1,7 @@
+Package {
+    name: "nettest"
+    version: "0.1.0"
+    entry: "nettest.main"
+    deps: [Dep { name: "net", source: .Path { path: "../stack" }, caps: [], allow_ffi: true }]
+    ffi: Ffi { symbols: ["wasm2blood_net*", "wasm2blood_test_*", "wasm2blood_vsock_*"], common: Link { c_sources: ["glue.c"], ld_flags: ["-pthread"] } }
+}

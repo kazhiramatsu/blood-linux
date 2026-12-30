@@ -98,6 +98,16 @@ fn Tools.other(t: Tools, arguments: Vec<str>) -> Program needs { std.sys.Process
     program(this, arguments).in_dir(t.root)
 }
 
+/// Whether the machine works, without measuring anything. Returns what failed.
+fn Tools.try_out(t: Tools) -> Vec<str> needs { Machine } fails { Failure } {
+    let r = Results.new()
+    t.boots(mut r)?
+    let failed: Vec<str> = []
+    if r.number("boots.failed") != .Some(0.0) { failed.push("boots") }
+    if t.processes()? != 0 { failed.push("processes in a snapshot") }
+    failed
+}
+
 fn Tools.measure_all(t: Tools, notes: str) -> Results needs { Machine } fails { Failure } {
     let r = Results.new()
     if processor_part() is .Some(part) { r.set("host.cpu", part.to_f64()) }
@@ -153,6 +163,18 @@ priv fn Tools.boots(t: Tools, mut r: Results) needs { Machine } fails { Failure 
             failed += 1
         }
     }
+    try { t.networks()? } catch {
+        Failure { message } => {
+            warn("network: $message")
+            failed += 1
+        }
+    }
+    try { t.sockets()? } catch {
+        Failure { message } => {
+            warn("AF_VSOCK: $message")
+            failed += 1
+        }
+    }
     say("boots: $failed of $BOOTS failed")
     r.set("boots.failed", failed.to_f64())
 }
@@ -184,7 +206,7 @@ priv fn on_host(command: str) -> str needs { std.sys.Process, std.sys.Env } fail
 
 /// Runs commands in a machine with `disks`. What they print behind "@NAME " has to be what `wanted` has for that name.
 priv fn agrees(machine: Program, disks: str, commands: str, wanted: Vec<(str, str)>) needs { Machine } fails { Failure } {
-    let u = measure(machine.clone().set("LINUX_DISKS", disks), "\n$commands\n$POWER_OFF")?
+    let u = measure(if disks.is_empty() { machine.clone() } else { machine.clone().set("LINUX_DISKS", disks) }, "\n$commands\n$POWER_OFF")?
     for (name, value) in wanted {
         let start = "@$name "
         let got = if u.line(start) is .Some(h) { h.text[start.len()..h.text.len()].trim().clone() } else { "nothing" }
@@ -226,6 +248,70 @@ priv fn Tools.disks(t: Tools) needs { Machine } fails { Failure } {
     let snapshot = t.snapshot_of(t.new_machine().set("LINUX_DISKS", "$disk,ro"), "disks", mounted)?
     agrees(t.new_machine().set("LINUX_SNAPSHOT", snapshot), "$disk,ro", again, wanted)?
     say("disks: right")
+}
+
+/// Runs a machine that waits for another one, and that. The first one has to print "@got " and `first_wanted`.
+priv fn two_machines(first: Program, commands: str, first_wanted: str, second: Program, others: str, wanted: Vec<(str, str)>) needs { Machine } fails { Failure } {
+    let waits = launch(first, false)?
+    waits.type_in("\n$commands\n$POWER_OFF")
+    let all = std.bytes.Bytes.new()
+    try {
+        agrees(second, "", others, wanted)?
+        while waits.hear(mut all, 20_000) {}
+    } catch {
+        Failure { message } => {
+            while waits.hear(mut all, 100) {}
+            let _ = waits.finish(true)?
+            let out = text_from(all, 0)
+            let from = if out.len() > 1000 { std.text.floor_char_boundary(out, out.len() - 1000) } else { 0 }
+            fail Failure { message: "$message\nThe machine that waits said last:\n${out[from..out.len()]}" }
+        }
+    }
+    let out = text_from(all, 0)
+    let right = out.contains("@got $first_wanted")
+    let (exit, _) = waits.finish(!right)?
+    if exit != .Code(0) || !right { fail Failure { message: "the machine that waits ended with $exit, and got something else than \"$first_wanted\":\n$out" } }
+}
+
+/// Two machines that talk through AF_VSOCK: what is the socket for port 52 to one is where the other one listens. So one calls the
+/// host, and the other one is called by it.
+priv fn Tools.sockets(t: Tools) needs { Machine } fails { Failure } {
+    if !std.os.linux() {
+        say("AF_VSOCK: not tried, as this host does not link programs for the guest")
+        return
+    }
+    let talk = t.build("talk")
+    run(program("clang", ["--target=aarch64-linux-gnu", "-O2", "-ffreestanding", "-fno-stack-protector", "-static", "-nostdlib", "-fuse-ld=lld", t.at("harness/programs/talk.c"), "-o", talk.clone()]))?
+    let _ = on_host("head -c 65536 /dev/zero >> '$talk'; truncate -s 65536 '$talk'")? // A disk has whole sectors.
+    let machine = t.new_machine().set("LINUX_DISKS", "$talk,ro")
+    let own = "cat /dev/wda > /tmp/talk; chmod +x /tmp/talk\n"
+    let calls = "${own}seq 1000000 > /tmp/numbers\ni=0; until [ -s /tmp/got ] || [ $$i -gt 200 ]; do (echo CONNECT 80; cat /tmp/numbers) | /tmp/talk 52 > /tmp/got; usleep 20000; i=$$((i+1)); done\nhead -n 1 /tmp/got | grep -q '^OK ' && echo \"@got $$(tail -n +2 /tmp/got | cksum)\"\n/tmp/talk 53 < /dev/null; echo \"@refused $$?\""
+    two_machines(
+        machine.clone().set("LINUX_VSOCK", t.build("vsock_52")), "${own}seq 1200000 > /tmp/numbers\n/tmp/talk -l 80 < /tmp/numbers > /tmp/got; echo \"@got $$(cksum < /tmp/got)\"", on_host("seq -f %.0f 1000000 | cksum")?
+        machine.set("LINUX_VSOCK", t.build("vsock")), calls, [("got", on_host("seq -f %.0f 1200000 | cksum")?), ("refused", "104")]
+    )?
+    say("AF_VSOCK: right")
+}
+
+/// Two machines that reach each other through ports of the host. One offers a file at port 80 and takes another at port 81. A
+/// snapshot has a network as well, and a machine without one says so.
+priv fn Tools.networks(t: Tools) needs { Machine } fails { Failure } {
+    let up = "i=0; while [ $$i -lt 200 ] && ! ip route | grep -q default; do usleep 20000; i=$$((i+1)); done\n"
+    // `nc` ends when both its input and the connection have ended. So it is given no input where it only takes something, and says to
+    // nobody whether all it has sent is there: the one that got it does, before the other one is switched off.
+    // What the guest makes is made here again to compare it. macOS writes large numbers as `1e+06` unless it is told how.
+    let offers = "${up}seq 2000000 > /tmp/numbers\nnc -l -p 81 < /dev/null > /tmp/got &\nuntil netstat -ltn | grep -q ':81 '; do usleep 10000; done\nnc -l -p 80 < /tmp/numbers\nwait\necho all | nc -l -p 80\necho \"@got $$(cksum < /tmp/got)\""
+    let takes = "${up}i=0; until [ -s /tmp/got ] || [ $$i -gt 200 ]; do nc 10.0.2.2 20180 < /dev/null > /tmp/got; usleep 20000; i=$$((i+1)); done\necho \"@got $$(cksum < /tmp/got)\"\nseq 1500000 | nc 10.0.2.2 20181\ni=0; until nc 10.0.2.2 20180 < /dev/null | grep -q all || [ $$i -gt 200 ]; do usleep 20000; i=$$((i+1)); done\nping -c 1 -W 3 10.0.2.2 > /dev/null && echo '@ping answered'"
+    // Not ports that the host gives to those who call: a call to one of them at which nobody listens yet may reach itself.
+    two_machines(
+        t.new_machine().set("LINUX_NET", "20180:80,20181:81"), offers, on_host("seq -f %.0f 1500000 | cksum")?
+        t.new_machine().set("LINUX_NET", "loopback"), takes, [("got", on_host("seq -f %.0f 2000000 | cksum")?), ("ping", "answered")]
+    )?
+    let asks = "ping -c 1 -W 3 10.0.2.2 > /dev/null && echo '@ping answered'"
+    let snapshot = t.snapshot_of(t.new_machine().set("LINUX_NET", "loopback"), "network", up)?
+    agrees(t.new_machine().set("LINUX_SNAPSHOT", snapshot).set("LINUX_NET", "loopback"), "", asks, [("ping", "answered")])?
+    agrees(t.new_machine(), "", "[ -e /sys/class/net/eth0 ] || echo '@network none'", [("network", "none")])?
+    say("network: right")
 }
 
 /// Writes a snapshot of a machine whose shell waits for its first command, in the file `name`. It learns which pages a start
