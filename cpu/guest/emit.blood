@@ -56,7 +56,7 @@ const SLOTS: u32 = 512
 const SLOT_COUNT: u32 = 4000
 /// Two checked mappings for aligned stack accesses, one for each direction.
 /// Each holds a guest page number and its host displacement.
-const STACK_PAIR: u32 = SLOTS + SLOT_COUNT * 8
+const STACK_PAIR: u32 = 368
 /// Pairs for reading and pairs for writing: the page, and what to add to get an address of the host.
 const TLB: u32 = 32768
 const TLB_ENTRIES: u64 = 4096
@@ -359,7 +359,8 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     n += 1
     put(mut c, mut o, 0xb5000000 | b)
     // The entry. If the page is there already, the access goes on into the next page.
-    place(mut c, mut o, T0, a, false)
+    number_of(mut c, mut o, T2, a)
+    place(mut c, mut o, T0, T2, false)
     let mine: u32 = if writes { 2 } else { 0 }
     let other: u32 = if writes { 0 } else { 2 }
     put(mut c, mut o, 0xf9400000 | mine << 10 | T0 << 5 | T1)
@@ -369,7 +370,7 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     n += 1
     put(mut c, mut o, 0xb4000000 | b)
     // In its second place? Then the two change places. Both are listed already.
-    place(mut c, mut o, T2, a, true)
+    place(mut c, mut o, T2, T2, true)
     put(mut c, mut o, 0xf9400000 | mine << 10 | T2 << 5 | T1)
     put(mut c, mut o, 0xd34cfc00 | a << 5 | b)
     put(mut c, mut o, 0xcb400000 | T1 << 16 | 12 << 10 | b << 5 | b)
@@ -465,11 +466,10 @@ fn number_of(mut c: [u32], mut o: Out, rd: u32, va: u32) {
     put(mut c, mut o, 0xd3400000 | 12 << 16 | 23 << 10 | rd << 5 | rd)
 }
 
-/// rd = the first or the second place in the TLB for the address in `va`.
-priv fn place(mut c: [u32], mut o: Out, rd: u32, va: u32, second: bool) {
-    number_of(mut c, mut o, rd, va)
-    if second { put(mut c, mut o, 0xd2400000 | (64 - TLB_SECOND.trailing_zeros().to_u32()) << 16 | rd << 5 | rd) } // eor
-    add(mut c, mut o, rd, ST, rd, 5)
+/// Both places use the same folded index. Keep it until the second probe.
+priv fn place(mut c: [u32], mut o: Out, rd: u32, index: u32, second: bool) {
+    if second { put(mut c, mut o, 0xd2400000 | (64 - TLB_SECOND.trailing_zeros().to_u32()) << 16 | index << 5 | rd) } // eor
+    add(mut c, mut o, rd, ST, if second { rd } else { index }, 5)
     put(mut c, mut o, 0x91400000 | TLB / 4096 << 10 | rd << 5 | rd)
 }
 
@@ -499,10 +499,10 @@ priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u
     store(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9000000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
     load(mut c, mut o, a, ADDRESS)
-    put(mut c, mut o, 0xf8606800 | T1 << 16 | ST << 5 | T0) // ldr T0, [ST, T1]
+    number_of(mut c, mut o, T0, a)
     let found: [u64; 2] = [0; 2]
     for i in 0u64..2u64 {
-        place(mut c, mut o, b, a, i == 1)
+        place(mut c, mut o, b, T0, i == 1)
         if writes { add_number(mut c, mut o, b, b, 16) }
         put(mut c, mut o, 0xf9400000 | b << 5 | T2)
         sub(mut c, mut o, T2, a, T2)
@@ -511,11 +511,12 @@ priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u
         put(mut c, mut o, 0xb4000000 | T2)
     }
     // Nowhere yet. The walk fills the first place.
-    place(mut c, mut o, b, a, false)
+    place(mut c, mut o, b, T0, false)
     if writes { add_number(mut c, mut o, b, b, 16) }
     put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b) // str b, [ST, T1]
     jump(mut c, mut o, inside)
     for i in 0u64..2u64 { let _found = aim(mut c, found[i], o.at) }
+    put(mut c, mut o, 0xf8606800 | T1 << 16 | ST << 5 | T0) // ldr T0, [ST, T1]
     put(mut c, mut o, 0xf8206800 | T1 << 16 | ST << 5 | b)
     sub(mut c, mut o, T0, T0, b)
     // The slot was right: the access goes on into the next page or is not a multiple of its size.

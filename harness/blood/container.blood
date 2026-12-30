@@ -77,6 +77,9 @@ priv fn Tools.boot_image(t: Tools, dir: str, move p: Prepared, limits: Resources
     let initrd = if fd >= 0 { t.image_prefix() } else { "$dir/initrd" }
     if fd < 0 { t.write_initrd(initrd, dir, p.bytes.view_of())? }
     let resources = limits.clone()
+    // Share only code generated through the first mount response.
+    // Keep executable translations next to the machine that built them.
+    if resources.boot_code.is_empty() { resources.boot_code = t.build("image-boot-code") }
     if resources.memory_mib == 0 && p.expanded > 64 * 1048576 {
         resources.memory_mib = 256 + 2 * ((p.expanded + 1048575) / 1048576)
     }
@@ -129,6 +132,20 @@ fn Tools.test_image(t: Tools) -> linux.Image needs { Machine } fails { Failure }
     } catch { linux.Error { message, .. } => fail Failure { message } }
 }
 
+/// A second boot may reuse translations through mount. Neither its root
+/// nor its shared memory may contain anything the first guest wrote.
+priv fn Tools.fresh_image(t: Tools, image: linux.Image, code: str) -> bool needs { Machine, std.os.Libc } fails { Failure } {
+    let dir = temporary()?
+    defer discard(dir)
+    let c = t.image_tree(dir, prepare_image(image, "/work")?, Resources { boot_code: code.clone() })?
+    defer c.close()
+    let probe = c.exec(linux.Command {
+        args: ["/bin/sh", "-ec", "test ! -e /probe && test ! -e /dev/shm/probe && cat /message"]
+        user: "0", dir: "/", timeout_ms: 5000
+    })?
+    probe.status() == 0 && probe.stdout == std.bytes.of_str("hello")
+}
+
 fn Tools.images_test(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fails { Failure } {
     let original = t.test_image()?
     let bytes = original.save() catch { e => fail runtime_error(e) }
@@ -143,7 +160,8 @@ fn Tools.images_test(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fa
     let p = store.for_run(store.header(loaded[0].config.info.id)?, cmd.dir)?
     if p.descriptor() < 0 { Prepared.close(move p); fail bad("image import did not prepare a file") }
     store.delete("blood-test") catch { e => { Prepared.close(move p); fail e } }
-    let c = t.boot_image(dir, move p, Resources {})?
+    let code = "$dir/boot-code"
+    let c = t.boot_image(dir, move p, Resources { boot_code: code.clone() })?
     defer c.close()
     let failed = 0u64
     let first = c.exec(cmd)?
@@ -160,7 +178,19 @@ fn Tools.images_test(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fa
     if echo.status() != 0 || echo.stdout != [1u8, 0, 255] { failed += 1; warn("failed: image input (exit ${echo.status()})") }
     let missing = c.exec(linux.Command { args: ["/missing"], dir: "/", user: "0", timeout_ms: 5000 })?
     if missing.status() != 127 { failed += 1; warn("failed: missing image command (exit ${missing.status()})") }
-    let mark = c.exec(linux.Command { args: ["/bin/sh", "-ec", "echo temporary >/dev/shm/probe"], user: "0", dir: "/" })?
+    let mark = c.exec(linux.Command { args: ["/bin/sh", "-ec", "echo temporary >/dev/shm/probe; echo private >/probe"], user: "0", dir: "/" })?
+    if !exists(code) || !t.fresh_image(original, code)? {
+        failed += 1
+        warn("failed: fresh image after saving mount translations")
+    }
+    // A link is not a private translation file. Leave it in place and boot.
+    let link = "$dir/boot-link"
+    atomic("$dir/sentinel", [42u8])?
+    run(program("ln", ["-s", "$dir/sentinel", link.clone()]))?
+    if !t.fresh_image(original, link)? || read_bytes(link)? != [42u8] {
+        failed += 1
+        warn("failed: unsafe mount translation path")
+    }
     let archive = c.vm.guest.exec(archive_command()) catch { e => fail runtime_error(e) }
     if mark.status() != 0 || archive.status() != 0 { fail bad("unable to collect the test image") }
     let files = linux.Tree.from_tar(move archive.stdout) catch { e => fail runtime_error(e) }
@@ -175,7 +205,7 @@ fn Tools.images_test(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fa
         failed += 1
         warn("failed: collecting an image with missing mounts (exit ${again.status()})")
     }
-    say("images: $failed of 6 failed")
+    say("images: $failed of 8 failed")
     r.set("images.failed", failed.to_f64())
 }
 

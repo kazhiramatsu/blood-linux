@@ -16,12 +16,13 @@ pub extern service Machine {
     fn guard(at: u64) -> u32 = "wasm2blood_cpu_guard"
 }
 
-// The rest of the state, by word: ours, behind what translated code uses.
+// The rest of the state, by word. The first four fields follow the slots
+// so that stack mappings fit the signed offset of LDP in translated code.
 /// Added to an address of the guest's kernel to get one of the host.
-const MEMORY: u32 = 46
-const CODE: u32 = 47
-const HOST: u32 = 48
-const NEXT_WORD: u32 = 49
+const MEMORY: u32 = 4064
+const CODE: u32 = 4065
+const HOST: u32 = 4066
+const NEXT_WORD: u32 = 4067
 const NEXT_PAGE: u32 = 50
 const ROUND: u32 = 51
 /// How many entries of the table of jumps were filled since it was emptied. The first of them are listed.

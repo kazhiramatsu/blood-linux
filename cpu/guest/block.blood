@@ -460,8 +460,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
         // SP stays 16-byte aligned. A span within one such group
         // cannot cross a page, even with a negative displacement.
         let pair = STACK_PAIR + half * 16
-        load(mut c, mut b.o, T1, pair)
-        load(mut c, mut b.o, T2, pair + 8)
+        put(mut c, mut b.o, 0xa9400000 | pair / 8 << 15 | T2 << 10 | ST << 5 | T1)
         put(mut c, mut b.o, 0xcb400000 | va << 16 | 12 << 10 | T1 << 5 | T1)
         slot = STACK_PAIR / 8
     } else if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
@@ -1052,12 +1051,26 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         }
         blocks += 1
         if how != FOLLOW { break }
-        if blocks >= MOST_BLOCKS || b.parts > 1200 {
+        // TBZ and TBNZ have a signed 14-bit displacement. Stop following
+        // at half the forward range to leave room for a final block of
+        // 64 instructions and up to two short exits per block.
+        if blocks >= MOST_BLOCKS || b.parts > 1200 || b.o.at - start >= 4096 {
             put(mut c, mut b.o, 0x14000000)
             b.done = 0
             part(mut p, mut b, GO, b.pc, 0, 0, 0)
             break
         }
+    }
+    // An exit can take up to 32 words. On long translations put exits
+    // reached by bit tests first, before the memory miss handlers.
+    if b.o.at - start + b.parts.to_u64() * 32 >= 8192 {
+        for short in [true, false] {
+            for i in 0u32..b.parts {
+                let from = p[PARTS_AT + i * PART_WORDS + PART_FROM]
+                if (c[from] >> 25 & 63 == 27) == short { finish(mut c, mut p, mut b, i) }
+            }
+        }
+        return start
     }
     let i: u32 = 0
     while i < b.parts {
@@ -1123,8 +1136,7 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                 let miss = b.o.at
                 put(mut c, mut b.o, 0xb5000000 | T1)
                 put(mut c, mut b.o, 0xd34cfc00 | va << 5 | T1)
-                store(mut c, mut b.o, T1, STACK_PAIR + half * 16)
-                store(mut c, mut b.o, T2, STACK_PAIR + half * 16 + 8)
+                put(mut c, mut b.o, 0xa9000000 | (STACK_PAIR / 8 + half * 2) << 15 | T2 << 10 | ST << 5 | T1)
                 jump(mut c, mut b.o, from + 1)
                 let _other = aim(mut c, miss, b.o.at)
                 slot = 0
