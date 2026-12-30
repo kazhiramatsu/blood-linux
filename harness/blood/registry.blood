@@ -119,8 +119,8 @@ fn Store.source(store: Store, name: str, policy: str) -> ImageSource needs { Mac
     ImageSource { image: store.pull(name)? }
 }
 
-fn Store.obtain(store: Store, name: str, policy: str) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
-    store.source(name, policy)?.materialize(store)?
+fn Store.obtain(store: Store, name: str, policy: str, earlier: [linux.Image]) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
+    store.source(name, policy)?.materialize(store, earlier)?
 }
 
 test "registry authentication requires HTTPS and keeps the requested repository scope" {
