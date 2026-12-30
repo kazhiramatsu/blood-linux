@@ -548,3 +548,22 @@ test "the all-operations goal needs both series and fails on just one tie or los
     assert incomplete.number("container.missing") == .Some(1.0)
     assert incomplete.number("image.worst").is_none() && incomplete.number("native.worst") == .Some(1.25)
 }
+
+test "rounded KPI values still show which side of a limit won" {
+    let r = Results.new()
+    r.set("start.sh.answer", 0.4)
+    r.set("start.snapshot.answer", 1.0004)
+    let short = judge(r, []).markdown
+    assert short.contains("| at most 2.50 | — | 2.501 | ⚠️ not reached yet |")
+    r.set("start.snapshot.answer", 1.0)
+    assert judge(r, []).markdown.contains("| at most 2.50 | — | 2.50 | ✅ |")
+    r.set("start.snapshot.answer", 0.9996)
+    assert judge(r, []).markdown.contains("| at most 2.50 | — | 2.499 | ✅ |")
+
+    r.set("docker.start.blood.ms", 0.9999)
+    r.set("docker.start.docker.ms", 1.0)
+    assert container_details(r).contains("| Alpine to first output | 0.9999 | 1.0000 | 0.9999 |")
+    r.set("run.blood.loop.ms", 1.0002)
+    r.set("run.unkernel.loop.ms", 1.0)
+    assert details(r).contains("| unkernel | **1.0002** ❌ |")
+}
