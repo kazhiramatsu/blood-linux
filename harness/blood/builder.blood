@@ -15,6 +15,7 @@ struct Builder {
     cache: linux.BuildTree = linux.BuildTree {}
     global: Vec<str> = ["BUILDPLATFORM=linux/arm64", "TARGETPLATFORM=linux/arm64", "TARGETOS=linux", "TARGETARCH=arm64"]
     args: Vec<str> = []
+    complete: bool = false
     own_cmd: bool = false
     selected: bool = false
 }
@@ -32,6 +33,7 @@ priv fn Builder.begin(mut b: Builder, store: Store, step: linux.Instruction) nee
     if !alias.is_empty() { b.index.insert(alias.clone(), n) }
     b.selected = !b.options.target.is_empty() && (alias == b.options.target || "$n" == b.options.target)
     b.stages.push(move image)
+    b.complete = false
     b.own_cmd = false
     b.args = []
 }
@@ -82,7 +84,7 @@ priv fn Builder.copy_layer(mut b: Builder, step: linux.Instruction, vars: Vec<st
     } catch { linux.Error { message, .. } => fail Failure { message }, _ => ? }
 }
 
-priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step: linux.Instruction, mut trace: Vec<str>) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step: linux.Instruction, last: bool, mut trace: Vec<str>) needs { Machine, std.os.Libc } fails { Failure } {
     if step.op == "FROM" { b.begin(store, step)?; return }
     if step.op == "ARG" {
         if b.stages.is_empty() { step.argument(mut b.global, b.options.args, []) catch { e => fail runtime_error(e) } }
@@ -102,7 +104,14 @@ priv fn Builder.apply(mut b: Builder, t: Tools, store: Store, ctx: Context, step
             tree.workdir(b.stages[n].spec.workdir) catch { e => fail runtime_error(e) }
         }
     }
-    b.stages[n].add_layer(move changes) catch { e => fail runtime_error(e) }
+    if last && !changes.is_empty() {
+        let cache = std.mem.replace(mut b.cache, linux.BuildTree {})
+        cache.finish_layer(mut b.stages[n], move changes) catch { e => fail runtime_error(e) }
+        b.complete = true
+    } else {
+        b.stages[n].add_layer(move changes) catch { e => fail runtime_error(e) }
+        b.complete = false
+    }
 }
 
 fn Tools.build_context(t: Tools, store: Store, ctx: Context, options: BuildOptions) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
@@ -113,12 +122,21 @@ fn Tools.build_context(t: Tools, store: Store, ctx: Context, options: BuildOptio
 fn Tools.build_trace(t: Tools, store: Store, ctx: Context, options: BuildOptions, mut trace: Vec<str>) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
     let steps = linux.recipe(ctx.recipe) catch { e => fail runtime_error(e) }
     let b = Builder { options: options.clone(), index: Map.new() }
+    // Only configuration can follow the final filesystem operation.
+    // Earlier targets still use the general check below.
+    let last = steps.len()
+    for i in 0..steps.len() {
+        match steps[i].op {
+            "FROM" | "RUN" | "COPY" | "ADD" | "WORKDIR" => last = i
+            _ => {}
+        }
+    }
     for i in 0..steps.len() {
         let step = steps[i].clone()
         if b.selected && step.op == "FROM" { break }
         if !options.quiet { warn("Step ${i + 1}/${steps.len()}  ${step.op} (line ${step.line})") }
         trace.push("Step ${i + 1}/${steps.len()} : ${step.op} ${step.body}")
-        b.apply(t, store, ctx, step, mut trace) catch { Failure { message } => fail Failure { message: "Dockerfile:${step.line}: $message" } }
+        b.apply(t, store, ctx, step, i == last, mut trace) catch { Failure { message } => fail Failure { message: "Dockerfile:${step.line}: $message" } }
         if !b.stages.is_empty() {
             let stage = b.stages.len() - 1
             let id = linux.hash_text("${b.stages[stage].spec.encode()}:${std.json.encode(b.stages[stage].diffs)}")
@@ -129,7 +147,7 @@ fn Tools.build_trace(t: Tools, store: Store, ctx: Context, options: BuildOptions
     let final = b.stages.pop() catch { _ => fail Failure { message: "no final image" } }
     let image = final.built(options.tags)
     // Only publish tags after all steps and the complete layer chain validate.
-    b.cache.finish(image) catch { e => fail runtime_error(e) }
+    if !b.complete { b.cache.finish(image) catch { e => fail runtime_error(e) } }
     store.put(image)?
     image
 }
