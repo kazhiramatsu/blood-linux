@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, interpreter, snapshots, imports, builds, copy, initdb]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, interpreter, snapshots, imports, builds, copy, initdb, jit]
         default: all
       runner:
         description: Linux host
@@ -64,7 +64,7 @@ jobs:
   containers:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/native')
     name: Paired container measurements
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: ba075f77170a3b7b52e14d82577b02cf788c4612
+          BASELINE: 67ff3c342ab7714db4472a2f0c7ff2d286aa5ce7
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -105,13 +105,13 @@ jobs:
           fi
           (cd "$before" && ./harness.sh setup && build_machine before)
       - uses: ./.github/actions/postgres
-        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'initdb'
+        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'initdb' || inputs.suite == 'jit'
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: initdb
+          SUITE: jit
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0

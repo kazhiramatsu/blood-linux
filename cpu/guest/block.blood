@@ -464,7 +464,8 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
         put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
         put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
         sub(mut c, mut b.o, T1, va, T1)
-        if size > 1 {
+        // At a 16-byte boundary the first 16 bytes must share a page.
+        if size > 1 && !(stack && size <= 16) {
             // Adjacent pages can have the same index. A negative offset
             // must not wrap into the page when we add the last byte.
             // BIC leaves offsets below 4096 alone. For larger offsets it
