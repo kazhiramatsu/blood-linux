@@ -128,14 +128,10 @@ priv fn unit(s: [u64]) -> u64 { if s[HOST] & x64.HERE.to_u64() != 0 { 1 } else {
 /// Jumps to `pc` find the code at `at`.
 @inline @overflow(wrap)
 priv fn note_jump(mut s: [u64], pc: u64, at: u64) {
-    let first = jump_entry(pc)
-    let entry = if s[first] != pc && jump_entry(s[first]) == first { first + 2 } else { first }
-    // A live pair is already on the invalidation list, even if its
-    // target just changed. Empty tags belong to a different bucket.
-    let occupied = jump_entry(s[entry]) == first
+    let entry = jump_entry(pc)
+    if jump_entry(s[entry]) == entry && s[entry] != pc { entry += 2 }
     s[entry] = pc
     s[entry + 1] = s[CODE_ADDRESS] + at * unit(s)
-    if occupied { return }
     let used = s[JUMPS_USED]
     if used < JUMPS_LISTED { s[JUMPS_LIST + used] = entry }
     s[JUMPS_USED] = used + 1

@@ -460,8 +460,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     let half: u32 = if writes { 1 } else { 0 }
     if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
         number_of(mut c, mut b.o, T1, va)
-        add(mut c, mut b.o, T1, ST, T1, 5)
-        put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
+        add(mut c, mut b.o, T1, TLB_BASE, T1, 5)
         put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
         sub(mut c, mut b.o, T1, va, T1)
         if size > 1 { add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64()) }
