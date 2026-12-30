@@ -7,14 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: Earlier commit for paired measurements (unused by database)
+        description: Earlier commit to build on the same runner
         type: string
         required: true
         default: HEAD^
       suite:
-        description: Select a paired suite or sample database CPU usage
+        description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit, database]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
         default: all
       runner:
         description: Linux host
@@ -61,43 +61,10 @@ jobs:
           time ./harness.sh profile order
           echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
 
-  database:
-    if: inputs.suite == 'database'
-    name: PostgreSQL CPU samples
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/tools
-      - uses: actions/cache/restore@v6
-        with:
-          path: |
-            target/machine/libkernel.a
-            target/machine/kernel.stamp
-          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - uses: ./.github/actions/postgres
-      - name: Collect aggregate samples for each phase
-        run: |
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
-          sudo sysctl -w kernel.perf_event_paranoid=2
-          ./harness.sh build > "$RUNNER_TEMP/build.log" 2>&1 || {
-            grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
-            exit 1
-          }
-          for SUITE in jit connections; do
-            echo "container: suite $SUITE"
-            result=0
-          ./harness.sh profile database > "$RUNNER_TEMP/database.log" 2>&1 || result=$?
-          grep -aE '^(database|error|failed):' "$RUNNER_TEMP/database.log" | cut -c1-180 | tee -a "$GITHUB_STEP_SUMMARY"
-            if [ "$result" -ne 0 ]; then exit "$result"; fi
-          done
-
   containers:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database') || startsWith(github.ref_name, 'profile/containers/mount')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/containers/mount')
     name: Paired container measurements
-    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -147,7 +114,10 @@ jobs:
           SUITE: jit connections
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          result=0
+          for SUITE in jit connections; do
+            echo "container: suite $SUITE"
+            result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-          exit "$result"
+            if [ "$result" -ne 0 ]; then exit "$result"; fi
+          done
