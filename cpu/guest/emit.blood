@@ -12,9 +12,7 @@ const ST: u32 = 28
 const LEFT: u32 = 26
 /// Holds the guest's stack pointer.
 const HOST_SP: u32 = 15
-/// The TLB base stays live through translated code and page table walks.
-const TLB_BASE: u32 = 14
-priv const AWAY: u32 = 0x1e07c000
+priv const AWAY: u32 = 0x1e078000
 
 // The state: an array of 64-bit words, here as byte offsets. The registers x0 to x30 and sp come first.
 const PC: u32 = 256
@@ -201,16 +199,13 @@ fn common(mut c: [u32]) -> Common {
     put(mut c, mut o, 0xd51b4200 | T1)
     load(mut c, mut o, LEFT, BUDGET)
     for r in PAIRS { put(mut c, mut o, 0xa9400000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
-    put(mut c, mut o, 0x91400000 | TLB / 4096 << 10 | ST << 5 | TLB_BASE)
+    load(mut c, mut o, 14, 14 * 8)
     load(mut c, mut o, RUN, RUN_KEPT)
     load(mut c, mut o, HOST_SP, 31 * 8)
     put(mut c, mut o, 0xd61f0000 | T0 << 5)
-    // Looks for the address in T0 in its second place in the table of jumps, and goes there.
+    // T0 is the target. RUN still addresses the first pair.
     made.second = o.at
-    put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | T0 << 5 | T1)
-    add(mut c, mut o, T1, ST, T1, 5)
-    put(mut c, mut o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
-    put(mut c, mut o, 0xa9400000 | 2 << 15 | T2 << 10 | T1 << 5 | T1)
+    put(mut c, mut o, 0xa9400000 | 2 << 15 | T2 << 10 | RUN << 5 | T1)
     sub(mut c, mut o, T1, T1, T0)
     put(mut c, mut o, 0xb5000000 | 2 << 5 | T1)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
@@ -225,6 +220,7 @@ fn common(mut c: [u32]) -> Common {
     put(mut c, mut o, 0xd53b4200 | T1)
     store(mut c, mut o, T1, FLAGS)
     for r in PAIRS { put(mut c, mut o, 0xa9000000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
+    store(mut c, mut o, 14, 14 * 8)
     store(mut c, mut o, RUN, RUN_KEPT)
     store(mut c, mut o, HOST_SP, 31 * 8)
     load(mut c, mut o, T1, LIVE)
@@ -304,18 +300,16 @@ priv fn find_code(mut c: [u32], mut o: Out) {
     add(mut c, mut o, T2, b, T2, 2)
     // Its first place, or the second one if another address is there. An empty one holds an address of another entry.
     put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | T0 << 5 | T1)
-    add(mut c, mut o, b, ST, T1, 5)
-    put(mut c, mut o, 0x91400000 | JUMPS / 4096 << 10 | b << 5 | b)
-    put(mut c, mut o, 0xf9400000 | b << 5 | a)
+    put(mut c, mut o, 0xf9400000 | RUN << 5 | a)
     put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | a << 5 | a)
     sub(mut c, mut o, a, a, T1)
     let free = o.at
     put(mut c, mut o, 0xb5000000 | a)
-    add_number(mut c, mut o, b, b, 16)
+    add_number(mut c, mut o, RUN, RUN, 16)
     let _free = aim(mut c, free, o.at)
-    put(mut c, mut o, 0xa9000000 | T2 << 10 | b << 5 | T0)
+    put(mut c, mut o, 0xa9000000 | T2 << 10 | RUN << 5 | T0)
     // The first ones are listed.
-    sub(mut c, mut o, b, b, ST)
+    sub(mut c, mut o, b, RUN, ST)
     put(mut c, mut o, 0xd343fc00 | b << 5 | b)
     let used = JUMPS_USED * 8
     put(mut c, mut o, 0x91400000 | used / 4096 << 10 | ST << 5 | a)
@@ -465,7 +459,8 @@ fn number_of(mut c: [u32], mut o: Out, rd: u32, va: u32) {
 priv fn place(mut c: [u32], mut o: Out, rd: u32, va: u32, second: bool) {
     number_of(mut c, mut o, rd, va)
     if second { put(mut c, mut o, 0xd2400000 | (64 - TLB_SECOND.trailing_zeros().to_u32()) << 16 | rd << 5 | rd) } // eor
-    add(mut c, mut o, rd, TLB_BASE, rd, 5)
+    add(mut c, mut o, rd, ST, rd, 5)
+    put(mut c, mut o, 0x91400000 | TLB / 4096 << 10 | rd << 5 | rd)
 }
 
 /// Lists this place of the address in `va` among those that were filled. T1, T2 and x10 are lost.

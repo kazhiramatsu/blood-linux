@@ -161,6 +161,11 @@ fn kpis() -> Vec<Kpi> {
             value: .Number("docker.cli.failed")
         }
         Kpi {
+            id: "docker.example", title: "Failed Dockerfile example checks", kind: .Must, limit: .AtMost(0.0), noise: 0.0
+            how: "Build examples/hello through the Docker CLI using the pinned Alpine base, override the message and check the copied file by running the image"
+            value: .Number("docker.example.failed")
+        }
+        Kpi {
             id: "docker.exec", title: "Failed live container checks", kind: .Must, limit: .AtMost(0.0), noise: 0.0
             how: "The Docker CLI starts Alpine detached, runs a second command in the same machine, checks both streams, exit status and logs, then stops the container and waits for its status"
             value: .Number("docker.exec.failed")
