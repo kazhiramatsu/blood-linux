@@ -147,6 +147,12 @@ priv fn Tools.boots(t: Tools, mut r: Results) needs { Machine } fails { Failure 
             failed += 1
         }
     }
+    try { t.disks()? } catch {
+        Failure { message } => {
+            warn("disks: $message")
+            failed += 1
+        }
+    }
     say("boots: $failed of $BOOTS failed")
     r.set("boots.failed", failed.to_f64())
 }
@@ -169,6 +175,57 @@ priv fn Tools.unfinished_lines(t: Tools) needs { Machine } fails { Failure } {
     }
     let _ = c.finish(true)?
     if !late.is_empty() { fail Failure { message: "a machine kept \"$late\" back:\n${text_from(all, 0)}" } }
+}
+
+/// What a shell command on the host prints.
+priv fn on_host(command: str) -> str needs { std.sys.Process, std.sys.Env } fails { Failure } {
+    output(program("/bin/sh", ["-c", command.clone()]))?.trim().clone()
+}
+
+/// Runs commands in a machine with `disks`. What they print behind "@NAME " has to be what `wanted` has for that name.
+priv fn agrees(machine: Program, disks: str, commands: str, wanted: Vec<(str, str)>) needs { Machine } fails { Failure } {
+    let u = measure(machine.clone().set("LINUX_DISKS", disks), "\n$commands\n$POWER_OFF")?
+    for (name, value) in wanted {
+        let start = "@$name "
+        let got = if u.line(start) is .Some(h) { h.text[start.len()..h.text.len()].trim().clone() } else { "nothing" }
+        if got != value { fail Failure { message: "$name is \"$got\" and not \"$value\":\n${u.out}" } }
+    }
+}
+
+/// What a machine reads from a disk is what the host has in the file, and what it writes is there for the host and for the next
+/// machine: as it is, in a file system, and as a program that runs from there. A snapshot can have a disk that nobody writes.
+priv fn Tools.disks(t: Tools) needs { Machine } fails { Failure } {
+    let disk = t.build("disk")
+    let _ = on_host("{ seq 2000000; head -c 33554432 /dev/zero; } | head -c 33554432 > '$disk'")?
+    let all = on_host("cksum < '$disk'")?
+    let before = on_host("head -c 20480000 '$disk' | cksum")?
+    let part = on_host("seq 500000 | head -c 1228800 | cksum")?
+    let read_part = "dd if=/dev/wda bs=4096 skip=5000 count=300 2>/dev/null | cksum"
+    let write_part = "seq 500000 | head -c 1228800 | dd of=/dev/wda bs=4096 seek=5000 conv=notrunc,fsync 2>/dev/null"
+    agrees(t.new_machine(), disk, "echo \"@size $$(blockdev --getsize64 /dev/wda)\"\necho \"@all $$(cksum < /dev/wda)\"\n$write_part\necho \"@part $$($read_part)\"", [
+        ("size", "33554432"), ("all", all), ("part", part.clone())
+    ])?
+    if on_host("head -c 20480000 '$disk' | cksum")? != before { fail Failure { message: "a write has changed what is in front of it" } }
+    if on_host("dd if='$disk' bs=4096 skip=5000 count=300 2>/dev/null | cksum")? != part { fail Failure { message: "the host does not find what the guest wrote" } }
+    agrees(t.new_machine(), "$disk,ro", "echo x > /dev/wda || echo '@write refused'\necho \"@part $$($read_part)\"", [("write", "refused"), ("part", part)])?
+    let make = "/usr/sbin/mkfs.ext4"
+    if !exists(make) {
+        say("disks: right, but tried without a file system, as this host cannot make one")
+        return
+    }
+    let _ = on_host("$make -q -F '$disk'")?
+    let files = "i=0; while [ $$i -lt 200 ]; do echo $$i > /mnt/f$$i; i=$$((i+1)); done"
+    agrees(t.new_machine(), disk, "mount -t ext4 /dev/wda /mnt && cp /bin/busybox /mnt/busybox && seq 200000 > /mnt/numbers\n$files\numount /mnt && echo '@umount done'", [("umount", "done")])?
+    let _ = on_host("/usr/sbin/e2fsck -fn '$disk' 2>&1")?
+    let mounted = "mount -t ext4 -o ro /dev/wda /mnt\n"
+    let again = "echo \"@numbers $$(/mnt/busybox cksum < /mnt/numbers)\"\necho \"@files $$(cat /mnt/f* | cksum)\""
+    let wanted: Vec<(str, str)> = [("numbers", on_host("seq 200000 | cksum")?)]
+    // As the guest's shell sorts them.
+    wanted.push(("files", on_host("seq 0 199 | LC_ALL=C sort | cksum")?))
+    agrees(t.new_machine(), "$disk,ro", "$mounted$again", wanted)?
+    let snapshot = t.snapshot_of(t.new_machine().set("LINUX_DISKS", "$disk,ro"), "disks", mounted)?
+    agrees(t.new_machine().set("LINUX_SNAPSHOT", snapshot), "$disk,ro", again, wanted)?
+    say("disks: right")
 }
 
 /// Writes a snapshot of a machine whose shell waits for its first command, in the file `name`. It learns which pages a start

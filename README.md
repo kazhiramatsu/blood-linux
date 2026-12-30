@@ -42,6 +42,7 @@ The machine is `target/machine/blood-linux`. `poweroff -f` ends it, and `echo o 
 |---|---|
 | `LINUX_INITRD` | the initramfs, `target/machine/initrd` |
 | `LINUX_CMDLINE` | the kernel's command line, `console=hvc0 rdinit=/init norandmaps`. As in unkernel, programs get the same addresses every time, and find the code again that was translated for earlier ones; `kw.aslr=1` in place of `norandmaps` gives them random ones |
+| `LINUX_DISKS` | files for the guest's disks `/dev/wda`, `/dev/wdb` and so on, with `:` between them. The guest can only read a disk with `,ro` behind its name. A snapshot can only have disks of that kind, and goes on with the same ones |
 | `LINUX_JIT` | `0`: interpret the guest's code instead of translating it |
 | `LINUX_CODE` | file for the translated code of machines that boot: the first one writes it when it ends, later ones use it |
 | `LINUX_SAVE` | keep the machine in this file once its console input has ended and it has nothing left to do |
@@ -93,8 +94,8 @@ Mistakes here show up as random crashes in the guest, so `cpu/test` compares tra
 ## What works
 
 - **Hosts**: Linux on ARM and on x86-64. The translator of the guest's code also passes its tests on macOS on ARM, but the whole machine has not been tried there. On x86-64 processors without AVX2, BMI2 or FMA the guest's code is interpreted.
-- **The guest**: one processor, a console, and an initramfs with BusyBox, and 256 MB of memory.
-- **Missing**: disks, network, more than one processor, x86-64 programs. unkernel and go-linux have all of these.
+- **The guest**: one processor, a console, disks, an initramfs with BusyBox, and 256 MB of memory.
+- **Missing**: network, more than one processor, x86-64 programs. unkernel and go-linux have all of these.
 
 ## Development
 
