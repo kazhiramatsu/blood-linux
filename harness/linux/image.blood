@@ -198,22 +198,15 @@ pub fn BuildTree.finish(move cache: BuildTree, image: Image) fails { Error } {
 /// COPY only reads its destination. A stage that still matches the
 /// verified base can use it directly, without copying the file tree.
 pub fn BuildTree.copy_to(mut cache: BuildTree, dest: Image, spec: CopySpec, src: Tree, ignore: Ignore) -> Vec<u8> fails { Error } {
-    let target = cache.open_tree(dest)?
-    if move target is .Some(tree) { return spec.layer_from(src, tree, ignore)? }
-    spec.layer_from(src, cache.base, ignore)?
+    if cache.diffs.len() == dest.layers.len() && cache.checked(dest)? {
+        return spec.layer_from(src, cache.base, ignore)?
+    }
+    let target = cache.files(dest)?
+    spec.layer_from(src, target, ignore)?
 }
 
 pub fn BuildTree.files(mut cache: BuildTree, image: Image) -> Tree fails { Error } {
-    cache.open_tree(image)? ?? cache.base.clone()
-}
-
-/// Return an owned stage when it has extra layers or exceeds the budget.
-/// Otherwise the verified base already holds the exact requested tree.
-priv fn BuildTree.open_tree(mut cache: BuildTree, image: Image) -> Option<Tree> fails { Error } {
-    if cache.checked(image)? {
-        if cache.diffs.len() == image.layers.len() { return .None }
-        return .Some(image.extend(cache.base.clone())?)
-    }
+    if cache.checked(image)? { return image.extend(cache.base.clone())? }
     let tree = image.files()?
     // Keep retained layer data bounded even for long multi-stage builds.
     if !image.layers.is_empty() && tree.bytes <= CACHE_BYTES {
@@ -222,11 +215,10 @@ priv fn BuildTree.open_tree(mut cache: BuildTree, image: Image) -> Option<Tree> 
             layer.info.check(layer.bytes)?
             ids.push(layer.info.id.clone())
         }
+        cache.base = tree.clone()
         cache.blobs = move ids
         cache.verified = if tree.bytes + image.size() <= CACHE_BYTES { image.layers.clone() } else { [] }
         cache.diffs = image.diffs.clone()
-        cache.base = move tree
-        return .None
     }
-    .Some(move tree)
+    tree
 }
