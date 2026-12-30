@@ -79,6 +79,7 @@ gh run view RUN_ID --log | grep 'container:'
 | `scale` | 101 starts before 81 execs and nine builds to detect growing container lookup costs. |
 | `imports` | 51 imports into empty stores, each followed by a first start. Inspect the import, first line and sum together. |
 | `builds` | 23 two-stage builds per revision. Check the image ID on every build and run both outputs. |
+| `copy` | Eleven no-cache builds copy a 32 MiB file onto the local Alpine base after one warmup. Require identical image IDs and run SHA-256 inside each final guest outside the timer. |
 | `sessions` | 41 batches of 31 direct command connections. Time covers a single exec. Instructions cover the whole batch including VM startup and warmup. |
 | `large` | Start `/bin/echo` in the PostgreSQL image. Check the unprepared launch separately, then compare 15 fresh VMs to isolate image work from database initialization. |
 | `preparation` | For each of 11 pairs, remove the prepared archive from both private stores, keep the OCI blobs and run `/bin/echo` in the PostgreSQL image. Check that the launch recreates the archive. This measures preparation and VM startup without running the database. |
