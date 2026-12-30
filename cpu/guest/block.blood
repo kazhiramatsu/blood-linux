@@ -387,12 +387,11 @@ fn in_run(mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> u32 {
     ON
 }
 
-/// A branch ends any run of accesses. Keep its jump pair address in RUN
-/// through the second probe and the lookup on a miss.
+/// Goes to the address of the guest in the register `to`, which may be anywhere.
 fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
     put(mut c, mut b.o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | to << 5 | T1)
     add(mut c, mut b.o, T1, ST, T1, 5)
-    put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | RUN)
+    put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
     jump_at(mut c, mut p, mut b, to, JUMPS % 4096 / 8)
 }
 
@@ -404,20 +403,20 @@ fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64) {
     if low < 64 || low >= 448 {
         // The signed offset of LDP can fold the low part of the address.
         let high = (at + 64) / 512
-        put(mut c, mut b.o, 0x91400000 | high << 10 | ST << 5 | RUN)
+        put(mut c, mut b.o, 0x91400000 | high << 10 | ST << 5 | T1)
         jump_at(mut c, mut p, mut b, T0, low & 127)
     } else {
         put(mut c, mut b.o, 0xd2800000 | at << 5 | T1)
-        add(mut c, mut b.o, RUN, ST, T1, 3)
+        add(mut c, mut b.o, T1, ST, T1, 3)
         jump_at(mut c, mut p, mut b, T0, 0)
     }
 }
 
 fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
-    put(mut c, mut b.o, 0xa9400000 | offset << 15 | T2 << 10 | RUN << 5 | T1)
+    put(mut c, mut b.o, 0xa9400000 | offset << 15 | T2 << 10 | T1 << 5 | T1)
     sub(mut c, mut b.o, T1, T1, to)
     put(mut c, mut b.o, 0xb5000000 | T1)
-    part(mut p, mut b, MISSING, 0, b.done, to, offset)
+    part(mut p, mut b, MISSING, 0, b.done, to, 0)
     put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
 }
 
@@ -1086,8 +1085,6 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         }
         MISSING => {
             if p[at + PART_REGISTER] != T0 { copy_to(mut c, mut b.o, T0, p[at + PART_REGISTER]) }
-            let delta = signed(p[at + PART_SIZE], 0, 7) * 8
-            if delta != 0 { add_number(mut c, mut b.o, RUN, RUN, delta) }
             jump(mut c, mut b.o, b.common.second)
         }
         VECTORS_NEEDED => {

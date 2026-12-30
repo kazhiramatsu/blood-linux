@@ -87,7 +87,7 @@ static void pieces(piece p[PIECES]) {
 uint64_t wasm2blood_guest_save(int f, uint64_t at) {
     if (ready <= 0) return 0;
     memset(&head, 0, sizeof head);
-    head = (kept){"translated 9", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
+    head = (kept){"translated 8", state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS], (uint64_t)state};
     piece p[PIECES];
     pieces(p);
     uint64_t to = at + PART;
@@ -132,7 +132,7 @@ static int take(int f, uint64_t from, piece p, int runs) {
 void wasm2blood_guest_load(int f, uint64_t at) {
     const char *wanted = getenv("LINUX_JIT");
     if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
-        || strcmp(head.magic, "translated 9") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
+        || strcmp(head.magic, "translated 8") || head.host != features() || head.next_word * UNIT >= CODE_WORDS * 4ul || head.next_page > PAGES) { close(f); return; }
     void *memory[4];
     uint64_t size[4], from = at + PART;
     wasm2blood_guest_memory(memory, size);
@@ -312,7 +312,7 @@ void wasm2blood_cpu_close(uint32_t *c, size_t cn, uint64_t from, uint64_t to) {
 
 void wasm2blood_cpu_enter(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint64_t at, uint64_t then) {
     ((void (*)(uint64_t *, char *, char *))c)(s, (char *)c + at * UNIT, (char *)c + then * UNIT);
-    note(s[35], s[32], at);
+    if (counting) note(s[35], s[32], at);
 }
 
 // What the emulator was needed for: instructions, by the bits that say which one it is, and what happened then.
@@ -337,10 +337,11 @@ static void say_handed(void) {
 }
 
 uint32_t wasm2blood_cpu_interpret(uint8_t *m, size_t mn, uint64_t cpu, uint64_t regs) {
+    if (!counting) return wasm2blood_kw_run(m, mn, globals, cpu, regs);
     uint64_t pc = *(uint64_t *)(m + regs + 256);
     uint64_t budget = *(uint64_t *)(m + cpu + 24);
     uint32_t event = wasm2blood_kw_run(m, mn, globals, cpu, regs);
-    if (counting) count_handed((uint32_t)state[COUNTS + 10], budget, event);
+    count_handed((uint32_t)state[COUNTS + 10], budget, event);
     note(1ull << 63 | event, pc, *(uint64_t *)(m + regs + 256));
     return event;
 }

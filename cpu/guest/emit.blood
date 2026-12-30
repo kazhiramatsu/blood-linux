@@ -203,9 +203,12 @@ fn common(mut c: [u32]) -> Common {
     load(mut c, mut o, RUN, RUN_KEPT)
     load(mut c, mut o, HOST_SP, 31 * 8)
     put(mut c, mut o, 0xd61f0000 | T0 << 5)
-    // T0 is the target. RUN still addresses the first pair.
+    // Looks for the address in T0 in its second place in the table of jumps, and goes there.
     made.second = o.at
-    put(mut c, mut o, 0xa9400000 | 2 << 15 | T2 << 10 | RUN << 5 | T1)
+    put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | T0 << 5 | T1)
+    add(mut c, mut o, T1, ST, T1, 5)
+    put(mut c, mut o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
+    put(mut c, mut o, 0xa9400000 | 2 << 15 | T2 << 10 | T1 << 5 | T1)
     sub(mut c, mut o, T1, T1, T0)
     put(mut c, mut o, 0xb5000000 | 2 << 5 | T1)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
@@ -300,16 +303,18 @@ priv fn find_code(mut c: [u32], mut o: Out) {
     add(mut c, mut o, T2, b, T2, 2)
     // Its first place, or the second one if another address is there. An empty one holds an address of another entry.
     put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | T0 << 5 | T1)
-    put(mut c, mut o, 0xf9400000 | RUN << 5 | a)
+    add(mut c, mut o, b, ST, T1, 5)
+    put(mut c, mut o, 0x91400000 | JUMPS / 4096 << 10 | b << 5 | b)
+    put(mut c, mut o, 0xf9400000 | b << 5 | a)
     put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | a << 5 | a)
     sub(mut c, mut o, a, a, T1)
     let free = o.at
     put(mut c, mut o, 0xb5000000 | a)
-    add_number(mut c, mut o, RUN, RUN, 16)
+    add_number(mut c, mut o, b, b, 16)
     let _free = aim(mut c, free, o.at)
-    put(mut c, mut o, 0xa9000000 | T2 << 10 | RUN << 5 | T0)
+    put(mut c, mut o, 0xa9000000 | T2 << 10 | b << 5 | T0)
     // The first ones are listed.
-    sub(mut c, mut o, b, RUN, ST)
+    sub(mut c, mut o, b, b, ST)
     put(mut c, mut o, 0xd343fc00 | b << 5 | b)
     let used = JUMPS_USED * 8
     put(mut c, mut o, 0x91400000 | used / 4096 << 10 | ST << 5 | a)
