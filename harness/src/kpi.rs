@@ -59,6 +59,9 @@ pub fn mean(results: &Results, group: &str, pair: (&str, &str), names: &[&str], 
 const TIME: f64 = 0.15;
 const COUNT: f64 = 0.05;
 const MEMORY: f64 = 0.10;
+/// Most of what a machine from a snapshot takes are pages of files. How many the system maps along with a page that is needed depends
+/// on how they lie in its cache: one and the same commit took 8.2 MB in one run and 8.6 in the next.
+const FILES: f64 = 0.15;
 
 /// Whether a KPI sums up all workloads, so that adding one changes it.
 fn covers_workloads(id: &str) -> bool {
@@ -215,7 +218,7 @@ pub const KPIS: [Kpi; 22] = [
         title: "Peak memory of a machine from a snapshot (MB)",
         kind: Kind::Goal,
         limit: Limit::AtMost(16.0),
-        noise: MEMORY,
+        noise: FILES,
         how: "Maximum RSS of that process, which includes pages that machines share",
         value: |r| get(r, "start.snapshot.peak_mb"),
     },
