@@ -433,7 +433,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let busy = b.pc <= b.run_last && b.run_last != 0
-    let masked = size & (size - 1) == 0 && size <= 8 || size == 64 || busy && size & (size - 1) == 0
+    let masked = size & (size - 1) == 0 && size <= 16 || size == 64 || busy && size & (size - 1) == 0
     let half: u32 = if writes { 1 } else { 0 }
     if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
         number_of(mut c, mut b.o, T1, va)
