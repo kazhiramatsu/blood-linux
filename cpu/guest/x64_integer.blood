@@ -1,0 +1,422 @@
+/// The rarer instructions with integers in lanes, for an x86-64 processor: with rounding, with results that stay at the largest number
+/// instead of going beyond, and those that make lanes smaller.
+namespace guest.x64
+
+const BLENDVPS: u32 = 0x74a
+const BLENDVPD: u32 = 0x74b
+
+/// `n` in each lane.
+fn each(size: u32, n: u64) -> u64 { match size { 0 => (n & 0xff) * 0x0101010101010101, 1 => (n & 0xffff) * 0x0001000100010001, 2 => (n & 0xffffffff) * 0x0000000100000001, _ => n } }
+/// The largest number with a sign, without the lanes around it.
+fn largest(size: u32) -> u64 { ~0u64 >> (65 - (8u32 << size)).to_u64() }
+
+/// Tells the guest, in FPSR, that a result did not fit if anything is set in x, or in its lower half. T0 is lost.
+fn tell_if_any(mut c: [u32], mut b: guest.Block, x: u32, quad: bool) {
+    if quad { op3(mut c, mut b, 0x617, x, 0, reg(x)) } else {
+        vex(mut c, mut b.o, 0x57e, true, false, x, 0, reg(T0), 0)
+        ins(mut c, mut b.o, TEST, true, T0, reg(T0))
+    }
+    ins(mut c, mut b.o, SET | NOT_ZERO | BYTE, false, 0, reg(T0))
+    ins(mut c, mut b.o, MOVZX8 | BYTE, false, T0, reg(T0))
+    shift(mut c, mut b.o, SHL, false, reg(T0), 27)
+    ins(mut c, mut b.o, 0x09, false, T0, state(guest.FPSR))
+}
+
+/// d = a shifted right by 1 to all bits, with the last bit that goes away added. X2 and X4 are lost.
+fn rounded_right(mut c: [u32], mut b: guest.Block, size: u32, signed: bool, d: u32, a: u32, n: u32) {
+    let bits = 8u32 << size
+    if size == 0 {
+        // The host has no shifts for bytes.
+        if n == 1 { move_vector(mut c, mut b, X2, reg(a)) } else { shift_right(mut c, mut b, 0, false, X2, a, n - 1) }
+        splat(mut c, mut b, X4, 0x0101010101010101)
+        op3(mut c, mut b, PAND, X2, X2, reg(X4))
+    } else {
+        shift_lanes(mut c, mut b, SHIFT_LEFT, size, X2, a, bits - n)
+        shift_lanes(mut c, mut b, SHIFT_RIGHT, size, X2, X2, bits - 1)
+    }
+    shift_right(mut c, mut b, size, signed, d, a, n)
+    op3(mut c, mut b, PADD[size], d, d, reg(X2))
+}
+
+/// x = min(max(x, low), high) for lanes of 64 bits with a sign. X3 and X4 are lost.
+priv fn clamp_64(mut c: [u32], mut b: guest.Block, x: u32, low: u64, high: u64) {
+    let limits = [high, low]
+    for i in 0u64..2u64 {
+        splat(mut c, mut b, X3, limits[i])
+        if i == 0 { op3(mut c, mut b, PCMPGT[3], X4, x, reg(X3)) } else { op3(mut c, mut b, PCMPGT[3], X4, X3, reg(x)) }
+        op3_with(mut c, mut b, BLENDVPD, false, x, x, reg(X3), X4 << 4)
+    }
+}
+
+/// The lanes of x, twice as large as `size` says, go to the guest's `rd` like those of `narrow_to`, but what does not fit becomes the largest
+/// or the smallest number that does, and the guest is told. X1 to X5 are lost.
+fn narrow_saturated(mut c: [u32], mut b: guest.Block, size: u32, from_signed: bool, to_signed: bool, upper: bool, rd: u32, x: u32) {
+    let wide = size + 1
+    let high = if to_signed { largest(size) } else { largest(size) * 2 + 1 }
+    let low = if to_signed { ~largest(size) } else { 0 }
+    move_vector(mut c, mut b, X5, reg(x))
+    if !from_signed {
+        if size == 2 {
+            // All bits for what has something in its upper half.
+            shift_lanes(mut c, mut b, SHIFT_RIGHT, 3, X3, x, 32)
+            clear(mut c, mut b, X4)
+            op3(mut c, mut b, PCMPEQ[3], X3, X3, reg(X4))
+            splat(mut c, mut b, X4, 0xffffffff)
+            op3(mut c, mut b, PANDN, X3, X3, reg(X4))
+            op3(mut c, mut b, PAND, X4, X4, reg(x))
+            op3(mut c, mut b, POR, X0, X3, reg(X4))
+        } else {
+            splat(mut c, mut b, X3, each(wide, high))
+            op3(mut c, mut b, EXTREME[(9 + wide)], X0, x, reg(X3))
+        }
+    } else if size == 2 {
+        move_vector(mut c, mut b, X0, reg(x))
+        clamp_64(mut c, mut b, X0, low, high)
+    } else {
+        splat(mut c, mut b, X3, each(wide, high))
+        op3(mut c, mut b, EXTREME[(6 + wide)], X0, x, reg(X3))
+        splat(mut c, mut b, X3, each(wide, low))
+        op3(mut c, mut b, EXTREME[wide], X0, X0, reg(X3))
+    }
+    op3(mut c, mut b, PXOR, X5, X5, reg(X0))
+    tell_if_any(mut c, mut b, X5, true)
+    move_vector(mut c, mut b, X3, reg(X0))
+    narrow_to(mut c, mut b, size, upper, rd, X3)
+}
+
+/// d = the sums of neighbours in a, in lanes twice as large. X2 to X4 are lost, and d is none of them.
+fn sums_of_neighbours(mut c: [u32], mut b: guest.Block, size: u32, signed: bool, d: u32, a: u32) {
+    if size == 2 && signed {
+        clear(mut c, mut b, X2)
+        op3(mut c, mut b, PCMPGT[2], X2, X2, reg(a))
+        op3(mut c, mut b, UNPACK_LOW[2], X3, a, reg(X2))
+        op3(mut c, mut b, UNPACK_HIGH[2], X4, a, reg(X2))
+        op3(mut c, mut b, UNPACK_LOW[3], X2, X3, reg(X4))
+        op3(mut c, mut b, UNPACK_HIGH[3], X3, X3, reg(X4))
+        return op3(mut c, mut b, PADD[3], d, X2, reg(X3))
+    }
+    let how = if signed { SHIFT_SIGNED } else { SHIFT_RIGHT }
+    let half = 8u32 << size
+    shift_lanes(mut c, mut b, SHIFT_LEFT, size + 1, X3, a, half)
+    shift_lanes(mut c, mut b, how, size + 1, X3, X3, half)
+    shift_lanes(mut c, mut b, how, size + 1, X2, a, half)
+    op3(mut c, mut b, PADD[(size + 1)], d, X3, reg(X2))
+}
+
+/// UADDLV and SADDLV: the sum of all lanes as a number twice as large.
+fn sum_of_all(mut c: [u32], mut b: guest.Block, size: u32, signed: bool, quad: bool, rd: u32, rn: u32) {
+    let all = vector_value(mut c, mut b, rn, X1)
+    let n = lower(mut c, mut b, all, quad)
+    sums_of_neighbours(mut c, mut b, size, signed, X0, n)
+    let half: u32 = if quad { 8 } else { 4 }
+    while half >= 2 << size {
+        shift_down(mut c, mut b, X2, X0, half)
+        op3(mut c, mut b, PADD[(size + 1)], X0, X0, reg(X2))
+        half = half / 2
+    }
+    if size == 2 { return vector_give(mut c, mut b, rd, X0, false) }
+    vex(mut c, mut b.o, 0x57e, false, false, X0, 0, reg(T0), 0)
+    if size == 0 { ins(mut c, mut b.o, MOVZX16, false, T0, reg(T0)) }
+    vex(mut c, mut b.o, 0x56e, false, false, vector_target(rd, X0), 0, reg(T0), 0)
+    vector_keep(mut c, mut b, rd, X0)
+}
+
+/// Half of the sum of a and y, or of their difference, in each lane. `code` as in the instruction: 0: the sum, 2: the sum and one, 4: the
+/// difference. X3 to X5 are lost.
+fn halves(mut c: [u32], mut b: guest.Block, code: u32, size: u32, signed: bool, d: u32, a: u32, y: Rm) {
+    op3(mut c, mut b, PXOR, X3, a, y)
+    shift_right(mut c, mut b, size, signed, X5, X3, 1)
+    match code {
+        0 => {
+            op3(mut c, mut b, PAND, d, a, y)
+            op3(mut c, mut b, PADD[size], d, d, reg(X5))
+        }
+        2 => {
+            op3(mut c, mut b, POR, d, a, y)
+            op3(mut c, mut b, PSUB[size], d, d, reg(X5))
+        }
+        _ => {
+            op3(mut c, mut b, PANDN, d, a, y)
+            op3(mut c, mut b, PSUB[size], d, X5, reg(d))
+        }
+    }
+}
+
+/// Shifts to the right by a number, into lanes half as large.
+fn shift_and_narrow(mut c: [u32], mut b: guest.Block, w: u32, size: u32, n: u32, quad: bool, one: bool) -> u32 {
+    let upper = guest.bits(w, 29, 1) == 1
+    let code = guest.bits(w, 11, 5)
+    let rd = guest.bits(w, 0, 5)
+    let x = vector_value(mut c, mut b, guest.bits(w, 5, 5), X1)
+    if one { x = lowest(mut c, mut b, size + 1, x) }
+    // SHRN and RSHRN keep the lower bits; SQSHRUN and SQRSHRUN go from numbers with a sign to those without.
+    let keeps = code < 18 && !upper
+    let signed = code < 18 || !upper
+    if code & 1 == 1 { rounded_right(mut c, mut b, size + 1, signed, X0, x, n) } else { shift_right(mut c, mut b, size + 1, signed, X0, x, n) }
+    if keeps { narrow_to(mut c, mut b, size, quad, rd, X0) } else {
+        narrow_saturated(mut c, mut b, size, signed, signed && !(code < 18), quad, rd, X0)
+    }
+    guest.ON
+}
+
+/// X1 = the lowest lane of x, with zeros above. T0 is lost.
+fn lowest(mut c: [u32], mut b: guest.Block, size: u32, x: u32) -> u32 {
+    if size == 3 { return lower(mut c, mut b, x, false) }
+    vex(mut c, mut b.o, 0x57e, false, false, x, 0, reg(T0), 0)
+    if size < 2 { ins(mut c, mut b.o, if size == 0 { MOVZX8 | BYTE } else { MOVZX16 }, false, T0, reg(T0)) }
+    vex(mut c, mut b.o, 0x56e, false, false, X1, 0, reg(T0), 0)
+    X1
+}
+
+/// SRI: a shifted right into what is there, whose uppermost bits stay.
+fn insert_right(mut c: [u32], mut b: guest.Block, size: u32, rd: u32, d: u32, a: u32, n: u32) {
+    let bits = 8u32 << size
+    shift_right(mut c, mut b, size, false, d, a, n)
+    splat(mut c, mut b, X2, each(size, if n == bits { ~0 } else { ~((~0u64 >> (64 - bits).to_u64()) >> n.to_u64()) }))
+    op3(mut c, mut b, PAND, X2, X2, vector_home(rd))
+    op3(mut c, mut b, POR, d, d, reg(X2))
+}
+
+/// SQSHL, UQSHL and SQSHLU by a number: what does not fit becomes the largest or the smallest number. X2 to X5 are lost.
+fn shift_left_saturated(mut c: [u32], mut b: guest.Block, size: u32, code: u32, unsigned: bool, quad: bool, d: u32, a: u32, n: u32) {
+    let bits = 8u32 << size
+    let to_unsigned = unsigned || code == 12
+    // What comes back when it is shifted back is what fits.
+    if n == 0 { move_vector(mut c, mut b, X5, reg(a)) } else { shift_left(mut c, mut b, size, X5, a, n) }
+    if n == 0 { move_vector(mut c, mut b, X3, reg(a)) } else { shift_right(mut c, mut b, size, !to_unsigned, X3, X5, n) }
+    op3(mut c, mut b, PCMPEQ[size], X3, X3, reg(a))
+    // X2 = all bits of the lanes below 0.
+    clear(mut c, mut b, X2)
+    op3(mut c, mut b, PCMPGT[size], X2, X2, reg(a))
+    if code == 12 { op3(mut c, mut b, PANDN, X3, X2, reg(X3)) }
+    op3(mut c, mut b, PAND, d, X5, reg(X3))
+    if unsigned { splat(mut c, mut b, X4, ~0u64) } else {
+        splat(mut c, mut b, X4, each(size, if code == 12 { ~0u64 } else { largest(size) }))
+        op3(mut c, mut b, PXOR, X4, X4, reg(X2))
+    }
+    op3(mut c, mut b, PANDN, X4, X3, reg(X4))
+    op3(mut c, mut b, POR, d, d, reg(X4))
+    turn(mut c, mut b, X3)
+    tell_if_any(mut c, mut b, X3, quad)
+}
+
+/// d = a + y or a - y for 32 bits with a sign and for 64 bits, where what does not fit becomes the largest or the smallest number. X3 to X5 are
+/// lost, and d is neither a nor y.
+fn sum_saturated(mut c: [u32], mut b: guest.Block, size: u32, signed: bool, subtracts: bool, quad: bool, d: u32, a: u32, y: u32) {
+    op3(mut c, mut b, if subtracts { PSUB[size] } else { PADD[size] }, X5, a, reg(y))
+    if signed {
+        // It does not fit if both have another sign than the result; the second one of a difference counts the other way round.
+        op3(mut c, mut b, PXOR, X3, a, reg(y))
+        op3(mut c, mut b, PXOR, X4, a, reg(X5))
+        op3(mut c, mut b, if subtracts { PAND } else { PANDN }, X3, X3, reg(X4))
+        clear(mut c, mut b, X4)
+        op3(mut c, mut b, PCMPGT[size], X3, X4, reg(X3))
+        op3(mut c, mut b, PCMPGT[size], d, X4, reg(a))
+        splat(mut c, mut b, X4, each(size, largest(size)))
+        op3(mut c, mut b, PXOR, X4, X4, reg(d))
+    } else {
+        // Beyond the largest one if the sum is smaller than what it is made of, below 0 if more is taken away than there is.
+        splat(mut c, mut b, X4, 0x8000000000000000)
+        op3(mut c, mut b, PXOR, d, a, reg(X4))
+        op3(mut c, mut b, PXOR, X4, X4, reg(if subtracts { y } else { X5 }))
+        op3(mut c, mut b, PCMPGT[3], X3, if subtracts { X4 } else { d }, reg(if subtracts { d } else { X4 }))
+        splat(mut c, mut b, X4, if subtracts { 0 } else { ~0u64 })
+    }
+    op3(mut c, mut b, PAND, X4, X4, reg(X3))
+    op3(mut c, mut b, PANDN, d, X3, reg(X5))
+    op3(mut c, mut b, POR, d, d, reg(X4))
+    tell_if_any(mut c, mut b, X3, quad)
+}
+
+/// d = the upper halves of twice the products of a and y, or with half of the last bit added, for 16 and 32 bits with a sign. Only the square of
+/// the smallest number does not fit. X3 to X5 are lost, and d is neither a nor y.
+fn upper_products(mut c: [u32], mut b: guest.Block, size: u32, rounds: bool, quad: bool, d: u32, a: u32, y: u32) {
+    if size == 1 {
+        if rounds { op3(mut c, mut b, 0x60b, d, a, reg(y)) } else {
+            op3(mut c, mut b, 0x5e5, d, a, reg(y))
+            op3(mut c, mut b, 0x5d5, X3, a, reg(y))
+            shift_lanes(mut c, mut b, SHIFT_LEFT, 1, d, d, 1)
+            shift_lanes(mut c, mut b, SHIFT_RIGHT, 1, X3, X3, 15)
+            op3(mut c, mut b, POR, d, d, reg(X3))
+        }
+    } else {
+        op3(mut c, mut b, 0x628, d, a, reg(y))
+        shift_lanes(mut c, mut b, SHIFT_RIGHT, 3, X3, a, 32)
+        shift_lanes(mut c, mut b, SHIFT_RIGHT, 3, X4, y, 32)
+        op3(mut c, mut b, 0x628, X3, X3, reg(X4))
+        op3(mut c, mut b, PADD[3], d, d, reg(d))
+        op3(mut c, mut b, PADD[3], X3, X3, reg(X3))
+        if rounds {
+            splat(mut c, mut b, X4, 0x80000000)
+            op3(mut c, mut b, PADD[3], d, d, reg(X4))
+            op3(mut c, mut b, PADD[3], X3, X3, reg(X4))
+        }
+        shift_lanes(mut c, mut b, SHIFT_RIGHT, 3, d, d, 32)
+        op3_with(mut c, mut b, 0x702, false, d, d, reg(X3), 10)
+    }
+    largest_for_smallest(mut c, mut b, size, quad, d)
+}
+
+/// The smallest number in d becomes the largest one, and the guest is told that something did not fit. X3 is lost.
+fn largest_for_smallest(mut c: [u32], mut b: guest.Block, size: u32, quad: bool, d: u32) {
+    splat(mut c, mut b, X3, each(size, largest(size) + 1))
+    op3(mut c, mut b, PCMPEQ[size], X3, X3, reg(d))
+    op3(mut c, mut b, PXOR, d, d, reg(X3))
+    tell_if_any(mut c, mut b, X3, quad)
+}
+
+/// SQDMULL, SQDMLAL and SQDMLSL: twice the products, in lanes twice as large. n and y are the halves that count, already in such lanes.
+fn double_products(mut c: [u32], mut b: guest.Block, size: u32, code: u32, one: bool, rd: u32, n: u32, y: u32) -> u32 {
+    let wide = size + 1
+    op3(mut c, mut b, if size == 1 { 0x640 } else { 0x628 }, X0, n, reg(y))
+    op3(mut c, mut b, PADD[wide], X0, X0, reg(X0))
+    largest_for_smallest(mut c, mut b, wide, true, X0)
+    if code != 13 {
+        move_vector(mut c, mut b, X1, reg(X0))
+        let old = vector_value(mut c, mut b, rd, X2)
+        if one { old = lowest_to(mut c, mut b, wide, X2, old) }
+        sum_saturated(mut c, mut b, wide, true, code == 11, true, X0, old, X1)
+    }
+    vector_give(mut c, mut b, rd, X0, true)
+    guest.ON
+}
+
+/// d = the lowest lane of x, with zeros above. T0 is lost.
+fn lowest_to(mut c: [u32], mut b: guest.Block, size: u32, d: u32, x: u32) -> u32 {
+    vex(mut c, mut b.o, 0x57e, size == 3, false, x, 0, reg(T0), 0)
+    if size < 2 { ins(mut c, mut b.o, if size == 0 { MOVZX8 | BYTE } else { MOVZX16 }, false, T0, reg(T0)) }
+    vex(mut c, mut b.o, 0x56e, size == 3, false, d, 0, reg(T0), 0)
+    d
+}
+
+/// CLZ and CLS: how many zeros, or bits like the first one, are at the top of each lane.
+fn leading(mut c: [u32], mut b: guest.Block, size: u32, signs: bool, n: u32) {
+    let x = n
+    if signs {
+        // Without the sign there are zeros where there were bits like it, and one more for the sign itself.
+        clear(mut c, mut b, X2)
+        op3(mut c, mut b, PCMPGT[size], X2, X2, reg(n))
+        op3(mut c, mut b, PXOR, X1, n, reg(X2))
+        x = X1
+    }
+    // For each half of a byte a table. The lower one only counts if the upper one is 0.
+    number(mut c, mut b.o, T0, 0x0101010102020304)
+    vex(mut c, mut b.o, 0x56e, true, false, X5, 0, reg(T0), 0)
+    splat(mut c, mut b, X4, 0x0f0f0f0f0f0f0f0f)
+    shift_lanes(mut c, mut b, SHIFT_RIGHT, 1, X3, x, 4)
+    op3(mut c, mut b, PAND, X3, X3, reg(X4))
+    op3(mut c, mut b, PAND, X4, X4, reg(x))
+    op3(mut c, mut b, PSHUFB, X0, X5, reg(X3))
+    op3(mut c, mut b, PSHUFB, X4, X5, reg(X4))
+    clear(mut c, mut b, X2)
+    op3(mut c, mut b, PCMPEQ[0], X3, X3, reg(X2))
+    op3(mut c, mut b, PAND, X4, X4, reg(X3))
+    op3(mut c, mut b, PADD[0], X0, X0, reg(X4))
+    // The same with the halves of larger lanes.
+    let half = 0u32
+    while half < size {
+        let bits = 8u32 << half
+        shift_lanes(mut c, mut b, SHIFT_RIGHT, half + 1, X3, x, bits)
+        op3(mut c, mut b, PCMPEQ[(half + 1)], X3, X3, reg(X2))
+        shift_lanes(mut c, mut b, SHIFT_LEFT, half + 1, X4, X0, bits)
+        shift_lanes(mut c, mut b, SHIFT_RIGHT, half + 1, X4, X4, bits)
+        op3(mut c, mut b, PAND, X4, X4, reg(X3))
+        shift_lanes(mut c, mut b, SHIFT_RIGHT, half + 1, X0, X0, bits)
+        op3(mut c, mut b, PADD[(half + 1)], X0, X0, reg(X4))
+        half += 1
+    }
+    if signs {
+        splat(mut c, mut b, X3, each(size, 1))
+        op3(mut c, mut b, PSUB[size], X0, X0, reg(X3))
+    }
+}
+
+/// d = a shifted by the number in the lowest byte of each lane of s, to the left, or to the right if it is below 0, for 32 bits that a smaller
+/// number has been made of. X5 and X6 are lost, and a.
+priv fn shift_each(mut c: [u32], mut b: guest.Block, signed: bool, rounds: bool, d: u32, a: u32, s: u32) {
+    clear(mut c, mut b, X5)
+    op3(mut c, mut b, PSUB[2], X5, X5, reg(s))
+    if rounds {
+        // Half of the last bit that stays. The host shifts by numbers without a sign, and too many leave nothing.
+        op3(mut c, mut b, PCMPEQ[2], X6, X6, reg(X6))
+        op3(mut c, mut b, PADD[2], X6, X5, reg(X6))
+        splat(mut c, mut b, d, each(2, 1))
+        op3(mut c, mut b, 0x647, X6, d, reg(X6))
+        op3(mut c, mut b, PADD[2], a, a, reg(X6))
+    }
+    op3(mut c, mut b, 0x647, d, a, reg(s))
+    op3(mut c, mut b, if signed { 0x646 } else { 0x645 }, X6, a, reg(X5))
+    if rounds {
+        splat(mut c, mut b, a, each(2, 17))
+        op3(mut c, mut b, PCMPGT[2], a, a, reg(X5))
+        op3(mut c, mut b, PAND, X6, X6, reg(a))
+    }
+    op3_with(mut c, mut b, BLENDVPS, false, d, d, reg(X6), s << 4)
+}
+
+/// SSHL, USHL, SRSHL and URSHL for 16 bits: X0 = n shifted by the numbers in y. X1 to X7 are lost.
+fn shift_16(mut c: [u32], mut b: guest.Block, signed: bool, rounds: bool, n: u32, y: u32) {
+    let how = if signed { SHIFT_SIGNED } else { SHIFT_RIGHT }
+    move_vector(mut c, mut b, X2, reg(y))
+    // The lower halves of 32 bits, and the upper ones.
+    shift_lanes(mut c, mut b, SHIFT_LEFT, 2, X3, n, 16)
+    shift_lanes(mut c, mut b, how, 2, X3, X3, 16)
+    shift_lanes(mut c, mut b, how, 2, X1, n, 16)
+    shift_lanes(mut c, mut b, SHIFT_LEFT, 2, X4, X2, 24)
+    shift_lanes(mut c, mut b, SHIFT_SIGNED, 2, X4, X4, 24)
+    shift_each(mut c, mut b, signed, rounds, X0, X3, X4)
+    shift_lanes(mut c, mut b, SHIFT_LEFT, 2, X4, X2, 8)
+    shift_lanes(mut c, mut b, SHIFT_SIGNED, 2, X4, X4, 24)
+    shift_each(mut c, mut b, signed, rounds, X7, X1, X4)
+    shift_lanes(mut c, mut b, SHIFT_LEFT, 2, X7, X7, 16)
+    op3_with(mut c, mut b, 0x70e, false, X0, X0, reg(X7), 0xaa)
+}
+
+/// SSHL and USHL for bytes: X0 = n shifted by the numbers in y. As products with powers of 2, of which the upper halves stay. X1 to X7 are lost.
+fn shift_8(mut c: [u32], mut b: guest.Block, signed: bool, n: u32, y: u32) {
+    move_vector(mut c, mut b, X7, reg(n))
+    // From 8 to the right to 8 to the left, as 0 to 16, where 16 is what the host's tables answer with 0.
+    splat(mut c, mut b, X3, each(0, 0xf8))
+    op3(mut c, mut b, EXTREME[0], X2, y, reg(X3))
+    splat(mut c, mut b, X3, each(0, 8))
+    op3(mut c, mut b, EXTREME[6], X2, X2, reg(X3))
+    splat(mut c, mut b, X3, each(0, 0x78))
+    op3(mut c, mut b, PADD[0], X2, X2, reg(X3))
+    number(mut c, mut b.o, T0, 0x8040201008040201)
+    vex(mut c, mut b.o, 0x56e, true, false, X3, 0, reg(T0), 0)
+    op3(mut c, mut b, PSHUFB, X4, X3, reg(X2))
+    op3_with(mut c, mut b, 0x573, false, 7, X3, reg(X3), 8)
+    op3(mut c, mut b, PSHUFB, X5, X3, reg(X2))
+    // Eight at a time: the lower and the upper byte of each power, and what it is multiplied with.
+    op3(mut c, mut b, 0x560, X2, X4, reg(X5))
+    op3(mut c, mut b, 0x568, X3, X4, reg(X5))
+    op3(mut c, mut b, (if signed { 0x620u32 } else { 0x630 }), X1, 0, reg(X7))
+    shift_down(mut c, mut b, X7, X7, 8)
+    op3(mut c, mut b, (if signed { 0x620u32 } else { 0x630 }), X7, 0, reg(X7))
+    op3(mut c, mut b, 0x5d5, X1, X1, reg(X2))
+    op3(mut c, mut b, 0x5d5, X7, X7, reg(X3))
+    shift_lanes(mut c, mut b, SHIFT_RIGHT, 1, X1, X1, 8)
+    shift_lanes(mut c, mut b, SHIFT_RIGHT, 1, X7, X7, 8)
+    op3(mut c, mut b, PACKUSWB, X0, X1, reg(X7))
+}
+
+/// SRSHL and URSHL for 32 bits: X0 = n shifted by the numbers in y. X2 to X6 are lost.
+fn shift_32_rounded(mut c: [u32], mut b: guest.Block, signed: bool, n: u32, y: u32) {
+    shift_lanes(mut c, mut b, SHIFT_LEFT, 2, X4, y, 24)
+    shift_lanes(mut c, mut b, SHIFT_SIGNED, 2, X4, X4, 24)
+    clear(mut c, mut b, X5)
+    op3(mut c, mut b, PSUB[2], X5, X5, reg(X4))
+    // To the right by k: that, and the last bit that goes away. More than 32 leave nothing.
+    op3(mut c, mut b, PCMPEQ[2], X6, X6, reg(X6))
+    op3(mut c, mut b, PADD[2], X6, X5, reg(X6))
+    op3(mut c, mut b, 0x645, X6, n, reg(X6))
+    splat(mut c, mut b, X3, each(2, 1))
+    op3(mut c, mut b, PAND, X6, X6, reg(X3))
+    op3(mut c, mut b, if signed { 0x646 } else { 0x645 }, X3, n, reg(X5))
+    op3(mut c, mut b, PADD[2], X6, X6, reg(X3))
+    splat(mut c, mut b, X3, each(2, 33))
+    op3(mut c, mut b, PCMPGT[2], X3, X3, reg(X5))
+    op3(mut c, mut b, PAND, X6, X6, reg(X3))
+    op3(mut c, mut b, 0x647, X0, n, reg(X4))
+    op3_with(mut c, mut b, BLENDVPS, false, X0, X0, reg(X6), X4 << 4)
+}

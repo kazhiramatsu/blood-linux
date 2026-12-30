@@ -180,6 +180,10 @@ static int registers(int pages, u32 host) {
                 // Floating point in all lanes and in one: with three registers, with 0, and one number from all or from two.
                 {0x0e20c400, 0x60df3bff}, {0x0e20c400, 0x60df3bff}, {0x5e20c400, 0x20df3bff}, {0x0ea0c800, 0x604033ff}, {0x5ea0c800, 0x204033ff}, {0x6e30c800, 0x008033ff}, {0x7e30c800, 0x00c033ff}};
             if (rnd() % 8 == 0) { u32 k = rnd() % 18; w = single[k].word | (w & single[k].open) | (k < 4 ? rnd() % 32 << 16 : 0); }
+            // Integers in all lanes and in one: three registers, lanes that become larger or smaller, two registers, sums of all, by a lane, by a number.
+            static const struct { u32 word, open; } whole[] = {{0x0e200400, 0x60df7bff}, {0x0e208400, 0x60df3bff}, {0x0e200000, 0x60dff3ff}, {0x0e200800, 0x60c1f3ff}, {0x0e300800, 0x60c1f3ff},
+                {0x0f000000, 0x60fffbff}, {0x0f000400, 0x607ffbff}, {0x5e200400, 0x20df7bff}, {0x5e208400, 0x20df3bff}, {0x5e200800, 0x20c1f3ff}, {0x5f000400, 0x207ffbff}};
+            if (rnd() % 6 == 0) { u32 k = rnd() % 11; w = whole[k].word | (w & whole[k].open); }
             // Rounding, and integers from numbers and the other way round: general registers, bits behind the point, all lanes and one.
             static const struct { u32 word, open; } turned[] = {{0x1e200000, 0x805f03ff}, {0x1e000000, 0x805fffff}, {0x1e244000, 0x004383ff}, {0x0e218800, 0x60c053ff}, {0x0e21a800, 0x60c013ff},
                 {0x5e21a800, 0x20c013ff}, {0x5e21c800, 0x20c013ff}, {0x0f00e400, 0x607f1bff}, {0x5f00e400, 0x207f1bff}};
