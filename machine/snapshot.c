@@ -5,11 +5,14 @@
 // it touches. The code that the translator made for the guest is kept behind the pages.
 //
 // Machines that go on from the same file write to the same pages first, and to get each one by a fault of its own is slow. So
-// a new snapshot is tried by two machines that are thrown away. They run `echo` and a small program, or what LINUX_TRY says.
+// a new snapshot is tried by two machines that are thrown away. They run `echo` and a small program and switch off, or do what
+// LINUX_TRY says.
 // - The first translates all code again. That takes the place of the code in the snapshot, most of which only the boot has
 //   needed.
-// - The second does only the first line, and notes which pages it has written: of its memory, of this program's data and of
-//   what the translator has. All later machines get these at once. To do the same for pages that are only read is no faster.
+// - The second notes which pages it writes: of its memory, of this program's data and of what the translator has. Later machines
+//   get these at once, which is less work for the system, too: a page that was read before it is written costs more than twice as
+//   much. Only those for the first answer are there from the beginning. The others follow in parts: after that answer, when the
+//   shell starts a program, and when one switches the machine off. To do the same for pages that are only read is no faster.
 //
 // When the kernel lets its memory be copied, every task has parked: what it was doing is in that memory alone. A machine that goes
 // on from there has to start each of them again, thirty and more, and they all look for work and go back to sleep. Where the
@@ -32,6 +35,8 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <elf.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #endif
 #include "kernel_id.h" // KERNEL_ID, GLOBALS
 
@@ -45,14 +50,15 @@ enum { IRQ_SNAPSHOT = 8, IRQ_DROP_CACHES = 11 };
 typedef struct { uint64_t at, size, from; } run;
 typedef struct { uint32_t page, pages; } span; // The page's number in its area, of which there are eight: AREA * area + page.
 enum { AREA = 1 << 29 };
+enum { START, ANSWERED, PROGRAM, LAST, PHASES }; // Until it has answered, starts a program, switches off, and has ended.
 typedef struct {
     char magic[16], id[72];
     uint8_t build[24];
     uint64_t length, clock, runs, translated; // `translated`: where that code is, or 0
     uint64_t globals[32];
     run run[RUNS];
-    uint64_t spans;
-    span span[SPANS]; // The pages that a machine writes first.
+    uint64_t until[PHASES]; // Where the pages of each phase end in the list.
+    span span[SPANS]; // The pages that a machine writes, each in the first phase that needs it.
     uint64_t stacks, stacks_size, stacks_from; // How many stacks there are, or 0; how much memory for them, and where that is.
     int64_t stack[STACKS][3];
 } head;
@@ -175,10 +181,8 @@ static _Noreturn void try(const char *path, int which) {
     int line[2], nothing = open("/dev/null", O_WRONLY | O_CLOEXEC);
     const char *input = getenv("LINUX_TRY");
     size_t size = input && *input ? strlen(input) : 0;
-    if (!size || size > 4096) { input = "echo 'a' \"b\"\nuname -a\n"; size = strlen(input); } // More might not fit into the pipe.
-    const char *end = strchr(input, '\n');
+    if (!size || size > 4096) { input = "echo 'a' \"b\"\nuname -a\npoweroff -f\n"; size = strlen(input); } // More might not fit into the pipe.
     if (which == FREEZE) size = 0;
-    if (which == NOTE && end) size = (size_t)(end + 1 - input);
     char number[2] = {(char)('0' + which), 0};
     if (nothing < 0 || pipe(line) || (size && write(line[1], input, size) != (ssize_t)size)) fail("try");
     close(line[1]);
@@ -208,7 +212,7 @@ static uint64_t put_memory(int f, const uint8_t *m, size_t len, const void *g, c
     memcpy(&pages64, g, 4);
     uint64_t parts = (uint64_t)pages64 * 65536 / PART, at = HEAD, last = 0;
     memset(h, 0, sizeof *h);
-    memcpy(h->magic, "blood-linux 5", 14);
+    memcpy(h->magic, "blood-linux 7", 14);
     strncpy(h->id, KERNEL_ID, sizeof h->id - 1);
     memcpy(h->build, build(), sizeof h->build);
     h->length = len;
@@ -331,47 +335,96 @@ static void *memory_for(size_t size) {
     return p;
 }
 
-// Notes the pages that were written since they were mapped. Those with fewer than `gap` between them count as one part.
-static int note(head *h, uint64_t entry[4096], uint32_t gap) {
+// Notes the pages that were written since they were mapped, but for those of earlier phases. Those with fewer than `gap` between
+// them count as one part.
+static int note(head *h, int phase, uint64_t entry[4096], uint32_t gap) {
     int pages = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
-    h->spans = 0;
+    uint64_t first = phase ? h->until[phase - 1] : 0, end = first, at_of[PHASES] = {0};
+    for (int p = 1; p < phase; p++) at_of[p] = h->until[p - 1];
+    h->until[phase] = first;
     for (uint32_t a = 0; pages >= 0 && a < sizeof area / sizeof *area; a++)
         for (uint64_t i = 0, n = area[a].size / PAGE; i < n; i += 4096) {
             ssize_t got = pread(pages, entry, 4096 * sizeof *entry, (off_t)(((uint64_t)area[a].at / PAGE + i) * 8));
             for (uint64_t k = 0; got > 0 && k < (uint64_t)got / 8 && i + k < n; k++) {
                 if (!(entry[k] >> 62) || entry[k] >> 61 & 1) continue; // Not there, or still the file's.
                 uint32_t at = a * AREA + (uint32_t)(i + k);
-                if (madvise(area[a].at + (i + k) * PAGE, PAGE, MADV_POPULATE_WRITE)) continue; // Must not be written any more.
-                span *last = h->spans ? &h->span[h->spans - 1] : NULL;
+                int known = 0;
+                for (int p = 0; p < phase; p++) {
+                    uint64_t *in = &at_of[p];
+                    while (*in < h->until[p] && at >= h->span[*in].page + h->span[*in].pages) ++*in;
+                    if (*in < h->until[p] && at >= h->span[*in].page) known = 1;
+                }
+                if (known || madvise(area[a].at + (i + k) * PAGE, PAGE, MADV_POPULATE_WRITE)) continue; // Or must not be written any more.
+                span *last = end > first ? &h->span[end - 1] : NULL;
                 if (last && last->page / AREA == a && at - (last->page + last->pages) < gap) last->pages = at + 1 - last->page;
-                else if (h->spans == SPANS) { close(pages); return 0; }
-                else h->span[h->spans++] = (span){at, 1};
+                else if (end == SPANS) { close(pages); return 0; }
+                else h->span[end++] = (span){at, 1};
             }
         }
     if (pages >= 0) close(pages);
+    h->until[phase] = end;
     return 1;
+}
+
+static struct { head *h; uint64_t *entry; } noted; // Not in this program's own data, which is noted as well.
+static void note_phase(int phase) {
+    if (!noted.h) { noted.h = memory_for(sizeof *noted.h); noted.entry = memory_for(4096 * sizeof *noted.entry); }
+    for (uint32_t gap = 1; gap < AREA && !note(noted.h, phase, noted.entry, gap); gap *= 2) {}
 }
 
 // Gets the pages at once that are known to be needed. Where the system cannot do this, they
 // come one by one.
-static void populate(const head *h) {
-    if (sysconf(_SC_PAGESIZE) != PAGE) return;
-    for (uint64_t i = 0; i < h->spans; i++) {
-        uint32_t in = h->span[i].page / AREA;
-        uint64_t at = (uint64_t)(h->span[i].page % AREA) * PAGE, size = (uint64_t)h->span[i].pages * PAGE;
-        if (at + size <= area[in].size && madvise(area[in].at + at, size, MADV_POPULATE_WRITE)) return;
+static void populate(const head *h, uint64_t from, uint64_t to) {
+    enum { AT_ONCE = 128, MYSELF = -10000 };
+    int one_by_one = 0;
+    struct iovec part[AT_ONCE];
+    for (uint64_t i = from; i < to;) {
+        int n = 0;
+        ssize_t all = 0;
+        for (; i < to && n < AT_ONCE; i++) {
+            uint32_t in = h->span[i].page / AREA;
+            uint64_t at = (uint64_t)(h->span[i].page % AREA) * PAGE, size = (uint64_t)h->span[i].pages * PAGE;
+            if (at + size <= area[in].size) { part[n++] = (struct iovec){area[in].at + at, size}; all += (ssize_t)size; }
+        }
+        if (!one_by_one && syscall(SYS_process_madvise, MYSELF, part, (size_t)n, MADV_POPULATE_WRITE, 0) == all) continue;
+        one_by_one = 1; // Older systems.
+        for (int k = 0; k < n; k++) if (madvise(part[k].iov_base, part[k].iov_len, MADV_POPULATE_WRITE)) return;
     }
 }
 #endif
+
+// Whether the machine wants to know what its programs do.
+int wasm2blood_watching;
+static int phase, answer; // `answer`: 1 if a program writes one, 2 if some of it is out.
+#if defined(__linux__)
+static const head *known; // The snapshot, if it says which pages this one will write.
+#endif
+static void reached(int to) {
+#if defined(__linux__)
+    if (known && to > phase) { populate(known, known->until[phase], known->until[to]); phase = to; }
+    else while (phase < to) note_phase(phase++);
+#endif
+    wasm2blood_watching = phase < LAST;
+}
+void wasm2blood_output(void) { if (answer == 1) answer = 2; } // Before that, there is only the echo of the input.
+void wasm2blood_called(uint64_t call) {
+    enum { WRITE = 64, WRITEV = 66, REBOOT = 142, CLONE = 220, CLONE3 = 435 };
+    if (call == CLONE || call == CLONE3) reached(PROGRAM);
+    else if (call == REBOOT) reached(LAST);
+    else if (answer == 2) reached(ANSWERED); // Not sooner: the rest of the answer would have to wait.
+    else if (call == WRITE || call == WRITEV) answer = 1;
+}
 
 // Puts what this machine has learned into the snapshot that it came from.
 void wasm2blood_learn(void) {
 #if defined(__linux__)
     int which = wasm2blood_learning();
     if (which == FREEZE) return;
-    head *h = &file.h, *found = memory_for(sizeof *found); // Not in this program's own data, which is noted as well.
-    uint64_t *entry = memory_for(4096 * sizeof *entry);
-    if (which == NOTE && sysconf(_SC_PAGESIZE) == PAGE) for (uint32_t gap = 1; !note(found, entry, gap); gap *= 2) {}
+    head *h = &file.h;
+    if (which == NOTE) {
+        note_phase(phase);
+        while (++phase < PHASES) noted.h->until[phase] = noted.h->until[phase - 1];
+    }
     const char *path = getenv("LINUX_SNAPSHOT");
     int f = open(path, O_RDWR | O_CLOEXEC);
     if (f < 0 || pread(f, file.bytes, HEAD, 0) != HEAD) fail("the new snapshot");
@@ -385,13 +438,14 @@ void wasm2blood_learn(void) {
         if (again) fprintf(stderr, "snapshot: a start needs %.1f MB of translated code\n", (double)((uint64_t)end - h->translated) / 1e6);
         try(path, NOTE);
     }
-    h->spans = found->spans;
-    memcpy(h->span, found->span, sizeof found->span);
+    memcpy(h->until, noted.h->until, sizeof h->until);
+    memcpy(h->span, noted.h->span, sizeof h->span);
     put(f, file.bytes, HEAD, 0);
     if (close(f)) fail(path);
-    uint64_t sum = 0;
-    for (uint64_t i = 0; i < h->spans; i++) sum += h->span[i].pages;
-    fprintf(stderr, "snapshot: a start writes %.1f MB in %llu parts\n", (double)sum * PAGE / 1e6, (unsigned long long)h->spans);
+    double mb[PHASES] = {0};
+    for (uint64_t i = 0, p = 0; i < h->until[LAST]; i++) { while (i >= h->until[p]) p++; mb[p] += h->span[i].pages * (PAGE / 1e6); }
+    fprintf(stderr, "snapshot: a start writes %.1f MB until it has answered, %.1f until it starts a program, %.1f until it switches off and %.1f then, in %llu parts\n",
+            mb[START], mb[ANSWERED], mb[PROGRAM], mb[LAST], (unsigned long long)h->until[LAST]);
 #endif
     exit(0);
 }
@@ -498,7 +552,7 @@ void wasm2blood_restore(void) {
     if (f < 0 || fstat(f, &s)) fail(path);
     const head *h = s.st_size < HEAD ? NULL : mmap(NULL, HEAD, PROT_READ, MAP_PRIVATE, f, 0);
     if (h == MAP_FAILED) fail(path);
-    if (!h || strcmp(h->magic, "blood-linux 5") || h->runs > RUNS || h->stacks > STACKS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
+    if (!h || strcmp(h->magic, "blood-linux 7") || h->runs > RUNS || h->stacks > STACKS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
     if (strcmp(h->id, KERNEL_ID) || memcmp(h->build, build(), sizeof h->build)) { fprintf(stderr, "snapshot: %s belongs to another build\n", path); exit(5); }
     uint8_t *m = mmap((void *)MEMORY, h->length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (m == MAP_FAILED) fail("memory");
@@ -525,7 +579,9 @@ void wasm2blood_restore(void) {
     int translated = h->translated && wasm2blood_learning() != TRANSLATE;
 #if defined(__linux__)
     const char *hot = getenv("LINUX_HOT");
-    int known = !(hot && *hot == '0') && h->spans <= SPANS;
+    int same = sysconf(_SC_PAGESIZE) == PAGE, valid = h->until[LAST] <= SPANS;
+    for (int p = START; p < LAST; p++) valid = valid && h->until[p] <= h->until[p + 1];
+    if (same && valid && h->until[LAST] && !(hot && *hot == '0')) known = h;
     area[1].at = (uint8_t *)__executable_start;
     area[1].size = (uint64_t)(_end - __executable_start);
     if (translated) {
@@ -538,7 +594,8 @@ void wasm2blood_restore(void) {
     if (translated) wasm2blood_guest_load(f, h->translated);
     else close(f);
 #if defined(__linux__)
-    if (known) populate(h);
+    if (known) populate(h, 0, h->until[START]);
+    wasm2blood_watching = known || (same && wasm2blood_learning() == NOTE);
 #endif
     if (translated) wasm2blood_guest_begin(m);
     wasm2blood_start = now() - h->clock;

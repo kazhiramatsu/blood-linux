@@ -45,7 +45,7 @@ The machine is `target/machine/blood-linux`. `poweroff -f` ends it, and `echo o 
 | `LINUX_JIT` | `0`: interpret the guest's code instead of translating it |
 | `LINUX_CODE` | file for the translated code of machines that boot: the first one writes it when it ends, later ones use it |
 | `LINUX_SAVE` | keep the machine in this file once its console input has ended and it has nothing left to do |
-| `LINUX_TRY` | console input for the first machines from a new snapshot, which find out what a start needs; `echo 'a' "b"` and `uname -a` if not set |
+| `LINUX_TRY` | console input for the first machines from a new snapshot, which find out what a start needs; `echo 'a' "b"`, `uname -a` and `poweroff -f` if not set |
 | `LINUX_SNAPSHOT` | go on from this file instead of booting |
 
 ### Starting from a snapshot
@@ -66,7 +66,7 @@ Three machines work on each new snapshot before it is ready:
 
 1. unkernel's kernel can bring all its tasks to rest so that everything about them is in its memory. A machine that goes on from there has to start more than thirty tasks again, most of which only go back to sleep. So the first machine does this once, waits until all of them sleep, and writes a snapshot that has their stacks as well.
 2. The code that the second one translates for the guest is put into the file.
-3. The third does only the first line of its input and learns which pages are written until then. Later machines get these at once.
+3. The third learns which pages are written. Later machines get these in a few system calls instead of one page fault each: those for the first answer at the start, the others after that answer, when the shell starts a program, and when the machine switches off.
 
 `LINUX_TRY` makes the last two more like what the machines will do; other code is translated when a machine needs it.
 
