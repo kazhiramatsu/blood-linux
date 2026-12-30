@@ -199,3 +199,129 @@ fn Tools.profile_order(t: Tools) needs { Machine } fails { Failure } {
     }
     write_text(t.at("machine/order.txt"), "$text\n")?
 }
+
+/// The sampling child never participates in KPI runs. Keep the same
+/// image, SCRAM check, query, writes and shutdown as the database test.
+fn Tools.sample_database(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    let dir = temporary()?
+    defer discard(dir)
+    let store = Store { root: "$dir/images" }
+    let image = database_image(store)?
+    let times = PgTimes {}
+    for i in 0..3 {
+        t.database_once(store, image.tags[0], 27432 + i, mut times, false, true)?
+    }
+}
+
+priv struct Window { stage: u64, start: u64, end: u64 }
+priv struct Samples { total: u64 = 0, counts: Map<str, u64> = Map.new() }
+priv const STAGES: [str; 3] = ["bootstrap", "post-bootstrap", "reconnect"]
+
+/// perf script --ns emits seconds and exactly nine fractional digits.
+priv fn sample_ns(clock: str) -> Option<u64> {
+    let (seconds, suffix) = cut(clock, ".")?
+    if suffix.len() != 10 || !suffix.ends_with(":") { return .None }
+    .Some(std.num.parse_u64("$seconds${suffix[0..9]}") catch { _ => return .None })
+}
+
+/// Only fixed category names go to the report. Keep raw addresses,
+/// symbols, process names and console output private to this job.
+priv fn category(comm: str, address: u64, symbol: str) -> str {
+    if comm != "blood-linux" {
+        return match comm {
+            "pg_isready" | "psql" => comm.clone()
+            "harness.exe" | "harness" => "harness"
+            _ => "other processes"
+        }
+    }
+    if address >= 0x2900000000 && address < 0x2904000000 { return "translated guest" }
+    if symbol.contains("kernel_kernel") { return "guest kernel" }
+    if symbol.contains("guest_guest") { return "translator" }
+    if symbol.contains("net_") { return "network" }
+    if symbol.contains("memcpy") || symbol.contains("memset") || symbol.contains("memcmp") { return "memory" }
+    "machine runtime"
+}
+
+priv fn Window.include(w: Window, time: u64) -> bool { w.start <= time && time < w.end }
+
+priv fn collect_samples(windows: [Window], lines: str) -> [Samples; 3] fails { Failure } {
+    let groups = [Samples {}, Samples {}, Samples {}]
+    for line in lines.lines() {
+        let f = words(line)
+        if f.len() < 4 { continue }
+        let .Some(time) = sample_ns(f[1]) else { continue }
+        let .Some(address) = hexadecimal(f[2]) else { continue }
+        for w in windows {
+            if !w.include(time) { continue }
+            let name = category(f[0], address, f[3])
+            let count = groups[w.stage].counts.lookup(name) ?? 0
+            groups[w.stage].counts.insert(name, count + 1)
+            groups[w.stage].total += 1
+            break
+        }
+    }
+    for i in 0..STAGES.len() {
+        if groups[i].total == 0 { fail bad("no user CPU samples for ${STAGES[i]}") }
+    }
+    groups
+}
+
+/// Keep the measurement clock aligned with the timestamps of the
+/// guest's output frames. Concurrent client and server samples both count.
+fn Tools.profile_database(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready()?
+    let dir = temporary()?
+    defer discard(dir)
+    let data = "$dir/database.data"
+    let child = t.other(["sample-database"])?
+    let job = finish(perf(["record", "-q", "-k", "mono", "-F", "997", "-e", "cpu-clock:u", "-o", data.clone(), "--"], child))?
+    if !job.ok { fail bad("database sampling failed. Check perf permissions, PostgreSQL client tools and the image pull") }
+    let windows: Vec<Window> = []
+    let seen: [u64; 3] = [0; 3]
+    for line in job.out.lines() {
+        if !line.starts_with("window ") { continue }
+        let f = words(line)
+        if f.len() != 4 { fail bad("invalid sampling interval") }
+        let stage = 0u64
+        while stage < STAGES.len() && STAGES[stage] != f[1] { stage += 1 }
+        if stage == STAGES.len() { fail bad("unexpected database stage") }
+        seen[stage] += 1
+        let w = Window { stage, start: whole(f[2])?, end: whole(f[3])? }
+        if w.start >= w.end { fail bad("empty sampling interval") }
+        for other in windows {
+            if w.start < other.end && other.start < w.end { fail bad("overlapping sampling intervals") }
+        }
+        windows.push(w)
+    }
+    if seen != [3u64, 3, 3] { fail bad("incomplete database profile") }
+    let script = finish(program("perf", ["script", "--ns", "-F", "comm,time,ip,sym", "-i", data]))?
+    if !script.ok { fail bad("could not decode the database samples") }
+    let groups = collect_samples(windows, script.out)?
+    say("database: user CPU samples from three fresh servers and 303 separate psql logins")
+    for i in 0..STAGES.len() {
+        let names = groups[i].counts.keys()
+        names.sort()
+        for name in names {
+            let count = groups[i].counts.lookup(name) ?? 0
+            let total = groups[i].total
+            say("database: ${STAGES[i]} $name $count/$total (${fixed(100.0 * count.to_f64() / total.to_f64(), 2)}%)")
+        }
+    }
+}
+
+test "attribute samples to disjoint server and client windows without exposing symbols" {
+    let ranges = [
+        Window { stage: 0, start: 1000000010, end: 1000000020 }
+        Window { stage: 1, start: 1000000020, end: 1000000030 }
+        Window { stage: 2, start: 2000000000, end: 3000000000 }
+    ]
+    let lines = "blood-linux 1.000000010: 290003ab00 guest\nblood-linux 1.000000020: a300a kernel_kernel_1\n"
+    lines.push("psql 2.123456789: 1234 client\nunknown 2.987654321: 99 untrusted\npsql 3.000000000: 1234 outside\n")
+    let groups = collect_samples(ranges, lines)?
+    assert groups[0].total == 1 && groups[0].counts.contains("translated guest")
+    assert groups[1].total == 1 && groups[1].counts.contains("guest kernel")
+    assert groups[2].total == 2 && groups[2].counts.contains("psql") && groups[2].counts.contains("other processes")
+    assert sample_ns("42.1:").is_none() && sample_ns("bad.000000001:").is_none()
+    let missing = try { let _ = collect_samples(ranges, "")?; false } catch { _ => true }
+    assert missing
+}

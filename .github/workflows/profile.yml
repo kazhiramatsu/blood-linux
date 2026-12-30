@@ -7,14 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: Earlier commit to build on the same runner
+        description: Earlier commit for paired measurements (unused by database)
         type: string
         required: true
         default: HEAD^
       suite:
-        description: Container operations or guest workloads to pair
+        description: Select a paired suite or sample database CPU usage
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit, database]
         default: all
       runner:
         description: Linux host
@@ -31,14 +31,14 @@ permissions:
 
 jobs:
   profile:
-    if: github.event_name == 'push' && !startsWith(github.ref_name, 'profile/postgres')
+    if: false
     name: Profile
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache@v6
         with:
           path: |
             target/machine/libkernel.a
@@ -61,25 +61,15 @@ jobs:
           time ./harness.sh profile order
           echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
 
-  containers:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/postgres')
-    name: Paired container measurements
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 65
+  database:
+    if: github.event_name == 'push' || inputs.suite == 'database'
+    name: PostgreSQL CPU samples
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Resolve both revisions
-        env:
-          BASELINE: 0dc1f3eea383cf36248d19d3e134920a875b6781
-        run: |
-          before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
-          git merge-base --is-ancestor "$before" HEAD
-          echo "Before $before"
-          echo "After  $GITHUB_SHA"
-          git worktree add --detach "$RUNNER_TEMP/before" "$before"
       - uses: ./.github/actions/tools
       - uses: actions/cache/restore@v6
         with:
@@ -87,37 +77,74 @@ jobs:
             target/machine/libkernel.a
             target/machine/kernel.stamp
           key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
+      - uses: ./.github/actions/postgres
+      - name: Collect aggregate samples for each phase
+        run: |
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          ./harness.sh build > "$RUNNER_TEMP/build.log" 2>&1 || {
+            grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
+            exit 1
+          }
+          result=0
+          ./harness.sh profile database > "$RUNNER_TEMP/database.log" 2>&1 || result=$?
+          grep -aE '^(database|error|failed):' "$RUNNER_TEMP/database.log" | cut -c1-180 | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$result"
+
+  containers:
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database') || startsWith(github.ref_name, 'profile/containers/')
+    name: Paired container measurements
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve both revisions
+        env:
+          BASELINE: ${{ inputs.baseline || 'HEAD^' }}
+        run: |
+          before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
+          git merge-base --is-ancestor "$before" HEAD
+          echo "Before $before"
+          echo "After  $GITHUB_SHA"
+          git worktree add --detach "$RUNNER_TEMP/before" "$before"
+      - uses: ./.github/actions/tools
+      - uses: actions/cache@v6
+        with:
+          path: |
+            target/machine/libkernel.a
+            target/machine/kernel.stamp
+          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
       - name: Build both machines on this runner
         run: |
-          sudo apt-get install -y --no-install-recommends llvm libclang-rt-dev > /dev/null
           before="$RUNNER_TEMP/before"
           build_machine() {
             ./harness.sh build > "$RUNNER_TEMP/build-$1.log" 2>&1 || {
-              grep -aE '^(error:|failed:|training:|build: --pgo|clang: error:|ld.lld: error:|[[:alnum:]./-]+\.c:[0-9]+:[0-9]+: error:|[[]check[]] rejected|[[]package[]]|warning: no profile)' "$RUNNER_TEMP/build-$1.log" | cut -c1-160 | head
+              grep -aE '^(error|failed):' "$RUNNER_TEMP/build-$1.log" | cut -c1-160 | head
               exit 1
             }
           }
-          if test -s target/machine/libkernel.a && test -s target/machine/kernel.stamp; then
+          build_machine after
+          # Only identical inputs can share the translated library. All files
+          # stay on this runner. Each checkout links its own machine.
+          if git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/host.blood harness/blood/kernel.blood harness/blood/tools.blood; then
             mkdir -p "$before/target/machine"
             cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
           fi
           (cd "$before" && ./harness.sh setup && build_machine before)
-          build_machine after
-          grep -aE '^training:' "$RUNNER_TEMP/build-after.log" | head -10
       - uses: ./.github/actions/postgres
         if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'initdb' || inputs.suite == 'jit'
       - name: Native shell for x86-64 snapshot measurements
-        if: runner.arch == 'X64'
+        if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: boots jit snapshots interpreter
+          SUITE: ${{ inputs.suite || 'all' }}
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in boots jit snapshots interpreter; do
-            echo "container: suite $SUITE"
-            result=0
+          result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-            if [ "$result" -ne 0 ]; then exit "$result"; fi
-          done
+          exit "$result"

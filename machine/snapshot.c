@@ -500,13 +500,10 @@ void __wrap_free(void *p) {
 
 // The C library gets the memory for thread-local variables from the end of the heap, which is at another place in every process.
 // The stacks in a snapshot refer to them.
-#ifndef TRAINING
 void *__wrap__dl_early_allocate(size_t size) {
     static char locals[16384] __attribute__((aligned(4096)));
     return size <= sizeof locals ? locals : __real__dl_early_allocate(size);
 }
-
-#endif
 
 // Before main, the C library finds out where this program lies and where shared libraries would be. Nothing here loads any.
 const char *__wrap__dl_get_origin(void) { return (const char *)-1; }

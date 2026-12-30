@@ -11,8 +11,6 @@ void *__dso_handle; // Of the start files that are left out.
 
 int main(void) {
     wasm2blood_main();
-    #ifndef TRAINING
     fprintf(stderr, "the kernel stopped: %s\n", kernel_last_trap_code() ? kernel_last_trap_msg() : "it returned");
-    #endif
     return 101;
 }

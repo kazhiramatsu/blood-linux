@@ -20,18 +20,15 @@ priv fn Tools.build_library(t: Tools, name: str, dir: str, package: str) needs {
 
 /// The program, from its two libraries and the host in C. On Linux it depends on nothing and its addresses are fixed, so that
 /// nothing has to be done before it runs.
-priv fn Tools.link(t: Tools, train: bool = false) needs { Machine } fails { Failure } {
+priv fn Tools.link(t: Tools) needs { Machine } fails { Failure } {
     let words = ["-O2", "-Wall", "-fno-stack-protector", "-I", t.build("kernel"), "-I", t.build("")]
     let arguments: Vec<str> = []
     for w in words { arguments.push(w.clone()) }
     for file in ["main.c", "tasks.c", "host.c", "snapshot.c", "disk.c", "net.c", "loader.c"] { arguments.push(t.at("machine/$file")) }
-    arguments.push(if train { t.build("training.so") } else { t.library("kernel") })
+    arguments.push(t.library("kernel"))
     arguments.push(t.library("guest"))
     arguments.push(t.library("net"))
-    if train {
-        for flag in ["-DTRAINING", "-no-pie", "-fuse-ld=lld", "-pthread", "-lm", "-rdynamic", "-nostartfiles", "-Wl,--wrap=calloc,--wrap=free"] { arguments.push(flag.clone()) }
-        for crt in ["crt1.o", "crti.o", "crtn.o"] { arguments.push(output(program("clang", ["-print-file-name=$crt"]))?.trim().clone()) }
-    } else if std.os.linux() {
+    if std.os.linux() {
         // Without the compiler's start files: they go through all tables for exceptions, which nothing here throws.
         for a in ["-static", "-no-pie", "-fuse-ld=lld", "-pthread", "-lm", "-nostartfiles"] { arguments.push(a.clone()) }
         for file in ["crt1.o", "crti.o", "crtn.o"] { arguments.push(output(program("clang", ["-print-file-name=$file"]))?.trim().clone()) }
@@ -42,7 +39,7 @@ priv fn Tools.link(t: Tools, train: bool = false) needs { Machine } fails { Fail
             "-Wl,--symbol-ordering-file=${t.build("order.txt")}"
         ] { arguments.push(a.clone()) }
     }
-    run(program("clang", arguments).with(["-o", if train { t.build("training-machine") } else { t.machine() }]))?
+    run(program("clang", arguments).with(["-o", t.machine()]))?
 }
 
 /// The test of the guest's processor. It needs no kernel.
@@ -55,68 +52,11 @@ fn Tools.build_cpu_test(t: Tools) needs { Machine } fails { Failure } {
 priv fn Tools.build_kernel(t: Tools) needs { Machine } fails { Failure } {
     t.translate()?
     let stamp = t.build("kernel.stamp")
-    let now = "training-1 ${t.version()?} ${fingerprint(t.build("kernel"))?}"
+    let now = "${t.version()?} ${fingerprint(t.build("kernel"))?}"
     if exists(t.library("kernel")) && exists(stamp) && read_text(stamp)? == now { return }
     say("building the kernel, which takes several minutes")
     write_text(t.build("workspace.blood"), "Workspace {\n    members: [\"kernel\"]\n}\n")?
-    let manifest = t.build("kernel/package.blood")
-    let config = read_text(manifest)?
-    let provider = t.build("kernel/vendor/lib")
-    make_dir(provider)?
-    let provider_args = ["-shared", "-fPIC", "-fuse-ld=lld", "-DTRAINING", "-O2", "-I", t.build("kernel"), "-I", t.build(""), "-Wl,--wrap=calloc,--wrap=free", "-lm", "-pthread", "-o", "$provider/libtraininghost.so"]
-    let compile: Vec<str> = []
-    for option in provider_args { compile.push(option.clone()) }
-    for file in ["tasks.c", "host.c", "snapshot.c", "disk.c", "net.c", "loader.c"] { compile.push(t.at("machine/$file")) }
-    run(program("clang", compile))?
-    write_text(manifest, config.replace("symbols: [\"wasm2blood_*\"]", "symbols: [\"wasm2blood_*\"], linux: Link { libs: [\"traininghost\"], lib_dirs: [\"vendor/lib\"] }"))?
-    say("training: building a temporary dynamic library")
-    run(t.blood(["build", "kernel", "--release", "--symbols", "--emit", "cdylib", "--pgo", "generate", "--rt-prefix", "kernel", "-o", t.build("training.so")]).in_dir(t.build("kernel")) )?
-    write_text(manifest, config)?
-    say("training: linking the trial console")
-    t.link(true)?
-    let input = t.build("train.sh")
-    write_text(input, r#"
-set -e
-mkdir -p /tmp/training
-cd /tmp/training
-echo small > words
-echo trial >> words
-test "$(cat words | wc -l)" -eq 2
-ls -l /bin > listing
-wc -c listing
-i=0
-while [ "$i" -lt 180 ]; do
-    echo "record-$i" >> log
-    i=$((i+1))
-done
-test "$(wc -l < log)" -eq 180
-grep '^record-1' log | wc -c
-cat /bin/busybox > copy
-test -s copy
-rm copy
-cd /
-rm -rf /tmp/training
-echo tr''ained
-poweroff -f
-"#)?
-    let raw: Vec<str> = ["merge"]
-    for mode in ["0", "1"] {
-        say("training: running the shell, JIT=$mode")
-        let profile = t.build("train-$mode.profraw")
-        let console = program(t.build("training-machine"), []).set("LINUX_INITRD", t.initramfs()).set("LINUX_JIT", mode)
-            .set("LLVM_PROFILE_FILE", profile).set("LD_LIBRARY_PATH", "$provider:${t.build("")}").reading(input)
-        let r = finish(console)?
-        if !r.ok || !r.out.contains("trained") || !exists(profile) {
-            say("training: shell exited cleanly ${r.ok}, received marker ${r.out.contains("trained")}, profile ${exists(profile)}, loader error ${r.err.contains("symbol lookup")}")
-            fail bad("training console did not finish and write its profile")
-        }
-        raw.push(profile)
-    }
-    let merged = t.build("combined.profdata")
-    run(program("llvm-profdata", raw).with(["-o", merged.clone()]))?
-    say("training: optimizing the static library")
-    run(t.blood(["build", "kernel", "--release", "--symbols", "--emit", "staticlib", "--pgo", "use=$merged", "--rt-prefix", "kernel", "-o", t.library("kernel")]).in_dir(t.build("kernel")) )?
-    say("training: optimized static library built")
+    t.build_library("kernel", t.build("kernel"), "kernel")?
     write_text(stamp, now)?
 }
 
