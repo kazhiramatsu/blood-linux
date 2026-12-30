@@ -156,6 +156,9 @@ pub fn Image.single(spec: Config, move tar: Vec<u8>) -> Image {
 pub struct BuildTree {
     base: Tree = Tree.empty()
     blobs: Vec<str> = []
+    // Retain verified bytes only if the expanded tree and the blobs
+    // together fit the cache budget. The image may change between steps.
+    verified: Vec<Blob> = []
     diffs: Vec<str> = []
 }
 
@@ -170,7 +173,13 @@ priv fn BuildTree.matches(cache: BuildTree, image: Image) -> bool {
 pub fn BuildTree.files(mut cache: BuildTree, image: Image) -> Tree fails { Error } {
     if image.diffs.len() != image.layers.len() { fail invalid("layer count does not match rootfs.diff_ids") }
     if cache.matches(image) {
-        for i in 0..cache.diffs.len() { image.layers[i].info.check(image.layers[i].bytes)? }
+        for i in 0..cache.diffs.len() {
+            if cache.verified.is_empty() { image.layers[i].info.check(image.layers[i].bytes)? }
+            else if image.layers[i].info.size != image.layers[i].bytes.len() ||
+                std.bytes.cmp(cache.verified[i].bytes, image.layers[i].bytes) != .Equal {
+                fail invalid("cached base layer changed at layer $i")
+            }
+        }
         return image.extend(cache.base.clone())?
     }
     let tree = image.files()?
@@ -183,6 +192,7 @@ pub fn BuildTree.files(mut cache: BuildTree, image: Image) -> Tree fails { Error
         }
         cache.base = tree.clone()
         cache.blobs = move ids
+        cache.verified = if tree.bytes + image.size() <= 64 * 1048576 { image.layers.clone() } else { [] }
         cache.diffs = image.diffs.clone()
     }
     tree
