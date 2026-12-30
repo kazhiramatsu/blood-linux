@@ -406,8 +406,10 @@ static void populate(const head *h, uint64_t from, uint64_t to) {
         for (; i < to && n < AT_ONCE; i++) {
             uint32_t in = h->span[i].page / AREA;
             uint64_t at = (uint64_t)(h->span[i].page % AREA) * PAGE, size = (uint64_t)h->span[i].pages * PAGE;
+            if (size <= PAGE) continue;
             if (at + size <= area[in].size) { part[n++] = (struct iovec){area[in].at + at, size}; all += (ssize_t)size; }
         }
+        if (!n) continue;
         if (!one_by_one && syscall(SYS_process_madvise, MYSELF, part, (size_t)n, MADV_POPULATE_WRITE, 0) == all) continue;
         one_by_one = 1; // Older systems.
         for (int k = 0; k < n; k++) if (madvise(part[k].iov_base, part[k].iov_len, MADV_POPULATE_WRITE)) return;
