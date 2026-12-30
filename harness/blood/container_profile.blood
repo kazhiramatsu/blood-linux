@@ -102,6 +102,7 @@ priv fn paired_report(label: str, a: ImageTimes, b: ImageTimes) needs { std.sys.
 }
 
 priv fn profile_imports(revs: [Revision], dir: str, count: u64) needs { Machine, std.os.Libc } fails { Failure } {
+    let initial = [Imports {}, Imports {}]
     let samples = [Imports {}, Imports {}]
     for i in 0..count+1 {
         for k in 0..2 {
@@ -113,12 +114,16 @@ priv fn profile_imports(revs: [Revision], dir: str, count: u64) needs { Machine,
             let start = rev.runner.clone().with(["run", "--pull", "never", "alpine", "/bin/echo", "ready"])
                 .set("BLOOD_IMAGE_STORE", destination)
             let usage = measure(loader.set("BLOOD_IMAGE_STORE", destination), "")?
-            let ignored = Imports {}
-            if i == 0 { ignored.record(usage, start)? } else { samples[j].record(usage, start)? }
+            if i == 0 { initial[j].record(usage, start)? } else { samples[j].record(usage, start)? }
             let loaded = Store { root: destination.clone() }
             if loaded.resolve("alpine")? != rev.store.resolve("alpine")? { fail bad("paired import changed the image ID") }
         }
     }
+    // The first run can create a cache shared by later direct commands.
+    // Report that cost separately from the repeated empty-store trials.
+    paired_report("initial direct load", initial[0].load, initial[1].load)?
+    paired_report("initial direct start", initial[0].first, initial[1].first)?
+    paired_report("initial load plus start", initial[0].total, initial[1].total)?
     paired_report("direct load", samples[0].load, samples[1].load)?
     paired_report("first local start", samples[0].first, samples[1].first)?
     paired_report("load plus first start", samples[0].total, samples[1].total)?

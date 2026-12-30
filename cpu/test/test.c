@@ -878,6 +878,16 @@ static int long_budget(void) {
         puts("budget: did not reach the emulator at the start of a long block");
         return 1;
     }
+    // Test a guest bit branch, then use its patched destination again.
+    code[0] = 0x36000000 | 768 << 5; // tbz w0,#0,target
+    wasm2blood_guest_flush(GUEST, GUEST + 4096);
+    for (int i = 0; i < 2; i++) {
+        r.pc = GUEST;
+        if (guest_run(&r, 2) != 1 || r.pc != GUEST + 768 * 4 || handed != before + 1) {
+            puts("budget: long bit branch missed its destination");
+            return 1;
+        }
+    }
     return 0;
 }
 // Restoring translations starts with an empty TLB. Exercise a saved
