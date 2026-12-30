@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, connections, sessions, scale, workloads, interpreter, snapshots, imports, builds]
+        options: [all, direct, cli, daemon, postgres, large, connections, sessions, scale, workloads, interpreter, snapshots, imports, builds, initdb]
         default: all
       runner:
         description: Linux host
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 139341e3dd055aea89852c381b84710e95521676
+          BASELINE: fb68fe60d8b0aae35e8c9909eb720a02ae8064fe
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -105,13 +105,13 @@ jobs:
           fi
           (cd "$before" && ./harness.sh setup && build_machine before)
       - uses: ./.github/actions/postgres
-        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections'
+        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'initdb'
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: builds
+          SUITE: imports
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0

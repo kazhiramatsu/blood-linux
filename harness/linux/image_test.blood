@@ -147,3 +147,24 @@ test "build checks the exact compressed bytes and declared size of each reused l
         assert cache.files(image)?.text("etc/old") == "old"
     }
 }
+
+test "final build validation checks both the cached base and all added layers" {
+    let image = sample_image()?
+    let cache = BuildTree {}
+    let _ = cache.files(image)?
+    let added = Tar {}
+    added.file("answer", std.bytes.of_str("ready"), 420)?
+    image.add_layer(added.finish())?
+    cache.clone().finish(image)?
+    for i in 0..image.layers.len() {
+        let wrong = image.clone()
+        wrong.layers[i].info.size += 1
+        let rejected = try { cache.clone().finish(wrong)?; false } catch { _ => true }
+        assert rejected
+        let uncached = try { BuildTree {}.finish(wrong)?; false } catch { _ => true }
+        assert uncached
+    }
+    image.diffs[1] = hash_text("another layer")
+    let invalid_diff = try { cache.finish(image)?; false } catch { _ => true }
+    assert invalid_diff
+}
