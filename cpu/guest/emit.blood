@@ -4,7 +4,7 @@ namespace guest
 const T0: u32 = 16
 const T1: u32 = 17
 const T2: u32 = 27
-/// Host address of the first checked byte in a run of accesses.
+/// While a run of accesses lasts: the address of the host for the base register as it was at the start of the run.
 const RUN: u32 = 25
 /// Points at the state.
 const ST: u32 = 28
