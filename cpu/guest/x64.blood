@@ -59,6 +59,11 @@ const MOVSXD: u32 = 0x63
 const CMOV: u32 = 0x140
 const SET: u32 = 0x190
 const LZCNT: u32 = 0x1bd | 2 << 10
+// With memory, for several processors. XCHG is atomic by itself, the others need LOCK before them.
+const XCHG: u32 = 0x87
+const XADD: u32 = 0x1c1
+const CMPXCHG: u32 = 0x1b1
+const LOCK: u64 = 0xf0
 // Shifts by a number, and what else has its operation in the field of a register.
 const ROL: u32 = 0
 const ROR: u32 = 1

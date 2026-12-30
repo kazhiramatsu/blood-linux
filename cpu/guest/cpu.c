@@ -42,6 +42,13 @@ static uint8_t *copies;
 static void *globals;
 static int ready; // 1: translated code runs, -1: it does not
 
+// A machine may have several processors, each a thread. The first one has what is above. Every other one has all of that for itself, so
+// none ever waits for another, and nobody changes code that somebody else runs.
+typedef struct { uint64_t *state; uint32_t *code, *tables; uint8_t *copies; void *globals; } processor;
+static int several;
+static _Thread_local processor other;
+static uint64_t written; // How often one of them has said that it wrote code.
+
 static void *map(size_t size, int prot, int flags) {
     void *p = mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
     if (p == MAP_FAILED) { perror("memory for translated code"); abort(); }
@@ -65,7 +72,7 @@ static void *map_at(uint64_t place, size_t by, size_t size, int prot) {
 // the last page starts and the copies of the pages. Each is one mapping. The file has to be
 // from this build, which whoever names it sees to: then the code that all blocks share is what this one would make.
 enum { PART = 16384, SLOT_COUNT = 4000 }; // SLOT_COUNT as in emit.blood.
-#define TRANSLATED "translated 19"
+#define TRANSLATED "translated 20"
 typedef struct {
     char magic[16];
     uint64_t host, next_word, next_page, round, next_slot, slots, common, walks, finds;
@@ -103,6 +110,7 @@ uint64_t wasm2blood_guest_save(int f, uint64_t at) {
 }
 
 static uint64_t features(void);
+static uint64_t made_for(void) { return features() | (several ? 1024 : 0); } // As in a64.blood.
 void wasm2blood_guest_memory(void *at[4], uint64_t size[4]);
 
 // The part of the file `f` at `from` becomes what is in `p`.
@@ -130,7 +138,7 @@ void wasm2blood_guest_load(int f, uint64_t at) {
     struct stat file;
     if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || fstat(f, &file) || file.st_size < PART
         || at > (uint64_t)file.st_size - PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
-        || memcmp(head.magic, TRANSLATED, sizeof TRANSLATED) || head.host != features()
+        || memcmp(head.magic, TRANSLATED, sizeof TRANSLATED) || head.host != made_for()
         || !head.next_word || head.next_word >= CODE_WORDS * 4ul / UNIT || head.next_page > PAGES
         || head.next_slot > head.slots || head.slots > SLOT_COUNT) { close(f); return; }
     void *memory[4];
@@ -203,7 +211,7 @@ static void counts(void) {
 // The last things that happened: why translated code came back, or what the kernel's emulator said, and where.
 static struct { uint64_t kind, pc, at; } last[64];
 static unsigned long long lasts;
-static void note(uint64_t kind, uint64_t pc, uint64_t at) { last[lasts % 64].kind = kind; last[lasts % 64].pc = pc; last[lasts++ % 64].at = at; }
+static void note(uint64_t kind, uint64_t pc, uint64_t at) { if (several) return; last[lasts % 64].kind = kind; last[lasts % 64].pc = pc; last[lasts++ % 64].at = at; }
 
 static void on_end(int signal) {
     counts();
@@ -272,6 +280,36 @@ static uint64_t features(void) {
 static uint64_t features(void) { return 0; }
 #endif
 
+// What a processor's state says before it runs: all else is 0.
+static void set_state(uint64_t *state, uint8_t *m, uint32_t *code, uint32_t *tables) {
+    state[HOST] = made_for();
+    state[MEMORY] = (uint64_t)m;
+    state[CODE_ADDRESS] = (uint64_t)code;
+    state[ITSELF] = (uint64_t)state;
+    state[TABLES] = (uint64_t)tables;
+    static uint8_t nobodys[4096] __attribute__((aligned(4096)));
+    state[NOBODYS] = (uint64_t)nobodys - EMPTY; // As the other pages of the TLB have it.
+    wasm2blood_cpu_empty(state, STATE_WORDS);
+}
+
+/// The machine will have several processors. Before anything else.
+void wasm2blood_guest_several(void) { several = 1; }
+
+/// The thread that calls this is one more processor, in the memory `m`. After `begin`.
+void wasm2blood_guest_processor(uint8_t *m) {
+    if (ready <= 0) return;
+    other.state = map(STATE_WORDS * 8, PROT_READ | PROT_WRITE, 0);
+    other.tables = map(TABLE_WORDS * 4ul, PROT_READ | PROT_WRITE, 0);
+    other.copies = map(PAGES * 4096ul, PROT_READ | PROT_WRITE, 0);
+#if defined(__APPLE__)
+    other.code = map(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
+#else
+    other.code = map(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, 0);
+#endif
+    set_state(other.state, m, other.code, other.tables);
+    wasm2blood_cpu_begin(other.state, STATE_WORDS, other.code, CODE_WORDS, other.tables, TABLE_WORDS);
+}
+
 /// Before the first program runs, in the memory `m`.
 void wasm2blood_guest_begin(uint8_t *m) {
     if (ready) return;
@@ -288,14 +326,7 @@ void wasm2blood_guest_begin(uint8_t *m) {
     void *at[4];
     uint64_t size[4];
     wasm2blood_guest_memory(at, size);
-    state[HOST] = features();
-    state[MEMORY] = (uint64_t)m;
-    state[CODE_ADDRESS] = (uint64_t)code;
-    state[ITSELF] = (uint64_t)state;
-    state[TABLES] = (uint64_t)tables;
-    static uint8_t nobodys[4096] __attribute__((aligned(4096)));
-    state[NOBODYS] = (uint64_t)nobodys - EMPTY; // As the other pages of the TLB have it.
-    wasm2blood_cpu_empty(state, STATE_WORDS);
+    set_state(state, m, code, tables);
     if (loaded) take_loaded(); else wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);
     large_code();
     ready = 1;
@@ -347,6 +378,7 @@ static void say_handed(void) {
 uint32_t wasm2blood_cpu_interpret(uint8_t *m, size_t mn, uint64_t cpu, uint64_t regs) {
     uint64_t pc = *(uint64_t *)(m + regs + 256);
     uint64_t budget = *(uint64_t *)(m + cpu + 24);
+    if (several && other.state) return wasm2blood_kw_run(m, mn, other.globals, cpu, regs);
     uint32_t event = wasm2blood_kw_run(m, mn, globals, cpu, regs);
     if (counting) count_handed((uint32_t)state[COUNTS + 10], budget, event);
     note(1ull << 63 | event, pc, *(uint64_t *)(m + regs + 256));
@@ -376,6 +408,7 @@ static void on_write(int signal, siginfo_t *info, void *context) {
 
 static int guarding(void) {
     static int on = -1;
+    if (several) return 0; // One could write to a page while another one is about to guard it. Every page is compared instead.
     if (on >= 0) return on;
     const char *wanted = getenv("LINUX_GUARD");
     page_size = (uint64_t)sysconf(_SC_PAGESIZE);
@@ -413,6 +446,10 @@ uint32_t wasm2blood_cpu_guard(uint64_t at) {
     return part_of(guards[page].number = last_guard, at);
 }
 
+uint64_t wasm2blood_cpu_written(void) { return __atomic_load_n(&written, __ATOMIC_ACQUIRE); }
+void wasm2blood_cpu_wrote(void) { __atomic_add_fetch(&written, 1, __ATOMIC_SEQ_CST); }
+void wasm2blood_cpu_settle(void) { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
+
 static uint64_t digest(const uint8_t *r) {
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < 100; i++) { uint64_t v; memcpy(&v, r + i * 8, 8); if (i == 34) v &= 0xffffffff00000000; h = (h ^ v) * 1099511628211ull; h ^= h >> 29; }
@@ -421,6 +458,10 @@ static uint64_t digest(const uint8_t *r) {
 
 static uint32_t run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
     if (ready < 0) return wasm2blood_kw_run(m, mn, g, cpu, regs);
+    if (several && other.state) {
+        other.globals = g;
+        return wasm2blood_cpu_run(m, mn, other.state, STATE_WORDS, other.code, CODE_WORDS, other.tables, TABLE_WORDS, other.copies, PAGES * 4096ul, cpu, regs);
+    }
     globals = g; memory = m; memory_size = mn;
     return wasm2blood_cpu_run(m, mn, state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS, copies, PAGES * 4096ul, cpu, regs);
 }
@@ -466,15 +507,16 @@ uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint
 }
 
 /// The kernel changed what is mapped from `from` to `to`. It often says so for hundreds of pages between two runs of the guest,
-/// and all that matters is that the translator knows before the next one. Returns 0 if it does not run at all.
+/// and all that matters is that the translator knows before the next one. Returns 0 if it does not run at all. Each of several
+/// processors says it for itself, in its own thread.
 int wasm2blood_guest_flush(uint64_t from, uint64_t to) {
     enum { CHANGED = COUNTS + 12, CHANGES = 54288, MOST = 64 }; // As in cpu.blood.
     if (ready <= 0) return 0;
-    uint64_t n = state[CHANGED], *change = state + CHANGES + 2 * n;
+    uint64_t *mine = several && other.state ? other.state : state, n = mine[CHANGED], *change = mine + CHANGES + 2 * n;
     if (n > MOST) return 1;
-    if (to >> 48) state[CHANGED] = MOST + 1;
+    if (to >> 48) mine[CHANGED] = MOST + 1;
     else if (n && change[-1] == from) change[-1] = to;
-    else if (n == MOST) state[CHANGED] = MOST + 1;
-    else { change[0] = from; change[1] = to; state[CHANGED] = n + 1; }
+    else if (n == MOST) mine[CHANGED] = MOST + 1;
+    else { change[0] = from; change[1] = to; mine[CHANGED] = n + 1; }
     return 1;
 }
