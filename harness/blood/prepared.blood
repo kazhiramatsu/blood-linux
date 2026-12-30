@@ -197,12 +197,10 @@ priv fn Store.remember_archive(s: Store, id: str, manifest: str, mut p: Prepared
     if p.bytes.len() > 536870912 { return }
     let path = s.prepared_path(id)
     make_dir("${s.root}/prepared-v1")?
-    let seal = if launch || first_part(p.bytes.len()) < p.bytes.len() {
-        p.publish("$path.files", manifest)?
-    } else {
-        let first = linux.digest(p.bytes.view_of())
+    let seal = if launch { p.publish("$path.files", manifest)? } else {
+        let first = linux.digest(p.bytes.view_of()[0..first_part(p.bytes.len())])
         atomic("$path.files", p.bytes.view_of())?
-        p.seal(manifest, first, "")
+        p.seal(manifest, first, p.finish_tail(ArchiveJobs {}))
     }
     let fields: Vec<str> = [seal, "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone()]
     atomic("$path.json", std.bytes.of_str(std.json.encode(fields)))?

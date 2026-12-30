@@ -458,7 +458,15 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     // the single mask still checks the full page and the low four bits.
     let masked = size & (size - 1) == 0 && (size <= 8 || size == 64 || busy || stack && size == 16)
     let half: u32 = if writes { 1 } else { 0 }
-    if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
+    if stack && size <= 16 {
+        // SP and this offset are multiples of 16. The whole access lies
+        // on one page, so the page number alone checks both ends.
+        let pair = STACK_PAIR + half * 16
+        load(mut c, mut b.o, T1, pair)
+        load(mut c, mut b.o, T2, pair + 8)
+        put(mut c, mut b.o, 0xcb400000 | va << 16 | 12 << 10 | T1 << 5 | T1)
+        slot = STACK_PAIR / 8
+    } else if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
         number_of(mut c, mut b.o, T1, va)
         add(mut c, mut b.o, T1, ST, T1, 5)
         put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
@@ -1102,11 +1110,31 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
             jump(mut c, mut b.o, b.common.vectors)
         }
         MISS_READ | MISS_WRITE => {
-            store(mut c, mut b.o, p[at + PART_REGISTER], ADDRESS)
+            let va = p[at + PART_REGISTER]
+            let slot = p[at + PART_SIZE] >> 16
+            if slot == STACK_PAIR / 8 {
+                // Populate the fast pair only after checking the primary
+                // TLB entry with the requested access permission.
+                let half: u32 = if why == MISS_WRITE { 1 } else { 0 }
+                number_of(mut c, mut b.o, T1, va)
+                add(mut c, mut b.o, T1, ST, T1, 5)
+                put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
+                put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
+                sub(mut c, mut b.o, T1, va, T1)
+                put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
+                let miss = b.o.at
+                put(mut c, mut b.o, 0xb5000000 | T1)
+                put(mut c, mut b.o, 0xd34cfc00 | va << 5 | T1)
+                store(mut c, mut b.o, T1, STACK_PAIR + half * 16)
+                store(mut c, mut b.o, T2, STACK_PAIR + half * 16 + 8)
+                jump(mut c, mut b.o, from + 1)
+                let _other = aim(mut c, miss, b.o.at)
+                slot = 0
+            }
+            store(mut c, mut b.o, va, ADDRESS)
             let here = b.o.at
             put(mut c, mut b.o, 0x10000000 | T2)
             let _ok = aim(mut c, here, back)
-            let slot = p[at + PART_SIZE] >> 16
             if slot != 0 { number(mut c, mut b.o, T1, slot.to_u64() * 8) }
             // Its page may be known to the kernel already. If not, on behind the jump.
             put(mut c, mut b.o, 0x10000040 | T0)
