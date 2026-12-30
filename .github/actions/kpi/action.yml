@@ -10,7 +10,7 @@ runs:
       run: |
         notes=()
         case "$RUNNER_ARCH" in
-          ARM64) prefix= ;;
+          ARM64) prefix=; notes=(--docker) ;;
           X64) prefix=x86-64/; notes=(--notes "$RUNNER_TEMP/notes") ;;
           *) echo "Unknown processor $RUNNER_ARCH"; exit 1 ;;
         esac

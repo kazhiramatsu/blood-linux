@@ -103,6 +103,51 @@ fn kpis() -> Vec<Kpi> {
             value: .Number("postgres.failed")
         }
         Kpi {
+            id: "image.build", title: "Dockerfile build vs go-linux", kind: .Goal, limit: .Below(1.0), noise: TIME
+            how: "Median of seven builds on local Alpine. The same Blood builder runs the first stage on each guest, computes the changes and copies the generated file to a second stage. Check matching image IDs and run the result"
+            value: .Ratio { over: "image.build.blood.ms", under: "image.build.golinux.ms" }
+        }
+        Kpi {
+            id: "image.start", title: "Alpine startup vs go-linux", kind: .Goal, limit: .Below(1.0), noise: TIME
+            how: "Median to first output of /bin/echo ready from a local arm64 Alpine image. Eleven fresh machines per tool, interleaved after warmup"
+            value: .Ratio { over: "image.start.blood.ms", under: "image.start.golinux.ms" }
+        }
+        Kpi {
+            id: "image.exec", title: "Live exec vs go-linux", kind: .Goal, limit: .Below(1.0), noise: TIME
+            how: "Median from opening a new command session in an already running container through /bin/echo ready returning successfully. Five machines per tool and 31 commands per machine after warmup"
+            value: .Ratio { over: "image.exec.blood.ms", under: "image.exec.golinux.ms" }
+        }
+        Kpi {
+            id: "image.load", title: "OCI import vs go-linux", kind: .Goal, limit: .Below(1.0), noise: TIME
+            how: "Median of eleven imports from the same Alpine archive on disk to an empty store. Includes layer verification on blood-linux and EROFS conversion on go-linux"
+            value: .Ratio { over: "image.load.blood.ms", under: "image.load.golinux.ms" }
+        }
+        Kpi {
+            id: "native.build", title: "Dockerfile build vs native Docker", kind: .Record, limit: .Below(1.0), noise: TIME
+            how: "Seven uncached builds of the same Dockerfile through the same Docker CLI. The blood-linux API uses the classic builder and Docker Engine uses BuildKit. Ratio of medians on the same arm64 runner"
+            value: .Ratio { over: "docker.build.blood.ms", under: "docker.build.docker.ms" }
+        }
+        Kpi {
+            id: "native.start", title: "Alpine startup vs native Docker", kind: .Record, limit: .Below(1.0), noise: TIME
+            how: "Eleven docker run commands through the first line of output with a local image and networking disabled. Ratio of medians on the same arm64 runner"
+            value: .Ratio { over: "docker.start.blood.ms", under: "docker.start.docker.ms" }
+        }
+        Kpi {
+            id: "native.exec", title: "Live exec vs native Docker", kind: .Record, limit: .Below(1.0), noise: TIME
+            how: "Thirty-one docker exec commands including the client, a new session, the response and successful exit. Ratio of medians on the same arm64 runner"
+            value: .Ratio { over: "docker.exec.blood.ms", under: "docker.exec.docker.ms" }
+        }
+        Kpi {
+            id: "native.ready", title: "PostgreSQL startup vs native Docker", kind: .Record, limit: .Below(1.0), noise: TIME
+            how: "Five fresh databases from the same local image through TCP readiness, including the docker run client. Ratio of medians on the same arm64 runner"
+            value: .Ratio { over: "docker.ready.blood.ms", under: "docker.ready.docker.ms" }
+        }
+        Kpi {
+            id: "native.connect", title: "PostgreSQL connection vs native Docker", kind: .Record, limit: .Below(1.0), noise: TIME
+            how: "Five new host psql sessions through authentication, the same identity query and exit on a running database. Ratio of medians on the same arm64 runner"
+            value: .Ratio { over: "docker.connect.blood.ms", under: "docker.connect.docker.ms" }
+        }
+        Kpi {
             id: "cpu", title: "Failed processor tests", kind: .Must, limit: .AtMost(0.0), noise: 0.0
             how: "Of 8 tests that compare translated code with the processor itself: every instruction on registers, every load and store, those that fail, code that has moved, random sequences, flags across branches, compiled functions, and whole programs whose pages move while they run"
             value: .Number("cpu.failed")
@@ -367,5 +412,54 @@ fn details(r: Results) -> str {
         for what in ["answer", "end", "peak_mb"] { out.push(" ${cell(r.number("start.$name.$what"), 2)} |") }
         out.push("\n")
     }
+    out.push(container_details(r))
     out
+}
+
+priv fn container_details(r: Results) -> str {
+    let out = ""
+    for (prefix, engine, label) in [("image", "golinux", "go-linux"), ("docker", "docker", "Docker Engine")] {
+        if r.number("$prefix.start.blood.ms").is_none() { continue }
+        if prefix == "image" {
+            out.push("\n**Alpine on two guest engines**. Both use the same Dockerfile builder with different guests for RUN. Imports start from an empty store. Build, start and exec use local images.\n")
+        } else {
+            out.push("\n**Native arm64 Docker comparison**. The same Docker CLI talks to both servers. Docker uses BuildKit. Both builds disable the layer cache.\n")
+        }
+        out.push("\n| Median time | blood-linux, ms | $label, ms | Ratio |\n|---|---:|---:|---:|\n")
+        for (op, what) in [("build", "Build"), ("start", "Run to first output"), ("exec", "Live exec through exit"), ("load", "OCI import"), ("ready", "PostgreSQL TCP ready"), ("query", "First SQL from launch"), ("connect", "New psql connection and SELECT")] {
+            let key = "$prefix.$op"
+            let .Some(a) = r.number("$key.blood.ms") else { continue }
+            let .Some(b) = r.number("$key.$engine.ms") else { continue }
+            let digits = if op == "exec" { 4u64 } else { 2u64 }
+            out.push("| $what | ${fixed(a, digits)} | ${fixed(b, digits)} | ${fixed(a / b, 3)} |\n")
+        }
+        if prefix == "image" {
+            out.push("\n| Million user instructions through exit | blood-linux | go-linux |\n|---|---:|---:|\n")
+            for (op, what) in [("build", "Build"), ("start", "Run"), ("load", "OCI import")] {
+                out.push("| $what | ${cell(r.number("image.$op.blood.minstr"), 1)} | ${cell(r.number("image.$op.golinux.minstr"), 1)} |\n")
+            }
+        }
+    }
+    if r.number("postgres.count") is .Some(n) {
+        out.push("\n**PostgreSQL 16 Alpine**, medians of ${fixed(n, 0)} fresh initializations from a local image using the blood-linux library\n\n")
+        out.push("| Image to mount, ms | TCP ready, ms | First SQL from launch, ms | New psql connection and SELECT, ms |\n|---:|---:|---:|---:|\n|")
+        for op in ["mount", "ready", "sql", "connect"] { out.push(" ${cell(r.number("postgres.$op.ms"), 2)} |") }
+        out.push("\n")
+    }
+    out
+}
+
+test "compare only like container operations, with the other engine as denominator" {
+    let r = Results.new()
+    for op in ["load", "build", "start", "exec"] {
+        r.set("image.$op.blood.ms", 1.0)
+        r.set("image.$op.golinux.ms", 2.0)
+    }
+    r.set("docker.start.blood.ms", 8.0)
+    r.set("docker.start.docker.ms", 4.0)
+    let row = Row.new("example", "", r)
+    for op in ["load", "build", "start", "exec"] { assert row.number("image.$op") == .Some(0.5) }
+    assert row.number("native.start") == .Some(2.0) && row.number("native.build").is_none()
+    let doc = container_details(r)
+    assert doc.contains("| Build | 1.00 | 2.00 | 0.500 |") && doc.contains("| Run to first output | 8.00 | 4.00 | 2.000 |")
 }
