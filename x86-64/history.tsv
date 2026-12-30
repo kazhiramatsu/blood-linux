@@ -1,2 +1,3 @@
 commit	date	workloads	host	correct	boots	cpu	time.worst	time.mean	golinux.time.worst	golinux.time.mean	emulator.time.worst	emulator.time.mean	memory.worst	memory.mean	instructions.mean	start.ratio	start.ms	start.mb	boot.ratio	boot.ms	boot.first.ms	snapshot.mb	snapshot.disk.mb	host.model
 f90dd0a	2026-12-31	6.0000		0.0000	0.0000	0.0000	0.5375	0.2732	0.6192	0.5011	0.9042	0.8163	0.3143	0.2061		2.3916	0.9698	9.0931	0.0620	17.8601	25.5732	25.1003	15.0323	AMD EPYC 9V74 80-Core Processor
+86387c1	2026-12-31	6.0000		0.0000	0.0000	0.0000	0.5695	0.2625	0.5998	0.5097	0.9186	0.8695	0.3244	0.2080		2.4291	0.8451	9.0030	0.0616	15.4373	21.9841	25.1003	15.0323	AMD EPYC 9V45 96-Core Processor
