@@ -1,8 +1,13 @@
 namespace linux
 
 pub fn Tree.unpack(bytes: [u8]) -> Tree fails { Error } {
+    Tree.from_tar(expand(bytes, MAX_TAR)?)?
+}
+
+/// Take ownership of an uncompressed archive produced by the builder.
+pub fn Tree.from_tar(move bytes: Vec<u8>) -> Tree fails { Error } {
     let tree = Tree.empty()
-    tree.apply(expand(bytes, MAX_TAR)?)?
+    tree.apply(move bytes)?
     tree
 }
 

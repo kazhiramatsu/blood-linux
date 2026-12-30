@@ -165,6 +165,24 @@ test "build checks the exact compressed bytes and declared size of each reused l
     }
 }
 
+test "final validation reuses a digest only for verified plain tar bytes" {
+    let image = sample_image()?
+    let stale = image.clone()
+    stale.layers[0].bytes[0] ^= 1
+    let changed = try { BuildTree {}.finish(stale)?; false } catch { _ => true }
+    assert changed
+    // The descriptor's media type alone cannot establish that this is raw.
+    image.layers[0] = blob(std.compress.gzip.compress(sample_layer()?), OCI_LAYER)
+    BuildTree {}.finish(image)?
+    image.diffs[0] = image.layers[0].info.id.clone()
+    let compressed = try { BuildTree {}.finish(image)?; false } catch { _ => true }
+    assert compressed
+    // Matching hashes never exempt a layer from archive validation.
+    let damaged = Image.single(Config {}, [1u8, 2u8, 3u8])
+    let truncated = try { BuildTree {}.finish(damaged)?; false } catch { _ => true }
+    assert truncated
+}
+
 test "final build validation checks both the cached base and all added layers" {
     let image = sample_image()?
     let cache = BuildTree {}
