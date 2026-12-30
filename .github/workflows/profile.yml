@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations or guest workloads to pair
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, connections, sessions, scale, workloads, interpreter, snapshots, imports, builds, initdb]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, interpreter, snapshots, imports, builds, copy, initdb]
         default: all
       runner:
         description: Linux host
@@ -38,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache@v6
         with:
           path: |
             target/machine/libkernel.a
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: b18e6dc6a0e62ff6dfa90363bc94cafc73f9ad5f
+          BASELINE: 0a54ca3781bdb4bf031eea09c974fd0de8c653e3
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -81,7 +81,7 @@ jobs:
           echo "After  $GITHUB_SHA"
           git worktree add --detach "$RUNNER_TEMP/before" "$before"
       - uses: ./.github/actions/tools
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache@v6
         with:
           path: |
             target/machine/libkernel.a
@@ -96,11 +96,13 @@ jobs:
               exit 1
             }
           }
-          if [ -s target/machine/kernel.stamp ]; then
+          build_machine after
+          # Only identical inputs can share the translated library. All files
+          # stay on this runner. Each checkout links its own machine.
+          if git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/host.blood harness/blood/kernel.blood harness/blood/tools.blood; then
             mkdir -p "$before/target/machine"
             cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
           fi
-          build_machine after
           (cd "$before" && ./harness.sh setup && build_machine before)
       - uses: ./.github/actions/postgres
         if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'initdb'
@@ -109,7 +111,7 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: interpreter
+          SUITE: copy
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0

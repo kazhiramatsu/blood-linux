@@ -121,10 +121,16 @@ pub fn Image.files(image: Image) -> Tree fails { Error } {
     image.extend(Tree.empty())?
 }
 
-priv fn Image.extend(image: Image, move tree: Tree) -> Tree fails { Error } {
+priv fn Image.extend(image: Image, move tree: Tree, verify: bool = false) -> Tree fails { Error } {
     for i in tree.layers.len()..image.layers.len() {
-        let raw = expand(image.layers[i].bytes, MAX_TAR - tree.bytes)?
-        if digest(raw) != image.diffs[i] { fail invalid("uncompressed layer digest mismatch at layer $i") }
+        if verify { image.layers[i].info.check(image.layers[i].bytes)? }
+        let expanded = decompress(image.layers[i].bytes, MAX_TAR - tree.bytes)?
+        // Only an uncompressed layer just verified against its descriptor
+        // can use that digest as the diff ID. Inspect bytes, not media tags.
+        let same = verify && expanded.is_none()
+        let raw = move expanded ?? image.layers[i].bytes.clone()
+        let diff = if same { image.layers[i].info.id.clone() } else { digest(raw) }
+        if diff != image.diffs[i] { fail invalid("uncompressed layer digest mismatch at layer $i") }
         tree.apply(move raw)?
     }
     tree
@@ -190,13 +196,8 @@ priv fn BuildTree.checked(cache: BuildTree, image: Image) -> bool fails { Error 
 /// Check the final image before publishing any tags. No later stage
 /// needs the base or any changes made while validating the last layer.
 pub fn BuildTree.finish(move cache: BuildTree, image: Image) fails { Error } {
-    if cache.checked(image)? {
-        for i in cache.diffs.len()..image.layers.len() { image.layers[i].info.check(image.layers[i].bytes)? }
-        let _ = image.extend(move cache.base)?
-    } else {
-        for layer in image.layers { layer.info.check(layer.bytes)? }
-        let _ = image.files()?
-    }
+    let tree = if cache.checked(image)? { move cache.base } else { Tree.empty() }
+    let _ = image.extend(move tree, true)?
 }
 
 /// COPY only reads its destination. A stage that still matches the

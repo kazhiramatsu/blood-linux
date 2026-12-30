@@ -63,11 +63,10 @@ priv fn last_digest(move data: std.ReadMap) -> (std.ReadMap, str) {
     (move data, move value)
 }
 
-priv fn Prepared.tail_worker(p: Prepared) -> Option<std.sys.Thread<(std.ReadMap, str)>> needs { std.os.Libc, std.sys.Threads } {
-    let start = first_part(p.bytes.len())
-    if start == p.bytes.len() { return .None }
-    let .Some(fd) = p.file else { return .None }
-    let data = std.os.mmap_ro_fd_at(fd.borrow(), start, p.bytes.len() - start) catch { _ => return .None }
+priv fn tail_worker(fd: std.os.Fd, size: u64) -> Option<std.sys.Thread<(std.ReadMap, str)>> needs { std.os.Libc, std.sys.Threads } {
+    let start = first_part(size)
+    if start == size { return .None }
+    let data = std.os.mmap_ro_fd_at(fd.borrow(), start, size - start) catch { _ => return .None }
     match std.sys.Thread.spawn(move data, last_digest) {
         .Ok(worker) => .Some(move worker)
         .Err(failed) => {
@@ -83,6 +82,14 @@ priv fn Prepared.tail_digest(p: Prepared) -> str {
     if start < n { linux.digest(p.bytes.view_of()[start..n]) } else { "" }
 }
 
+priv fn Prepared.finish_tail(p: Prepared, move worker: Option<std.sys.Thread<(std.ReadMap, str)>>) -> str needs { std.os.Libc } {
+    if move worker is .Some(job) {
+        let (mapping, end) = std.sys.Thread.join(move job)
+        std.ReadMap.close(move mapping) catch { _ => () }
+        end
+    } else { p.tail_digest() }
+}
+
 priv fn Store.check_layers(s: Store, layers: [linux.Descriptor]) needs { Machine, std.os.Libc } fails { Failure } {
     for d in layers { s.check_layer(d)? }
 }
@@ -91,7 +98,7 @@ priv fn Store.check_prepared(s: Store, move p: Prepared, manifest: str, expected
     let error: Option<Failure> = .None
     // Each worker owns its mapping. The extra mapping refers to the
     // same open file even if the path is replaced before either join.
-    let tail_job = p.tail_worker()
+    let tail_job: Option<std.sys.Thread<(std.ReadMap, str)>> = if p.file is .Some(fd) { tail_worker(fd, p.bytes.len()) } else { .None }
     let (ready, first) = if layers.is_empty() { first_digest(move p) } else {
         let pending = std.sys.Thread.spawn(move p, first_digest)
         s.check_layers(layers) catch { e => error = .Some(e) }
@@ -100,11 +107,7 @@ priv fn Store.check_prepared(s: Store, move p: Prepared, manifest: str, expected
             .Err(failed) => first_digest(move failed.arg)
         }
     }
-    let last = if move tail_job is .Some(job) {
-        let (mapping, end) = std.sys.Thread.join(move job)
-        std.ReadMap.close(move mapping) catch { _ => () }
-        end
-    } else { ready.tail_digest() }
+    let last = ready.finish_tail(move tail_job)
     let seal = ready.seal(manifest, first, last)
     if error is .Some(e) { Prepared.close(move ready); fail e }
     if seal != expected { Prepared.close(move ready); fail bad("prepared image mismatch") }
@@ -130,14 +133,53 @@ priv fn Store.read_prepared(s: Store, id: str, manifest: str, layers: [linux.Des
     s.check_prepared(move p, manifest, fields[0], layers)?
 }
 
-priv fn Store.remember(s: Store, image: linux.Image, p: Prepared) needs { Machine } fails { Failure } {
+/// Take the read handle before publication. Verify its identity against
+/// the exclusive writer so a concurrent rename cannot substitute a file.
+priv fn archive_reader(file: std.sys.AtomicFile) -> std.os.Fd needs { std.os.Libc } fails { Failure } {
+    let path = file.temp_path()
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = std.os.open_bytes(path.view_of(), flags, 0) catch { e => fail os_problem(e) }
+    errdefer std.os.close_quiet(move fd)
+    let a = file.borrow_fd().fstat() catch { e => fail os_problem(e) }
+    let b = fd.fstat() catch { e => fail os_problem(e) }
+    if std.sys.stat_dev(a) != std.sys.stat_dev(b) || std.sys.stat_ino(a) != std.sys.stat_ino(b) {
+        fail bad("prepared file changed during publication")
+    }
+    fd
+}
+
+priv fn Prepared.publish(mut p: Prepared, path: str, manifest: str) -> str needs { Machine, std.os.Libc } fails { Failure } {
+    let file = std.sys.AtomicFile.create(path, 384) catch { e => fail problem(e) }
+    file.write_all(p.bytes.view_of()) catch { e => { std.sys.AtomicFile.abort(move file); fail problem(e) } }
+    let fd = archive_reader(file) catch { e => { std.sys.AtomicFile.abort(move file); fail e } }
+    // The exclusive file is complete but still private. Use the same
+    // two sections and serial fallback as a later verified launch.
+    let worker = tail_worker(fd, p.bytes.len())
+    let first = linux.digest(p.bytes.view_of()[0..first_part(p.bytes.len())])
+    let seal = p.seal(manifest, first, p.finish_tail(move worker))
+    std.sys.AtomicFile.commit(move file) catch { e => { std.os.close_quiet(move fd); fail problem(e) } }
+    let old = std.mem.replace(mut p.file, .Some(move fd))
+    if move old is .Some(previous) { std.os.close_quiet(move previous) }
+    seal
+}
+
+priv fn Store.remember(s: Store, image: linux.Image, mut p: Prepared, launch: bool = false) needs { Machine, std.os.Libc } fails { Failure } {
     if p.bytes.len() > 536870912 { return }
     let path = s.prepared_path(image.config.info.id)
     make_dir("${s.root}/prepared-v1")?
-    let first = linux.digest(p.bytes.view_of()[0..first_part(p.bytes.len())])
-    let fields: Vec<str> = [p.seal(image.manifest_json(), first, p.tail_digest()), "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone()]
-    atomic("$path.files", p.bytes.view_of())?
+    let seal = if launch { p.publish("$path.files", image.manifest_json())? } else {
+        let first = linux.digest(p.bytes.view_of()[0..first_part(p.bytes.len())])
+        atomic("$path.files", p.bytes.view_of())?
+        p.seal(image.manifest_json(), first, p.tail_digest())
+    }
+    let fields: Vec<str> = [seal, "${p.expanded}", p.accounts.passwd.clone(), p.accounts.groups.clone()]
     atomic("$path.json", std.bytes.of_str(std.json.encode(fields)))?
+}
+
+/// Presence only. Every actual use still goes through read_prepared.
+fn Store.has_prepared(s: Store, id: str) -> bool needs { std.sys.Fs } {
+    let path = s.prepared_path(id)
+    exists("$path.json") && exists("$path.files")
 }
 
 fn Store.forget_prepared(s: Store, id: str) needs { std.sys.Fs } {
@@ -164,8 +206,44 @@ fn Store.for_run(s: Store, move source: ImageSource, dir: str) -> Prepared needs
     let image = source.materialize(s)?
     let p = prepared(prepare_image(image, dir)?)
     // Failure to cache on a read-only or full disk cannot change the result.
-    s.remember(image, p) catch { _ => () }
+    s.remember(image, mut p, true) catch { _ => () }
     p
+}
+
+test "the first launch keeps its original archive when the cache entry is replaced" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let store = Store { root: dir.clone() }
+        let image = linux.Image.new(linux.Config {}, [], [])
+        let id = image.config.info.id.clone()
+        store.put(image)?
+        let p = store.for_run(store.header(id)?, "/")?
+        defer Prepared.close(move p)
+        let path = store.prepared_path(id)
+        assert p.descriptor() >= 0 && store.has_prepared(id)
+        atomic("$path.files", std.bytes.of_str("other file"))?
+        store.forget_prepared(id)
+        if p.file is .Some(fd) {
+            let body = Vec.zeroed_u8(p.bytes.len())
+            assert fd.pread(mut body, 0)? == p.bytes.len()
+            assert body.view_of() == p.bytes.view_of()
+        } else { assert false }
+    }
+}
+
+test "a replacement for the exclusive writer cannot become the launch descriptor" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let file = std.sys.AtomicFile.create("$dir/files", 384)?
+        defer std.sys.AtomicFile.abort(move file)
+        file.write_all([1u8])?
+        let tmp = file.temp_path().to_str()?
+        atomic(tmp, [2u8])?
+        let rejected = try { std.os.close_quiet(archive_reader(file)?); false } catch { _ => true }
+        assert rejected
+    }
 }
 
 test "only verified prepared files from the requested image can be reused" {
@@ -178,8 +256,10 @@ test "only verified prepared files from the requested image can be reused" {
         let image = linux.Image.single(linux.Config { user: "app" }, tar.finish())
         image.tags = ["test:latest"]
         store.put(image)?
+        assert !store.has_prepared(image.config.info.id)
         let first = store.for_run(store.header(image.config.info.id)?, "/")?
         defer Prepared.close(move first)
+        assert store.has_prepared(image.config.info.id)
         let hit = store.read_prepared(image.config.info.id, image.manifest_json())?
         defer Prepared.close(move hit)
         assert hit.bytes.view_of() == first.bytes.view_of() && hit.accounts.passwd == first.accounts.passwd
@@ -220,6 +300,7 @@ test "only verified prepared files from the requested image can be reused" {
             assert damaged
         }
         store.delete("test")?
+        assert !store.has_prepared(image.config.info.id)
         assert !exists("$path.json") && !exists("$path.files")
     }
 }
@@ -236,7 +317,7 @@ fn Store.import_images(s: Store, raw: [u8]) -> Vec<linux.Image> needs { Machine,
         files.prepare(dir) catch { _ => return images }
         let p = prepared(files)
         defer Prepared.close(move p)
-        s.remember(image, p) catch { _ => () }
+        s.remember(image, mut p) catch { _ => () }
     }
     images
 }
@@ -269,18 +350,26 @@ test "both halves of a large prepared image are checked even without workers" {
         let middle = first_part(n)
         assert first_part(32 * 1048576 - 1) == 32 * 1048576 - 1
         assert middle == 16 * 1048576
+        let copy = Vec.zeroed_u8(n)
+        copy[0] = 12
+        copy[middle + 1] = 23
         let initial = Prepared {
-            bytes: std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(Vec.zeroed_u8(n))), expanded: n
+            bytes: std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(copy.clone())), expanded: n
             accounts: linux.Accounts { passwd: "", groups: "" }
         }
         defer Prepared.close(move initial)
-        store.remember(image, initial)?
+        let metadata = "${store.prepared_path(id)}.json"
+        store.remember(image, mut initial)?
+        let reference = read_text(metadata)?
+        store.remember(image, mut initial, true)?
+        assert reference == read_text(metadata)?
         Prepared.close(store.read_prepared(id, manifest)?)
         provide { std.sys.Threads.Denied } {
+            store.remember(image, mut initial, true)?
+            assert reference == read_text(metadata)?
             Prepared.close(store.read_prepared(id, manifest)?)
         }
         let path = "${store.prepared_path(id)}.files"
-        let copy = Vec.zeroed_u8(n)
         for pos in [middle - 1, middle, n - 1] {
             copy[pos] = 1
             atomic(path, copy)?
