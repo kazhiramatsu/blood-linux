@@ -21,7 +21,7 @@ priv fn Tools.link(t: Tools) needs { Machine } fails { Failure } {
     let words = ["-O2", "-Wall", "-fno-stack-protector", "-I", t.build("kernel"), "-I", t.build("")]
     let arguments: Vec<str> = []
     for w in words { arguments.push(w.clone()) }
-    for file in ["main.c", "tasks.c", "host.c", "snapshot.c", "loader.c"] { arguments.push(t.at("machine/$file")) }
+    for file in ["main.c", "tasks.c", "host.c", "snapshot.c", "disk.c", "loader.c"] { arguments.push(t.at("machine/$file")) }
     arguments.push(t.library("kernel"))
     arguments.push(t.library("guest"))
     if std.os.linux() {

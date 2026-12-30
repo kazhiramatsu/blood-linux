@@ -20,6 +20,8 @@ pub extern service Host {
     fn freeze(mut m: [u8], mut g: G) -> i32 = "wasm2blood_freeze"
     fn clear(mut m: [u8], at: i64, size: i64) = "wasm2blood_clear"
     fn restore() = "wasm2blood_restore"
+    fn disk_info(mut m: [u8], number: i32, info: i64) -> i32 = "wasm2blood_disk_info"
+    fn disk_request(mut m: [u8], at: i64) -> i32 = "wasm2blood_disk_request"
     fn data(mut m: [u8]) = "wasm2blood_data"
     fn guest_run(mut m: [u8], mut g: G, cpu: i64, regs: i64) -> i32 = "wasm2blood_guest_run"
     fn guest_flush(from: i64, to: i64) -> i32 = "wasm2blood_guest_flush"

@@ -63,6 +63,7 @@ typedef struct {
     run run[RUNS];
     uint64_t until[PHASES]; // Where the pages of each phase end in the list.
     span span[SPANS]; // The pages that a machine writes, each in the first phase that needs it.
+    uint64_t disks[16][2]; // As disk.c tells them apart.
     uint64_t stacks, stacks_size, stacks_from; // How many stacks there are, or 0; how much memory for them, and where that is.
     int64_t stack[STACKS][3];
 } head;
@@ -86,6 +87,7 @@ void *wasm2blood_stacks_at(void);
 uint64_t wasm2blood_stack_end(int64_t stack);
 _Noreturn void wasm2blood_stacks_go(int64_t (*at)[3], int n, uint64_t size);
 void wasm2blood_aside(void (*then)(void)), wasm2blood_run(void (*first)(void));
+void wasm2blood_disks(int kept), wasm2blood_disks_known(uint64_t known[16][2]);
 // Where a machine has its memory that goes on from a snapshot. Its stacks refer to these addresses.
 #define MEMORY 0x3000000000u
 
@@ -223,10 +225,11 @@ static uint64_t put_memory(int f, const uint8_t *m, size_t len, const void *g, c
     memcpy(&pages64, g, 4);
     uint64_t parts = (uint64_t)pages64 * 65536 / PART, at = HEAD, last = 0;
     memset(h, 0, sizeof *h);
-    memcpy(h->magic, "blood-linux 7", 14);
+    memcpy(h->magic, "blood-linux 8", 14);
     strncpy(h->id, KERNEL_ID, sizeof h->id - 1);
     memcpy(h->build, build(), sizeof h->build);
     h->length = len;
+    wasm2blood_disks_known(h->disks);
     h->clock = now() - wasm2blood_start;
     memcpy(h->globals, g, GLOBALS);
     static uint8_t part[PART];
@@ -555,14 +558,18 @@ void wasm2blood_restore(void) {
 #if defined(__linux__)
     memory_is_next = !path;
 #endif
+    wasm2blood_disks(path || getenv("LINUX_SAVE"));
     if (!path) { take_code(); return; }
     int f = open(path, O_RDONLY | O_CLOEXEC);
     struct stat s;
     if (f < 0 || fstat(f, &s)) fail(path);
     const head *h = s.st_size < HEAD ? NULL : mmap(NULL, HEAD, PROT_READ, MAP_PRIVATE, f, 0);
     if (h == MAP_FAILED) fail(path);
-    if (!h || strcmp(h->magic, "blood-linux 7") || h->runs > RUNS || h->stacks > STACKS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
+    if (!h || strcmp(h->magic, "blood-linux 8") || h->runs > RUNS || h->stacks > STACKS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
     if (strcmp(h->id, KERNEL_ID) || memcmp(h->build, build(), sizeof h->build)) { fprintf(stderr, "snapshot: %s belongs to another build\n", path); exit(5); }
+    uint64_t disks[16][2];
+    wasm2blood_disks_known(disks);
+    if (memcmp(h->disks, disks, sizeof disks)) { fprintf(stderr, "snapshot: %s was made with other disks, or they have changed\n", path); exit(5); }
     uint8_t *m = mmap((void *)MEMORY, h->length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (m == MAP_FAILED) fail("memory");
     if (h->stacks) {

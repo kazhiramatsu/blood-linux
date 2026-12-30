@@ -213,7 +213,9 @@ priv fn import_body(name: str, result: str) -> str fails { Failure } {
     if name == "unkernel_wasm_switch_to" { return "Host.switch_to(mut m, mut g, p0, p1, p2, p3)" }
     if name == "unkernel_wasm_dump_stacktrace" { return "Host.dump_stacktrace(mut m, p0, p1)" }
     if name == "unkernel_wasm_snapshot_point" { return "Host.snapshot(mut m, mut g, p0, p1, p2, p3)" }
-    if name.ends_with("_init") || name.ends_with("block_info") { return "-19$result" }
+    if name == "unkernel_wasm_driver_block_info" { return "Host.disk_info(mut m, p0, p1)" }
+    if name == "unkernel_wasm_driver_block_submit" { return "Host.disk_request(mut m, p0)" }
+    if name.ends_with("_init") { return "-19$result" }
     if name.ends_with("console_size") || name.ends_with("block_reap") || name.ends_with("kw_host_jit_caps") { return "0$result" }
     if result.is_empty() { "assert false" } else { "assert false\n  0$result" }
 }
