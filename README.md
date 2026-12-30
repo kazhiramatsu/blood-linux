@@ -29,7 +29,7 @@ unkernel runs in Node.js here, with its JIT, and go-linux with its JIT for basic
 
 ## Usage
 
-You need Linux on ARM, or on x86-64 with AVX2, Git, curl, cpio, clang with lld, and 11 GB of memory for the build, which takes about five minutes.
+You need Linux on ARM, Linux on x86-64 with AVX2, or macOS on ARM, and Git, curl, cpio, clang, on Linux also lld, and 11 GB of memory for the build, which takes about five minutes.
 
 ```sh
 ./harness.sh setup   # download the pinned Blood, wasm2blood and unkernel into .tools
@@ -105,7 +105,7 @@ It runs in a thread of its own, which exists only with `LINUX_NET`. TCP ends the
 
 ## What works
 
-- **Hosts**: Linux on ARM and on x86-64. The translator of the guest's code also passes its tests on macOS on ARM, but the whole machine has not been tried there. On x86-64 processors without AVX2, BMI2 or FMA the guest's code is interpreted.
+- **Hosts**: Linux on ARM and on x86-64, and macOS on ARM. CI measures on Linux only. A start from a snapshot takes about 3 ms on macOS. On x86-64 processors without AVX2, BMI2 or FMA the guest's code is interpreted.
 - **The guest**: one processor, a console, disks, a network, `AF_VSOCK`, an initramfs with BusyBox, and 256 MB of memory.
 - **Missing**: more than one processor, x86-64 programs. unkernel and go-linux have all of these.
 
