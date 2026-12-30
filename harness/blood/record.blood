@@ -56,6 +56,7 @@ fn render(dir: str) needs { std.sys.Fs } fails { Failure } {
     let r = read_results("$dir/results.tsv")?
     for theme in themes() {
         if speed(theme, r) is .Some(chart) { write_text("$dir/speed-${theme.name}.svg", chart)? }
+        if containers(theme, r) is .Some(chart) { write_text("$dir/containers-${theme.name}.svg", chart)? }
         if start(theme, r) is .Some(chart) { write_text("$dir/start-${theme.name}.svg", chart)? }
     }
 }

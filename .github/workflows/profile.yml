@@ -1,4 +1,4 @@
-name: Docker CLI tests
+name: Container comparisons
 on:
   push:
     branches: ['profile/docker']
@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   test:
-    name: Docker CLI upstream E2E (linux/arm64)
+    name: Paired measurements (linux/arm64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
@@ -27,13 +27,16 @@ jobs:
             grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
             exit 1
           }
-      - name: Check the runner Docker Engine
+      - name: Build the same harness with the previous version of the changed files
         run: |
-          docker version --format "{{.Client.Version}} {{.Server.Version}} {{.Server.Arch}}"
-          docker buildx version
-      - name: Official Docker CLI tests with an isolated socket
+          cp -R baseline/harness/. harness/
+          ./harness.sh definitions > "$RUNNER_TEMP/previous.log" 2>&1 || { grep -aE '^(error|failed|\[)' "$RUNNER_TEMP/previous.log" |cut -c1-180 |head; exit 1; }
+          cp target/harness.exe "$RUNNER_TEMP/previous"
+          git restore harness
+      - name: Measure both on this processor
         run: |
           result=0
-          BLOOD_ENGINE_TRACE=1 ./harness.sh docker-tests > "$RUNNER_TEMP/docker.log" 2>&1 || result=$?
-          grep -aE '^(docker-cli|engine|failed|error):' "$RUNNER_TEMP/docker.log" |cut -c1-230 |tail -180 || true
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          ./harness.sh image-pairs "$RUNNER_TEMP/previous" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
+          grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" |cut -c1-200 |head -55 || true
           exit "$result"

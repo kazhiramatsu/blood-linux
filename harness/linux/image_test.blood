@@ -65,3 +65,30 @@ test "containerd needs the full image name and the tag in different annotations"
     assert text_of(notes, "io.containerd.image.name") == "docker.io/library/test:latest"
     assert text_of(notes, "org.opencontainers.image.ref.name") == "latest"
 }
+
+test "a digest reference survives the archive and uses the registry digest separator" {
+    let image = sample_image()?
+    let ref = "registry.example/team/image@${digest(std.bytes.of_str(image.manifest_json()))}"
+    image.tags = [ref.clone()]
+    let loaded = load(image.save()?)?
+    assert loaded[0].tags == [ref]
+}
+
+test "invalid user metadata cannot silently select root" {
+    for bad in [r#"{"User":123}"#, r#"{"WorkingDir":false}"#, r#"{"StopSignal":[]}"#] {
+        let obj = json(std.bytes.of_str(bad))?
+        let refused = try { let _ = config_of(obj)?; false } catch { _ => true }
+        assert refused
+    }
+}
+
+test "image size includes the config and metadata has a separate bound" {
+    let d = Descriptor { id: hash_text("example"), size: MAX_TAR }
+    for n in [1u64, 8388609] {
+        let cfg = Descriptor { id: hash_text("config"), size: n }
+        let layers = if n == 1 { d.encode() } else { "" }
+        let doc = json(std.bytes.of_str("{\"schemaVersion\":2,\"config\":${cfg.encode()},\"layers\":[$layers]}"))?
+        let refused = try { let _ = manifest(doc)?; false } catch { _ => true }
+        assert refused
+    }
+}

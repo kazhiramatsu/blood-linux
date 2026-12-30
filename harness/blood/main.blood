@@ -11,6 +11,7 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   docker COMMAND                   load, save, inspect and run Linux images (docker help for options)
   dockerd [-H unix:///PATH]        serve the local subset of the Docker Engine API
   docker-tests                     run selected official Docker CLI tests in a private store
+  docker-times                     compare both Engine sockets on an arm64 GitHub runner
   postgres [--repeat N]            check the official Alpine image with host and guest PostgreSQL clients
   image-starts                     compare Alpine load, build, startup and live exec with go-linux
   run [OPTIONS] IMAGE [ARG...]     run an image in a fresh machine
@@ -18,7 +19,7 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   exec [OPTIONS] PROGRAM [ARG...]  run a command in a fresh machine (-i, -t, -u USER, -w DIR, -e KEY=VALUE)
   check [--notes DIR]              types, lints, and the guest's processor against the host's. On ARM, DIR gets what the
                                    processor did, and on another host it has to hold that
-  measure [--out DIR]              measure the KPIs, judge them, add this commit to the history, draw the charts. Takes
+  measure [--out DIR] [--docker]   measure the KPIs, judge them, add this commit to the history, draw the charts. Takes
                                    --notes as well
   record --results FILE --out DIR  add measured results to the history in DIR, draw the charts
   render --out DIR                 draw the charts again from the data in DIR
@@ -75,10 +76,12 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         "dockerd" => t.daemon(words)?
         "engine-request" => { if words.len() != 2 { return 2 }; t.request(words[1]) }
         "docker-tests" => { let r = Results.new(); return if t.official(mut r)? == 0 { 0 } else { 1 } }
+        "docker-times" => { let r = Results.new(); t.docker_times(mut r)? }
         "image-build" => { if words.len() != 3 { return 2 }; t.image_build(words[1], words[2])? }
         "image-exec" => t.image_exec()?
+        "image-pairs" => t.pair_times(words[1])?
         "image-starts" => { let r = Results.new(); t.image_starts(mut r)? }
-        "postgres" => t.postgres(whole(option(words, "--repeat") ?? "1")?)?
+        "postgres" => { let r = Results.new(); t.postgres(whole(option(words, "--repeat") ?? "1")?, mut r)? }
         "serve-process" => { if words.len() != 2 { return 2 }; return serve_process(words[1])? }
         "docker" => {
             let args: Vec<str> = []
@@ -95,7 +98,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         "check" => return verdict(t.check(notes)?)
         "measure" => {
             t.require()?
-            let r = t.measure_all(notes)?
+            let r = t.measure_all(notes, words.contains("--docker"))?
             write_results(t.build("results.tsv"), r)?
             make_dir(out)?
             return verdict(t.record(out, r)?)

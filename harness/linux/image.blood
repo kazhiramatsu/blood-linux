@@ -52,6 +52,7 @@ pub fn Descriptor.encode(d: Descriptor) -> str {
     if !d.tag.is_empty() {
         let normalized = reference(d.tag) ?? Reference { registry: "", repository: "", version: d.tag.clone(), by_digest: false }
         let full = if normalized.registry.is_empty() { d.tag.clone() }
+            else if normalized.by_digest { "${normalized.registry}/${normalized.repository}@${normalized.version}" }
             else { "${normalized.registry}/${normalized.repository}:${normalized.version}" }
         tag = ",\"annotations\":{\"io.containerd.image.name\":${std.json.encode(full)},\"org.opencontainers.image.ref.name\":${std.json.encode(normalized.version)}}"
     }
@@ -94,7 +95,8 @@ pub fn manifest(doc: std.json.Value) -> Manifest fails { Error } {
     let items = field_of(doc, "layers")
     if !items.is_array() || items.len() > 256 || field_of(doc, "schemaVersion").as_u64() != .Some(2) { fail invalid("invalid OCI image manifest") }
     let result = Manifest { config: descriptor(field_of(doc, "config"))?, layers: [] }
-    let total = 0u64
+    if result.config.size > 8388608 { fail invalid("image config is too large") }
+    let total = result.config.size
     for i in 0..items.len() {
         let d = descriptor(at(items, i))?
         total += d.size

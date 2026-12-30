@@ -1,0 +1,48 @@
+namespace harness
+
+// A/B timing only on a disposable profile branch. Compiled harnesses run
+// the same machine binary. The two processes differ only at the change.
+fn Tools.pair_times(t: Tools, baseline: str) needs { Machine, std.os.Libc } fails { Failure } {
+    let dir = temporary()?
+    defer discard(dir)
+    let store = Store { root: "$dir/store" }
+    let image = alpine(store)?
+    write_bytes("$dir/alpine.tar", image.save() catch { e => fail runtime_error(e) })?
+    make_dir("$dir/context")?
+    write_text("$dir/context/Dockerfile", image_recipe("alpine:latest"))?
+    let both = (program(baseline, []), t.other([])?)
+    let r = Results.new()
+    for (op, n) in [("start", 21u64), ("build", 9u64), ("load", 13u64)] {
+        let (a, b) = (ImageTimes {}, ImageTimes {})
+        let id = ""
+        for i in 0..n+1 {
+            let order = if i % 2 == 0 { [true, false] } else { [false, true] }
+            for prior in order {
+                let trial = if prior { both.0.clone() } else { both.1.clone() }
+                let local = if op == "load" { "$dir/import" } else { store.root.clone() }
+                let p = trial.set("BLOOD_IMAGE_STORE", local)
+                let command = match op {
+                    "start" => p.with(["run", "--pull", "never", "alpine", "/bin/echo", "ready"])
+                    "build" => p.with(["image-build", dir.clone(), "blood"])
+                    _ => p.with(["load", "-i", "$dir/alpine.tar"])
+                }
+                let u = measure(command, "")?
+                let ms = u.ms
+                if op == "start" {
+                    if u.out != "ready\n" { fail bad("different start output") }
+                    let .Some(line) = u.line("ready") else { fail bad("missing ready") }
+                    ms = line.at
+                }
+                if op == "build" {
+                    if id.is_empty() { id = u.out.clone() }
+                    if id != u.out { fail bad("different build ID") }
+                }
+                if op == "load" { discard(local) }
+                if i == 0 { continue }
+                if prior { a.record(u, ms) } else { b.record(u, ms) }
+            }
+        }
+        a.report("before.$op", "before $op", mut r)
+        b.report("after.$op", "after $op", mut r)
+    }
+}

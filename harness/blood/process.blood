@@ -32,6 +32,11 @@ extern service Kernel {
     fn spawn(mut pid: i32, path: std.ffi.CStr, actions: SpawnActions, attributes: u64, @ptr arguments: [u64], @ptr variables: [u64]) -> i32 = "posix_spawnp"
 }
 
+fn pause_ms(ms: i32) needs { Kernel } {
+    let p = Awaited { fd: -1, events: 0, happened: 0 }
+    let _ = Kernel.poll(mut p, 0, ms)
+}
+
 const READABLE: i16 = 1
 const PIPE_BROKEN: i32 = 13
 const KILLED: i32 = 9

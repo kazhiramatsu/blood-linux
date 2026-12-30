@@ -31,9 +31,19 @@ priv fn Tools.cli_source(t: Tools, dir: str) needs { Machine } fails { Failure }
     run(t.go(["build", "-mod=vendor", "-o", "$dir/bin/docker", "./cmd/docker"]).in_dir("$dir/src"))?
 }
 
-priv fn stop_daemon(child: Child) needs { Machine } {
+fn stop_daemon(child: Child) needs { Machine } {
     let _ = Kernel.kill(child.pid, std.os.SIGTERM)
     let _ = child.finish(false) catch { _ => return() }
+}
+
+fn Tools.start_daemon(t: Tools, socket: str, store: Store) -> Child needs { Machine } fails { Failure } {
+    let daemon = talk(t.other(["dockerd", "-H", "unix://$socket"])?.set("BLOOD_IMAGE_STORE", store.root))?
+    for _ in 0..500 {
+        if exists(socket) { return daemon }
+        pause_ms(10)
+    }
+    stop_daemon(daemon)
+    fail bad("test Engine did not publish its socket")
 }
 
 priv fn official_passed(name: str, lines: Vec<str>) -> bool {
@@ -55,13 +65,8 @@ fn Tools.official(t: Tools, mut results: Results) -> u64 needs { Machine, std.os
     let store = Store { root: "$dir/store" }
     let _ = alpine(store)?
     make_dir("$dir/config")?
-    let daemon = talk(t.other(["dockerd", "-H", "unix://$socket"])?.set("BLOOD_IMAGE_STORE", store.root))?
+    let daemon = t.start_daemon(socket, store)?
     defer stop_daemon(daemon)
-    for _ in 0..500 {
-        if exists(socket) { break }
-        pause_ms(10)
-    }
-    if !exists(socket) { fail bad("test Engine did not publish its socket") }
     let cases = docker_cases()
     let pattern = "^(${std.text.join(cases, "|")})$$"
     let go = t.go(["test", "-mod=vendor", "-v", "-count=1", "-timeout", "120s", "-run", pattern, "./e2e/image", "./e2e/container", "./e2e/system"])

@@ -204,15 +204,30 @@ priv fn Receiver.feed(mut r: Receiver, cmd: Command, bytes: [u8]) -> bool needs 
     false
 }
 
+/// A short program can exit between poll and a write to stdin. Its output
+/// and EXIT may still be queued. Never retry OPEN or accept a missing EXIT.
+priv fn send_pending(fd: std.os.Fd, bytes: [u8], opened: bool) -> Option<u64> needs { std.os.Libc } fails { Error } {
+    let n = std.os.send(fd, bytes) catch {
+        e => {
+            if e.code == std.os.EAGAIN || e.code == std.os.EINTR { return .Some(0) }
+            if opened && e.code == std.os.EPIPE { return .None }
+            fail io(e)
+        }
+    }
+    if n == 0 { fail Error { message: "cannot send input to the guest" } }
+    .Some(n)
+}
+
 priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>) -> Output needs { std.os.Libc } fails { Error } {
     let r = Receiver { output: Output {} }
     let (start, pending, sent, at, eof) = (now(), move opening, 0u64, 0u64, false)
     let buffer = Vec.zeroed_u8(32768)
     let offset = 0u64
+    let closed = false
     while true {
         let elapsed = now() - start
         if cmd.timeout_ms != 0 && elapsed >= cmd.timeout_ms {
-            if sent == pending.len() { let _ = std.os.send(fd, frame(SIGNAL, std.bytes.of_str("KILL"))) ?? 0 }
+            if !closed && sent == pending.len() { let _ = std.os.send(fd, frame(SIGNAL, std.bytes.of_str("KILL"))) ?? 0 }
             fail Error { status: 124, message: "guest command timed out after ${cmd.timeout_ms} ms" }
         }
         let ms = if cmd.timeout_ms == 0 { -1i32 } else { std.num.min(cmd.timeout_ms - elapsed, 60000).to_i32() }
@@ -230,7 +245,7 @@ priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>) -> Output n
                 eof = true
             }
         }
-        if !cmd.relay.is_empty() {
+        if !closed && !cmd.relay.is_empty() {
             if ms < 0 || ms > 20 { ms = 20 }
             if r.output.pid != 0 && sent == pending.len() {
                 if relay_signal(cmd.relay)? is .Some(signal) {
@@ -257,11 +272,12 @@ priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>) -> Output n
             if r.feed(cmd, buffer.view_of()[0..n])? { return move r.output }
         }
         if p.items[0].revents & std.os.POLLOUT != 0 {
-            let n = std.os.send(fd, pending.view_of()[sent..pending.len()]) catch {
-                e => { if e.code == std.os.EAGAIN { continue }; fail io(e) }
+            if send_pending(fd, pending.view_of()[sent..pending.len()], r.output.pid != 0)? is .Some(n) { sent += n }
+            else {
+                closed = true
+                eof = true
+                sent = pending.len()
             }
-            if n == 0 { fail Error { message: "cannot send input to the guest" } }
-            sent += n
         }
         if read_input && p.items[1].revents != 0 {
             let n = std.os.Libc.read(0, mut buffer) catch { e => { if e.code == std.os.EINTR { continue }; fail io(e) } }
@@ -323,5 +339,24 @@ test "reject malformed replies and count both output streams together" {
         assert r.output.stderr.is_empty()
         let bad = try { r.receive(cmd, EXIT, 1, [1u8, 255, 0])?; false } catch { _ => true }
         assert bad
+    }
+}
+
+test "a closed input pipe after OPEN can still have an exit status to read" {
+    provide { std.os.Libc } {
+        let (client, peer) = std.os.unix_pair()?
+        defer std.os.close_quiet(move client)
+        defer std.os.close_quiet(move peer)
+        std.os.shutdown_write(client)?
+        let eof = frame(EOF, [])
+        let refused = try { let _ = send_pending(client, eof, false)?; false } catch { _ => true }
+        assert refused
+        assert send_pending(client, eof, true)?.is_none()
+        let answer = frame(OPEN, [1u8, 0, 5, 0, 0, 0, 11, 0, 0, 0, 255, 255, 255, 255])
+        answer.push_bytes(frame(DATA, std.bytes.of_str("ready\n")))
+        answer.push_bytes(frame(EXIT, [0u8, 19, 0]))
+        std.os.write_all(peer, answer)?
+        let got = transfer(client, Command { args: ["true"], timeout_ms: 1000 }, [])?
+        assert got.status() == 19 && got.stdout == std.bytes.of_str("ready\n")
     }
 }

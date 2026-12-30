@@ -13,7 +13,8 @@ fn Tools.image_with(t: Tools, dir: str, image: linux.Image, cmd: linux.Command, 
     let tree = image.files() catch { e => fail runtime_error(e) }
     tree.prepare(cmd.dir) catch { e => fail runtime_error(e) }
     let base = read_bytes(t.initramfs())?
-    let enter = t.enter_program(dir)?
+    let helper = t.build("blood-enter")
+    let enter = if exists(helper) { read_bytes(helper)? } else { t.enter_program(dir)? }
     let initrd = "$dir/initrd"
     write_bytes(initrd, tree.initrd(base, enter))?
     let resources = limits.clone()

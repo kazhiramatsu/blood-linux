@@ -1,0 +1,113 @@
+namespace harness
+
+// Builds the machine: the translated kernel, the translator of the guest's code, and the test of the latter.
+
+/// The translator of the guest's code. Takes seconds.
+fn Tools.build_translator(t: Tools) needs { Machine } fails { Failure } {
+    make_dir(t.build(""))?
+    t.build_library("guest", t.at("cpu/plug"), "plug")?
+}
+
+/// The network. Takes seconds as well.
+priv fn Tools.build_network(t: Tools) needs { Machine } fails { Failure } { t.build_library("net", t.at("net/stack"), "net")? }
+
+/// Compiles a package to a library whose runtime has names of its own, so that several fit into one program.
+priv fn Tools.build_library(t: Tools, name: str, dir: str, package: str) needs { Machine } fails { Failure } {
+    run(t.blood([
+        "build", package.clone(), "--release", "--symbols", "--emit", "staticlib", "--rt-prefix", name.clone(), "-o", t.library(name)
+    ]).in_dir(dir))?
+}
+
+/// The program, from its two libraries and the host in C. On Linux it depends on nothing and its addresses are fixed, so that
+/// nothing has to be done before it runs.
+priv fn Tools.link(t: Tools) needs { Machine } fails { Failure } {
+    let words = ["-O2", "-Wall", "-fno-stack-protector", "-I", t.build("kernel"), "-I", t.build("")]
+    let arguments: Vec<str> = []
+    for w in words { arguments.push(w.clone()) }
+    for file in ["main.c", "tasks.c", "host.c", "snapshot.c", "disk.c", "net.c", "loader.c"] { arguments.push(t.at("machine/$file")) }
+    arguments.push(t.library("kernel"))
+    arguments.push(t.library("guest"))
+    arguments.push(t.library("net"))
+    if std.os.linux() {
+        // Without the compiler's start files: they go through all tables for exceptions, which nothing here throws.
+        for a in ["-static", "-no-pie", "-fuse-ld=lld", "-pthread", "-lm", "-nostartfiles"] { arguments.push(a.clone()) }
+        for file in ["crt1.o", "crti.o", "crtn.o"] { arguments.push(output(program("clang", ["-print-file-name=$file"]))?.trim().clone()) }
+        t.write_order()?
+        for a in [
+            "-ffunction-sections", "-fdata-sections", "-Wl,--no-warn-symbol-ordering", "-Wl,--build-id=sha1"
+            "-Wl,--wrap=calloc,--wrap=free,--wrap=_dl_early_allocate,--wrap=_dl_get_origin,--wrap=_dl_init_paths"
+            "-Wl,--symbol-ordering-file=${t.build("order.txt")}"
+        ] { arguments.push(a.clone()) }
+    }
+    run(program("clang", arguments).with(["-o", t.machine()]))?
+}
+
+/// The test of the guest's processor. It needs no kernel.
+fn Tools.build_cpu_test(t: Tools) needs { Machine } fails { Failure } {
+    make_dir(t.build(""))?
+    run(t.blood(["build", "cputest.main", "--release", "-o", t.cpu_test()]).in_dir(t.at("cpu/test")))?
+}
+
+/// The kernel. Takes several minutes and 11 GB of memory, so it is kept until something that it is made from or with changes.
+priv fn Tools.build_kernel(t: Tools) needs { Machine } fails { Failure } {
+    t.translate()?
+    let stamp = t.build("kernel.stamp")
+    let now = "${t.version()?} ${fingerprint(t.build("kernel"))?}"
+    if exists(t.library("kernel")) && exists(stamp) && read_text(stamp)? == now { return }
+    say("building the kernel, which takes several minutes")
+    write_text(t.build("workspace.blood"), "Workspace {\n    members: [\"kernel\"]\n}\n")?
+    t.build_library("kernel", t.build("kernel"), "kernel")?
+    write_text(stamp, now)?
+}
+
+/// The whole machine.
+fn Tools.build_machine(t: Tools) needs { Machine } fails { Failure } {
+    t.build_translator()?
+    t.build_network()?
+    t.build_kernel()?
+    t.link()?
+}
+
+priv fn sha256(bytes: Vec<u8>) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(bytes)
+    std.enc.hex_str(hash.finish())
+}
+
+/// Changes when any file in `dir` does.
+priv fn fingerprint(dir: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let all = ""
+    for name in names(dir) { all.push("$name ${sha256(read_bytes("$dir/$name")?)}\n") }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(std.bytes.of_str(all))
+    sha256(bytes)
+}
+
+// ---- the order of the functions in the program ----
+
+// A machine uses a few thousand of the 60,000, and if these lie next to each other, the system has far fewer pages to map.
+// `machine/order.txt` lists them, made by `./harness.sh profile order`.
+
+/// The name without the hash that the compiler puts behind it and the package in front.
+fn short(symbol: str) -> str {
+    let parts = symbol.split("$$")
+    if parts[0] == "blood" && parts.len() > 1 { parts[1].clone() } else { symbol.clone() }
+}
+
+/// Writes the list for the linker, with the names as they are in the two libraries.
+priv fn Tools.write_order(t: Tools) needs { Machine } fails { Failure } {
+    let symbols: Map<str, str> = Map.new()
+    for library in ["kernel", "guest"] {
+        for line in output(program("nm", ["--defined-only", t.library(library)]))?.lines() {
+            let words = line.split(" ")
+            if words.len() == 3 && (words[1] == "t" || words[1] == "T") { symbols.insert(short(words[2]), words[2].clone()) }
+        }
+    }
+    // Large arrays first. So what is small lies next to each other behind them.
+    let out = ""
+    for name in ["guards", "events", "spare", "file", "part", "first"] { out.push("${symbols.lookup(name) ?? name.clone()}\n") }
+    for line in read_text(t.at("machine/order.txt"))?.lines() {
+        for name in line.split(" ") { if !name.is_empty() { out.push("${symbols.lookup(name) ?? name.clone()}\n") } }
+    }
+    write_text(t.build("order.txt"), out)?
+}
