@@ -75,18 +75,38 @@ priv fn docker_trials(op: str, n: u64, blood: Program, native: Program, mut r: R
     image_pair(a, b, "docker.$op", "docker CLI $op", "docker", mut r)
 }
 
-fn cli_postgres(cli: Program, name: str, port: u64, image: str, mut times: PgTimes) needs { Machine } fails { Failure } {
+struct Database { cli: Program, name: str, port: u64, password: str }
+
+fn database(cli: Program, name: str, port: u64) -> Database {
     let password = linux.hash_text("$name-${std.perf.now_ns()}")[7..39].clone()
-    let start = cli.clone().set("POSTGRES_PASSWORD", password).with([
-        "run", "--pull", "never", "-d", "--name", name.clone(), "-m", "1g", "-p", "127.0.0.1:$port:5432",
+    Database { cli: cli.clone(), name: name.clone(), port, password }
+}
+
+fn Database.start(db: Database, image: str, mut times: PgTimes) needs { Machine } fails { Failure } {
+    let start = db.cli.clone().set("POSTGRES_PASSWORD", db.password).with([
+        "run", "--pull", "never", "-d", "--name", db.name.clone(), "-m", "1g", "-p", "127.0.0.1:${db.port}:5432",
         "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_INITDB_ARGS=$PG_INIT", image.clone()
     ]).with(pg_command())
-    defer clean_docker(cli, ["rm", "-fv", name.clone()])
     let began = std.perf.now_ns()
     run(start)?
-    probe_database("", port, password, began, mut times)?
-    run(cli.clone().with(["kill", "-s", "INT", name.clone()]))?
-    if output(cli.clone().with(["wait", name.clone()]))?.trim() != "0" { fail bad("PostgreSQL did not stop cleanly") }
+    times.mounted.push(elapsed_ms(began))
+    probe_database("", db.port, db.password, began, mut times)?
+}
+
+fn Database.stop(db: Database) needs { Machine } fails { Failure } {
+    run(db.cli.clone().with(["kill", "-s", "INT", db.name.clone()]))?
+    if output(db.cli.clone().with(["wait", db.name.clone()]))?.trim() != "0" { fail bad("PostgreSQL did not stop cleanly") }
+}
+
+fn Database.remove(db: Database) needs { Machine } {
+    clean_docker(db.cli, ["rm", "-fv", db.name.clone()])
+}
+
+fn cli_postgres(cli: Program, name: str, port: u64, image: str, mut times: PgTimes) needs { Machine } fails { Failure } {
+    let db = database(cli, name, port)
+    defer db.remove()
+    db.start(image, mut times)?
+    db.stop()?
 }
 
 priv fn database_trials(blood: Program, native: Program, name: str, image: str, mut r: Results) needs { Machine } fails { Failure } {

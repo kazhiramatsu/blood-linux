@@ -14,7 +14,7 @@ on:
       suite:
         description: Container operations to pair
         type: choice
-        options: [all, direct, cli, postgres, sessions, scale]
+        options: [all, direct, cli, postgres, connections, sessions, scale]
         default: all
       runner:
         description: Linux host
@@ -108,7 +108,7 @@ jobs:
         env:
           SUITE: ${{ inputs.suite || 'all' }}
         run: |
-          if [[ "$SUITE" == all || "$SUITE" == postgres ]]; then
+          if [[ "$SUITE" == all || "$SUITE" == postgres || "$SUITE" == connections ]]; then
             command -v psql >/dev/null && command -v pg_isready >/dev/null || sudo apt-get install -y --no-install-recommends postgresql-client
           fi
           sudo sysctl -w kernel.perf_event_paranoid=2

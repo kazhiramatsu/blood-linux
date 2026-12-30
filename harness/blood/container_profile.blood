@@ -138,6 +138,29 @@ priv fn delta(a: Option<u64>, b: Option<u64>) -> Option<f64> {
     .Some((after - before).to_f64() / 1e6)
 }
 
+/// Two independent live databases. Alternate fresh authenticated clients
+/// after both servers have rejected the wrong password. Nothing is pooled.
+priv fn profile_connections(clients: [Program], hw: std.perf.HwCounters) needs { Machine } fails { Failure } {
+    let pair = [database(clients[0], "before", 27532), database(clients[1], "after", 27533)]
+    defer pair[0].remove()
+    defer pair[1].remove()
+    let baseline = PgTimes {}
+    for db in pair { db.start("profile-postgres", mut baseline)? }
+    let samples = [ImageTimes {}, ImageTimes {}]
+    for i in 0..51 {
+        for k in 0..2 {
+            let j = (i + k) % 2
+            let start = hw.read().instructions
+            let began = std.perf.now_ns()
+            verify_identity(pair[j].password, pair[j].port)?
+            samples[j].ms.push(elapsed_ms(began))
+            if delta(start, hw.read().instructions) is .Some(n) { samples[j].instructions.push(n) }
+        }
+    }
+    for db in pair { db.stop()? }
+    paired_report("new authenticated connection and SELECT", samples[0], samples[1])?
+}
+
 priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
     // The counter must precede the daemons so it also includes their workers.
     let hw = std.perf.HwCounters.open_inherited()
@@ -149,6 +172,7 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
     make_dir("$dir/config")?
     let clients = [docker_client(dir, revs[0].socket, "0"), docker_client(dir, revs[1].socket, "0")]
     say("container: socket counters include the clients, daemons, guest processes and idle peer")
+    if suite == "connections" { return profile_connections(clients, hw)? }
     if suite != "postgres" {
         for cli in clients { run(cli.clone().with(["run", "-d", "--name", "probe", "alpine", "sleep", "300"]))? }
         // In the longer series, exec must find one running machine among
@@ -195,20 +219,21 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
     }
     say("container: first PostgreSQL TCP ready before ${fixed(pg[0].ready[0], 1)} ms, after ${fixed(pg[1].ready[0], 1)} ms")
     paired_report("PostgreSQL CLI through cleanup", whole[0], whole[1])?
+    paired_report("Docker run -d", ImageTimes { ms: pg[0].mounted.clone() }, ImageTimes { ms: pg[1].mounted.clone() })?
     paired_report("TCP ready", ImageTimes { ms: pg[0].ready.clone() }, ImageTimes { ms: pg[1].ready.clone() })?
     paired_report("first query", ImageTimes { ms: pg[0].sql.clone() }, ImageTimes { ms: pg[1].sql.clone() })?
     paired_report("new connection", ImageTimes { ms: pg[0].connect.clone() }, ImageTimes { ms: pg[1].connect.clone() })?
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "postgres", "sessions", "scale"]
+    let suites: Vec<str> = ["all", "direct", "cli", "postgres", "connections", "sessions", "scale"]
     if !suites.contains(suite) {
-        fail bad("choose all, direct, cli, postgres, sessions or scale")
+        fail bad("choose all, direct, cli, postgres, connections, sessions or scale")
     }
     let dir = temporary()?
     defer discard(dir)
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
-    if suite != "postgres" {
+    if suite != "postgres" && suite != "connections" {
         let image = alpine(revs[0].store)?
         revs[1].store.put(image)?
         write_bytes("$dir/alpine.tar", image.save() catch { e => fail runtime_error(e) })?
@@ -217,7 +242,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     }
     if suite == "direct" || suite == "all" || suite == "sessions" { profile_direct(revs, dir, suite)? }
     if suite == "direct" || suite == "sessions" { return }
-    if suite == "postgres" || suite == "all" {
+    if suite == "postgres" || suite == "connections" || suite == "all" {
         let pg = database_image(revs[0].store)?
         pg.tags = ["profile-postgres:latest"]
         for rev in revs { rev.store.put(pg)? }
