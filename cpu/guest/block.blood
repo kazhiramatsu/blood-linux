@@ -492,9 +492,9 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
         // Direct pairs cache an inverted page number, making zero an
         // invalid tag even before the first invalidation.
         let key = ((b.pc >> 2 ^ b.pc >> 12) & (DIRECT_WORDS / 4 - 1).to_u64()).to_u32()
-        slot = SLOTS / 8 + key * 4 + half * 2
+        slot = SLOTS / 8 + key * 2 + half
         load(mut c, mut b.o, T1, slot * 8)
-        load(mut c, mut b.o, T2, slot * 8 + 8)
+        load(mut c, mut b.o, T2, (slot + DIRECT_WORDS / 2) * 8)
         if size > 1 {
             add_number(mut c, mut b.o, RUN, va, (size - 1).to_i64())
             put(mut c, mut b.o, 0xca600000 | RUN << 16 | 12 << 10 | T1 << 5 | RUN)
@@ -1146,7 +1146,7 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         MISS_READ | MISS_WRITE => {
             let va = p[at + PART_REGISTER]
             let slot = p[at + PART_SIZE] >> 16
-            let direct = slot >= SLOTS / 8 && slot < SLOTS / 8 + DIRECT_WORDS
+            let direct = slot >= SLOTS / 8 && slot < SLOTS / 8 + DIRECT_WORDS / 2
             if direct || slot == STACK_PAIR / 8 || slot == STACK_PAIR / 8 + 1 {
                 // Populate the fast pair only after checking the primary
                 // TLB entry with the requested access permission.
@@ -1167,7 +1167,7 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                 if direct {
                     put(mut c, mut b.o, 0xaa6003e0 | va << 16 | 12 << 10 | T1)
                     store(mut c, mut b.o, T1, slot * 8)
-                    store(mut c, mut b.o, T2, slot * 8 + 8)
+                    store(mut c, mut b.o, T2, (slot + DIRECT_WORDS / 2) * 8)
                 } else {
                     put(mut c, mut b.o, 0xd34cfc00 | va << 5 | T1)
                     put(mut c, mut b.o, 0xa9000000 | (STACK_PAIR / 8 + half * 2) << 15 | T2 << 10 | ST << 5 | T1)

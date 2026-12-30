@@ -54,7 +54,7 @@ const NOBODYS: u32 = 504
 /// For each access in the code, as long as there are enough: the address of the TLB's pair that it needed last.
 const SLOTS: u32 = 512
 const SLOT_COUNT: u32 = 4000
-const DIRECT_WORDS: u32 = 512
+const DIRECT_WORDS: u32 = 1024
 /// Two checked mappings for aligned stack accesses, one for each direction.
 /// Each holds a guest page number and its host displacement.
 const STACK_PAIR: u32 = 368

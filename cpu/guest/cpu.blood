@@ -223,7 +223,7 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
     s[CHANGED] = 0
     if unit(s) == 4 {
         let start = (SLOTS / 8).to_u64()
-        std.slice.fill(mut s[start..start + DIRECT_WORDS.to_u64()], 0u64)
+        std.slice.fill(mut s[start..start + DIRECT_WORDS.to_u64() / 2], 0u64)
     }
     // A remap or permission change can affect either stack mapping.
     empty_pair(mut s, STACK_PAIR.to_u64() / 8)
