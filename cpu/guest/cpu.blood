@@ -274,7 +274,7 @@ priv fn fill(m: [u8], mut s: [u64], cpu: u64, va: u64, writes: bool) -> bool {
     if entry & 0x50 != 0x50 { return false }
     let page = va & ~4095u64
     let add = s[MEMORY] + word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
-    if unit(s) == 4 { add -= page }
+    add -= page
     let reads = entry & 2 != 0
     let stores = entry & 0x84 == 0x84
     if writes && !stores || !writes && !reads { return false }

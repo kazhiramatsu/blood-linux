@@ -1,6 +1,6 @@
 /// Runs the guest's arm64 code on an x86-64 processor: how the host's instructions are written, and the code all blocks share.
 /// Offsets into the code count bytes here, not words.
-/// Of a pair in the TLB the second word is the page itself as an address of the host, not what to add.
+/// The second word of each TLB pair is the offset from guest to host addresses.
 namespace guest.x64
 
 // Registers of the host. rsp stays the host's stack.
@@ -613,6 +613,7 @@ priv fn walk_tables(mut c: [u32], mut o: guest.Out, writes: bool) -> u64 {
         ins(mut c, mut o, ADD, true, T0, state(guest.PHYSICAL))
     }
     with_number(mut c, mut o, AND, true, reg(va), -4096)
+    ins(mut c, mut o, SUB, true, T0, reg(va))
     ins(mut c, mut o, MOV_TO, true, va, state_by(first, 0, guest.TLB + mine))
     ins(mut c, mut o, MOV_TO, true, T0, state_by(first, 0, guest.TLB + mine + 8))
     // The other half is the same page, or empty, but never 0, see `empty_if_unused`.
