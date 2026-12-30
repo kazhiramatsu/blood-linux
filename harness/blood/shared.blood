@@ -32,8 +32,6 @@ fn Tools.boot_shared(t: Tools) needs { Machine } fails { Failure } {
     let machine = "$root/linux"
     say("smp: building the shared console machine")
     run(t.blood(["build", "kernel", "--release", "--opt", "1", "--emit", "staticlib", "--rt-prefix", "kernel", "-o", lib.clone()]).in_dir("$root/kernel"))?
-    // The shared module initializes its passive segments on the first worker.
-    write_bytes("$root/data", std.Vec.zeroed_u8(8))?
     let host = t.at("machine")
     run(program("clang", [
         "-DBLOOD_SHARED", "-O2", "-Wall", "-fno-stack-protector", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"

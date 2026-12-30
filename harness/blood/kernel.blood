@@ -535,6 +535,14 @@ fn Tools.translate_shared(t: Tools, file: str) needs { Machine } fails { Failure
     let lib = read_text("$package/lib.blood")?
     if !lib.contains("pub fn kw_secondary_entry(") || !lib.contains("pub fn new_in(") { fail bad("missing shared kernel entry") }
     say("smp: translated both processor entries")
+    // The two workers each own a passive segment buffer. The Wasm
+    // initialization protocol decides when to copy it to shared RAM.
+    if !lib.contains("  data_0(mut g.passive)") || exists("$package/data_1.blood") {
+        fail bad("expected one passive data file in the shared module")
+    }
+    let data = read_text("$package/data_0.blood")?
+    if !data.contains("unpack(mut m, ") || data.contains("std.slice.fill(") { fail bad("unsupported shared data initialization") }
+    take_data(package, "$root/data")?
     connect_shared(package, t.at("machine"))?
     write_text("$root/workspace.blood", "Workspace { members: [\"kernel\"] }\n")?
     say("smp: connected the shared host")
@@ -576,6 +584,33 @@ priv fn parked_cpu(lib: str) -> str fails { Failure } {
     "G { ${std.text.join(fields, ", ")} }"
 }
 
+/// The shared converter batches adjacent operations in a critical
+/// section. On a large guest, expanding those closures at every site
+/// exceeds the compiler's memory budget. Use the converter's locking
+/// helper for each operation, including each whole atomic update.
+priv fn lock_individually(source: str) -> str fails { Failure } {
+    let out = ""
+    let group = false
+    for line in source.lines() {
+        if line.trim() == "g.shared.state.with_mutex { mut lock => lock.access { mut ram, pages =>" {
+            if group { fail bad("nested group of shared accesses") }
+            group = true
+            continue
+        }
+        if group && line.trim() == "} }" { group = false; continue }
+        if group {
+            let call = line.replace("_held(mut ram, ", "_in(g.shared, ").replace("_held(ram, ", "_in(g.shared, ").replace(", pages)", ")")
+            if call.contains("_held(") || call.contains("mut ram") || call.contains(", pages)") { fail bad("unexpected grouped access") }
+            out.push(call)
+        } else if line.contains("_in(handle: SharedMemory, ") {
+            out.push(line.replace("@inline(always) ", ""))
+        } else { out.push(line) }
+        out.push("\n")
+    }
+    if group { fail bad("unterminated group of shared accesses") }
+    out
+}
+
 priv fn connect_shared(package: str, machine: str) needs { std.sys.Fs } fails { Failure } {
     let service = read_text("$machine/host.blood")?
     let initial = line_at(service, place(service, "fn initial_pages(", "missing page count")?)
@@ -589,7 +624,8 @@ priv fn connect_shared(package: str, machine: str) needs { std.sys.Fs } fails { 
     for name in names(package) {
         if !name.ends_with(".blood") || name == "package.blood" { continue }
         let path = "$package/$name"
-        let source = read_text(path)?.replace("g.shared", "g.shared[0]")
+        let raw = read_text(path)?
+        let source = lock_individually(raw)?.replace("g.shared", "g.shared[0]")
         if name == "lib.blood" {
             source = source.replace("priv shared: SharedMemory", "priv shared: Vec<SharedMemory>")
             parked = parked_cpu(source)?

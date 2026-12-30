@@ -6,6 +6,7 @@ namespace kernel
 shareable extern service Host {
     fn switch_cpu(saved: u64, prev: i64, next: i64, fresh: i32, dead: i32, mut incoming: u64) -> i64 = "wasm2blood_switch_shared"
     fn stack_drop(task: i64) = "wasm2blood_stack_drop"
+    fn data(mut m: [u8]) = "wasm2blood_data"
     HOST_CALLS
 }
 

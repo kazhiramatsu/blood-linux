@@ -7,7 +7,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
@@ -35,7 +35,7 @@ jobs:
           grep -aE '^(resources:|smp:|error:|failed:|\[(contract|access|check|type|resolve|parse|emit)\])' "$RUNNER_TEMP/shared.log" | cut -c1-162 | head -14 || :
           exit "$result"
       - name: Build and boot the two-processor console
-        timeout-minutes: 36
+        timeout-minutes: 59
         run: |
           free -mh
           avail=$(df -BG "$RUNNER_TEMP" | awk 'NR==2{print $4+0}')
