@@ -64,7 +64,7 @@ jobs:
   containers:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/docker')
     name: Paired container measurements
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 809c233fa744380216f1f792919eb3e01c35b784
+          BASELINE: 738877f4d2de59ab8c558934d52e4b8a196756ca
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -111,7 +111,7 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: direct
+          SUITE: jit
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0
