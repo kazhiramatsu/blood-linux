@@ -24,6 +24,10 @@ const HAS_LSE: u32 = 2
 const HAS_AES: u32 = 4
 const HAS_SHA2: u32 = 8
 const HAS_DOT: u32 = 16
+/// Not the host's, but the machine's: it has several processors, each a thread with a state, tables and translated code of its own.
+/// What orders the guest's accesses then has to order the host's, and what is atomic has to be that. Without it, nothing of that
+/// is in the code.
+const SEVERAL: u32 = 512
 
 @inline(always)
 fn bits(w: u32, low: u32, count: u32) -> u32 { (w >> low) & ((1u32 << count) - 1) }
