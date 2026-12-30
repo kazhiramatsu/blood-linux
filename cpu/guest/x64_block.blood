@@ -286,7 +286,7 @@ fn leave(mut c: [u32], mut b: guest.Block, pc: u64, why: u64) {
 
 /// to = the address of the host for the guest's address `from` + `n`, where `size` bytes are accessed. T1 is lost.
 /// The slot remembers the page as in the other translator. It may lead to any page, so both ends of the access have to be in it.
-fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: i64, size: u32, writes: bool) {
+fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: i64, size: u32, writes: bool, separate: bool = false) {
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let half: u32 = if writes { 1 } else { 0 }
@@ -305,7 +305,10 @@ fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: 
     with_number(mut c, mut b.o, CMP, true, reg(to), 4096 - size.to_i64())
     let _at = jump_if(mut c, mut b.o, ABOVE, 0)
     part(mut p, mut b, if writes { guest.MISS_WRITE } else { guest.MISS_READ }, b.pc, b.done, from, n, size | slot << 16)
-    ins(mut c, mut b.o, ADD, true, to, near(T1, 8))
+    // The host can read the page pointer independently of the offset
+    // comparison. A following transfer can address their sum directly.
+    if separate { ins(mut c, mut b.o, MOV, true, T1, near(T1, 8)) }
+    else { ins(mut c, mut b.o, ADD, true, to, near(T1, 8)) }
 }
 
 /// The check just made is for a run of accesses.
@@ -437,7 +440,8 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
             place = near(RUN, b.run_moved + a.offset() - b.run_low)
         } else {
             let from = base(mut c, mut b, rn, T0)
-            check(mut c, mut p, mut b, T2, from, a.offset(), a.bytes(), a.writes)
+            check(mut c, mut p, mut b, T2, from, a.offset(), a.bytes(), a.writes, true)
+            place = sum(T2, T1, 0, 0)
         }
         let opc = if a.pair { if a.writes { 0u32 } else if !a.fp && w >> 30 == 1 { 2 } else { 1 } } else { guest.bits(w, 22, 2) }
         if a.fp { transfer_vector(mut c, mut b, a.scale, a.writes, rt, place) } else { transfer(mut c, mut b, a.scale, opc, rt, place) }
@@ -487,7 +491,8 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
         place = near(RUN, 0)
     } else {
         sum_of(mut c, mut b, w)
-        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, writes)
+        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, writes, true)
+        place = sum(T2, T1, 0, 0)
     }
     if fp { transfer_vector(mut c, mut b, scale, writes, rt, place) } else { transfer(mut c, mut b, scale, opc, rt, place) }
     guest.ON
@@ -771,7 +776,7 @@ fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u
 
 /// Translates the code at `pc`, whose page is at `page` of the memory, and returns where it starts.
 @overflow(wrap)
-fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block) -> u64 needs { guest.Machine } {
+fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block) -> u64 {
     // Where the processor begins to read.
     while b.o.at % 32 != 0 { bytes(mut c, mut b.o, 0xcc, 1) }
     let start = b.o.at
@@ -790,37 +795,11 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block)
         with_number(mut c, mut b.o, SUB, true, reg(LEFT), 1)
         let _at = jump_if(mut c, mut b.o, BELOW, 0)
         part(mut p, mut b, guest.SPENT, first, 0, 0, 0, 0)
-        guest.Machine.labels(begin, b.o.at, 8)
         let how = guest.ON
         while how == guest.ON {
             b.at = b.o.at
             let w = guest.read(m, page, mut p, b, b.pc)
-            let active = b.run_last != 0 && b.pc <= b.run_last
             how = step(m, page, mut c, mut p, mut b, w)
-            let group = guest.bits(w, 25, 4)
-            let cat: u32 = if group & 5 == 4 {
-                let idx = (b.pc & 4095).to_u32() / 4
-                if active { 46 }
-                else if b.pc < b.run_last { 16 }
-                else if p[guest.WANDERS_AT + b.page * 32 + idx / 32] >> (idx & 31) & 1 == 1 { 5 }
-                else if guest.bits(w, 5, 5) == 31 { 44 }
-                else if guest.bits(w, 27, 3) == 5 { 43 }
-                else if guest.bits(w, 26, 1) != 0 { 45 }
-                else if w >> 22 & 1 == 1 { 39 } else { 40 }
-            } else if group & 14 == 10 {
-                if w >> 26 == 37 { 51 } else if w & 0xfffffc1f == 0xd65f0000 { 52 }
-                else if w >> 24 == 0x54 { 49 } else if w >> 26 == 5 { 6 }
-                else if w >> 25 & 63 == 26 { 25 } else if w >> 25 & 63 == 27 { 26 } else { 3 }
-            } else if group & 7 == 7 { 56 }
-            else if group == 5 || group == 13 {
-                if is_move(w) { 27 }
-                else if w >> 28 & 1 == 0 {
-                    if w >> 24 & 1 == 0 { if guest.bits(w, 10, 6) == 0 { 28 } else { 29 } }
-                    else if w >> 29 & 1 == 1 { 30 } else { 31 }
-                } else if guest.bits(w, 21, 4) == 4 { 32 } else { 1 }
-            } else if w >> 23 & 7 == 2 { if w >> 29 & 1 == 1 { 33 } else { 34 } }
-            else if w >> 23 & 7 == 6 { 35 } else { 48 }
-            if how != guest.NOT_DONE { guest.Machine.labels(b.at, b.o.at, cat) }
             if how == guest.ON {
                 if b.pc < b.run_last { b.run_moved += guest.effect(w, 31, b.run_base).by }
                 b.done += 1
@@ -850,17 +829,7 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block)
     }
     let i: u32 = 0
     while i < b.parts {
-        let before = b.o.at
         finish(mut c, mut p, mut b, i)
-        let at = guest.PARTS_AT + i * guest.PART_WORDS
-        let group: u32 = match p[at + guest.PART_WHY] {
-            guest.MISSING => 23
-            guest.VECTORS_NEEDED => 24
-            guest.MISS_READ | guest.MISS_WRITE => if p[at + guest.PART_SIZE] >> 16 != 0 { 21 } else { 22 }
-            guest.GO => 7
-            _ => 9
-        }
-        guest.Machine.labels(before, b.o.at, group)
         i += 1
     }
     start
