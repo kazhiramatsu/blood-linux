@@ -67,10 +67,9 @@ fn Engine.images(e: Engine, q: Request) needs { Machine, std.os.Libc } fails { F
         return reply(200, "[${std.text.join(result, ",")}]")?
     }
     if path == "/images/load" && q.method == "POST" {
-        let images = linux.load(q.body) catch { err => fail runtime_error(err) }
+        let images = store.import_images(q.body)?
         let response = ""
         for image in images {
-            store.put(image)?
             for tag in image.tags { build_message(mut response, "Loaded image: $tag") }
             if image.tags.is_empty() { build_message(mut response, "Loaded image ID: ${image.config.info.id}") }
         }

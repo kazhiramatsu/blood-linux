@@ -180,6 +180,7 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
             let began = std.perf.now_ns()
             cli_postgres(clients[j], "database-$i", 27432 + 2*i + j, "profile-postgres", mut pg[j])?
             whole[j].ms.push(elapsed_ms(began))
+            say("container: database $i engine $j ready ${fixed(pg[j].ready[i], 1)} through cleanup ${fixed(whole[j].ms[i], 1)}")
             if delta(start, hw.read().instructions) is .Some(n) { whole[j].instructions.push(n) }
         }
     }

@@ -46,9 +46,8 @@ fn Tools.archive_io(t: Tools, words: Vec<str>) needs { Machine, std.os.Libc } fa
     let store = t.store()
     if loading {
         let raw = read_input(path)?
-        let items = linux.load(raw) catch { e => fail runtime_error(e) }
+        let items = store.import_images(raw)?
         for item in items {
-            store.put(item)?
             if item.tags.is_empty() { say("Loaded image ID: ${item.config.info.id}") }
             for tag in item.tags { say("Loaded image: $tag") }
         }

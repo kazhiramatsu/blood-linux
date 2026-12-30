@@ -103,6 +103,13 @@ priv fn Archive.docker(a: Archive, doc: std.json.Value, mut result: Vec<Image>) 
 }
 
 pub fn load(archive: [u8]) -> Vec<Image> fails { Error } {
+    let (images, _) = load_with_files(archive)?
+    images
+}
+
+/// Give the importer the tree already checked against every diff ID.
+/// Keeping all expanded files for a multi-image archive would be unbounded.
+pub fn load_with_files(archive: [u8]) -> (Vec<Image>, Option<Tree>) fails { Error } {
     let a = Archive.read(expand(archive, MAX_TAR)?)?
     let result: Vec<Image> = []
     if a.files.contains("index.json") {
@@ -114,8 +121,12 @@ pub fn load(archive: [u8]) -> Vec<Image> fails { Error } {
         a.docker(json(a.get("manifest.json")?)?, mut result)?
     }
     if result.is_empty() { fail invalid(PLATFORM) }
+    if result.len() == 1 {
+        let tree = result[0].files()?
+        return (result, .Some(move tree))
+    }
     for image in result { let _ = image.files()? }
-    result
+    (result, .None)
 }
 
 pub fn Image.manifest_json(image: Image) -> str {
