@@ -88,9 +88,18 @@ priv fn empty_if_unused(mut s: [u64], at: u64) {
 priv fn empty_tlb(mut s: [u64]) {
     let used = s[TLB_USED / 8]
     s[TLB_USED / 8] = 0
-    let count = if used > TLB_LISTED { TLB_ENTRIES } else { used }
-    for i in 0u64..count {
-        let entry = if used > TLB_LISTED { i } else { s[(TLB_LIST / 8).to_u64() + i] }
+    if used > TLB_LISTED {
+        // A full reset visits both pairs of every entry in memory order.
+        let nowhere = s[NOBODYS / 8]
+        let first = (TLB / 8).to_u64()
+        for i in 0u64..TLB_ENTRIES * 2 {
+            s[first + i * 2] = EMPTY
+            s[first + i * 2 + 1] = nowhere
+        }
+        return
+    }
+    for i in 0u64..used {
+        let entry = s[(TLB_LIST / 8).to_u64() + i]
         let at = tlb_entry(entry)
         empty_pair(mut s, at)
         empty_pair(mut s, at + 2)

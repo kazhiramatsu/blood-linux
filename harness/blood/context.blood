@@ -67,7 +67,7 @@ fn local_context(root: str, file: str) -> Context needs { Machine, std.os.Libc }
     let source = if exists(rules) { build_text(rules)? } else { "" }
     let ignore = linux.ignore(source) catch { e => fail runtime_error(e) }
     let tar = context_files(root, ignore)?
-    let files = linux.Tree.from_tar(move tar) catch { e => fail runtime_error(e) }
+    let files = linux.Tree.unpack(tar) catch { e => fail runtime_error(e) }
     Context { recipe: dockerfile, files, ignore }
 }
 
