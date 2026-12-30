@@ -701,43 +701,52 @@ priv fn Guest.refusals(mut g: Guest, listener: i32) needs { Cable, net.Host, std
     }
 }
 
+priv fn Guest.ip(mut g: Guest, part: str) needs { Cable, net.Host, std.sys.Stdio } {
+    let listener = net.Host.listen(g.ports + ECHO)
+    g.check(listener >= 0, "TCP port ${g.ports + ECHO} is not free")
+    let udp = if part == "small" || part == "nonsense" { Cable.datagrams(g.ports + ECHO_UDP) } else { 0i32 }
+    g.check(udp >= 0, "UDP port ${g.ports + ECHO_UDP} is not free")
+    g.check(Cable.plug_in(mut g.m, 0) == 0 && get32(g.m, 0) == 0x52540012, "there is no network: check LINUX_NET")
+    if g.wrong > 0 { return }
+    match part {
+        "small" => {
+            g.small_things(udp)
+            g.refusals(listener)
+            g.forgets(listener)
+        }
+        "whole" => {
+            g.echoes(listener, "without losses", 0, 3_000_000, [1460, 65480, 1460, 9000])
+            g.speaks(listener)
+        }
+        "few" => g.echoes(listener, "one frame of 50 lost", 50, 400_000, [1460, 65480, 536, 9000, 1460, 1460, 4000, 1460])
+        "many" => g.echoes(listener, "one frame of 8 lost", 8, 30_000, [1460, 65480, 536, 9000, 1460, 1460])
+        "calls" => {
+            g.refuses()
+            g.is_called(listener, 0)
+            g.is_called(listener, 50)
+        }
+        "nonsense" => {
+            g.nonsense(listener, 200_000)
+            g.echoes(listener, "after nonsense", 0, 300_000, [1460, 65480, 1460])
+        }
+        "silence" => g.falls_silent(listener)
+        "end" => g.leaves(listener)
+        _ => g.check(false, "PART has to be small, whole, few, many, calls, nonsense, sockets, silence, end or end of sockets")
+    }
+}
+
 priv fn setting(name: str, other: u64) -> u64 needs { std.sys.Env } { std.num.parse_u64(std.sys.Env.var(name) ?? "") ?? other }
 
-/// The parts, each a process of its own: PART says which, PORT the first of four ports for it, and SEED how the cable loses frames.
+/// The parts, each a process of its own: PART says which, PORT the first of four ports for IP, and SEED how the cable loses frames.
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
-    let ports = setting("PORT", 40071).to_u32()
+    let ports = setting("PORT", 20071).to_u32()
     let part = std.sys.Env.var("PART") ?? ""
     provide { Cable, net.Host } {
         let g = Guest { m: Vec.zeroed_u8(1 << 18), random: 88172645463325252 + setting("SEED", 0), loses: 0, lost: 0, wrong: 0, ports, only_hears: false, irqs: 0, refused: false }
-        let (listener, udp) = (net.Host.listen(ports + ECHO), Cable.datagrams(ports + ECHO_UDP))
-        g.check(listener >= 0 && udp >= 0, "the ports of this test are not free")
-        g.check(Cable.plug_in(mut g.m, 0) == 0 && get32(g.m, 0) == 0x52540012, "there is no network: LINUX_NET has to be loopback,${ports + FORWARD}:80")
         match part {
-            "small" => {
-                g.small_things(udp)
-                g.refusals(listener)
-                g.forgets(listener)
-            }
-            "whole" => {
-                g.echoes(listener, "without losses", 0, 3_000_000, [1460, 65480, 1460, 9000])
-                g.speaks(listener)
-            }
-            "few" => g.echoes(listener, "one frame of 50 lost", 50, 400_000, [1460, 65480, 536, 9000, 1460, 1460, 4000, 1460])
-            "many" => g.echoes(listener, "one frame of 8 lost", 8, 30_000, [1460, 65480, 536, 9000, 1460, 1460])
-            "calls" => {
-                g.refuses()
-                g.is_called(listener, 0)
-                g.is_called(listener, 50)
-            }
-            "nonsense" => {
-                g.nonsense(listener, 200_000)
-                g.echoes(listener, "after nonsense", 0, 300_000, [1460, 65480, 1460])
-            }
             "sockets" => g.sockets()
-            "silence" => g.falls_silent(listener)
-            "end" => g.leaves(listener)
             "end of sockets" => g.leaves_sockets()
-            _ => g.check(false, "PART has to be small, whole, few, many, calls, nonsense, sockets, silence, end or end of sockets")
+            _ => g.ip(part)
         }
         std.sys.Stdio.eprintln(if g.wrong == 0 { "network, $part: all right" } else { "network, $part: ${g.wrong} things are wrong" })
         if g.wrong == 0 { 0 } else { 1 }

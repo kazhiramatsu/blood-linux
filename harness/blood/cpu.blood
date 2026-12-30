@@ -85,8 +85,15 @@ fn Tools.network(t: Tools) -> Vec<str> needs { Machine } fails { Failure } {
     let parts = ["small", "whole", "few", "many", "calls", "nonsense", "sockets", "silence", "end", "end of sockets"]
     let runs: Vec<Program> = []
     for i in 0..parts.len() {
-        let port = 40100 + 4 * i
-        runs.push(program(path, []).set("PART", parts[i]).set("PORT", "$port").set("LINUX_NET", "loopback,${port + 2}:80").set("LINUX_VSOCK", t.build("test-vsock-$i")).set("SPEED", if parts[i] == "silence" { "50" } else { "1" }))
+        // Stay below the ephemeral ports of the runners. Only "calls" needs a port that leads to the guest.
+        let port = 20100 + 4 * i
+        let network = match parts[i] {
+            "sockets" | "end of sockets" => "" // AF_VSOCK must work even with no IP device.
+            "calls" => "loopback,${port + 2}:80"
+            _ => "loopback"
+        }
+        runs.push(program(path, []).set("PART", parts[i]).set("PORT", "$port").set("LINUX_NET", network)
+            .set("LINUX_VSOCK", t.build("test-vsock-$i")).set("SPEED", if parts[i] == "silence" { "50" } else { "1" }))
     }
     let done = t.batch(runs)?
     let failed: Vec<str> = []
