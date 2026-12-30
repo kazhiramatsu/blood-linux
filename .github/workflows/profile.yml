@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: ec9aa740b866e5dde39da82573d1dec48b35427a
+          BASELINE: e4e3b33298c0f2da9b192bbc8a03e33d9d1b2558
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -108,7 +108,7 @@ jobs:
         if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections'
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: direct
+          SUITE: large
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0
