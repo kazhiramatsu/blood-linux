@@ -665,6 +665,14 @@ fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
             store(mut c, mut b.o, from, guest.THREAD)
             return guest.ON
         }
+        // DC CVAU: what is read as code is read from the memory anyway.
+        0xd50b7b20 => return guest.ON
+        // IC IVAU: the next barrier does what there is to do, once for all lines that the guest names before it.
+        0xd50b7520 => {
+            long(mut c, mut b.o, 0xc7, true, 0, state(guest.STALE * 8), 4)
+            bytes(mut c, mut b.o, 1, 4)
+            return guest.ON
+        }
         // The flags are in the state: whatever reads them so keeps them there.
         0xd53b4200 => {
             ins(mut c, mut b.o, MOV, false, T0, state(guest.FLAGS))
@@ -719,7 +727,14 @@ fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
             bytes(mut c, mut b.o, 0xffffffff, 4)
             return guest.ON
         }
-        return if code >= 4 && code <= 6 { guest.ON } else { guest.NOT_DONE }
+        if code < 4 || code > 6 { return guest.NOT_DONE }
+        if code != 5 {
+            // DSB, which has to follow IC IVAU, and ISB, which has to follow that.
+            with_number(mut c, mut b.o, CMP, true, state(guest.STALE * 8), 0)
+            let _at = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+            part(mut p, mut b, guest.WRITTEN, next, b.done + 1, 0, 0, 0)
+        }
+        return guest.ON
     }
     guest.NOT_DONE
 }

@@ -768,6 +768,20 @@ static int moved(void) {
     printf("moved code: %d calls, %d of them to pages that are not there and %d to odd addresses, %d rounds went wrong\n", calls + missing + odd, missing, odd, bad);
     return bad;
 }
+// A program that writes a function again and again, and calls it each time, as a JIT compiler does. x0: where the function can be written,
+// x9: where it runs, x1: how often, x2: what it returns, x3: how often it returned something else.
+static int rewritten(void) {
+    static const u32 words[] = {
+        // mov x10,x0; 1: movz w4,#0x5280,lsl #16; orr w4,w4,w2,lsl #5; str w4,[x10]; dc cvau,x9; dsb ish; ic ivau,x9; dsb ish; isb; blr x9; cmp w0,w2; cinc x3,x3,ne; add w2,w2,#1; and w2,w2,#0xffff; subs x1,x1,#1; b.ne 1b; svc #0
+        0xaa0003ea, 0x52aa5004, 0x2a021484, 0xb9000144, 0xd50b7b29, 0xd5033b9f, 0xd50b7529, 0xd5033b9f, 0xd5033fdf, 0xd63f0120, 0x6b02001f, 0x9a830463, 0x11000442, 0x12003c42, 0xf1000421, 0x54fffe41, 0xd4000001};
+    enum { TIMES = 100000 }; u32 *code = (u32 *)(m + CODE); memcpy(code, words, sizeof words); code[1024] = 0x52800000; code[1025] = 0xd65f03c0; // mov w0,#0; ret
+    map_page(0x6000000, CODE + 4096, 0x5b); map_page(0x6100000, CODE + 4096, 0xd7); wasm2blood_guest_flush(0, ~0ull);
+    regs_t r; memset(&r, 0, sizeof r); r.pc = GUEST; r.sp = STACK; r.x[0] = 0x6100000; r.x[9] = 0x6000000; r.x[1] = TIMES; r.x[2] = 1;
+    u64 before = handed; double t = now(); u32 e = guest_run(&r, 1ull << 40); int bad = e != 1 || handed != before || r.pc != GUEST + sizeof words - 4 || r.x[3] || r.x[1];
+    printf("written code: %d times, %.2f us each%s\n", TIMES, (now() - t) * 1e3 / TIMES, bad ? "  WRONG" : "");
+    if (bad) printf("written code: event %u at %llx, %llu rounds were left, %llu calls got something else, %llu hand-overs\n", e, (unsigned long long)r.pc, (unsigned long long)r.x[1], (unsigned long long)r.x[3], (unsigned long long)(handed - before));
+    return bad;
+}
 int wasm2blood_test_all(void) {
     if (getenv("RECORD") && !(record = fopen(getenv("RECORD"), "wb"))) { perror("RECORD"); return 1; }
     if (getenv("REPLAY") && !(replay = fopen(getenv("REPLAY"), "rb"))) { perror("REPLAY"); return 1; }
@@ -796,7 +810,7 @@ int wasm2blood_test_all(void) {
     if (!only || *only == 'r') bad += registers(pages, host);
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
-    if (!only || *only == 'c') bad += moved();
+    if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
     if (!only || *only == 's') bad += sequences(pages);
     if (!only || *only == 'z') bad += flags(pages);

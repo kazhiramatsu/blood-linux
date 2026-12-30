@@ -903,6 +903,14 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
         }
         0xd53b4400 | 0xd53b4420 => return copy(mut c, mut p, mut b, w, COPIED | RD | VECTOR)
         0xd50b7420 => return zero(mut c, mut p, mut b, rt)
+        // DC CVAU: what is read as code is read from the memory anyway.
+        0xd50b7b20 => return ON
+        // IC IVAU: the next barrier does what there is to do, once for all lines that the guest names before it.
+        0xd50b7520 => {
+            put(mut c, mut b.o, 0x91400000 | COUNTERS_AT / 4096 << 10 | ST << 5 | T0)
+            put(mut c, mut b.o, 0xf9000000 | (STALE - COUNTERS_AT / 8) << 10 | T0 << 5 | T0)
+            return ON
+        }
         _ => {}
     }
     if w & 0xffe0001f == 0xd4000001 {
@@ -918,7 +926,15 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
             store(mut c, mut b.o, T0, MONITOR)
             return ON
         }
-        return if code >= 4 && code <= 6 { ON } else { NOT_DONE }
+        if code < 4 || code > 6 { return NOT_DONE }
+        if code != 5 {
+            // DSB, which has to follow IC IVAU, and ISB, which has to follow that.
+            put(mut c, mut b.o, 0x91400000 | COUNTERS_AT / 4096 << 10 | ST << 5 | T0)
+            put(mut c, mut b.o, 0xf9400000 | (STALE - COUNTERS_AT / 8) << 10 | T0 << 5 | T0)
+            put(mut c, mut b.o, 0xb5000000 | T0)
+            part(mut p, mut b, WRITTEN, next, b.done + 1, 0, 0)
+        }
+        return ON
     }
     NOT_DONE
 }

@@ -468,6 +468,11 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
     // Where the last block ended, to be led to the next one.
     let link: u64 = 0
     while true {
+        if s[STALE] != 0 {
+            s[STALE] = 0
+            s[ROUND] += 1
+            empty_jumps(mut s)
+        }
         let pc = s[PC / 8]
         if pc >> 55 & 1 == 0 { pc = pc & 0xffffffffffffff }
         s[PC / 8] = pc
@@ -577,7 +582,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                 s[PC / 8] += 4
                 put_registers(mut m, s, regs)
                 return event(mut m, cpu, SYSCALL_EVENT, 0, 0, rest - 1, counted - rest + 1)
-            } else { alone = true }
+            } else if why != WRITTEN { alone = true }
             s[LIVE / 8] = 0
             at = 0
         }
