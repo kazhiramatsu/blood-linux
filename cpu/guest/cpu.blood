@@ -477,9 +477,21 @@ priv fn take_care(mut s: [u64], mut c: [u32], mut p: [u32], made: Common, bits: 
     empty_jumps(mut s)
 }
 
+// Bound the 31 integer registers, SP and PC once in each direction.
+// Use the byte operations even when the guest register area is unaligned.
+@inline @overflow(wrap)
+priv fn read_words(src: [u8], mut dst: [u64]) {
+    for i in 0u64..33u64 { dst[i] = word(src, i * 8) }
+}
+
+@inline @overflow(wrap)
+priv fn write_words(mut dst: [u8], src: [u64]) {
+    for i in 0u64..33u64 { std.bytes.store_u64_le_slice(mut dst, i * 8, src[i]) }
+}
+
 @overflow(wrap)
 priv fn get_registers(m: [u8], mut s: [u64], regs: u64) {
-    for i in 0u64..33u64 { s[i] = word(m, regs + i * 8) }
+    read_words(m[regs..regs + 264], mut s[0..33])
     s[FLAGS / 8] = std.bytes.load_u32_le(m, regs + 264).to_u64()
     s[FPCR / 8] = std.bytes.load_u32_le(m, regs + 268).to_u64()
     s[FPSR / 8] = std.bytes.load_u32_le(m, regs + 272).to_u64()
@@ -489,7 +501,7 @@ priv fn get_registers(m: [u8], mut s: [u64], regs: u64) {
 
 @overflow(wrap)
 priv fn put_registers(mut m: [u8], s: [u64], regs: u64) {
-    for i in 0u64..33u64 { std.bytes.store_u64_le_slice(mut m, regs + i * 8, s[i]) }
+    write_words(mut m[regs..regs + 264], s[0..33])
     std.bytes.store_u32_le_slice(mut m, regs + 264, s[FLAGS / 8].to_u32() & 0xf0000000)
     std.bytes.store_u32_le_slice(mut m, regs + 268, s[FPCR / 8].to_u32())
     std.bytes.store_u32_le_slice(mut m, regs + 272, s[FPSR / 8].to_u32())
