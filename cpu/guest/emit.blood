@@ -261,9 +261,9 @@ fn common(mut c: [u32]) -> Common {
     store(mut c, mut o, T0, LIVE)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
     made.walk_read = o.at
-    made.find_read = walk_tables(mut c, mut o, false, made.leave)
+    made.find_read = walk_tables(mut c, mut o, false)
     made.walk_write = o.at
-    made.find_write = walk_tables(mut c, mut o, true, made.leave)
+    made.find_write = walk_tables(mut c, mut o, true)
     made.end = o.at
     made
 }
@@ -347,7 +347,7 @@ priv fn find_code(mut c: [u32], mut o: Out) {
 /// T0 to T2 are lost. The flags stay as they are.
 /// Returns where to go instead if the access has a slot, whose offset in the state is in T1. The page may only be another
 /// one than the last time.
-fn walk_tables(mut c: [u32], mut o: Out, writes: bool, out: u64) -> u64 {
+fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     let a: u32 = 9
     let b: u32 = 10
     let outs: [u64; 16] = [0; 16]
@@ -457,10 +457,7 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool, out: u64) -> u64 {
     load(mut c, mut o, T0, FAILED)
     load(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
-    // T0 points to the two words after the branch to the walker.
-    // Restore the guest PC and reason without entering a per-site stub.
-    put(mut c, mut o, 0xa9400000 | T1 << 10 | T0 << 5 | T0)
-    jump(mut c, mut o, out)
+    put(mut c, mut o, 0xd61f0000 | T0 << 5)
     find_pair(mut c, mut o, writes, inside, failed)
 }
 
@@ -536,7 +533,7 @@ priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u
     put(mut c, mut o, 0x79400000 | T1 << 5 | T0)
     add_number(mut c, mut o, T0, T0, 1)
     put(mut c, mut o, 0x79000000 | T1 << 5 | T0)
-    put(mut c, mut o, 0xd340fc00 | WRONG_BITS << 16 | T0 << 5 | T0)
+    put(mut c, mut o, 0xd340fc00 | 8 << 16 | T0 << 5 | T0)
     let limit = o.at
     put(mut c, mut o, 0xb5000000 | T0)
     let _near = aim(mut c, next, o.at)
