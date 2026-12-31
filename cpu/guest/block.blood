@@ -673,6 +673,11 @@ fn copy(mut c: [u32], mut p: [u32], mut b: Block, w: u32, how: u32) -> u32 {
     ON
 }
 
+@inline
+fn fixed_index(page: u64) -> u32 {
+    ((page ^ page >> 7 ^ page >> 14) & (FIXED_PAGES - 1).to_u64()).to_u32()
+}
+
 /// Cache the host page for a known, aligned access.
 /// Each guest page keeps its slot for the life of the code. A
 /// collision uses a normal dynamically checked access. Only the
@@ -680,7 +685,7 @@ fn copy(mut c: [u32], mut p: [u32], mut b: Block, w: u32, how: u32) -> u32 {
 priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, form: u32, rt: u32, size: u32, writes: bool) -> bool {
     if addr >> 48 != 0 || addr & (size - 1).to_u64() != 0 { return false }
     let page = addr >> 12
-    let key = ((page ^ page >> 7 ^ page >> 14) & (FIXED_PAGES - 1).to_u64()).to_u32()
+    let key = fixed_index(page)
     let at = FIXED_AT + key * 2
     let old = p[at].to_u64() | p[at + 1].to_u64() << 32
     if old != 0 && old != page + 1 { return false }

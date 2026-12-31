@@ -155,13 +155,37 @@ test "boot stages separate memory, the archive and the guest translator" {
     }
 }
 
+/// The time from a return until the next guest call or the final
+/// reply includes kernel work, scheduling and host I/O. Keep it
+/// distinct from the guest call that preceded it.
+priv struct BootExits {
+    total: u64 = 0,
+    counts: Map<str, u64> = Map.new(),
+    outside: Map<str, f64> = Map.new(),
+    elapsed: f64 = 0.0
+}
+
+priv fn BootExits.charge(mut e: BootExits, name: str, end: f64, now: f64) fails { Failure } {
+    if name.is_empty() { return }
+    let gap = (now - end) * 1000.0
+    // Six decimal places in milliseconds. Allow sub-nanosecond
+    // floating point roundoff for back-to-back calls.
+    if gap < -0.0005 { fail bad("overlapping guest calls") }
+    let time = if gap > 0.0 { gap } else { 0.0 }
+    let previous = e.outside.lookup(name) ?? 0.0
+    e.outside.insert(name.clone(), previous + time)
+    e.elapsed += time
+}
+
 /// The same split spelling as the shell test keeps a terminal echo
 /// distinct from the reply. Use only timed console writes. A single
 /// answer can arrive across several writes, interleaved with other events.
-priv fn boot_reply(log: str, translator_us: f64, mut exits: Samples) -> (f64, f64, f64) fails { Failure } {
+priv fn boot_reply(log: str, translator_us: f64, mut exits: BootExits) -> (f64, f64, f64) fails { Failure } {
     let answer = ""
     let guest = 0.0
     let last = 0.0
+    let previous = ""
+    let until = 0.0
     let calls = 0u64
     let writes = 0u64
     let events = 0u64
@@ -178,6 +202,8 @@ priv fn boot_reply(log: str, translator_us: f64, mut exits: Samples) -> (f64, f6
         }
         last = start
         if parts[0] == "guest" {
+            exits.charge(previous, until, start)?
+            until = start + took
             guest += took * 1000.0
             calls += 1
             // Count the reason for returning to the kernel. Keep raw
@@ -191,7 +217,8 @@ priv fn boot_reply(log: str, translator_us: f64, mut exits: Samples) -> (f64, f6
                 name = "syscall $id"
             }
             let n = exits.counts.lookup(name) ?? 0
-            exits.counts.insert(name, n + 1)
+            exits.counts.insert(name.clone(), n + 1)
+            previous = name
             exits.total += 1
         } else {
             writes += 1
@@ -199,6 +226,7 @@ priv fn boot_reply(log: str, translator_us: f64, mut exits: Samples) -> (f64, f6
             if answer.contains("ready") {
                 let delay = start * 1000.0 - translator_us
                 if calls == 0 || delay <= 0.0 || guest > delay { fail bad("inconsistent boot reply timing") }
+                exits.charge(previous, until, start)?
                 return (delay, guest, delay - guest)
             }
         }
@@ -208,11 +236,13 @@ priv fn boot_reply(log: str, translator_us: f64, mut exits: Samples) -> (f64, f6
 
 test "time guest calls only until a complete reply from the shell" {
     let log = "0.125 ms write 0.001 ms echo re''ady.\n2.125 ms guest 0.750 ms 1: 64(10, 20, 30)\n3.000 ms write 0.003 ms re\n3.250 ms guest 0.250 ms 2: 0(11, 22, 33)\n4.000 ms write 0.003 ms ady.\n4.100 ms guest 1.200 ms shutdown\n"
-    let exits = Samples {}
+    let exits = BootExits {}
     assert boot_reply(log, 2000.0, mut exits)? == (2000.0, 1000.0, 1000.0)
     assert exits.total == 2 && exits.counts.lookup("syscall 64") == .Some(1) && exits.counts.lookup("event 2") == .Some(1)
+    assert exits.elapsed == 875.0
+    assert exits.outside.lookup("syscall 64") == .Some(375.0) && exits.outside.lookup("event 2") == .Some(500.0)
     for bad_log in [log.replace("write 0.003 ms ady", "read 0.002 ms ady"), log.replace("0.750", "NaN"),
-        log.replace("3.250", "1.750"), log.replace("0.750", "4.000"), log.replace("64(", "bad(")] {
+        log.replace("3.250", "1.750"), log.replace("0.750", "4.000"), log.replace("64(", "bad("), log.replace("0.750", "1.250")] {
         let rejected = try { let _ = boot_reply(bad_log, 2000.0, mut exits)?; false } catch { _ => true }
         assert rejected
     }
@@ -234,7 +264,7 @@ fn Tools.boot_profile(t: Tools, dir: str, input: str) needs { Machine } fails { 
         }
         let timed = machine.set("LINUX_TIME", "1")
         let samples: [Vec<f64>; 7] = [[], [], [], [], [], [], []]
-        let exits = Samples {}
+        let exits = BootExits {}
         let reply: [Vec<f64>; 3] = [[], [], []]
         for _ in 0..21 {
             let result = finish(timed)?
@@ -261,8 +291,9 @@ fn Tools.boot_profile(t: Tools, dir: str, input: str) needs { Machine } fails { 
         names.sort()
         for name in names {
             let count = exits.counts.lookup(name) ?? 0
-            if count * 100 >= exits.total {
-                say("container: $label boot $name $count/${exits.total} returns across 21 boots")
+            let us = exits.outside.lookup(name) ?? 0.0
+            if count * 100 >= exits.total || us * 100.0 >= exits.elapsed {
+                say("container: $label boot $name $count/${exits.total} returns across 21 boots, ${fixed(us / 21.0, 1)} us per boot until re-entry or reply")
             }
         }
     }
