@@ -445,14 +445,6 @@ fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
     part(mut p, mut b, GO, to, b.done, 0, 0)
 }
 
-/// Read both words of an indexed TLB entry directly from the scaled
-/// index. The last word must fit the unsigned 12-bit load displacement.
-priv fn page_pair(mut c: [u32], mut o: Out, half: u32) {
-    let offset = TLB / 8 + half * 2
-    put(mut c, mut o, 0xf9400000 | offset + 1 << 10 | T1 << 5 | T2)
-    put(mut c, mut o, 0xf9400000 | offset << 10 | T1 << 5 | T1)
-}
-
 /// Finds the page of the guest's address in `va`: T2 is then what to add to it. T1 is lost.
 /// Most accesses need the page they needed last, so each has a slot that remembers where that is in the TLB. Then the
 /// processor need not know the address to get there, and goes on with a guess while it computes one from the other.
@@ -484,7 +476,8 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     } else if p[WANDERS_AT + b.page * 32 + at / 32] >> (at & 31) & 1 == 1 || busy && !masked {
         number_of(mut c, mut b.o, T1, va)
         add(mut c, mut b.o, T1, ST, T1, 5)
-        page_pair(mut c, mut b.o, half)
+        put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
+        put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
         sub(mut c, mut b.o, T1, va, T1)
         if size > 1 {
             // Adjacent pages can have the same index. A negative offset
@@ -1156,7 +1149,8 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                 let half: u32 = if why == MISS_WRITE { 1 } else { 0 }
                 number_of(mut c, mut b.o, T1, va)
                 add(mut c, mut b.o, T1, ST, T1, 5)
-                page_pair(mut c, mut b.o, half)
+                put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
+                put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
                 sub(mut c, mut b.o, T1, va, T1)
                 if slot == STACK_PAIR / 8 + 1 {
                     let size = p[at + PART_SIZE] & 4095

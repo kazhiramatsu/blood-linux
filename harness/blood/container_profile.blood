@@ -362,7 +362,7 @@ priv fn profile_large(revs: [Revision], cold: bool) needs { Machine } fails { Fa
 /// Parse only the three fixed progress messages of a fresh initdb with
 /// locale C. Each timestamp belongs to a multiplexed stdout/stderr frame.
 /// Preserve a partial match across frames without printing database logs.
-fn initdb_intervals(log: [u8], stamps: [u64]) -> (f64, f64) fails { Failure } {
+fn initdb_marks(log: [u8], stamps: [u64]) -> [u64; 3] fails { Failure } {
     let markers = ["running bootstrap", "post-bootstrap", "syncing data"]
     let reached: [u64; 3] = [0; 3]
     let (at, next) = (0u64, 0u64)
@@ -382,7 +382,7 @@ fn initdb_intervals(log: [u8], stamps: [u64]) -> (f64, f64) fails { Failure } {
         }
         if next == markers.len() {
             if reached[0] >= reached[1] || reached[1] >= reached[2] { fail bad("indistinguishable initdb milestones") }
-            return ((reached[1] - reached[0]).to_f64() / 1e6, (reached[2] - reached[1]).to_f64() / 1e6)
+            return reached
         }
         if pending.len() > 64 {
             let start = std.text.floor_char_boundary(pending, pending.len() - 64)
@@ -390,6 +390,11 @@ fn initdb_intervals(log: [u8], stamps: [u64]) -> (f64, f64) fails { Failure } {
         }
     }
     fail bad("missing initdb progress messages")
+}
+
+fn initdb_intervals(log: [u8], stamps: [u64]) -> (f64, f64) fails { Failure } {
+    let reached = initdb_marks(log, stamps)?
+    ((reached[1] - reached[0]).to_f64() / 1e6, (reached[2] - reached[1]).to_f64() / 1e6)
 }
 
 test "time initdb progress across arbitrary boundaries and reject missing or malformed samples" {
@@ -400,6 +405,7 @@ test "time initdb progress across arbitrary boundaries and reject missing or mal
         log.push_str(part)
     }
     let times = [1u64, 1000000, 3000000, 9000000]
+    assert initdb_marks(log.view_of(), times)? == [1000000u64, 3000000, 9000000]
     assert initdb_intervals(log.view_of(), times)? == (2.0, 6.0)
     for stamps in [[1u64, 2, 2, 4], [1u64, 2, 4, 3]] {
         let rejected = try { let _ = initdb_intervals(log.view_of(), stamps)?; false } catch { _ => true }
@@ -424,7 +430,7 @@ priv fn profile_initdb(t: Tools, base: str, revs: [Revision]) needs { Machine, s
             let machine = if j == 0 { before } else { t }
             let begin = hw.read().instructions
             let start = std.perf.now_ns()
-            machine.database_once(revs[j].store, "profile-postgres", 27632 + 2*i + j, mut pg[j], true)?
+            machine.database_once(revs[j].store, "profile-postgres", 27632 + 2*i + j, mut pg[j], .Timed)?
             whole[j].ms.push(elapsed_ms(start))
             if delta(begin, hw.read().instructions) is .Some(n) { whole[j].instructions.push(n) }
         }
@@ -522,17 +528,8 @@ priv fn profile_snapshots(t: Tools, base: str) needs { Machine } fails { Failure
 /// Keep individual process peaks as well as the median. A changing
 /// reference can move a ratio even if the two machines use the same RAM.
 priv fn peak_summary(samples: [f64]) -> str fails { Failure } {
-    if samples.is_empty() { fail bad("missing peak RSS") }
-    let low = samples[0]
-    let high = low
-    let values: Vec<f64> = []
-    for v in samples {
-        if !(v > 0.0 && std.f64.is_finite(v)) { fail bad("invalid peak RSS") }
-        low = std.f64.min(low, v)
-        high = std.f64.max(high, v)
-        values.push(v)
-    }
-    "${fixed(median(values), 2)} MB (${fixed(low, 2)} to ${fixed(high, 2)})"
+    let (middle, low, high) = peak_stats(samples)?
+    "${fixed(middle, 2)} MB (${fixed(low, 2)} to ${fixed(high, 2)})"
 }
 
 test "peak RSS reports the median and both extremes in MB" {
@@ -579,26 +576,19 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool, memory
         let expected = ""
         let script = "\nfor r in $runs; do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $(cksum < /tmp/out)\"; done\n$POWER_OFF"
         if memory { script = "\n${workload_script(body, required)}$POWER_OFF" }
-        let trials = if memory { 15u64 } else { 7 }
+        let trials = if memory { 15u64 } else { 1 }
         for i in 0..trials {
             for k in 0..machines.len() {
                 let j = (i + k) % machines.len()
                 let u = measure(machines[j], script)?
+                for l in u.out.lines() { if l.starts_with("plaincount ") { say("container: $name $l") } }
                 let best = u.ms
-                let rounds = 0u64
-                let mark: Option<f64> = .None
-                for line in u.lines {
-                    if line.text == "@BEGIN" { mark = .Some(line.at) }
-                    else if checksum(line.text) is .Some(sum) {
-                        let .Some(start) = mark else { fail bad("extra end marker for $name") }
-                        if expected.is_empty() { expected = sum.clone() }
-                        if expected != sum { fail bad("different checksums for $name") }
-                        best = std.f64.min(best, line.at - start)
-                        rounds += 1
-                        mark = .None
-                    }
+                for (time, sum) in u.work_rounds(name, required)? {
+                    if expected.is_empty() { expected = sum.clone() }
+                    if expected != sum { fail bad("different checksums for $name") }
+                    best = std.f64.min(best, time)
                 }
-                if rounds != required || mark.is_some() || best <= 0.0 { fail bad("incomplete timed output for $name") }
+                if best <= 0.0 { fail bad("incomplete timed output for $name") }
                 peaks[j].push(u.peak_mb)
                 if j == 2 { continue }
                 samples[j].ms.push(best)

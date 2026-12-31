@@ -2,6 +2,7 @@ namespace guest
 
 /// What the host does for the guest's processor, in C.
 pub extern service Machine {
+    fn sample(group: u32) = "wasm2blood_cpu_sample"
     /// Goes to the code at the word `at`, with the word `then` as an address in T2.
     fn enter(mut m: [u8], mut s: [u64], mut c: [u32], at: u64, then: u64) = "wasm2blood_cpu_enter"
     /// The kernel's own emulator.
