@@ -113,14 +113,14 @@ jobs:
         run: |
           result=0
           ./harness.sh processor > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
-          grep -aE '^(unaligned site|displaced run|linkage|register targets|high calls|PC-relative memory|fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
+          grep -aE '^(changed lines|unaligned site|displaced run|linkage|register targets|high calls|PC-relative memory|fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
           exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: jit boots snapshots
+          SUITE: workloads initdb-long boots snapshots
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in jit boots snapshots; do
+          for SUITE in workloads initdb-long boots snapshots; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
