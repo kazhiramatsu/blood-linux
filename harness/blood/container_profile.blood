@@ -438,35 +438,82 @@ priv fn profile_large(revs: [Revision], cold: bool) needs { Machine } fails { Fa
     paired_report(label, samples[0], samples[1])?
 }
 
+/// Both Docker CLI reads and multiplexed guest frames can split a message.
+/// Do not count markers received together as two measurable events.
+struct InitdbProgress { reached: [u64; 3] = [0; 3], next: u64 = 0, pending: str = "" }
+
+fn InitdbProgress.feed(mut p: InitdbProgress, chunk: [u8], stamp: u64) -> bool fails { Failure } {
+    let markers = ["running bootstrap", "post-bootstrap", "syncing data"]
+    p.pending.push(std.text.from_utf8_lossy(chunk))
+    while p.next < markers.len() {
+        let .Some((_, rest)) = cut(p.pending, markers[p.next]) else { break }
+        if p.next > 0 && p.reached[p.next - 1] >= stamp { fail bad("indistinguishable initdb milestones") }
+        p.reached[p.next] = stamp
+        p.next += 1
+        p.pending = move rest
+    }
+    if p.pending.len() > 64 {
+        let start = std.text.floor_char_boundary(p.pending, p.pending.len() - 64)
+        p.pending = p.pending[start..p.pending.len()].clone()
+    }
+    p.next == markers.len()
+}
+
+fn database_phases(began: u64, reached: [u64; 3], ready: f64, sql: f64) -> [f64; 5] fails { Failure } {
+    if began >= reached[0] || reached[0] >= reached[1] || reached[1] >= reached[2] {
+        fail bad("invalid database milestone order")
+    }
+    let sync = (reached[2] - began).to_f64() / 1e6
+    if !(sync < ready && ready < sql && std.f64.is_finite(sql)) { fail bad("invalid database probe order") }
+    [(reached[0] - began).to_f64() / 1e6, (reached[1] - reached[0]).to_f64() / 1e6,
+        (reached[2] - reached[1]).to_f64() / 1e6, ready - sync, sql - ready]
+}
+
+test "split the elapsed time to first SQL into five non-overlapping stages" {
+    let p = InitdbProgress {}
+    assert !p.feed(std.bytes.of_str("running boot"), 1000000)?
+    assert !p.feed(std.bytes.of_str("strap"), 3000000)?
+    assert !p.feed(std.bytes.of_str("post-bootstrap"), 6000000)?
+    assert p.feed(std.bytes.of_str("syncing data"), 10000000)?
+    assert database_phases(1000000, p.reached, 14.0, 20.0)? == [2.0, 3.0, 4.0, 5.0, 6.0]
+    for ready in [9.0f64, 20.0, std.f64.NAN] {
+        let invalid = try { let _ = database_phases(1000000, p.reached, ready, 20.0)?; false } catch { _ => true }
+        assert invalid
+    }
+}
+
+/// Means of the paired differences add up to the mean end-to-end gap.
+/// Independently sorted medians need not add up.
+priv fn phase_gap(label: str, a: ImageTimes, b: ImageTimes) needs { std.sys.Stdio } fails { Failure } {
+    let _ = paired_times(a.ms, b.ms, label)?
+    let delta = 0.0f64
+    for i in 0..a.ms.len() { delta += b.ms[i] - a.ms[i] }
+    say("container: $label mean paired gap ${fixed(delta / a.ms.len().to_f64(), 2)} ms")
+}
+
+fn report_phases(pg: [PgTimes], phases: [[ImageTimes; 5]]) needs { std.sys.Stdio } fails { Failure } {
+    let labels = ["launch to bootstrap", "initdb bootstrap", "initdb post-bootstrap", "sync to TCP ready", "ready to first query"]
+    for i in 0..labels.len() {
+        paired_report(labels[i], phases[0][i], phases[1][i])?
+        phase_gap(labels[i], phases[0][i], phases[1][i])?
+    }
+    report_database(pg)?
+    phase_gap("first query", ImageTimes { ms: pg[0].sql.clone() }, ImageTimes { ms: pg[1].sql.clone() })?
+}
+
 /// Parse only the three fixed progress messages of a fresh initdb with
 /// locale C. Each timestamp belongs to a multiplexed stdout/stderr frame.
 /// Preserve a partial match across frames without printing database logs.
 fn initdb_marks(log: [u8], stamps: [u64]) -> [u64; 3] fails { Failure } {
-    let markers = ["running bootstrap", "post-bootstrap", "syncing data"]
-    let reached: [u64; 3] = [0; 3]
-    let (at, next) = (0u64, 0u64)
-    let pending = ""
+    let progress = InitdbProgress {}
+    let at = 0u64
     for stamp in stamps {
         if at + 8 > log.len() || (log[at] != 1 && log[at] != 2) { fail bad("invalid database output frame") }
         let n = std.bytes.load_u32_be(log, at + 4).to_u64()
         at += 8
         if n > log.len() - at { fail bad("truncated database output frame") }
-        pending.push(std.text.from_utf8_lossy(log[at..at+n]))
+        if progress.feed(log[at..at+n], stamp)? { return progress.reached }
         at += n
-        while next < markers.len() {
-            let .Some((_, rest)) = cut(pending, markers[next]) else { break }
-            reached[next] = stamp
-            next += 1
-            pending = move rest
-        }
-        if next == markers.len() {
-            if reached[0] >= reached[1] || reached[1] >= reached[2] { fail bad("indistinguishable initdb milestones") }
-            return reached
-        }
-        if pending.len() > 64 {
-            let start = std.text.floor_char_boundary(pending, pending.len() - 64)
-            pending = pending[start..pending.len()].clone()
-        }
     }
     fail bad("missing initdb progress messages")
 }
@@ -681,12 +728,13 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool, memory
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "boots", "imports", "builds", "builders", "copy", "initdb", "initdb-long", "jit"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "boots", "imports", "builds", "builders", "copy", "initdb", "initdb-long", "native-initdb", "jit"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
     let dir = temporary()?
     defer discard(dir)
+    if suite == "native-initdb" { return t.native_phases()? }
     if suite == "jit" { profile_workloads(t, base, dir, false)? }
     if suite == "boots" { return profile_boots(t, base, dir)? }
     if suite == "snapshots" { return profile_snapshots(t, base)? }
@@ -715,7 +763,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         pg.tags = ["profile-postgres:latest"]
         for rev in revs { rev.store.put(pg)? }
     }
-    if initdb { return profile_initdb(t, base, revs, if suite == "initdb-long" { 25 } else { 3 })? }
+    if initdb { return profile_initdb(t, base, revs, if suite == "initdb-long" { 25 } else { 11 })? }
     if suite == "preparation" { profile_large(revs, true)? }
     if suite == "large" || suite == "preparation" { return profile_large(revs, false)? }
     profile_sockets(revs, dir, suite)?

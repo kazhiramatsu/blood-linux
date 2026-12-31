@@ -82,11 +82,16 @@ fn database(cli: Program, name: str, port: u64) -> Database {
     Database { cli: cli.clone(), name: name.clone(), port, password }
 }
 
-fn Database.start(db: Database, image: str, mut times: PgTimes) needs { Machine } fails { Failure } {
-    let start = db.cli.clone().set("POSTGRES_PASSWORD", db.password).with([
-        "run", "--pull", "never", "-d", "--name", db.name.clone(), "-m", "1g", "-p", "127.0.0.1:${db.port}:5432",
+fn Database.command(db: Database, image: str, attached: bool) -> Program {
+    let mode: Vec<str> = if attached { ["-a", "stdout"] } else { ["-d"] }
+    db.cli.clone().set("POSTGRES_PASSWORD", db.password).with(["run", "--pull", "never"]).with(mode).with([
+        "--name", db.name.clone(), "-m", "1g", "-p", "127.0.0.1:${db.port}:5432",
         "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_INITDB_ARGS=$PG_INIT", image.clone()
     ]).with(pg_command())
+}
+
+fn Database.start(db: Database, image: str, mut times: PgTimes) needs { Machine } fails { Failure } {
+    let start = db.command(image, false)
     let began = std.perf.now_ns()
     run(start)?
     times.mounted.push(elapsed_ms(began))
@@ -160,4 +165,66 @@ fn Tools.docker_times(t: Tools, mut results: Results) needs { Machine, std.os.Li
     }
     native_image(native, store, dir, postgres, database_image(store)?)?
     database_trials(blood, native, "$key-db", postgres, mut results)?
+}
+
+/// Attach the same client to both engines. Take a timestamp as soon as
+/// stdout contains each complete message. Never forward the database log.
+priv fn attached_postgres(db: Database, image: str, mut pg: PgTimes, mut phases: [ImageTimes]) needs { Machine } fails { Failure } {
+    defer db.remove()
+    let p = db.command(image, true)
+    let began = std.perf.now_ns()
+    let child = talk(p)?
+    try {
+        let progress = InitdbProgress {}
+        while true {
+            let chunk = std.bytes.Bytes.new()
+            if !child.hear(mut chunk, 30000) || elapsed_ms(began) > 180000.0 { fail bad("missing attached initdb output") }
+            if progress.feed(chunk.view_of(), std.perf.now_ns())? { break }
+        }
+        probe_database("", db.port, db.password, began, mut pg)?
+        let i = pg.ready.len() - 1
+        let intervals = database_phases(began, progress.reached, pg.ready[i], pg.sql[i])?
+        for j in 0..intervals.len() { phases[j].ms.push(intervals[j]) }
+        db.stop()?
+    } catch { e => {
+        let _ = child.finish(true) catch { _ => fail e }
+        fail e
+    } }
+    let tail = std.bytes.Bytes.new()
+    while child.hear(mut tail, 10000) { tail.consume(tail.len()) }
+    if child.finish(false)?.0 != .Code(0) { fail bad("attached PostgreSQL client failed") }
+}
+
+/// This diagnostic uses one build and a local native daemon. The KPI
+/// continues to use docker run -d and starts probing immediately.
+fn Tools.native_phases(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready()?
+    let dir = temporary()?
+    defer discard(dir)
+    make_dir("$dir/config")?
+    let store = Store { root: "$dir/store" }
+    let socket = "$dir/docker.sock"
+    let native = docker_client(dir, "/var/run/docker.sock", "1")
+    let blood = docker_client(dir, socket, "0")
+    let version = output(native.clone().with(["version", "--format", "{{.Server.Os}}/{{.Server.Arch}} client {{.Client.Version}} server {{.Server.Version}}"]))?
+    if !version.starts_with("linux/arm64 ") { fail bad("the Docker comparison requires a native arm64 Linux server") }
+    say("container: before is Docker ${version.trim()}, after is blood-linux, both attached to stdout")
+    let key = "blood-${linux.hash_text(dir)[7..19]}"
+    let image = "$key-postgres:local"
+    defer clean_docker(native, ["image", "rm", image.clone()])
+    let daemon = t.start_daemon(socket, store)?
+    defer stop_daemon(daemon)
+    native_image(native, store, dir, image, database_image(store)?)?
+    let pg = [PgTimes {}, PgTimes {}]
+    let empty = [ImageTimes {}, ImageTimes {}, ImageTimes {}, ImageTimes {}, ImageTimes {}]
+    let phases = [empty.clone(), empty]
+    for i in 0..7 {
+        for k in 0..2 {
+            let j = (i + k) % 2
+            let cli = if j == 0 { native.clone() } else { blood.clone() }
+            let db = database(cli, "$key-$i-$j", 26432 + 2 * i + j)
+            attached_postgres(db, image, mut pg[j], mut phases[j])?
+        }
+    }
+    report_phases(pg, phases)?
 }
