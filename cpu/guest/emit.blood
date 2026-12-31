@@ -13,8 +13,7 @@ const LEFT: u32 = 26
 /// Holds the guest's stack pointer.
 const HOST_SP: u32 = 15
 // x18 is reserved by the platform. Keep x25 in the host register across calls.
-const TRANSLATIONS: u32 = 12
-priv const AWAY: u32 = (1 << TRANSLATIONS) | (1 << RUN) | (1 << HOST_SP) | (1 << T0) | (1 << T1) | (1 << 18) | (1 << LEFT) | (1 << T2) | (1 << ST)
+priv const AWAY: u32 = (1 << RUN) | (1 << HOST_SP) | (1 << T0) | (1 << T1) | (1 << 18) | (1 << LEFT) | (1 << T2) | (1 << ST)
 
 // The state: an array of 64-bit words, here as byte offsets. The registers x0 to x30 and sp come first.
 const PC: u32 = 256
@@ -190,7 +189,7 @@ fn keep(mut c: [u32], mut o: Out, r: u32, spare: u32) { if r != 31 && !held(r) {
 struct Common { enter: u64 = 0, second: u64 = 0, walk_read: u64 = 0, walk_write: u64 = 0, find_read: u64 = 0, find_write: u64 = 0, leave: u64 = 0, vectors: u64 = 0, end: u64 = 0 }
 
 /// Places of the registers in pairs that can be moved at once.
-priv const PAIRS: [u32; 10] = [0, 2, 4, 6, 8, 10, 19, 21, 23, 29]
+priv const PAIRS: [u32; 11] = [0, 2, 4, 6, 8, 10, 12, 19, 21, 23, 29]
 priv const SINGLE: u32 = 25
 
 /// The code to get in and out. It is the same for all blocks.
@@ -209,8 +208,6 @@ fn common(mut c: [u32]) -> Common {
     load(mut c, mut o, LEFT, BUDGET)
     for r in PAIRS { put(mut c, mut o, 0xa9400000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
     load(mut c, mut o, SINGLE, SINGLE * 8)
-    load(mut c, mut o, 13, 13 * 8)
-    put(mut c, mut o, 0x91400000 | TLB / 4096 << 10 | ST << 5 | TRANSLATIONS)
     load(mut c, mut o, RUN, RUN_KEPT)
     load(mut c, mut o, HOST_SP, 31 * 8)
     put(mut c, mut o, 0xd61f0000 | T0 << 5)
@@ -235,7 +232,6 @@ fn common(mut c: [u32]) -> Common {
     store(mut c, mut o, T1, FLAGS)
     for r in PAIRS { put(mut c, mut o, 0xa9000000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
     store(mut c, mut o, SINGLE, SINGLE * 8)
-    store(mut c, mut o, 13, 13 * 8)
     store(mut c, mut o, RUN, RUN_KEPT)
     store(mut c, mut o, HOST_SP, 31 * 8)
     load(mut c, mut o, T1, LIVE)
@@ -476,7 +472,8 @@ fn number_of(mut c: [u32], mut o: Out, rd: u32, va: u32) {
 priv fn place(mut c: [u32], mut o: Out, rd: u32, va: u32, second: bool) {
     number_of(mut c, mut o, rd, va)
     if second { put(mut c, mut o, 0xd2400000 | (64 - TLB_SECOND.trailing_zeros().to_u32()) << 16 | rd << 5 | rd) } // eor
-    add(mut c, mut o, rd, TRANSLATIONS, rd, 5)
+    add(mut c, mut o, rd, ST, rd, 5)
+    put(mut c, mut o, 0x91400000 | TLB / 4096 << 10 | rd << 5 | rd)
 }
 
 /// Lists this place of the address in `va` among those that were filled. T1, T2 and x10 are lost.
