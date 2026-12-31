@@ -23,6 +23,9 @@ const MEMORY: u32 = 4064
 const CODE: u32 = 4065
 const HOST: u32 = 4066
 const NEXT_WORD: u32 = 4067
+// Where to continue emitting ARM blocks, before their longer exits.
+const NEXT_BLOCK: u32 = 54417
+const BLOCK_LIMIT: u32 = 54418
 const NEXT_PAGE: u32 = 50
 const ROUND: u32 = 51
 /// How many entries of the table of jumps were filled since it was emptied. The first of them are listed.
@@ -143,6 +146,8 @@ priv fn note_jump(mut s: [u64], pc: u64, at: u64) {
 /// Forgets all translated code.
 priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
     s[NEXT_WORD] = words
+    s[NEXT_BLOCK] = 0
+    s[BLOCK_LIMIT] = 0
     s[NEXT_PAGE] = 0
     s[ROUND] = 1
     for i in 0u32..BUCKETS { p[i] = 0 }
@@ -517,10 +522,27 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     let entry = walk(m, cpu, pc)
                     let from = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
                     let b = Block { o: Out { at: s[NEXT_WORD] }, common: made, host, page: page - 1, pc, slot: s[NEXT_SLOT].to_u32() }
+                    if unit(s) == 4 && s[NEXT_WORD] >= 524288 && s[NEXT_WORD] + 98304 < c.len() {
+                        // Keep TBZ targets close to the branch. The other
+                        // exits can be up to 1 MiB away in either direction.
+                        if s[NEXT_BLOCK] + 8192 > s[BLOCK_LIMIT] || s[NEXT_WORD] - s[NEXT_BLOCK] > 180224 {
+                            s[NEXT_BLOCK] = s[NEXT_WORD]
+                            s[BLOCK_LIMIT] = s[NEXT_WORD] + 32768
+                            s[NEXT_WORD] = s[BLOCK_LIMIT]
+                        }
+                        b.o.at = s[NEXT_BLOCK]
+                        b.cold = s[NEXT_WORD]
+                    }
                     let known = lines_of(p, page - 1)
                     Machine.open()
                     at = if unit(s) == 1 { x64.translate(m, from, mut c, mut p, mut b) } else { translate(m, from, mut c, mut p, mut b) }
-                    Machine.close(c, at, b.o.at)
+                    if b.cold == 0 {
+                        Machine.close(c, at, b.o.at)
+                    } else {
+                        s[NEXT_BLOCK] = b.hot_end
+                        Machine.close(c, at, b.hot_end)
+                        if b.o.at != b.cold { Machine.close(c, b.cold, b.o.at) }
+                    }
                     let fresh = lines_of(p, page - 1) & ~known
                     while fresh != 0 {
                         let line = fresh.trailing_zeros() * 64

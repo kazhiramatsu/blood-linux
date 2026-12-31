@@ -51,6 +51,8 @@ const MOST_BLOCKS: u32 = 12
 @derive(Copy)
 struct Block {
     o: Out
+    cold: u64 = 0
+    hot_end: u64 = 0
     common: Common
     host: u32
     page: u32
@@ -1082,11 +1084,17 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
     }
     // An exit can take up to 32 words. On long translations put exits
     // reached by bit tests first, before the memory miss handlers.
-    if b.o.at - start + b.parts.to_u64() * 32 >= 8192 {
+    if b.cold != 0 || b.o.at - start + b.parts.to_u64() * 32 >= 8192 {
         for short in [true, false] {
-            for i in 0u32..b.parts {
+            if !short && b.cold != 0 {
+                b.hot_end = b.o.at
+                b.o.at = b.cold
+            }
+            let i: u32 = 0
+            while i < b.parts {
                 let from = p[PARTS_AT + i * PART_WORDS + PART_FROM]
                 if (c[from] >> 25 & 63 == 27) == short { finish(mut c, mut p, mut b, i) }
+                i += 1
             }
         }
         return start
