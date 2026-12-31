@@ -533,7 +533,7 @@ priv fn find_pair(mut c: [u32], mut o: Out, writes: bool, inside: u64, failed: u
     put(mut c, mut o, 0x79400000 | T1 << 5 | T0)
     add_number(mut c, mut o, T0, T0, 1)
     put(mut c, mut o, 0x79000000 | T1 << 5 | T0)
-    put(mut c, mut o, 0xd340fc00 | 14 << 16 | T0 << 5 | T0)
+    put(mut c, mut o, 0xd340fc00 | WRONG_BITS << 16 | T0 << 5 | T0)
     let limit = o.at
     put(mut c, mut o, 0xb5000000 | T0)
     let _near = aim(mut c, next, o.at)
