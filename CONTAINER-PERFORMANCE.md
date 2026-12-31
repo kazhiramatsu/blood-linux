@@ -94,7 +94,7 @@ gh run view RUN_ID --log | grep 'container:'
 | `jit` | Run `workloads` and `initdb` together. This covers six machine workloads, then 11 cold databases and 55 fresh reconnects per revision. |
 | `interpreter` | Run the same six workloads with the guest JIT disabled. Check one round per VM, seven VMs per workload. |
 | `boots` | Pair 31 first boots and 61 boots with saved translations. Each revision primes its own file. Time to the same first shell reply as the KPI, count instructions through shutdown. |
-| `snapshots` | Compare four sets of 200 shell restores with native sh. Collect instruction counts separately from 60 more restores per revision. |
+| `snapshots` | Compare four sets of 200 shell restores with native sh. Collect instruction counts separately from 60 more restores per revision. On Linux, break down 51 extra restores on the current revision. |
 
 A socket profile opens counters **before** spawning both daemons. Counts include the client, the two process trees and the idle peer. The native Docker KPI intentionally omits client-only instruction counts. A measured improvement should have a paired run, revision IDs, trial count, time and instructions in the commit. If counters are unavailable, repeat on a fresh runner. Confirm the full test workflow before merging. Keep regressions and cold costs visible.
 
@@ -315,6 +315,8 @@ For `0779268`, TCP readiness won seven of eleven, reconnect won 35 of 55 and sor
 ## Boot and restore experiments
 
 For a boot experiment use `boots` and check the shell answer in both modes. For snapshot changes include all four batches from `snapshots`. The latter also measures the native shell on that runner. Avoid drawing conclusions about boot time from a restore.
+
+The extra Linux timings are diagnostic. Each interval is computed within one process before taking medians. `program` to `head` checks the snapshot and its devices. `head` to `ram` maps guest RAM and stacks. `ram` to `cpu` prepares the translator regions. `cpu` to `code` loads saved translations. `code` to `private` prepares writable pages. `private` to `mapped` initializes the translator. `mapped` to `guest` resumes kernel work until the first guest program runs. A terminal echo may precede it. Keep the uninstrumented first answer as the comparison. In the [first check](https://github.com/kazhiramatsu/blood-linux/actions/runs/52887968030/job/163732737426), preparing pages took 178 µs and resuming to the guest took 155 µs.
 
 - [Fifty instrumented arm64 restores](https://github.com/kazhiramatsu/blood-linux/actions/runs/52886539866/job/163728018441) spent a median 110 µs preparing writable pages. The training pass selected 129 pages in 76 spans before the first answer. Guest RAM accounted for 70 pages in 51 spans and translator state for 32 pages in five. Mapping RAM took 20 µs and mapping saved translations took 7 µs. These are individual stage medians. Use `snapshots` without instrumentation to verify the effect on the first answer.
 - [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52859582700/job/163637383830) and [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52859896869/job/163638438631) each reported 174 page faults for a shell restore. With callees included, `madvise` accounted for 17.49% and 12.05% of samples respectively. [Omitting single-page spans](https://github.com/kazhiramatsu/blood-linux/actions/runs/52860111142/job/163639183319) lost 619 of 800 arm64 pairs, from 0.5316 to 0.5853 ms with 1.94 M user instructions for both.
