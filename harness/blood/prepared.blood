@@ -174,15 +174,36 @@ priv fn archive_reader(file: std.sys.AtomicFile) -> std.os.Fd needs { std.os.Lib
     fd
 }
 
+/// Hash the immutable archive in the same parts used by readers while its
+/// bytes go to the exclusive output file. No worker needs another mapping.
+priv fn write_parts(mut file: std.sys.AtomicFile, data: [u8]) -> (str, str) needs { Machine, std.os.Libc } fails { Failure } {
+    let n = data.len()
+    let a = first_part(n)
+    let b = second_end(n)
+    if a == n {
+        file.write_all(data) catch { e => fail problem(e) }
+        return (linux.digest(data), "")
+    }
+    let error: Option<Failure> = .None
+    let result = scope(max_concurrency = 4) {
+        let first = fork { linux.digest(data[0..a]) }
+        let middle = fork { linux.digest(data[a..b]) }
+        let last = fork { if b < n { linux.digest(data[b..n]) } else { "" } }
+        file.write_all(data) catch { e => error = .Some(problem(e)) }
+        let one = std.tasks.Task.join_ok(move first)
+        let two = std.tasks.Task.join_ok(move middle)
+        let three = std.tasks.Task.join_ok(move last)
+        (one, if three.is_empty() { two } else { "$two-$three" })
+    }
+    if error is .Some(e) { fail e }
+    result
+}
+
 priv fn Prepared.publish(mut p: Prepared, path: str, manifest: str) -> str needs { Machine, std.os.Libc } fails { Failure } {
     let file = std.sys.AtomicFile.create(path, 384) catch { e => fail problem(e) }
-    file.write_all(p.bytes.view_of()) catch { e => { std.sys.AtomicFile.abort(move file); fail problem(e) } }
+    let (first, last) = write_parts(mut file, p.bytes.view_of()) catch { e => { std.sys.AtomicFile.abort(move file); fail e } }
     let fd = archive_reader(file) catch { e => { std.sys.AtomicFile.abort(move file); fail e } }
-    // The exclusive file is complete but still private. Use the same
-    // sections and serial fallback as a later verified launch.
-    let worker = tail_workers(fd, p.bytes.len())
-    let first = linux.digest(p.bytes.view_of()[0..first_part(p.bytes.len())])
-    let seal = p.seal(manifest, first, p.finish_tail(move worker))
+    let seal = p.seal(manifest, first, last)
     std.sys.AtomicFile.commit(move file) catch { e => { std.os.close_quiet(move fd); fail problem(e) } }
     let old = std.mem.replace(mut p.file, .Some(move fd))
     if move old is .Some(previous) { std.os.close_quiet(move previous) }
@@ -392,7 +413,7 @@ test "checking a large layer early preserves order and fails closed without work
         let parallel = store.expand_source(source, "/")?
         defer Prepared.close(move parallel)
         assert parallel.bytes.view_of() == expected.view_of()
-        provide { std.sys.Threads.Denied } {
+        provide { std.sys.Threads.Denied, std.tasks.Tasks.Deterministic } {
             let serial = store.expand_source(source, "/")?
             defer Prepared.close(move serial)
             assert serial.bytes.view_of() == expected.view_of()
@@ -414,7 +435,7 @@ test "checking a large layer early preserves order and fails closed without work
         source.image.diffs[1] = linux.digest(tampered)
         let corrupt = try { Prepared.close(store.expand_source(source, "/")?); false } catch { _ => true }
         assert corrupt
-        provide { std.sys.Threads.Denied } {
+        provide { std.sys.Threads.Denied, std.tasks.Tasks.Deterministic } {
             let refused = try { Prepared.close(store.expand_source(source, "/")?); false } catch { _ => true }
             assert refused
         }
@@ -447,7 +468,7 @@ test "a large first layer cannot publish a broken gzip stream or a bad diff ID" 
         for key in [wrong.config.info.id.clone(), stream.config.info.id.clone()] {
             let failed = try { Prepared.close(store.for_run(store.header(key)?, "/")?); false } catch { _ => true }
             assert failed && !store.has_prepared(key)
-            provide { std.sys.Threads.Denied } {
+            provide { std.sys.Threads.Denied, std.tasks.Tasks.Deterministic } {
                 let denied = try { Prepared.close(store.for_run(store.header(key)?, "/")?); false } catch { _ => true }
                 assert denied && !store.has_prepared(key)
             }
@@ -506,7 +527,7 @@ test "only verified prepared files from the requested image can be reused" {
         wrong.layers[0].info.id = linux.hash_text("different manifest")
         let rejected = try { Prepared.close(store.read_prepared(wrong.config.info.id, wrong.manifest_json())?); false } catch { _ => true }
         assert rejected
-        provide { std.sys.Threads.Denied } {
+        provide { std.sys.Threads.Denied, std.tasks.Tasks.Deterministic } {
             let one = store.read_prepared(image.config.info.id, image.manifest_json(), [image.layers[0].info.clone()])?
             defer Prepared.close(move one)
             assert one.bytes.view_of() == first.bytes.view_of()
@@ -518,7 +539,7 @@ test "only verified prepared files from the requested image can be reused" {
             false
         } catch { _ => true }
         assert reject_layer
-        provide { std.sys.Threads.Denied } {
+        provide { std.sys.Threads.Denied, std.tasks.Tasks.Deterministic } {
             let damaged = try { Prepared.close(store.for_run(store.header(image.config.info.id)?, "/")?); false } catch { _ => true }
             assert damaged
         }
@@ -581,14 +602,14 @@ priv fn check_archive_parts(n: u64, expected: u64) needs { Machine, std.os.Libc 
     }
     defer Prepared.close(move initial)
     let metadata = "${store.prepared_path(id)}.json"
-    provide { std.sys.Threads.Denied } { store.remember(image, mut initial)? }
+    provide { std.sys.Threads.Denied, std.tasks.Tasks.Deterministic } { store.remember(image, mut initial)? }
     let reference = read_text(metadata)?
     store.remember(image, mut initial)?
     assert initial.descriptor() >= 0 && reference == read_text(metadata)?
     store.remember(image, mut initial, true)?
     assert reference == read_text(metadata)?
     Prepared.close(store.read_prepared(id, manifest)?)
-    provide { std.sys.Threads.Denied } {
+    provide { std.sys.Threads.Denied, std.tasks.Tasks.Deterministic } {
         store.remember(image, mut initial, true)?
         assert reference == read_text(metadata)?
         Prepared.close(store.read_prepared(id, manifest)?)
@@ -601,7 +622,7 @@ priv fn check_archive_parts(n: u64, expected: u64) needs { Machine, std.os.Libc 
         atomic(path, copy)?
         let rejected = try { Prepared.close(store.read_prepared(id, manifest)?); false } catch { _ => true }
         assert rejected
-        provide { std.sys.Threads.Denied } {
+        provide { std.sys.Threads.Denied, std.tasks.Tasks.Deterministic } {
             let refused = try { Prepared.close(store.read_prepared(id, manifest)?); false } catch { _ => true }
             assert refused
         }
