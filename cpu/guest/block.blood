@@ -45,14 +45,14 @@ const VECTORS_NEEDED: u32 = 18
 const CONSTANT: u32 = 19
 const FILL_DIRECT: u32 = 20
 const DIRECT_TARGETS: u32 = PLACES_AT + PAGES_MAX
-const DIRECT_BRANCHES: u32 = 229376
-const DIRECT_COUNT: u32 = 2048
+const DIRECT_BRANCHES: u32 = SLOTS + DIRECT_WORDS * 8
+const DIRECT_COUNT: u32 = 256
 
 /// A slot belongs to one destination until the code cache is discarded.
 /// Remember this association in the saved tables, never the host pointer.
 fn direct_slot(mut p: [u32], pc: u64) -> u32 {
     if pc == 0 { return 0 }
-    let bucket = (pc >> 2 & (JUMP_ENTRIES - 1)).to_u32()
+    let bucket = ((pc >> 2 ^ pc >> 10 ^ pc >> 18) & (DIRECT_COUNT - 1).to_u64()).to_u32()
     let at = DIRECT_TARGETS + bucket * 2
     let key = p[at].to_u64() | p[at + 1].to_u64() << 32
     if key == pc { return bucket + 1 }
@@ -437,8 +437,7 @@ fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32, slot:
     put(mut c, mut b.o, 0xb5000000 | T1)
     part(mut p, mut b, MISSING, 0, b.done, to, 0)
     if slot != 0 {
-        put(mut c, mut b.o, 0x91400000 | DIRECT_BRANCHES / 4096 << 10 | ST << 5 | T1)
-        put(mut c, mut b.o, 0xf9000000 | (slot - 1) << 10 | T1 << 5 | T2)
+        store(mut c, mut b.o, T2, DIRECT_BRANCHES + (slot - 1) * 8)
     }
     put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
 }
@@ -451,8 +450,7 @@ fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
             constant(mut c, mut p, mut b, T0, to)
             go_known(mut c, mut p, mut b, to)
         } else {
-            put(mut c, mut b.o, 0x91400000 | DIRECT_BRANCHES / 4096 << 10 | ST << 5 | T1)
-            put(mut c, mut b.o, 0xf9400000 | (slot - 1) << 10 | T1 << 5 | T2)
+            load(mut c, mut b.o, T2, DIRECT_BRANCHES + (slot - 1) * 8)
             put(mut c, mut b.o, 0xb4000000 | T2)
             part(mut p, mut b, FILL_DIRECT, to, b.done, slot, 0)
             put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
@@ -532,7 +530,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     } else {
         // Those of the two halves of the TLB are never mixed: what may be read may not always be written.
         let n = b.slot + ((b.slot ^ half) & 1)
-        if n < DIRECT_WORDS || n >= SLOT_COUNT { n = DIRECT_WORDS + half }
+        if n < DIRECT_WORDS + DIRECT_COUNT || n >= SLOT_COUNT { n = DIRECT_WORDS + DIRECT_COUNT + half }
         b.slot = n + 1
         slot = SLOTS / 8 + n
         load(mut c, mut b.o, T1, slot * 8)
