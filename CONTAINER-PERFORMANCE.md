@@ -120,12 +120,28 @@ For each trial add the time of `volume create` or `volume clone` to launch throu
 
 In [the five-pair check of `8e041d7`](https://github.com/kazhiramatsu/blood-linux/actions/runs/52909684039), both Linux filesystems used sparse copies. Read across each row. The two machines have different speeds. The [macOS job](https://github.com/kazhiramatsu/blood-linux/actions/runs/52909684039/job/163803850000) confirmed a reflink and checked the three database disks offline.
 
-| Linux job | Clone command | Create + SQL | Clone + SQL | Ratio | First login, fresh / cloned |
-|---|---:|---:|---:|---:|---:|
-| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52909684039/job/163803850137) | 102.94 ms | 3103.7 ms | 503.8 ms | 0.162 | 31.13 / 39.09 ms |
-| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52909684039/job/163803850270) | 134.31 ms | 2966.1 ms | 522.2 ms | 0.176 | 26.38 / 38.86 ms |
+| Linux job | Clone command | Clone instructions | Create + SQL | Clone + SQL | Ratio | First login, fresh / cloned |
+|---|---:|---:|---:|---:|---:|---:|
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52909684039/job/163803850137) | 102.94 ms | 3.357 M | 3103.7 ms | 503.8 ms | 0.162 | 31.13 / 39.09 ms |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52909684039/job/163810313578) | 17.75 ms | 2.299 M | 2599.1 ms | 507.6 ms | 0.195 | 22.11 / 38.34 ms |
 
 The first login alone took longer on both clones. The larger saving came before TCP readiness. A follow-up can count guest disk reads between readiness and the first SELECT and compare them with a second SELECT in a new connection. Keep the first connection separate from the five reconnects. Use [disk request accounting](machine/disk.c) for aggregate counts and leave guest data off the console.
+
+To check another filesystem in Actions, set `BLOOD_VOLUME_TEST_DIR` to a writable directory on it and run `./harness.sh volume-tests --postgres --repeat 5`. The harness creates and removes its own private subdirectory there. It keeps the local sockets in a short path under `/tmp`. Look for `median reflink` or `median sparse copy` in the output.
+
+A [separate XFS check of `f895b3b`](https://github.com/kazhiramatsu/blood-linux/actions/runs/52911375005) used a disposable host filesystem with reflinks enabled. Only runner provisioning mounted the host filesystem. The unprivileged harness verified `FICLONE`, independent writes, clean filesystems and removal of its scratch directory. These are five pairs within each job. The sparse and reflink jobs ran on different machines, so their absolute times do not measure the effect of switching filesystems.
+
+| XFS job | Clone command | Clone instructions | Create + SQL | Clone + SQL | Ratio | First login, fresh / cloned |
+|---|---:|---:|---:|---:|---:|---:|
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52911375005/job/163809386978) | 1.80 ms | 0.823 M | 1975.7 ms | 297.7 ms | 0.151 | 18.91 / 25.83 ms |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52911375005/job/163811145488) | 2.54 ms | 0.977 M | 2599.0 ms | 473.3 ms | 0.182 | 21.81 / 40.01 ms |
+
+The [Linux range-copy experiment](https://github.com/kazhiramatsu/blood-linux/actions/runs/52910773680) paired `aa26ec2` with `0cce6a2` on the same initialized, idle PostgreSQL disk. After a warm-up the two commands alternated for 21 pairs. The variant called `copy_file_range` for each extent reported by `SEEK_DATA` and `SEEK_HOLE`. The first and last copies matched byte for byte. In the final pair on each host, allocation rose from 63,176 to 113,480 blocks of 512 bytes each. Zero-filled regions can still occur inside data extents. Keep the streaming fallback that skips zero buffers.
+
+| Linux job | Median clone time, streaming → range | Median instructions, streaming → range | Faster range copies |
+|---|---:|---:|---:|
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52910773680/job/163807416762) | 104.58 → 179.22 ms | 6.526 → 0.842 M | 0 of 21 |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52910773680/job/163807416423) | 140.06 → 254.62 ms | 3.947 → 0.978 M | 1 of 21 |
 
 ## Source map
 

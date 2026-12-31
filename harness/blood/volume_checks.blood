@@ -138,7 +138,12 @@ fn Tools.volume_tests(t: Tools, suite: VolumeSuite) needs { Machine, std.os.Libc
     t.ready()?
     let dir = temporary()?
     defer discard(dir)
-    let store = Store { root: "$dir/store: with spaces" }
+    // Keep socket paths short even when checking an external filesystem.
+    // All test data belongs to a new private subdirectory of the chosen parent.
+    let parent = std.sys.Env.var("BLOOD_VOLUME_TEST_DIR") ?? dir.clone()
+    let scratch = std.os.temp_dir(host_path(parent), "volume-checks") catch { e => fail os_problem(e) }
+    defer discard(scratch)
+    let store = Store { root: "$scratch/store: with spaces" }
     store.put(t.test_image()?)?
     let cli = t.other([])?.set("BLOOD_IMAGE_STORE", store.root)
     direct_volume_tests(cli, store)?
