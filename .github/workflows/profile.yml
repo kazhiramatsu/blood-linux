@@ -7,14 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: Earlier commit for paired measurements (unused by database)
+        description: Earlier commit for paired measurements (unused by database and smp)
         type: string
         required: true
         default: HEAD^
       suite:
-        description: Select a paired suite or sample database CPU usage
+        description: Select a paired suite, sample the database, or check a two-CPU guest
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit, database]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit, database, smp]
         default: all
       runner:
         description: Linux host
@@ -61,6 +61,29 @@ jobs:
           time ./harness.sh profile order
           echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
 
+  smp:
+    if: inputs.suite == 'smp'
+    name: Two-CPU Linux console
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/tools
+      - name: Build the shared machine and check both CPUs
+        env:
+          BLOOD_THREADS: '2'
+          BLOOD_JOBS: '1'
+        run: |
+          result=0
+          ./harness.sh smp > "$RUNNER_TEMP/smp.log" 2>&1 || result=$?
+          grep -aE '^smp: ' "$RUNNER_TEMP/smp.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          if [ "$result" -ne 0 ]; then
+            echo '::error::Two-CPU build or guest check failed. See the last reported stage.'
+          fi
+          exit "$result"
+
   database:
     if: inputs.suite == 'database'
     name: PostgreSQL CPU samples
@@ -92,7 +115,7 @@ jobs:
           exit "$result"
 
   containers:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database') || startsWith(github.ref_name, 'profile/containers/')
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database' && inputs.suite != 'smp') || (github.event_name == 'push' && startsWith(github.ref_name, 'profile/containers/'))
     name: Paired container measurements
     runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 45
