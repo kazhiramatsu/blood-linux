@@ -14,7 +14,7 @@ on:
       suite:
         description: Select a paired suite, sample the database, or check a two-CPU guest
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit, database, smp]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, builders, copy, initdb, jit, database, smp]
         default: all
       runner:
         description: Linux host
