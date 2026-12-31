@@ -101,6 +101,10 @@ priv fn empty_tlb(mut s: [u64]) {
 priv fn empty_jumps(mut s: [u64]) {
     let used = s[JUMPS_USED]
     s[JUMPS_USED] = 0
+    if used != 0 && unit(s) == 4 {
+        let at = (DIRECT_BRANCHES / 8).to_u64()
+        std.slice.fill(mut s[at..at + DIRECT_COUNT.to_u64()], 0u64)
+    }
     if used > JUMPS_LISTED {
         // A zero tag can only match in the first bucket. Give its two
         // tags another bucket's address, just as on a fresh machine.
@@ -144,6 +148,10 @@ priv fn note_jump(mut s: [u64], pc: u64, at: u64) {
 priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
     s[NEXT_WORD] = words
     s[NEXT_PAGE] = 0
+    if unit(s) == 4 && s[ROUND] != 0 {
+        let at = DIRECT_TARGETS.to_u64()
+        std.slice.fill(mut p[at..at + DIRECT_COUNT.to_u64() * 2], 0u32)
+    }
     s[ROUND] = 1
     for i in 0u32..BUCKETS { p[i] = 0 }
     empty_jumps(mut s)

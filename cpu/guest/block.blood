@@ -43,6 +43,28 @@ const GO: u32 = 16
 const MISSING: u32 = 17
 const VECTORS_NEEDED: u32 = 18
 const CONSTANT: u32 = 19
+const FILL_DIRECT: u32 = 20
+const DIRECT_TARGETS: u32 = PLACES_AT + PAGES_MAX
+const DIRECT_BRANCHES: u32 = 229376
+const DIRECT_COUNT: u32 = 4096
+
+/// A slot belongs to one destination until the code cache is discarded.
+/// Remember this association in the saved tables, never the host pointer.
+fn direct_slot(mut p: [u32], pc: u64) -> u32 {
+    if pc == 0 { return 0 }
+    let hash = (pc >> 2 ^ pc >> 14 ^ pc >> 26).to_u32()
+    for i in 0u32..4u32 {
+        let n = ((hash & (DIRECT_COUNT - 1)) + i) & (DIRECT_COUNT - 1)
+        let at = DIRECT_TARGETS + n * 2
+        let key = p[at].to_u64() | p[at + 1].to_u64() << 32
+        if key == pc || key == 0 {
+            p[at] = pc.to_u32()
+            p[at + 1] = (pc >> 32).to_u32()
+            return n + 1
+        }
+    }
+    0
+}
 
 const MOST_IN_BLOCK: u32 = 64
 const MOST_BLOCKS: u32 = 12
@@ -397,34 +419,47 @@ fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
 
 /// A direct branch across pages needs the same address check, but its
 /// jump table index is known before the branch runs. T0 holds the target.
-fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64) {
+fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64, slot: u32 = 0) {
     let at = jump_entry(pc).to_u32()
     let low = at % 512
     if low < 64 || low >= 448 {
         // The signed offset of LDP can fold the low part of the address.
         let high = (at + 64) / 512
         put(mut c, mut b.o, 0x91400000 | high << 10 | ST << 5 | T1)
-        jump_at(mut c, mut p, mut b, T0, low & 127)
+        jump_at(mut c, mut p, mut b, T0, low & 127, slot)
     } else {
         put(mut c, mut b.o, 0xd2800000 | at << 5 | T1)
         add(mut c, mut b.o, T1, ST, T1, 3)
-        jump_at(mut c, mut p, mut b, T0, 0)
+        jump_at(mut c, mut p, mut b, T0, 0, slot)
     }
 }
 
-fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
+fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32, slot: u32 = 0) {
     put(mut c, mut b.o, 0xa9400000 | offset << 15 | T2 << 10 | T1 << 5 | T1)
     sub(mut c, mut b.o, T1, T1, to)
     put(mut c, mut b.o, 0xb5000000 | T1)
     part(mut p, mut b, MISSING, 0, b.done, to, 0)
+    if slot != 0 {
+        put(mut c, mut b.o, 0x91400000 | DIRECT_BRANCHES / 4096 << 10 | ST << 5 | T1)
+        put(mut c, mut b.o, 0xf9000000 | (slot - 1) << 10 | T1 << 5 | T2)
+    }
     put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
 }
 
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
-        constant(mut c, mut p, mut b, T0, to)
-        go_known(mut c, mut p, mut b, to)
+        let slot = direct_slot(mut p, to)
+        if slot == 0 {
+            constant(mut c, mut p, mut b, T0, to)
+            go_known(mut c, mut p, mut b, to)
+        } else {
+            put(mut c, mut b.o, 0x91400000 | DIRECT_BRANCHES / 4096 << 10 | ST << 5 | T1)
+            put(mut c, mut b.o, 0xf9400000 | (slot - 1) << 10 | T1 << 5 | T2)
+            put(mut c, mut b.o, 0xb4000000 | T2)
+            part(mut p, mut b, FILL_DIRECT, to, b.done, slot, 0)
+            put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
+        }
         return ENDED
     }
     let there = start_of(p, b, to)
@@ -1127,6 +1162,10 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                 number(mut c, mut b.o, T0, pc)
                 go_known(mut c, mut p, mut b, pc)
             }
+        }
+        FILL_DIRECT => {
+            number(mut c, mut b.o, T0, pc)
+            go_known(mut c, mut p, mut b, pc, p[at + PART_REGISTER])
         }
         MISSING => {
             if p[at + PART_REGISTER] != T0 { copy_to(mut c, mut b.o, T0, p[at + PART_REGISTER]) }
