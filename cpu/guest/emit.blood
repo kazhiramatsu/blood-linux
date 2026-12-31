@@ -66,10 +66,11 @@ const TLB_ENTRIES: u64 = 4096
 /// Each page has two places. The first is where all look; what is there moves to the second one, this far away, when
 /// another page needs it. So two pages in use never drive each other out.
 const TLB_SECOND: u64 = 2048
-/// Pairs: an address of the guest, and the code of the host for it. Each address has two places, next to each other.
+/// Pairs: an address of the guest, and the code of the host for it. Try the first array before looking at the second.
 const JUMPS: u32 = 163840
 const JUMP_BITS: u32 = 11
 const JUMP_ENTRIES: u64 = 1 << JUMP_BITS.to_u64()
+const JUMP_SECOND: u32 = 16 * JUMP_ENTRIES.to_u32()
 /// How often each slot was wrong. At the limit the access is translated so that it does without.
 const WRONG: u32 = 438272
 const WRONG_BITS: u32 = 12
@@ -214,9 +215,9 @@ fn common(mut c: [u32]) -> Common {
     // Looks for the address in T0 in its second place in the table of jumps, and goes there.
     made.second = o.at
     put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | T0 << 5 | T1)
-    add(mut c, mut o, T1, ST, T1, 5)
-    put(mut c, mut o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
-    put(mut c, mut o, 0xa9400000 | 2 << 15 | T2 << 10 | T1 << 5 | T1)
+    add(mut c, mut o, T1, ST, T1, 4)
+    put(mut c, mut o, 0x91400000 | (JUMPS + JUMP_SECOND) / 4096 << 10 | T1 << 5 | T1)
+    put(mut c, mut o, 0xa9400000 | T2 << 10 | T1 << 5 | T1)
     sub(mut c, mut o, T1, T1, T0)
     put(mut c, mut o, 0xb5000000 | 2 << 5 | T1)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
@@ -311,14 +312,14 @@ priv fn find_code(mut c: [u32], mut o: Out) {
     add(mut c, mut o, T2, b, T2, 2)
     // Its first place, or the second one if another address is there. An empty one holds an address of another entry.
     put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | T0 << 5 | T1)
-    add(mut c, mut o, b, ST, T1, 5)
+    add(mut c, mut o, b, ST, T1, 4)
     put(mut c, mut o, 0x91400000 | JUMPS / 4096 << 10 | b << 5 | b)
     put(mut c, mut o, 0xf9400000 | b << 5 | a)
     put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | a << 5 | a)
     sub(mut c, mut o, a, a, T1)
     let free = o.at
     put(mut c, mut o, 0xb5000000 | a)
-    add_number(mut c, mut o, b, b, 16)
+    add_number(mut c, mut o, b, b, JUMP_SECOND.to_i64())
     let _free = aim(mut c, free, o.at)
     put(mut c, mut o, 0xa9000000 | T2 << 10 | b << 5 | T0)
     // The first ones are listed.

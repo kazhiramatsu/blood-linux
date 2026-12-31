@@ -390,7 +390,7 @@ fn in_run(mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> u32 {
 /// Goes to the address of the guest in the register `to`, which may be anywhere.
 fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
     put(mut c, mut b.o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | to << 5 | T1)
-    add(mut c, mut b.o, T1, ST, T1, 5)
+    add(mut c, mut b.o, T1, ST, T1, 4)
     put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
     jump_at(mut c, mut p, mut b, to, JUMPS % 4096 / 8)
 }
@@ -883,20 +883,6 @@ fn modify(mut c: [u32], mut p: [u32], mut b: Block, w: u32, scale: u32, swaps: b
     ON
 }
 
-/// A forward branch out of the page needs a lookup even when its target
-/// is already translated. Charge the fall-through here and refund the
-/// skipped instructions at the existing out-of-line lookup.
-fn conditional(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
-    let next = b.pc + 4
-    if to >> 12 > b.pc >> 12 && next & 4095 != 0 && start_of(p, b, next) == 0 {
-        part(mut p, mut b, GO, to, b.done + 1, 0, 0)
-        return ON
-    }
-    b.done += 1
-    taken(mut c, mut p, mut b, to)
-    go(mut c, mut p, mut b, next)
-}
-
 /// Branches, and what else is in their part of the instructions.
 fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let top = w >> 24
@@ -911,17 +897,23 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     if top == 0x54 {
         if bits(w, 4, 1) == 1 { return NOT_DONE }
         put(mut c, mut b.o, 0x54000000 | w & 15)
-        return conditional(mut c, mut p, mut b, near)
+        b.done += 1
+        taken(mut c, mut p, mut b, near)
+        return go(mut c, mut p, mut b, next)
     }
     if top & 0x7e == 0x34 {
         let from = value(mut c, mut b.o, bits(w, 0, 5), T0)
         put(mut c, mut b.o, w & 0xff000000 | from)
-        return conditional(mut c, mut p, mut b, near)
+        b.done += 1
+        taken(mut c, mut p, mut b, near)
+        return go(mut c, mut p, mut b, next)
     }
     if top & 0x7e == 0x36 {
         let from = value(mut c, mut b.o, bits(w, 0, 5), T0)
         put(mut c, mut b.o, w & 0xfff80000 | from)
-        return conditional(mut c, mut p, mut b, (b.pc.to_i64() + signed(w, 5, 14) * 4).to_u64())
+        b.done += 1
+        taken(mut c, mut p, mut b, (b.pc.to_i64() + signed(w, 5, 14) * 4).to_u64())
+        return go(mut c, mut p, mut b, next)
     }
     if w & 0xff9ffc1f == 0xd61f0000 && bits(w, 21, 2) != 3 {
         let from = value(mut c, mut b.o, bits(w, 5, 5), T0)
@@ -1132,7 +1124,6 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
     match why {
         GO => {
             if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, LOOKUP.to_u64() | (from + 1) << 32) } else {
-                if left != 0 { add_number(mut c, mut b.o, LEFT, LEFT, left.to_i64()) }
                 number(mut c, mut b.o, T0, pc)
                 go_known(mut c, mut p, mut b, pc)
             }
