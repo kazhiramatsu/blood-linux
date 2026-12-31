@@ -290,7 +290,10 @@ fn go(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u64) -> u32 {
         if guest.linked(p, to) is .Some((index, there)) {
             // The guest flags are already saved. TEST checks one bit
             // in memory without consuming a temporary register.
-            b.o.at = resolve_branch(mut c, p, b.o.at, to, index, there.to_u64(), b.common.second)
+            test_page(mut c, mut b.o, index)
+            let _direct = jump_if(mut c, mut b.o, NOT_ZERO, there.to_u64())
+            let _miss = jump(mut c, mut b.o, 0)
+            part(mut p, mut b, guest.UNLINKED, to, b.done, 0, 0, 0)
             return guest.ENDED
         }
         pending_branch(mut c, mut b, to)
@@ -921,6 +924,10 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
         guest.GO => {
             if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, guest.LOOKUP.to_u64() | (from + 1) << 32) }
             else { pending_branch(mut c, mut b, pc) }
+        }
+        guest.UNLINKED => {
+            number(mut c, mut b.o, T0, pc)
+            go_anywhere(mut c, mut p, mut b)
         }
         guest.MISSING => { let _at = jump(mut c, mut b.o, b.common.second) }
         guest.VECTORS_NEEDED => {
