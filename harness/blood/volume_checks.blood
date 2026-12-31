@@ -58,7 +58,7 @@ priv fn direct_volume_tests(cli: Program, store: Store) needs { Machine, std.os.
     volume_check(cli.clone().with(["volume", "create", "--size", "64m", "base"]), "create", "base")?
     let guest = cli.clone().with(["run", "--rm", "--pull", "never", "-u", "0:0", "--timeout-ms", "10000"])
     volume_check(guest.clone().with(["-v", "base:/etc", "-v", "empty:/two words:ro", "blood-test",
-        "set -e; test -s /etc/passwd; test -z \"$$(ls -A '/two words')\"; echo seed >/etc/proof; echo private >/gone"]), "initialize and write")?
+        "set -e; test -s /etc/passwd; test -z \"$$(ls -A '/two words')\"; echo seed >/etc/proof; mkdir /etc/config; echo before >/etc/config/value; /bin/busybox ln -s /etc /etc/alias; echo private >/gone"]), "initialize and write")?
     volume_check(guest.clone().with(["--mount", "type=volume,source=base,target=/db,readonly", "-v", "empty:/etc:nocopy", "blood-test",
         "set -e; test ! -e /gone; test ! -e /etc/passwd; test -s /db/passwd; if touch /db/unexpected 2>/dev/null; then exit 40; fi; cat /db/proof"]), "read-only after recreation", "seed")?
     say("volumes: PASS recreation, image contents, nocopy and read-only access")
@@ -68,6 +68,14 @@ priv fn direct_volume_tests(cli: Program, store: Store) needs { Machine, std.os.
         "set -e; cat /b/proof; echo fork >/b/proof; cat /a/proof"]), "independent writes", "seed\nseed")?
     volume_check(cli.clone().with(["volume", "rm", "base"]), "remove source", "base")?
     volume_check(guest.clone().with(["-v", "child:/db", "blood-test", "cat /db/proof"]), "clone after source removal", "fork")?
+    let part = guest.clone().with(["--mount"])
+    volume_check(part.clone().with(["type=volume,src=child,dst=/pick/file,volume-subpath=config/value", "blood-test",
+        "set -e; cat /pick/file; echo after >/pick/file"]), "writable subpath file", "before")?
+    volume_check(part.clone().with(["type=volume,src=child,dst=/pick,volume-subpath=config,readonly", "blood-test",
+        "set -e; test ! -e /pick/proof; cat /pick/value"]), "subpath directory", "after")?
+    volume_rejected(part.clone().with(["type=volume,src=child,dst=/pick,volume-subpath=alias/passwd", "blood-test", "exit 0"]), "subpath link", "symbolic link")?
+    volume_rejected(part.clone().with(["type=volume,src=child,dst=/pick,volume-subpath=missing", "blood-test", "exit 0"]), "missing subpath", "no such file or directory")?
+    say("volumes: PASS subdirectories, regular files and invalid subpaths")
     foreground_volume_test(cli, guest)?
     volume_rejected(guest.clone().with(["-v", "child:/db", "-v", "empty:/bin/sh/data", "blood-test", "exit 0"]), "symlink target", "symbolic link")?
     let failure = finish(guest.clone().with(["-v", "child:/db", "blood-test", "echo saved >/db/status; exit 23"]))?
@@ -111,7 +119,7 @@ priv fn Tools.socket_volume_tests(t: Tools, dir: str, store: Store, cli: Program
         volume_check(cli.clone().with(["run", "-v", "named:/db:ro", "blood-test", "cat /db/value"]), "two simultaneous readers", "api")?
         volume_rejected(cli.clone().with(["volume", "clone", "named", "busy"]), "cloning an active reader", "in use")?
         volume_check(client.clone().with(["rm", "-f", "sleeper"]), "remove a running container", "sleeper")?
-        let writer = client.clone().with(["run", "-d", "--name", "stubborn", "--pull", "never", "-v", "named:/db", "blood-test", "trap '' TERM; sleep 90"])
+        let writer = client.clone().with(["run", "-d", "--name", "stubborn", "--pull", "never", "-v", "named:/db", "blood-test", "trap '' TERM; exec sleep 90"])
         if !finish(writer)?.ok { fail bad("could not start the stop timeout test") }
         volume_check(client.clone().with(["stop", "-t", "0", "stubborn"]), "forced stop", "stubborn")?
         volume_check(cli.clone().with(["volume", "clone", "named", "stopped"]), "clone immediately after stop", "stopped")?

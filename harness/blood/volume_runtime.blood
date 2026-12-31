@@ -30,17 +30,24 @@ test "inherited disks cannot overwrite the prepared image or a later source" {
 /// Only positional parameters contain paths. Check each component before
 /// mkdir, then atomically publish the contents on the first writable use.
 priv const ATTACH_VOLUME: str = "set -eu
-target=/image
-left=$$1
-while [ -n \"$$left\" ]
-do
-    left=$${left#/}
-    part=$${left%%/*}
-    target=$$target/$$part
-    left=$${left#\"$$part\"}
-    test ! -L \"$$target\" || exit 41
-done
-mkdir -p \"$$target\" || exit 42
+resolve() {
+    resolved=$$1
+    left=$$2
+    while [ -n \"$$left\" ]
+    do
+        left=$${left#/}
+        part=$${left%%/*}
+        resolved=$$resolved/$$part
+        left=$${left#\"$$part\"}
+        test ! -L \"$$resolved\" || return 1
+    done
+}
+resolve /image \"$$1\" || exit 41
+target=$$resolved
+if [ -z \"$$5\" ]
+then
+    mkdir -p \"$$target\" || exit 42
+fi
 stage=/mnt/blood-$$2
 mkdir -p \"$$stage\"
 mount -t ext4 -o \"$$3\" \"/dev/wd$$2\" \"$$stage\" || exit 43
@@ -49,6 +56,7 @@ data=$$stage/data
 test ! -L \"$$data\" || exit 44
 if [ ! -e \"$$data\" ]
 then
+    test -z \"$$5\" || exit 50
     if [ \"$$3\" = ro ]
     then
         data=$$stage/empty
@@ -64,6 +72,24 @@ then
     fi
 fi
 test -d \"$$data\" && test ! -L \"$$data\" || exit 44
+if [ -n \"$$5\" ]
+then
+    resolve \"$$data\" \"$$5\" || exit 51
+    data=$$resolved
+    test -e \"$$data\" || exit 50
+    if [ -d \"$$data\" ]
+    then
+        mkdir -p \"$$target\" || exit 42
+    else
+        test -f \"$$data\" || exit 52
+        mkdir -p \"$${target%/*}\" || exit 42
+        if [ ! -e \"$$target\" ]
+        then
+            touch \"$$target\" || exit 52
+        fi
+        test -f \"$$target\" || exit 52
+    fi
+fi
 mount -o bind \"$$data\" \"$$target\" || exit 47
 trap - EXIT"
 
@@ -76,7 +102,7 @@ priv fn Running.volume_command(vm: Running, m: VolumeMount, index: u64, attach: 
     let action = if attach { "mount" } else { "unmount" }
     let script = if attach { ATTACH_VOLUME } else { DETACH_VOLUME }
     let args: Vec<str> = ["/bin/sh", "-c", script, "sh", m.target.clone(), "abcdefghijklmnop"[index..index + 1].clone(),
-        if m.read_only { "ro" } else { "rw" }, if m.nocopy { "nocopy" } else { "copy" }]
+        if m.read_only { "ro" } else { "rw" }, if m.nocopy { "nocopy" } else { "copy" }, m.subpath.clone()]
     let done = vm.guest.exec(linux.Command { args, timeout_ms: 60000, max_output: 4096 }) catch { e => fail runtime_error(e) }
     if done.status() != 0 {
         let reason = match done.status() {
@@ -87,6 +113,9 @@ priv fn Running.volume_command(vm: Running, m: VolumeMount, index: u64, attach: 
             45 | 46 => "cannot initialize the volume"
             47 => "cannot bind the volume directory"
             48 | 49 => "cannot unmount the volume cleanly"
+            50 => "cannot access path ${m.subpath}: no such file or directory"
+            51 => "subpath contains a symbolic link"
+            52 => "a volume file requires a regular file target"
             _ => "guest operation failed"
         }
         fail bad("cannot $action volume ${m.name} at ${m.target}: $reason (exit ${done.status()})")

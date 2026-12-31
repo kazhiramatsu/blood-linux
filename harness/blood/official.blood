@@ -25,6 +25,9 @@ fn docker_cases() -> Vec<str> {
         "TestContainerRename"
         "TestKillContainer"
         "TestInspectInvalidReference"
+        "TestCreateWithEmptySourceVolume"
+        "TestCreateWithEmptyVolumeSpec"
+        "TestMountSubvolume"
     ]
 }
 

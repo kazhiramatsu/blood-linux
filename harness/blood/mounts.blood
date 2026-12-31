@@ -7,10 +7,26 @@ struct VolumeMount {
     target: str
     read_only: bool = false
     nocopy: bool = false
+    subpath: str = ""
+}
+
+/// A named subpath always resolves below the volume data directory.
+/// The guest checks actual objects for links before the first process runs.
+priv fn check_subpath(path: str) fails { Failure } {
+    if path.is_empty() || path.len() > 4096 || path.starts_with("/") || path.ends_with("/") || path.contains("//") {
+        fail bad("subpath must be a relative path within the volume")
+    }
+    for part in path.split("/") {
+        if part == "." || part == ".." || part.len() > 255 { fail bad("subpath must be a relative path within the volume") }
+    }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { fail bad("invalid control character in volume subpath") }
+    }
 }
 
 fn Resources.add_mount(mut r: Resources, move m: VolumeMount) fails { Failure } {
     check_volume_name(m.name)?
+    if !m.subpath.is_empty() { check_subpath(m.subpath)? }
     let path = m.target.clone()
     if !path.starts_with("/") || path.len() < 2 || path.len() > 4096 || path.ends_with("/") || path.contains("//") {
         fail bad("expected an absolute directory below the image root")
@@ -58,6 +74,7 @@ fn Resources.mount(mut r: Resources, spec: str) fails { Failure } {
         else if m.name.is_empty() && (key == "src" || key == "source") && !value.is_empty() { m.name = value.clone() }
         else if m.target.is_empty() && (key == "dst" || key == "target" || key == "destination") && !value.is_empty() { m.target = value.clone() }
         else if !m.read_only && (item == "ro" || item == "readonly") { m.read_only = true }
+        else if key == "volume-subpath" && m.subpath.is_empty() && !value.is_empty() { m.subpath = value.clone() }
         else if !m.nocopy && item == "volume-nocopy" { m.nocopy = true }
         else { fail bad("unsupported or duplicate --mount option: $item") }
     }
@@ -90,13 +107,17 @@ fn Resources.docker_mounts(mut r: Resources, host: std.json.Value) fails { Failu
         let options = linux.field_of(mount, "VolumeOptions")
         if !options.is_null() && !options.is_object() { fail bad("expected volume options") }
         for key in names_of(options) {
-            if key != "NoCopy" && !linux.field_of(options, key).is_null() { fail bad("unsupported volume option: $key") }
+            if key != "NoCopy" && key != "Subpath" && !linux.field_of(options, key).is_null() { fail bad("unsupported volume option: $key") }
         }
         for key in ["BindOptions", "TmpfsOptions", "ImageOptions", "ClusterOptions"] {
             if !linux.field_of(mount, key).is_null() { fail bad("unsupported mount option: $key") }
         }
+        let value = linux.field_of(options, "Subpath")
+        if !value.is_null() && !value.is_str() { fail bad("expected a volume subpath") }
+        let subpath = value.as_str() ?? ""
+        if value.is_str() && subpath.is_empty() { fail bad("expected a nonempty volume subpath") }
         r.add_mount(VolumeMount {
-            name: linux.text_of(mount, "Source"), target: linux.text_of(mount, "Target")
+            subpath, name: linux.text_of(mount, "Source"), target: linux.text_of(mount, "Target")
             read_only: mount_flag(mount, "ReadOnly")?, nocopy: mount_flag(options, "NoCopy")?
         })?
     }
@@ -148,11 +169,24 @@ test "malformed Docker volume requests fail before any guest or disk is started"
         "{\"Mounts\":{}}", "{\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"host\",\"Target\":\"/db\"}]}",
         "{\"VolumeDriver\":\"remote\",\"Binds\":[\"pg:/db\"]}",
         "{\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"pg\",\"Target\":\"/db\",\"ReadOnly\":\"true\"}]}",
-        "{\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"pg\",\"Target\":\"/db\",\"VolumeOptions\":{\"Subpath\":\"sub\"}}]}",
+        "{\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"pg\",\"Target\":\"/db\",\"VolumeOptions\":{\"Subpath\":\"../sub\"}}]}",
         "{\"Binds\":[\"pg:/db\"],\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"other\",\"Target\":\"/db/child\"}]}"
     ] {
         let host = linux.json(std.bytes.of_str(text))?
         let refused = try { let _ = resources_for(host)?; false } catch { _ => true }
+        assert refused
+    }
+}
+
+test "a mount can select a relative volume file or directory" {
+    let r = Resources {}
+    r.mount("type=volume,src=seed,dst=/one,volume-subpath=a/file.txt,readonly")?
+    let request = linux.json(std.bytes.of_str("{\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"seed\",\"Target\":\"/one\",\"ReadOnly\":true,\"VolumeOptions\":{\"Subpath\":\"a/file.txt\"}}]}"))?
+    let api = resources_for(request)?
+    assert api.mounts[0].subpath == "a/file.txt" && api.mounts[0].read_only
+    assert api.mounts[0].subpath == r.mounts[0].subpath
+    for wrong in ["", "/etc/passwd", "..", "../etc", "a/../b", "a/./b", "dir/", "a//b", "a\nb"] {
+        let refused = try { check_subpath(wrong)?; false } catch { _ => true }
         assert refused
     }
 }
