@@ -420,9 +420,38 @@ fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
     put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
 }
 
+/// The primary jump is useful even when it was found after this
+/// translation. A nonzero code address identifies one guest block
+/// until all code is discarded. Branch to it directly on a match.
+priv fn near_block(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> bool {
+    let page = to >> 12
+    let of = p[page & 1023]
+    while of != 0 {
+        let record = PAGES_AT + (of - 1) * PAGE_WORDS
+        if p[record].to_u64() | p[record + 1].to_u64() << 32 == page {
+            let there = p[STARTS_AT + (of - 1) * 1024 + (to & 4095).to_u32() / 4].to_u64()
+            if there == 0 || b.o.at + 2 > there + 262144 { return false }
+            let at = jump_entry(to).to_u32() + 1
+            put(mut c, mut b.o, 0x91400000 | at / 512 << 10 | ST << 5 | T1)
+            put(mut c, mut b.o, 0xf9400000 | at % 512 << 10 | T1 << 5 | T1)
+            let adr = b.o.at
+            put(mut c, mut b.o, 0x10000000 | T2)
+            let _near = aim(mut c, adr, there)
+            sub(mut c, mut b.o, T1, T1, T2)
+            put(mut c, mut b.o, 0xb5000000 | T1)
+            part(mut p, mut b, GO, to, b.done, 0, 0)
+            jump(mut c, mut b.o, there)
+            return true
+        }
+        of = p[record + 2]
+    }
+    false
+}
+
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
+        if near_block(mut c, mut p, mut b, to) { return ENDED }
         constant(mut c, mut p, mut b, T0, to)
         go_known(mut c, mut p, mut b, to)
         return ENDED
