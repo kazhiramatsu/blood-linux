@@ -175,6 +175,8 @@ The GitHub Actions harness runs `blood-linux postgres` against the pinned arm64 
 4. Read the committed row again with the guest's own `psql` over a Unix socket.
 5. Request a fast PostgreSQL shutdown and require exit status zero.
 
-The guest has a writable tmpfs at `/dev/shm` for interprocess shared memory. This works with one CPU or [multiple CPUs](MACHINE.md#multiple-cpus).
+The guest has a writable tmpfs at `/dev/shm` for interprocess shared memory. PostgreSQL processes can share memory at any CPU count. The smoke test uses one CPU with guest JIT translation. This was the [fastest configuration for an empty database](CONTAINER-PERFORMANCE.md#how-cpu-configuration-affects-initialization) on both tested hosts.
+
+For a [two-CPU guest](MACHINE.md#multiple-cpus), select `smp-databases` in [Profile](.github/workflows/profile.yml). To check persistence, select `smp-postgres`. It commits two concurrent updates and [reopens the same database](CONTAINER-PERFORMANCE.md#reopening-the-same-database) on two CPUs and then three.
 
 Use `--repeat N` for fresh databases and `--with-go-linux` for an interleaved comparison. The [performance guide](CONTAINER-PERFORMANCE.md) describes the measurements, the upstream CLI cases, and how to reproduce a change on GitHub Actions.

@@ -22,13 +22,19 @@ blood-linux run --cpus 2
 
 The build is optional. The next command starts four CPUs and prints `0-3`. The last command starts the two-CPU console. Run `grep -c '^processor' /proc/cpuinfo` at its prompt to see the number of processors. Shut down with `poweroff -f`.
 
-Each processor has its own host worker, registers and kernel stacks. The workers share one Linux kernel, RAM and files. A separate worker delivers network and AF_VSOCK interrupts to CPU 0 when those devices are enabled. The kernel schedules guest tasks and can move them between CPUs.
+Each multi-CPU machine runs in one host process. Each processor has its own worker, registers and kernel stacks. The workers share one Linux kernel, RAM and files. A separate worker delivers network and AF_VSOCK interrupts to CPU 0 when those devices are enabled. Linux schedules guest tasks and can move them between CPUs. The JIT translates guest instructions. Linux can switch tasks with the JIT enabled or disabled.
 
-For several processes in one guest, start with one CPU. Linux switches between the processes and they can still use shared memory. For independent jobs you can launch two single-CPU guests at once. Each keeps its own kernel and RAM, and both can use the JIT. See the [comparison on a single runner](CONTAINER-PERFORMANCE.md#one-guest-or-two).
+| To run two tasks | Can share guest memory | Can execute at the same time | Guest instructions |
+|---|---|---|---|
+| Start both in one guest with the default CPU count | Yes | No, Linux switches between them | JIT by default |
+| Start two independent guests in parallel | No, each has private RAM | Yes | JIT by default |
+| Start both inside one guest with `--cpus 2` | Yes | Yes | Interpreter |
+
+Start with one CPU for short jobs. In [tests with two shell commands](CONTAINER-PERFORMANCE.md#one-guest-or-two), this had the shortest total time including startup. Two processes that [take turns sending messages](CONTAINER-PERFORMANCE.md#when-the-tasks-wait-for-each-other) can also finish sooner on the same CPU.
 
 - Select two or more CPUs for concurrent execution with shared memory, or to exercise CPU affinity. The host can have fewer physical cores than the guest sees.
 - The multi-CPU build uses the kernel's interpreter. The [RAM adapter](machine/ram.c) lets workers access separate words concurrently. An operation that spans two words, copies a range or lends memory to a device needs exclusive access. These operations can delay other CPUs.
-- Guest RAM covers all processors. The [pinned kernel](https://github.com/pithings/unkernel/blob/8c60aa6/.agents/kernel/smp.md) reserves about 9 MiB per processor for emulation. Up to 10 CPUs the minimum is 128 MiB. With 11 to 16 CPUs the launcher requires 40 MiB plus 9 MiB per CPU. For example, 12 CPUs need at least 148 MiB and 16 need 184 MiB. These are [boot limits](CONTAINER-PERFORMANCE.md#one-guest-or-two). Leave extra room for programs and large images. The 256 MiB default works for a 16-CPU BusyBox guest.
+- Guest RAM covers all processors. The [pinned kernel](https://github.com/pithings/unkernel/blob/8c60aa6/.agents/kernel/smp.md) reserves about 9 MiB per processor for emulation. Up to 10 CPUs the minimum is 128 MiB. With 11 to 16 CPUs the launcher requires 40 MiB plus 9 MiB per CPU. For example, 12 CPUs need at least 148 MiB and 16 need 184 MiB. These are [boot limits](CONTAINER-PERFORMANCE.md#minimum-guest-memory). Leave extra room for programs and large images. The 256 MiB default works for a 16-CPU BusyBox guest.
 - The single-CPU build supports the JIT, saved translations and snapshots. Leave `LINUX_SAVE`, `LINUX_SNAPSHOT`, `LINUX_CODE`, `LINUX_BOOT_CODE` and `LINUX_LEARN` unset for a multi-CPU console. Use [named volumes](CONTAINERS.md#named-volumes) for persistent container data.
 
 The launcher selects `target/smp/blood-linux` and its boot archive. The console uses `maxcpus=N kw.smp=boot` so all CPUs are available at the first prompt. Leave CPU selection out of a custom `LINUX_CMDLINE`.
@@ -51,7 +57,7 @@ blood-linux run --rm --cpus 2 alpine:3.22 sh -ec '
 '
 ```
 
-The output is `one` followed by `two`. A second `blood-linux run` gets its own files, even when it uses the same image. Use `docker exec` through the [Docker endpoint](CONTAINERS.md#use-the-docker-cli) to reach an existing container.
+The output is `one` followed by `two`. Omit `--cpus 2` to run the same two processes on one CPU. A second `blood-linux run` gets its own files, even when it uses the same image. Use `docker exec` through the [Docker endpoint](CONTAINERS.md#use-the-docker-cli) to reach an existing container.
 
 ## Machine settings
 
