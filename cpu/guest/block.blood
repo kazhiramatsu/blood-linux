@@ -396,9 +396,11 @@ fn in_run(mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> u32 {
 
 /// Goes to the address of the guest in the register `to`, which may be anywhere.
 fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
-    put(mut c, mut b.o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | to << 5 | T1)
-    add(mut c, mut b.o, T1, ST, T1, 5)
-    put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
+    // The table base is aligned to 64 KiB. Inserting the low
+    // address bits at bit 3 selects a 32-byte bucket for each PC.
+    // An unaligned PC can never equal any tag or ARM code pointer.
+    put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | ST << 5 | T1)
+    put(mut c, mut b.o, 0xb3400000 | 61 << 16 | (JUMP_BITS + 1) << 10 | to << 5 | T1)
     jump_at(mut c, mut p, mut b, to, JUMPS % 4096 / 8)
 }
 
@@ -450,12 +452,39 @@ priv fn known_block(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> bool {
     false
 }
 
+/// Resolve a fixed destination on its first jump. The site index fits
+/// in 24 bits. Bit 31 of the index distinguishes a cross-page link.
+const LINK_PENDING: u64 = 0x80000000
+
+priv fn pending_branch(mut c: [u32], mut b: Block, pc: u64) {
+    let site = b.o.at
+    // The request in T1 takes at most three words. Reserve exactly
+    // three so a successful lookup can replace it with a guarded jump.
+    number(mut c, mut b.o, T1, LOOKUP.to_u64() | (site | LINK_PENDING) << 32)
+    if b.o.at < site + 3 { put(mut c, mut b.o, 0xd503201f) }
+    number(mut c, mut b.o, T0, pc)
+    jump(mut c, mut b.o, b.common.leave)
+}
+
+/// Once patched, a miss uses the shared lookup without writing back
+/// to a page of saved code. Only a validated mapping can take the jump.
+fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there: u64, second: u64) -> u64 {
+    let o = Out { at: site }
+    if p[RETIRED_AT + index] == 0 {
+        load(mut c, mut o, T1, (LINKS + index / 64) * 8)
+        put(mut c, mut o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | 2 << 5 | T1)
+        jump(mut c, mut o, there)
+    }
+    number(mut c, mut o, T0, pc)
+    jump(mut c, mut o, second)
+    o.at
+}
+
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
         if known_block(mut c, mut p, mut b, to) { return ENDED }
-        constant(mut c, mut p, mut b, T0, to)
-        go_known(mut c, mut p, mut b, to)
+        pending_branch(mut c, mut b, to)
         return ENDED
     }
     let there = start_of(p, b, to)
@@ -1116,9 +1145,13 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
     // reached by bit tests first, before the memory miss handlers.
     if b.o.at - start + b.parts.to_u64() * 32 >= 8192 {
         for short in [true, false] {
-            for i in 0u32..b.parts {
+            // A cross-page exit can add a jump table miss handler.
+            // Include it even when the exit is in the second pass.
+            let i: u32 = 0
+            while i < b.parts {
                 let from = p[PARTS_AT + i * PART_WORDS + PART_FROM]
                 if (c[from] >> 25 & 63 == 27) == short { finish(mut c, mut p, mut b, i) }
+                i += 1
             }
         }
         return start

@@ -280,6 +280,12 @@ pub struct RunTree {
 pub fn RunTree.root(run: RunTree) -> view Tree { run.files }
 
 pub fn BuildTree.run(move cache: BuildTree, image: Image, dir: str) -> RunTree fails { Error } {
+    let working = cache.working_tree(image)?
+    working.files.prepare(dir)?
+    working
+}
+
+priv fn BuildTree.working_tree(move cache: BuildTree, image: Image) -> RunTree fails { Error } {
     let shared = cache.checked(image)?
     let files = if shared {
         let blobs = std.mem.replace(mut cache.base.layers, [])
@@ -296,19 +302,36 @@ pub fn BuildTree.run(move cache: BuildTree, image: Image, dir: str) -> RunTree f
         }
         tree
     }
-    files.prepare(dir)?
     RunTree { files: move files, cache: move cache, shared }
 }
 
 pub fn RunTree.finish(move run: RunTree, mut saved: BuildTree, move snapshot: Vec<u8>) -> Vec<u8> fails { Error } {
+    let changes = run.files.changes(move snapshot)?
+    saved = run.restore()?
+    changes
+}
+
+priv fn RunTree.restore(move run: RunTree) -> BuildTree fails { Error } {
     let RunTree { files, cache, shared } = move run
-    let changes = files.changes(move snapshot)?
     if shared {
         while files.layers.len() > cache.diffs.len() {
             let _ = files.layers.pop() catch { _ => fail invalid("incomplete build tree") }
         }
         cache.base.layers = move files.layers
     }
-    saved = move cache
-    changes
+    cache
+}
+
+/// Resolve the destination before the source borrows its base layers.
+/// This includes user and group lookups for COPY --chown.
+pub fn BuildTree.copy_between(mut cache: BuildTree, source: Image, dest: Image, spec: CopySpec) -> Vec<u8> fails { Error } {
+    if cache.diffs.len() == dest.layers.len() && source.diffs.len() == source.layers.len() && cache.matches(source) && cache.checked(dest)? {
+        let target = spec.target(cache.base)?
+        let run = std.mem.replace(mut cache, BuildTree {}).working_tree(source)?
+        let changes = spec.write_layer(run.files, target, Ignore {})?
+        cache = run.restore()?
+        return changes
+    }
+    let src = cache.files(source)?
+    cache.copy_to(dest, spec, src, Ignore {})?
 }

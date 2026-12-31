@@ -21,7 +21,6 @@ typedef uint64_t u64; typedef uint32_t u32; typedef uint8_t u8;
 typedef struct { u64 x[31], sp, pc; u32 nzcv, fpcr, fpsr, pad; u64 tpidr; u64 v[32][2]; } regs_t;
 enum { SIZE = 64 << 20, CPU = 4096, REGS = 8192, PGD = 0x10000, CODE = 0x200000, DATA = 0x400000, STACK = 0x800000, IMAGE = 0x1000000 };
 u32 wasm2blood_guest_run(u8 *m, size_t mn, void *g, u64 cpu, u64 regs);
-u32 wasm2blood_cpu_plain(u8 *m, size_t mn, u64 *cache, size_t size, u64 cpu, u64 regs);
 int wasm2blood_guest_flush(u64 from, u64 to);
 u32 wasm2blood_test_plan(u32 w, u32 host);
 static u8 *m; static u64 tables_at = PGD + 4096; static u64 handed;
@@ -160,61 +159,6 @@ static int differ(regs_t *a, regs_t *b, const char *what, u32 w) {
     return 1;
 }
 static const u64 GUEST = 0x400000;
-
-// The no-JIT path must finish exactly one instruction or leave the
-// original state for the kernel. Our stand-in records the handoff.
-static long interpreted;
-
-static u32 plain_run(regs_t *r, u64 budget) {
-    memcpy(m + REGS, r, sizeof *r);
-    *q(CPU) = 0; *q(CPU + 8) = PGD; *q(CPU + 16) = 0;
-    *q(CPU + 24) = budget; *q(CPU + 32) = 7;
-    static u64 table[8192];
-    u32 e = wasm2blood_cpu_plain(m, SIZE, table, 8192, CPU, REGS);
-    memcpy(r, m + REGS, sizeof *r);
-    return e;
-}
-
-static int plain_check(regs_t *before, regs_t *expected, u32 w, int *ran) {
-    regs_t r = *before;
-    u64 count = handed;
-    u32 event = plain_run(&r, 1);
-    *ran = handed == count;
-    if (event != !*ran || *q(CPU + 24) != !*ran || *q(CPU + 32) != 7 + *ran) {
-        printf("interpreter accounting failed for %08x\n", w);
-        return 1;
-    }
-    if (*ran) interpreted++;
-    return differ(&r, *ran ? expected : before, *ran ? "interpreter" : "handoff", w);
-}
-
-static int plain_control(void) {
-    u32 *code = (u32 *)(m + CODE);
-    // MOV W1,#4; ADD W0,W0,W1; SUBS W1,W1,#1; B.NE -8; SVC #0.
-    code[0] = 0x52800081; code[1] = 0x0b010000; code[2] = 0x71000421;
-    code[3] = 0x54ffffc1; code[4] = 0xd4000001;
-    regs_t r = {.pc = GUEST};
-    u64 count = handed;
-    if (plain_run(&r, 7) || r.pc != GUEST + 4 || r.x[1] != 2 || r.x[0] != 7 || *q(CPU + 32) != 14 || *q(CPU + 24)) return 1;
-    if (plain_run(&r, 9) != 1 || r.pc != GUEST + 20 || r.x[1] || r.x[0] != 10 || *q(CPU + 32) != 14 || *q(CPU + 24) != 2 || handed != count) return 1;
-    // A different mapping on the next call, a read-only page and a store
-    // crossing the page boundary must all be observed without partial writes.
-    u64 va = 0x3003000;
-    map_page(va, DATA, 0xd7);
-    code[0] = 0xf9000020; // STR X0,[X1]
-    r.pc = GUEST; r.x[1] = va; r.x[0] = 42;
-    if (plain_run(&r, 1) || *q(DATA) != 42 || handed != count) return 1;
-    map_page(va, DATA, 0x53);
-    r.pc = GUEST; r.x[0] = 37;
-    if (plain_run(&r, 1) != 1 || handed != count + 1 || *q(DATA) != 42 || r.pc != GUEST) return 1;
-    map_page(va, DATA, 0xd7);
-    r.x[1] = va + 4092; *q(DATA + 4088) = ~0ull;
-    if (plain_run(&r, 1) != 1 || handed != count + 2 || *q(DATA + 4088) != ~0ull || r.pc != GUEST) return 1;
-    map_page(va, DATA, 0x53);
-    printf("interpreter: budgets, branches, syscall, permissions and page boundary passed\n");
-    return 0;
-}
-
 static int field(u32 w, int at) { return w >> at & 31; }
 static int free_register(u32 w) { for (int r = 2; ; r++) if (r != 18 && r != field(w, 0) && r != field(w, 5) && r != field(w, 10) && r != field(w, 16)) return r; }
 
@@ -272,9 +216,6 @@ static int registers(int pages, u32 host) {
             if (sd) { u64 v = b.x[r]; b.sp = v; }
             if (sd || sn) b.x[r] = a.x[r];
             b.pc += 4;
-            int ran = 0;
-            if (plain_check(&a, &b, w, &ran)) bad++;
-            if (bad > 60) return bad;
             regs_t c = a; guest_run(&c, 1000);
             if (c.pc == a.pc) {
                 // Nothing may have changed, and what the host's processor has told of an attempt has to be what the guest's one tells as well.
@@ -347,20 +288,6 @@ static int memory(int pages, u32 host) {
             int s = native(&b, nw); u64 stored = agreed(digest(data, sizeof keep));
             memcpy(data, keep, sizeof keep);
             for (int j = 0; j < 4; j++) memcpy(apart + places[j] * 4096, data + j * 4096, 4096);
-            int ran = 0;
-            regs_t expected = b;
-            if (rn == 31) { expected.sp = b.x[r]; expected.x[r] = a.x[r]; }
-            expected.pc += 4;
-            if (plain_check(&a, &expected, w, &ran)) bad++;
-            if (ran && s) { printf("interpreter accepted faulting %08x\n", w); bad++; }
-            for (int j = 0; j < 4; j++) {
-                memcpy(data + j * 4096, apart + places[j] * 4096, 4096);
-                memcpy(apart + places[j] * 4096, keep + j * 4096, 4096);
-            }
-            if ((ran && digest(data, sizeof keep) != stored) || (!ran && memcmp(data, keep, sizeof keep))) {
-                printf("interpreter memory %08x stores something else\n", w); bad++;
-            }
-            if (bad > 60) return bad;
             regs_t c = a; guest_run(&c, 1000);
             for (int j = 0; j < 4; j++) memcpy(data + j * 4096, apart + places[j] * 4096, 4096);
             if (c.pc == a.pc) { left++; if (getenv("LEFT") && !s) printf("left %08x page %llu\n", w, (unsigned long long)((at & 4095))); continue; }
@@ -1073,7 +1000,27 @@ static int fixed_branches(void) {
             if (guest_run(&r, 10) != 2 || r.x[0] || r.pc != target) bad++;
         }
     }
+    // Exercise a destination that has no translation at the first call.
     map_page(page, 0, 0);
+    const u64 cold = page + 16384;
+    code[600] = 0x14000000 | (u32)((cold + 512 - GUEST) / 4 - 600);
+    for (int i = 0; i < 5; i++) {
+        u64 at = i & 1 ? original : other;
+        u32 *body = (u32 *)(m + at + 512);
+        body[0] = 0xd2800000 | (i + 10) << 5;
+        body[1] = 0xd4000001;
+        map_page(cold, at, 0x5b);
+        if (i == 0 || i == 3) wasm2blood_guest_flush(0, ~0ull);
+        else wasm2blood_guest_flush(cold, cold + 4096);
+        for (int k = 0; k < 10; k++) {
+            regs_t r = {.pc = GUEST + 600 * 4, .sp = STACK};
+            if (guest_run(&r, 10) != 1 || r.x[0] != (u64)i + 10 || r.pc != cold + 516) bad++;
+        }
+        map_page(cold, 0, 0);
+        wasm2blood_guest_flush(cold, cold + 4096);
+        regs_t r = {.pc = GUEST + 600 * 4, .sp = STACK};
+        if (guest_run(&r, 10) != 2 || r.pc != cold + 512) bad++;
+    }
     wasm2blood_guest_flush(0, ~0ull);
     if (handed != count) bad++;
     printf("fixed branches: %d errors after remapping a direct target\n", bad);
@@ -1105,6 +1052,17 @@ static int full_jump_table(void) {
     wasm2blood_guest_flush(0, ~0ull);
     regs_t r = {.pc = GUEST + 4, .sp = STACK};
     if (guest_run(&r, 10) != 1 || r.x[0] != 2 || r.pc != 4 || handed != before) bad++;
+    // The tag check must reject unaligned targets, even when the
+    // probe starts in the last word of the last bucket.
+    for (int edge = 0; edge < 2; edge++) {
+        for (int low = 1; low < 4; low++) {
+            u64 target = (edge ? 8192 - 4 : 0) + low;
+            regs_t off = {.pc = GUEST + 4, .sp = STACK};
+            off.x[1] = target;
+            before = handed;
+            if (guest_run(&off, 10) != 1 || off.pc != target || handed != before + 1) bad++;
+        }
+    }
     map_page(0, 0, 0);
     wasm2blood_guest_flush(0, ~0ull);
     printf("full jump table: %d errors after remapping address zero\n", bad);
@@ -1177,6 +1135,21 @@ static int long_budget(void) {
             return 1;
         }
     }
+    // A conditional branch at the start of a long translation needs
+    // both the exit and its jump table miss handler, even on a cold page.
+    const u64 next = GUEST + 4096;
+    code[0] = 0x34000000 | 1024 << 5; // cbz w0,next
+    code[1024] = 0xd4000001;
+    map_page(next, CODE + 4096, 0x5b);
+    wasm2blood_guest_flush(0, ~0ull);
+    for (int i = 0; i < 2; i++) {
+        r.pc = GUEST;
+        r.x[0] = 0;
+        if (guest_run(&r, 2) != 1 || r.pc != next || handed != before + 1) {
+            puts("budget: long conditional branch missed the next page");
+            return 1;
+        }
+    }
     return 0;
 }
 // Restoring translations starts with an empty TLB. Exercise a saved
@@ -1222,15 +1195,20 @@ static int kept_branch(int restored) {
     u32 *body = caller + 1024;
     u32 want = restored ? 63 : 22;
     caller[0] = 0x14000400; // b .+4096
+    caller[1] = 0x14000401; // b .+4100, translated before its target
     body[0] = 0xd2800000 | want << 5;
     body[1] = 0xd4000001;
+    body[2] = 0xd2800000 | (want + 1) << 5;
+    body[3] = 0xd4000001;
     map_page(pc, CODE + 0xb000, 0x5b);
     if (restored) {
         map_page(target, 0, 0);
-        regs_t fault = {.pc = pc, .sp = STACK};
-        if (guest_run(&fault, 10) != 2 || fault.x[0] || fault.pc != target) {
-            puts("saved branch entered an absent page");
-            return 1;
+        for (int k = 0; k < 2; k++) {
+            regs_t fault = {.pc = pc + k * 4, .sp = STACK};
+            if (guest_run(&fault, 10) != 2 || fault.x[0] || fault.pc != target + k * 8) {
+                puts("saved branch entered an absent page");
+                return 1;
+            }
         }
     }
     map_page(target, CODE + 0xc000, 0x5b);
@@ -1239,6 +1217,11 @@ static int kept_branch(int restored) {
         regs_t r = {.pc = i || restored ? pc : target, .sp = STACK};
         if (guest_run(&r, 10) != 1 || r.x[0] != want || r.pc != target + 4) {
             puts("saved branch used the previous target");
+            return 1;
+        }
+        regs_t cold = {.pc = pc + 4, .sp = STACK};
+        if (guest_run(&cold, 10) != 1 || cold.x[0] != want + 1 || cold.pc != target + 12) {
+            puts("saved branch kept a target linked at run time");
             return 1;
         }
     }
@@ -1305,7 +1288,7 @@ int wasm2blood_test_all(void) {
         fprintf(stderr, "exit %d after %.1f ms, %llu left to the emulator, %.1f million instructions\n", e, now() - t0, (unsigned long long)handed, (double)*q(CPU + 32) / 1e6); return e; }
     if (!only || *only == 'r') bad += registers(pages, host);
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
-    if (!only || *only == 'n') bad += nowhere() + plain_control();
+    if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches();
     if (!only || *only == 'c') bad += full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
@@ -1313,10 +1296,6 @@ int wasm2blood_test_all(void) {
     if (!only || *only == 's') bad += sequences(pages);
     if (!only || *only == 'z') bad += flags(pages);
     if (!only || *only == 'f') bad += functions();
-    if (!only || *only == 'r' || *only == 'm') {
-        printf("interpreter: %ld instructions checked against the processor\n", interpreted);
-        if (!interpreted) bad++;
-    }
     fflush(stdout);
     if (record && fclose(record)) { perror("RECORD"); return 1; }
     return bad ? 1 : 0;

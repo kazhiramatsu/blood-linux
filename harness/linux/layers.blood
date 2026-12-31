@@ -135,10 +135,22 @@ priv fn Additions.folder(mut out: Additions, source: Tree, path: str, dest: str,
 }
 
 pub fn CopySpec.layer_from(copy: CopySpec, src: Tree, dest: Tree, ignore: Ignore) -> Vec<u8> fails { Error } {
-    let out = Additions { made: Map.new(), mode: copy.mode }
-    if !copy.owner.is_empty() { out.owner = .Some(dest.identity(copy.owner)?) }
-    let target = relative(copy.destination[1..copy.destination.len()])?
-    let as_dir = copy.directory || dest.is_dir(target)
+    copy.write_layer(src, copy.target(dest)?, ignore)?
+}
+
+struct CopyTarget { owner: Option<Identity>, path: str, as_dir: bool }
+
+fn CopySpec.target(copy: CopySpec, dest: Tree) -> CopyTarget fails { Error } {
+    let owner: Option<Identity> = if copy.owner.is_empty() { .None } else { .Some(dest.identity(copy.owner)?) }
+    let path = relative(copy.destination[1..copy.destination.len()])?
+    let as_dir = copy.directory || dest.is_dir(path)
+    CopyTarget { owner, path, as_dir }
+}
+
+fn CopySpec.write_layer(copy: CopySpec, src: Tree, to: CopyTarget, ignore: Ignore) -> Vec<u8> fails { Error } {
+    let out = Additions { made: Map.new(), mode: copy.mode, owner: to.owner.clone() }
+    let target = to.path
+    let as_dir = to.as_dir
     let selected: Vec<str> = []
     for pattern in copy.sources {
         let before = selected.len()

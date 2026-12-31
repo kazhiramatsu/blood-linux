@@ -349,3 +349,43 @@ test "a RUN on scratch or with an invalid working directory cannot replace a ver
     let refused = try { let _ = cache.run(image, "/etc/old")?; false } catch { _ => true }
     assert refused
 }
+
+test "COPY between stages checks both chains and uses the destination owner and directory" {
+    let base = sample_image()?
+    let users = Tar {}
+    users.file("etc/passwd", std.bytes.of_str("writer:x:17:18::/:/bin/sh\n"), 420)?
+    users.file("etc/group", std.bytes.of_str("staff:x:21:\n"), 420)?
+    base.add_layer(users.finish())?
+    let source = base.clone()
+    let upper = Tar {}
+    upper.file("result", std.bytes.of_str("output"), 420)?
+    upper.file("etc/passwd", std.bytes.of_str("writer:x:31:32::/:/bin/sh\n"), 420)?
+    upper.file("etc/group", std.bytes.of_str("staff:x:35:\n"), 420)?
+    source.add_layer(upper.finish())?
+    let cache = BuildTree {}
+    let before = cache.files(base)?
+    let copy = CopySpec { sources: ["result"], destination: "/etc", owner: "writer:staff" }
+    let changes = cache.copy_between(source, base, copy)?
+    assert changes == copy.layer_from(source.files()?, before, Ignore {})?
+    let result = Tree.unpack(changes)?
+    assert result.text("etc/result") == "output"
+    let file = result.files.get("etc/result")?
+    assert file.uid == 17 && file.gid == 21
+    assert cache.base.image_archive() == before.image_archive()
+    assert cache.files(base)?.image_archive() == before.image_archive()
+
+    let dest = base.clone()
+    dest.layers[0].bytes[0] ^= 1
+    let invalid_dest = try { let _ = cache.copy_between(source, dest, copy)?; false } catch { _ => true }
+    assert invalid_dest
+    for i in 0..source.layers.len() {
+        let damaged = source.clone()
+        damaged.layers[i].bytes[0] ^= 1
+        let current = cache.clone()
+        let rejected = try { let _ = current.copy_between(damaged, base, copy)?; false } catch { _ => true }
+        assert rejected
+    }
+    source.diffs = []
+    let missing = try { let _ = cache.copy_between(source, base, copy)?; false } catch { _ => true }
+    assert missing
+}

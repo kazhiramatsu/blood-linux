@@ -67,7 +67,9 @@ const TLB_ENTRIES: u64 = 4096
 /// another page needs it. So two pages in use never drive each other out.
 const TLB_SECOND: u64 = 2048
 /// Pairs: an address of the guest, and the code of the host for it. Each address has two places, next to each other.
-const JUMPS: u32 = 163840
+/// ARM inserts the bucket offset into bits 3..15 of this 64 KiB boundary.
+/// The word just past the table stays unused for an unaligned last PC.
+const JUMPS: u32 = 196608
 const JUMP_BITS: u32 = 11
 const JUMP_ENTRIES: u64 = 1 << JUMP_BITS.to_u64()
 /// How often each slot was wrong. At the limit the access is translated so that it does without.

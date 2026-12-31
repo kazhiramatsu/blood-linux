@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: c84e84e988e206ff07c4e7c0c95207d6171d685e
+          BASELINE: 757d12ad4eb7b6eec39b079a4d7c83ed80fd2045
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -109,30 +109,18 @@ jobs:
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
-      - name: Count instructions and calls in the independent CPU interpreter
-        run: |
-          lib=target/machine/libguest.a
-          test -s "$lib"
-          nm -S --size-sort "$lib" 2>/dev/null | grep -E 'plain|integer_op|address_in|logical_number|read_integer|write_integer|arith|shifted_integer|operand|holds|\$\$word\$' | cut -c1-120 | head -32 || true
-          objdump -dr --no-show-raw-insn "$lib" > "$RUNNER_TEMP/interpreter.asm"
-          awk '/^[0-9a-f]+ <.*>:/ { active=($0 ~ /guest_guest[.]plain[$]/) }
-            active && $1 ~ /^[0-9a-f]+:$/ {
-              if ($2 ~ /^R_AARCH64_.*(CALL|JUMP)/) calls[$3]++
-              else if ($2 !~ /R_AARCH64/) { words[$2]++; count++ }
-            }
-            END{print "plain instructions " count; for (x in words) print "plain-op " words[x],x; for(x in calls) print "plain-call " calls[x],x}' "$RUNNER_TEMP/interpreter.asm" | sort -k2,2rn |cut -c1-105 |head -60 || true
       - name: Check the interpreter against the processor
         run: |
           result=0
           ./harness.sh processor > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
-          grep -aE '^(interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
+          grep -aE '^(fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
           exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: interpreter
+          SUITE: jit snapshots
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in interpreter; do
+          for SUITE in jit snapshots; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
