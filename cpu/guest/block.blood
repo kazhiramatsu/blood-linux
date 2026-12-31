@@ -30,8 +30,6 @@ const X86_LINKS: u32 = JUMPS / 8 + 4 * JUMP_ENTRIES.to_u32()
 /// page number plus one. Zero denotes an unassigned pair of slots.
 const FIXED_AT: u32 = RETIRED_AT + PAGES_MAX
 const FIXED_PAGES: u32 = 64
-const X86_FIXED_PAGES: u32 = 16
-const X86_FIXED: u32 = X86_LINKS + LINK_WORDS
 const FIXED: u32 = SLOTS / 8 + DIRECT_WORDS
 const LINKS: u32 = FIXED + FIXED_PAGES * 2
 const FIRST_POINTER: u32 = DIRECT_WORDS + FIXED_PAGES * 2 + LINK_WORDS
@@ -679,29 +677,16 @@ fn copy(mut c: [u32], mut p: [u32], mut b: Block, w: u32, how: u32) -> u32 {
 /// Each guest page keeps its slot for the life of the code. A
 /// collision uses a normal dynamically checked access. Only the
 /// virtual page assignment can be kept with the code.
-fn fixed_key(mut p: [u32], addr: u64, size: u32, writes: bool, count: u32 = FIXED_PAGES) -> Option<u32> {
-    if addr >> 48 != 0 || addr & (size - 1).to_u64() != 0 { return .None }
+priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, form: u32, rt: u32, size: u32, writes: bool) -> bool {
+    if addr >> 48 != 0 || addr & (size - 1).to_u64() != 0 { return false }
     let page = addr >> 12
-    let key = ((page ^ page >> 7 ^ page >> 14) & (count - 1).to_u64()).to_u32()
+    let key = ((page ^ page >> 7 ^ page >> 14) & (FIXED_PAGES - 1).to_u64()).to_u32()
     let at = FIXED_AT + key * 2
     let old = p[at].to_u64() | p[at + 1].to_u64() << 32
-    if old != 0 && old != page + 1 { return .None }
+    if old != 0 && old != page + 1 { return false }
     p[at] = (page + 1).to_u32()
     p[at + 1] = ((page + 1) >> 32).to_u32()
-    .Some(key * 2 + (if writes { 1u32 } else { 0 }))
-}
-
-/// Guest page base for a fixed read or write slot, relative to its table.
-fn fixed_base(p: [u32], key: u32) -> u64 {
-    let pair = FIXED_AT + (key & ~1u32)
-    ((p[pair].to_u64() | p[pair + 1].to_u64() << 32) - 1) << 12
-}
-
-priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, form: u32, rt: u32, size: u32, writes: bool) -> bool {
-    let slot = match fixed_key(mut p, addr, size, writes) {
-        .None => return false
-        .Some(key) => FIXED + key
-    }
+    let slot = FIXED + key * 2 + (if writes { 1u32 } else { 0 })
     load(mut c, mut b.o, T2, slot * 8)
     put(mut c, mut b.o, 0xb4000000 | T2)
     let offset = (addr & 4095).to_u32()
@@ -1277,7 +1262,8 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
             if fixed {
                 // Reconstruct the address from the code's fixed page key
                 // and the byte offset saved in place of a register.
-                let base = fixed_base(p, slot - FIXED)
+                let pair = FIXED_AT + ((slot - FIXED) & ~1u32)
+                let base = ((p[pair].to_u64() | p[pair + 1].to_u64() << 32) - 1) << 12
                 number(mut c, mut b.o, T0, base + va.to_u64())
                 va = T0
             }

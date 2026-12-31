@@ -483,20 +483,6 @@ priv fn extended(mut c: [u32], mut b: guest.Block, rm: u32, option: u32, wide: b
     T1
 }
 
-/// Resolve an aligned fixed address to an x86 memory operand.
-priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: guest.Block, addr: u64, size: u32, writes: bool) -> Option<Rm> {
-    if guest.fixed_key(mut p, addr, size, writes, guest.X86_FIXED_PAGES) is .Some(key) {
-        let slot = guest.X86_FIXED + key
-        let offset = (addr & 4095).to_i64()
-        load(mut c, mut b.o, T2, slot * 8)
-        ins(mut c, mut b.o, TEST, true, T2, reg(T2))
-        let _miss = jump_if(mut c, mut b.o, ZERO, 0)
-        part(mut p, mut b, if writes { guest.MISS_WRITE } else { guest.MISS_READ }, b.pc, b.done, T0, offset, size | slot << 16)
-        return .Some(near(T2, offset))
-    }
-    .None
-}
-
 /// Loads and stores.
 fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
     let a = guest.access_of(w)
@@ -509,9 +495,6 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
         let goes_on = b.pc <= b.run_last && b.run_last != 0
         if goes_on && b.run_index == 0 && b.run_base == rn || !goes_on && begin_run(m, page, mut c, mut p, mut b, w, a) {
             place = near(RUN, b.run_moved + a.offset() - b.run_low)
-        } else if b.done != 0 && rn != 31 && b.known_until == b.pc && b.known_register == rn && b.known >> 48 == 0 &&
-            fixed_page(mut c, mut p, mut b, (b.known.to_i64() + a.offset()).to_u64(), a.bytes(), a.writes) is .Some(fixed) {
-            place = fixed
         } else {
             let from = base(mut c, mut b, rn, T0)
             // A split address survives both transfers when the first
@@ -543,16 +526,10 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
         let opc = w >> 30
         if opc == 3 { return if fp { guest.NOT_DONE } else { guest.ON } }
         if fp { need_vectors(mut c, mut p, mut b) }
-        let addr = away(w, b.pc)
+        number(mut c, mut b.o, T0, away(w, b.pc))
         let scale: u32 = if fp { opc + 2 } else if opc == 1 { 3 } else { 2 }
-        let place = match fixed_page(mut c, mut p, mut b, addr, 1u32 << scale, false) {
-            .Some(fixed) => fixed
-            .None => {
-                number(mut c, mut b.o, T0, addr)
-                check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, false, true)
-                sum(T2, T0, 0, 0)
-            }
-        }
+        check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, false, true)
+        let place = sum(T2, T0, 0, 0)
         if fp { transfer_vector(mut c, mut b, scale, false, rt, place) } else { transfer(mut c, mut b, scale, if opc == 2 { 2 } else { 1 }, rt, place) }
         return guest.ON
     }
@@ -854,10 +831,7 @@ fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u
     if guest.bits(w, 24, 5) == 16 {
         let n = guest.signed(w, 5, 19) * 4 + guest.bits(w, 29, 2).to_i64()
         let to = if w >> 31 == 1 { (b.pc & ~4095u64).to_i64() + (n << 12) } else { b.pc.to_i64() + n }
-        b.known = to.to_u64()
-        b.known_register = guest.bits(w, 0, 5)
-        b.known_until = b.pc + 4
-        set(mut c, mut b, b.known_register, b.known)
+        set(mut c, mut b, guest.bits(w, 0, 5), to.to_u64())
         return guest.ON
     }
     if guest.plan(w, b.host) == 0 { return guest.NOT_DONE }
@@ -965,25 +939,11 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
             let register = p[at + guest.PART_REGISTER]
             let offset = (register.to_i32() >> 8).to_i64()
             let va = register & 255
-            let slot = p[at + guest.PART_SIZE] >> 16
-            if slot >= guest.X86_FIXED {
-                let addr = guest.fixed_base(p, slot - guest.X86_FIXED) + offset.to_u64()
-                number(mut c, mut b.o, T0, addr)
-                let half: u32 = if why == guest.MISS_WRITE { 16 } else { 0 }
-                place(mut c, mut b.o, T1, T0)
-                copy_to(mut c, mut b.o, T2, T0)
-                with_number(mut c, mut b.o, AND, true, reg(T2), -4096)
-                ins(mut c, mut b.o, CMP, true, T2, state_by(T1, 0, guest.TLB + half))
-                let miss = jump_if(mut c, mut b.o, NOT_ZERO, 0)
-                ins(mut c, mut b.o, ADD, true, T2, state_by(T1, 0, guest.TLB + half + 8))
-                store(mut c, mut b.o, T2, slot * 8)
-                let _again = jump(mut c, mut b.o, back)
-                aim(mut c, miss, b.o.at)
-                slot = 0
-            } else if offset != 0 {
+            if offset != 0 {
                 ins(mut c, mut b.o, LEA, true, T0, near(va, offset))
                 va = T0
             }
+            let slot = p[at + guest.PART_SIZE] >> 16
             if slot == guest.STACK_PAIR / 8 {
                 let half: u32 = if why == guest.MISS_WRITE { 16 } else { 0 }
                 place(mut c, mut b.o, T1, va)

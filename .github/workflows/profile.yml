@@ -28,7 +28,6 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   profile:
@@ -74,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 2420d0d3c3d20b5e8b6975f2004d468f403c44f1
+          BASELINE: 5eed35846366ca86ea43846073a27eebad068695
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -110,24 +109,12 @@ jobs:
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
-      - uses: actions/download-artifact@v8
-        with:
-          name: notes
-          path: ${{ runner.temp }}/notes
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: 52874820332
-      - name: Replay the matching synthetic ARM processor cases
-        run: |
-          result=0
-          ./harness.sh processor --notes "$RUNNER_TEMP/notes" > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
-          grep -aE '^(high calls|PC-relative memory|fixed branches|full jump table|saved branch|instructions on registers:|loads and stores:|[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-175 || true
-          exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: jit boots snapshots
+          SUITE: boots
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in jit boots snapshots; do
+          for SUITE in boots; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
