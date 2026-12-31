@@ -1097,7 +1097,12 @@ static int indirect_targets(void) {
         for (int i = 0; i < 2; i++) {
             regs_t r = {.pc = pc + i*4, .sp = STACK};
             r.x[i ? 30 : 17] = pc + 4097;
-            if (guest_run(&r, 10) != 5 || r.x[0] || r.pc != pc + 4097) bad++;
+            // An unaligned target must reach the single-step emulator.
+            u64 before = handed;
+            program = moving = 1;
+            u32 event = guest_run(&r, 10);
+            program = moving = 0;
+            if (event != 5 || handed != before + 1 || r.x[0] || r.pc != pc + 4097) bad++;
         }
     }
     map_page(pc + 4096, 0, 0);
