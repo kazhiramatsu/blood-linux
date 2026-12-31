@@ -32,7 +32,6 @@ enum { GUARDS_AT = 303104, STARTS_AT = 327680 }; // Of the tables, as in block.b
 void wasm2blood_cpu_slots(uint64_t *s, size_t sn, uint64_t count);
 void wasm2blood_cpu_empty(uint64_t *s, size_t sn);
 void wasm2blood_cpu_begin(uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn);
-uint32_t wasm2blood_cpu_plain(uint8_t *m, size_t mn, uint64_t cpu, uint64_t regs);
 uint32_t wasm2blood_cpu_run(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn, uint8_t *k, size_t kn, uint64_t cpu, uint64_t regs);
 uint32_t wasm2blood_kw_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs);
 
@@ -273,13 +272,6 @@ static uint64_t features(void) {
 static uint64_t features(void) { return 0; }
 #endif
 
-
-static unsigned long long total, bins[66], borrowed;
-void wasm2blood_cpu_sample(unsigned group) { bins[group]++; if (group >= 32 && group < 64) bins[64]++; }
-static void plain_end(void) {
-    fprintf(stdout, "\nplaincount guest=%llu kernel=%llu supported=%llu svc=%llu\n", total, borrowed, bins[64], bins[65]);
-    for (int i=0; i<64; i++) if (bins[i] >= 1000) fprintf(stdout, "plaincount group=%d count=%llu\n", i, bins[i]);
-}
 /// Before the first program runs, in the memory `m`.
 void wasm2blood_guest_begin(uint8_t *m) {
     if (ready) return;
@@ -291,7 +283,7 @@ void wasm2blood_guest_begin(uint8_t *m) {
     }
     ready = -1;
 #if defined(__aarch64__) || defined(__x86_64__)
-    if (wanted && *wanted == '0') { ready = -2; atexit(plain_end); return; }
+    if (wanted && *wanted == '0') return;
     if (!features()) return;
     void *at[4];
     uint64_t size[4];
@@ -356,7 +348,6 @@ uint32_t wasm2blood_cpu_interpret(uint8_t *m, size_t mn, uint64_t cpu, uint64_t 
     uint64_t pc = *(uint64_t *)(m + regs + 256);
     uint64_t budget = *(uint64_t *)(m + cpu + 24);
     uint32_t event = wasm2blood_kw_run(m, mn, globals, cpu, regs);
-    if (ready == -2) borrowed += budget - *(uint64_t *)(m + cpu + 24);
     if (counting) count_handed((uint32_t)state[COUNTS + 10], budget, event);
     note(1ull << 63 | event, pc, *(uint64_t *)(m + regs + 256));
     return event;
@@ -429,10 +420,6 @@ static uint64_t digest(const uint8_t *r) {
 }
 
 static uint32_t run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
-    if (ready == -2) {
-        globals = g;
-        uint64_t before = *(uint64_t *)(m + cpu + 32); uint32_t result = wasm2blood_cpu_plain(m, mn, cpu, regs); total += *(uint64_t *)(m+cpu+32) - before; return result;
-    }
     if (ready < 0) return wasm2blood_kw_run(m, mn, g, cpu, regs);
     globals = g; memory = m; memory_size = mn;
     return wasm2blood_cpu_run(m, mn, state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS, copies, PAGES * 4096ul, cpu, regs);

@@ -576,12 +576,11 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool, memory
         let expected = ""
         let script = "\nfor r in $runs; do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $(cksum < /tmp/out)\"; done\n$POWER_OFF"
         if memory { script = "\n${workload_script(body, required)}$POWER_OFF" }
-        let trials = if memory { 15u64 } else { 1 }
+        let trials = if memory { 15u64 } else { 7 }
         for i in 0..trials {
             for k in 0..machines.len() {
                 let j = (i + k) % machines.len()
                 let u = measure(machines[j], script)?
-                for l in u.out.lines() { if l.starts_with("plaincount ") { say("container: $name $l") } }
                 let best = u.ms
                 for (time, sum) in u.work_rounds(name, required)? {
                     if expected.is_empty() { expected = sum.clone() }

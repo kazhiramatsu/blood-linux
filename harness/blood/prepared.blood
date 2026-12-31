@@ -553,14 +553,27 @@ test "only verified prepared files from the requested image can be reused" {
 /// that cannot be created, and a full disk use the normal launch path.
 fn Store.import_images(s: Store, raw: [u8]) -> Vec<linux.Image> needs { Machine, std.os.Libc } fails { Failure } {
     let (images, tree) = linux.load_with_files(raw) catch { e => fail runtime_error(e) }
-    for image in images { s.put(image)? }
     if tree is .Some(files) {
         let image = images[0]
         let dir = if image.spec.workdir.is_empty() { "/" } else { image.spec.workdir.clone() }
-        files.prepare(dir) catch { _ => return images }
-        let p = prepared(files)
+        files.prepare(dir) catch { _ => { s.put(image)?; return images } }
+        // Build the private archive while installing the verified blobs.
+        // Only a successful store write may publish the derived cache.
+        let error: Option<Failure> = .None
+        let bytes = scope(max_concurrency = 2) {
+            let archive = fork { files.image_archive() }
+            s.put(image) catch { e => error = .Some(e) }
+            std.tasks.Task.join_ok(move archive)
+        }
+        if error is .Some(e) { fail e }
+        let p = Prepared {
+            bytes: std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(move bytes))
+            expanded: files.bytes, accounts: files.accounts()
+        }
         defer Prepared.close(move p)
         s.remember(image, mut p) catch { _ => () }
+    } else {
+        for image in images { s.put(image)? }
     }
     images
 }
