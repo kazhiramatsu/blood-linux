@@ -261,10 +261,10 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
         // collision may clear other entries too. A clear bucket proves
         // no mapping for this single page can remain in either cache.
         let one = count == 1 && s[CHANGES + 1] > s[CHANGES] && (s[CHANGES + 1] - 1) >> 12 == s[CHANGES] >> 12
-        if !one || s[COPIED.to_u64() + (~(s[CHANGES] >> 12) & 15)] != 0 {
+        if !one || s[MAPPED_BUCKETS.to_u64() + (~(s[CHANGES] >> 12) & 15)] != 0 {
             let start = (SLOTS / 8).to_u64()
             std.slice.fill(mut s[start..LINKS.to_u64()], 0u64)
-            std.slice.fill(mut s[COPIED..COPIED + 16], 0u64)
+            std.slice.fill(mut s[MAPPED_BUCKETS..MAPPED_BUCKETS + 16], 0u64)
         }
     }
     // A remap or permission change can affect either stack mapping.

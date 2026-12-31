@@ -35,7 +35,7 @@ const LINKS: u32 = FIXED + FIXED_PAGES * 2
 /// One nonzero word per low nibble of an inverted guest page number.
 /// Keep it in the free space between the metadata and the TLB so an
 /// ARM store can reach each bucket using a scaled displacement.
-const COPIED: u32 = 4080
+const MAPPED_BUCKETS: u32 = 4080
 const FIRST_POINTER: u32 = DIRECT_WORDS + FIXED_PAGES * 2 + LINK_WORDS
 /// For each page and each of its instructions, where its code starts. The last part, as only as much of it is used as there are pages.
 const STARTS_AT: u32 = 327680
@@ -1294,7 +1294,7 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                     store(mut c, mut b.o, T2, slot * 8)
                     let pair = FIXED_AT + ((slot - FIXED) & ~1u32)
                     let bucket = (16 - (p[pair] & 15)) & 15
-                    store(mut c, mut b.o, ST, (COPIED + bucket) * 8)
+                    store(mut c, mut b.o, ST, (MAPPED_BUCKETS + bucket) * 8)
                 } else if direct {
                     put(mut c, mut b.o, 0xaa6003e0 | va << 16 | 12 << 10 | T1)
                     store(mut c, mut b.o, T1, slot * 8)
@@ -1302,7 +1302,7 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                     // Record the same inverted page tag the byte slot holds.
                     low_bits(mut c, mut b.o, T1, T1, 4)
                     add(mut c, mut b.o, T1, ST, T1, 3)
-                    put(mut c, mut b.o, 0xf9000000 | COPIED << 10 | T1 << 5 | ST)
+                    put(mut c, mut b.o, 0xf9000000 | MAPPED_BUCKETS << 10 | T1 << 5 | ST)
                 } else {
                     put(mut c, mut b.o, 0xd34cfc00 | va << 5 | T1)
                     put(mut c, mut b.o, 0xa9000000 | (STACK_PAIR / 8 + half * 2) << 15 | T2 << 10 | ST << 5 | T1)
