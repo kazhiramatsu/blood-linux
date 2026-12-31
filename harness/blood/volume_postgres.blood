@@ -14,6 +14,7 @@ priv fn Database.check_row(db: Database, id: str, expected: str) needs { Machine
 priv fn Database.start_volume(db: Database, volume: str, phase: str) needs { Machine } fails { Failure } {
     let times = PgTimes {}
     db.start("blood-pg:16", mut times, volume)?
+    if !std.os.linux() { return }
     say("volumes: PostgreSQL $phase mounted ${fixed(times.mounted[0], 1)} ms, TCP ready ${fixed(times.ready[0], 1)} ms, first SQL ${fixed(times.sql[0], 1)} ms")
 }
 
@@ -26,7 +27,9 @@ priv fn Database.finish_volume(db: Database) needs { Machine } fails { Failure }
 }
 
 priv fn clone_database(cli: Program, destination: str) needs { Machine } fails { Failure } {
-    let use = measure(cli.clone().with(["volume", "clone", "pg-base", destination.clone()]), "")?
+    let clone = cli.clone().with(["volume", "clone", "pg-base", destination.clone()])
+    if !std.os.linux() { return volume_check(clone, "clone $destination", destination)? }
+    let use = measure(clone, "")?
     if use.out.trim() != destination { fail bad("unexpected clone result") }
     let instructions = if use.minstr is .Some(n) { "${fixed(n, 3)} M instructions" } else { "counters unavailable" }
     say("volumes: clone $destination ${fixed(use.ms, 2)} ms, $instructions")
@@ -101,6 +104,8 @@ fn Tools.postgres_volumes(t: Tools, dir: str, store: Store, cli: Program, pairs:
     b.finish_volume()?
 
     original_database(cli, seed, id)?
+    for disk in ["pg-base", "pg-left", "pg-right"] { store.check_ext4(disk)? }
+    say("volumes: PASS read-only ext4 checks for the original database and both clones")
     if pairs != 0 { volume_pairs(cli, seed, id, pairs)? }
     volume_check(cli.clone().with(["volume", "rm", "pg-left", "pg-right", "pg-base"]), "remove PostgreSQL volumes", "pg-left\npg-right\npg-base")?
     volume_check(cli.clone().with(["volume", "ls", "-q"]), "no failed clone or dangling volume")?

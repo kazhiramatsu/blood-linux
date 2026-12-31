@@ -18,10 +18,10 @@ runs:
           .tools/bin
           .tools/unkernel
         key: tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'harness/blood/tools.blood') }}
-    - name: Linker
+    - name: Linker and filesystem tools
       if: runner.os == 'Linux'
       shell: bash
-      run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends clang lld cpio
+      run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends clang lld cpio e2fsprogs
     - name: Pinned tools
       shell: bash
       run: ./harness.sh setup

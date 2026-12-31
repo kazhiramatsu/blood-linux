@@ -40,7 +40,21 @@ priv fn foreground_volume_test(cli: Program, guest: Program) needs { Machine } f
     say("volumes: PASS foreground locks, interrupt forwarding and final write")
 }
 
-priv fn direct_volume_tests(cli: Program) needs { Machine } fails { Failure } {
+/// Only check disks from this suite's private store. Require a clean
+/// filesystem without repairing it or allowing a journal replay.
+fn Store.check_ext4(s: Store, name: str) needs { Machine, std.os.Libc } fails { Failure } {
+    let lock = s.volume_lock()?
+    defer std.os.close_quiet(move lock)
+    let file = s.open_volume(s.required_volume(name)?, .Idle)?
+    defer std.os.close_quiet(move file)
+    let check = program(ext4_tool("e2fsck"), ["-f", "-n", "${s.volume_dir(name)}/disk"]).set("LC_ALL", "C")
+    let done = finish(check)?
+    if !done.ok || done.out.contains("journal recovery") || done.err.contains("journal recovery") {
+        fail bad("volume $name failed the read-only ext4 check")
+    }
+}
+
+priv fn direct_volume_tests(cli: Program, store: Store) needs { Machine, std.os.Libc } fails { Failure } {
     volume_check(cli.clone().with(["volume", "create", "--size", "64m", "base"]), "create", "base")?
     let guest = cli.clone().with(["run", "--rm", "--pull", "never", "-u", "0:0", "--timeout-ms", "10000"])
     volume_check(guest.clone().with(["-v", "base:/etc", "-v", "empty:/two words:ro", "blood-test",
@@ -59,9 +73,11 @@ priv fn direct_volume_tests(cli: Program) needs { Machine } fails { Failure } {
     let failure = finish(guest.clone().with(["-v", "child:/db", "blood-test", "echo saved >/db/status; exit 23"]))?
     if failure.code != .Some(23) { fail bad("unmount changed the program exit status") }
     volume_check(guest.clone().with(["-v", "child:/db:ro", "blood-test", "cat /db/status"]), "committed data on nonzero exit", "saved")?
+    store.check_ext4("child")?
+    store.check_ext4("empty")?
     volume_check(cli.clone().with(["volume", "rm", "child", "empty"]), "cleanup", "child\nempty")?
     volume_check(cli.clone().with(["volume", "ls", "-q"]), "empty index")?
-    say("volumes: PASS independent clone, multiple disks, symlink refusal and cleanup")
+    say("volumes: PASS independent clone, multiple disks, symlink refusal, ext4 integrity and cleanup")
 }
 
 /// Use the installed docker CLI against a private socket, including after
@@ -117,7 +133,7 @@ fn Tools.volume_tests(t: Tools, suite: VolumeSuite) needs { Machine, std.os.Libc
     let store = Store { root: "$dir/store: with spaces" }
     store.put(t.test_image()?)?
     let cli = t.other([])?.set("BLOOD_IMAGE_STORE", store.root)
-    direct_volume_tests(cli)?
+    direct_volume_tests(cli, store)?
     if suite != .Direct { t.socket_volume_tests(dir, store, cli)? }
     if suite is .Postgres(pairs) { t.postgres_volumes(dir, store, cli, pairs)? }
 }

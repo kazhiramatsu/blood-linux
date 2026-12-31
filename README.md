@@ -191,7 +191,7 @@ A machine restored from a snapshot should answer within 2.5 times the native Bus
 
 The harness is written in Blood, like most of blood-linux. `harness.sh` downloads the pinned compiler, builds the harness with it, and runs it.
 
-GitHub Actions runs CI, including kernel builds, repeated boots, Docker tests, PostgreSQL and performance measurements. The PostgreSQL check needs `psql` and `pg_isready` on the runner. The volume suite also uses `mke2fs` and, on Linux, the Docker client against a private blood-linux socket.
+GitHub Actions runs CI, including kernel builds, repeated boots, Docker tests, PostgreSQL and performance measurements. The PostgreSQL check needs `psql` and `pg_isready` on the runner. The volume suite uses `mke2fs`, `e2fsck` and the Docker client against a private blood-linux socket on all three hosts.
 
 For the six workload memory comparisons, GitHub Actions runs nine fresh processes each for blood-linux and unkernel with translation. Each process runs the same three rounds. The memory ratio uses the median of each engine's peak RSS. Only the first process supplies time and instruction counts. Additional pairs alternate engine order and check every checksum. See `run.ENGINE.WORKLOAD.peak_mb.sample.0` through `.8` in [results.tsv](../kpi/results.tsv) for individual peaks. Earlier rows in the history used one process per workload.
 

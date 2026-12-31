@@ -3,25 +3,28 @@ description: Check ext4 persistence and clone isolation in fresh Linux machines
 runs:
   using: composite
   steps:
-    - name: Filesystem tools
+    - name: macOS filesystem tools and clients
+      if: runner.os == 'macOS'
       shell: bash
       env:
         HOMEBREW_NO_AUTO_UPDATE: "1"
       run: |
-        if [[ "$RUNNER_OS" == macOS ]]; then
-          test -x /opt/homebrew/opt/e2fsprogs/sbin/mke2fs || brew install e2fsprogs
-        else
-          test -x /usr/sbin/mke2fs || sudo apt-get install -y --no-install-recommends e2fsprogs
-        fi
+        brew install --formula e2fsprogs libpq docker
+        echo "$(brew --prefix libpq)/bin" >> "$GITHUB_PATH"
+        echo "$(brew --prefix docker)/bin" >> "$GITHUB_PATH"
     - name: Persistent volumes and independent clones
       shell: bash
       run: |
-        args=()
-        if [[ "$RUNNER_OS" == Linux ]]; then args+=(--postgres --repeat 5); fi
+        args=(--postgres)
+        report='^volumes: PASS'
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          args+=(--repeat 5)
+          report='^volumes:'
+        fi
         log="$RUNNER_TEMP/volumes.log"
         result=0
         ./harness.sh volume-tests "${args[@]}" > "$log" 2>&1 || result=$?
-        grep -aE '^volumes:' "$log" | cut -c1-180 | tee -a "$GITHUB_STEP_SUMMARY" || true
+        grep -aE "$report" "$log" | cut -c1-180 | tee -a "$GITHUB_STEP_SUMMARY" || true
         if [[ "$result" != 0 ]]; then
           grep -aE '^(error|failed):' "$log" | cut -c1-160 | head || true
           exit "$result"

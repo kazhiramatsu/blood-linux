@@ -115,11 +115,12 @@ fn Store.open_volume(s: Store, v: Volume, access: VolumeAccess) -> std.os.Fd nee
 }
 
 /// e2fsprogs formats an ordinary file. Only the guest mounts it.
-priv fn ext4_tool() -> str needs { Machine } {
-    for path in ["/usr/sbin/mke2fs", "/sbin/mke2fs", "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs", "/usr/local/opt/e2fsprogs/sbin/mke2fs"] {
-        if exists(path) { return path.clone() }
+fn ext4_tool(name: str) -> str needs { Machine } {
+    for dir in ["/usr/sbin", "/sbin", "/opt/homebrew/opt/e2fsprogs/sbin", "/usr/local/opt/e2fsprogs/sbin"] {
+        let path = "$dir/$name"
+        if exists(path) { return path }
     }
-    "mke2fs"
+    name.clone()
 }
 
 priv fn make_volume_disk(dir: str, size: u64) needs { Machine, std.os.Libc } fails { Failure } {
@@ -131,7 +132,7 @@ priv fn make_volume_disk(dir: str, size: u64) needs { Machine, std.os.Libc } fai
     // writer. PostgreSQL requires PGDATA to be free of lost+found.
     let seed = "$dir/seed"
     make_dir("$seed/empty")?
-    let p = program(ext4_tool(), ["-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0", "-d", seed.clone(), path.clone()])
+    let p = program(ext4_tool("mke2fs"), ["-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0", "-d", seed.clone(), path.clone()])
     let made = finish(p) catch { _ => fail bad("volume creation needs mke2fs from e2fsprogs") }
     if !made.ok { fail bad("formatting the ext4 volume failed: ${made.err.trim()}") }
     remove(seed)?
