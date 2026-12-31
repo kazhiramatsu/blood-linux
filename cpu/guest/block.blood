@@ -29,7 +29,7 @@ const X86_LINKS: u32 = JUMPS / 8 + 4 * JUMP_ENTRIES.to_u32()
 /// Fixed access keys stay in the saved tables. Each key holds a guest
 /// page number plus one. Zero denotes an unassigned pair of slots.
 const FIXED_AT: u32 = RETIRED_AT + PAGES_MAX
-const FIXED_PAGES: u32 = 256
+const FIXED_PAGES: u32 = 64
 const FIXED: u32 = SLOTS / 8 + DIRECT_WORDS
 const LINKS: u32 = FIXED + FIXED_PAGES * 2
 const FIRST_POINTER: u32 = DIRECT_WORDS + FIXED_PAGES * 2 + LINK_WORDS
@@ -986,6 +986,28 @@ fn modify(mut c: [u32], mut p: [u32], mut b: Block, w: u32, scale: u32, swaps: b
     ON
 }
 
+/// In a linkage stub x17 receives the destination, x16 is advanced,
+/// and BR x17 follows. Keep the destination in T0 across the ADD
+/// and store both results together. Only replace straight-line spills
+/// within this block, after any memory check and the load itself.
+priv fn linkage(mut c: [u32], mut b: Block) -> bool {
+    if b.done < 2 || held(16) || held(17) { return false }
+    let at = b.o.at
+    let op = c[at - 2]
+    if c[at - 1] != 0xf9000000 | 16 << 10 | ST << 5 | T2 ||
+        op & ~0x7ffc00u32 != 0x91000000 | T0 << 5 | T2 ||
+        c[at - 3] != 0xf9400000 | 16 << 10 | ST << 5 | T0 ||
+        c[at - 4] & ~31u32 != 0xf9000000 | 17 << 10 | ST << 5 { return false }
+    let dest = c[at - 4] & 31
+    if dest != T0 && dest != T1 && dest != T2 { return false }
+    b.o.at -= 4
+    if dest != T0 { copy_to(mut c, mut b.o, T0, dest) }
+    load(mut c, mut b.o, T1, 16 * 8)
+    put(mut c, mut b.o, op & ~(31u32 << 5) | T1 << 5)
+    put(mut c, mut b.o, 0xa9000000 | 16 << 15 | T0 << 10 | ST << 5 | T2)
+    true
+}
+
 /// Branches, and what else is in their part of the instructions.
 fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let top = w >> 24
@@ -1019,7 +1041,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
         return go(mut c, mut p, mut b, next)
     }
     if w & 0xff9ffc1f == 0xd61f0000 && bits(w, 21, 2) != 3 {
-        let from = value(mut c, mut b.o, bits(w, 5, 5), T0)
+        let from = if w == 0xd61f0220 && linkage(mut c, mut b) { T0 } else { value(mut c, mut b.o, bits(w, 5, 5), T0) }
         let calls = bits(w, 21, 2) == 1
         // xzr is no address to compare with, and x30 changes before the jump.
         if from == 31 || from == 30 && calls {

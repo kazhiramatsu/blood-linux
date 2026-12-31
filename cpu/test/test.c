@@ -1068,6 +1068,45 @@ static int high_calls(void) {
     return bad;
 }
 
+// A linkage stub advances x16 after loading x17. The target and
+// register state have to agree at every entry and after a remap.
+static int linkage(void) {
+    const u64 pc = GUEST + 0x55000, mem = CODE + 0x55000;
+    u32 *code = (u32 *)(m + mem);
+    code[0] = 0xb0000010; // adrp x16, .+4096
+    code[1] = 0xf9400a11; // ldr x17, [x16, #16]
+    code[2] = 0x91004210; // add x16, x16, #16
+    code[3] = 0xd61f0220; // br x17
+    code[4] = code[6] = 0xd4000001;
+    map_page(pc, mem, 0x5b);
+    map_page(pc + 4096, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    regs_t fault = {.pc = pc, .sp = STACK};
+    fault.x[17] = 99;
+    int bad = guest_run(&fault, 10) != 2 || fault.pc != pc + 4 ||
+        fault.x[16] != pc + 4096 || fault.x[17] != 99;
+    for (int pass = 0; pass < 4; pass++) {
+        u64 va = pc + 4096, page = DATA + (pass & 1)*4096;
+        map_page(va, page, 0x5b);
+        wasm2blood_guest_flush(va, va + 4096);
+        for (int i = 0; i < 12; i++) {
+            u64 to = pc + 16 + (i / 4 % 2)*8;
+            *q(page + 16) = to;
+            int entry = i % 4;
+            regs_t r = {.pc = pc + entry*4, .sp = STACK, .nzcv = 0xb0000000};
+            r.x[16] = entry == 0 ? 17 : va + (entry == 3 ? 16 : 0);
+            r.x[17] = entry < 2 ? 7 : to;
+            if (guest_run(&r, 10) != 1 || r.x[16] != va + 16 ||
+                r.x[17] != to || r.pc != to || r.nzcv != 0xb0000000) bad++;
+        }
+    }
+    map_page(pc, 0, 0);
+    map_page(pc + 4096, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    printf("linkage: %d errors at four entry points\n", bad);
+    return bad;
+}
+
 // A PC-relative load or store must still see remaps and permissions.
 // Entering at the load itself can give it an unaligned base.
 static int pc_access(void) {
@@ -1408,7 +1447,7 @@ int wasm2blood_test_all(void) {
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches() + pc_access();
-    if (!only || *only == 'c') bad += high_calls() + full_jump_table();
+    if (!only || *only == 'c') bad += high_calls() + linkage() + full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
     if (!only || *only == 's') bad += sequences(pages);
