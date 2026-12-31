@@ -35,6 +35,24 @@ The launcher selects `target/smp/blood-linux` and its boot archive. The console 
 
 For `exec`, containers and Dockerfile RUN steps, CPU 0 boots Linux and the [kernel starts the remaining CPUs](https://github.com/pithings/unkernel/blob/8c60aa6/.agents/kernel/smp.md) once init is running. The guest command service waits for every CPU to be active before listening. This reduces synchronization at startup while preserving the requested CPU affinity for the first command.
 
+### Two processes in the same guest
+
+A single `run` starts Linux once. This example launches two background processes and waits for them. The parent can read both files through the guest's shared `/dev/shm`.
+
+```sh
+blood-linux run --rm --cpus 2 alpine:3.22 sh -ec '
+  echo one > /dev/shm/first &
+  a=$!
+  echo two > /dev/shm/second &
+  b=$!
+  wait "$a"
+  wait "$b"
+  cat /dev/shm/first /dev/shm/second
+'
+```
+
+The output is `one` followed by `two`. A second `blood-linux run` gets its own files, even when it uses the same image. Use `docker exec` through the [Docker endpoint](CONTAINERS.md#use-the-docker-cli) to reach an existing container.
+
 ## Machine settings
 
 These environment variables configure the console machine. [Image runs](CONTAINERS.md#run-an-image) use their own flags and ignore inherited `LINUX_` variables.
