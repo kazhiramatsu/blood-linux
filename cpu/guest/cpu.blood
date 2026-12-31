@@ -571,7 +571,12 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     s[NEXT_SLOT] = last
                     s[COUNT_TRANSLATED] += 1
                 }
-                if link != 0 {
+                if link & LINK_PENDING != 0 {
+                    let site = link & ~LINK_PENDING
+                    Machine.open()
+                    let end = resolve_branch(mut c, p, site, pc, page - 1, at, made.second)
+                    Machine.close(c, site, end)
+                } else if link != 0 {
                     Machine.open()
                     let site = link - 1
                     if unit(s) == 1 { x64.aim(mut c, site, at) } else if !aim(mut c, site, at) {
