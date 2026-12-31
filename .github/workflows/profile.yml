@@ -28,6 +28,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   profile:
@@ -67,13 +68,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
+      - name: Check for hardware counters before rebuilding
+        run: |
+          if [ ! -r /sys/bus/event_source/devices/cpu/type ]; then
+            echo "This runner has no CPU counters. Retry on a fresh runner."
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 5eed35846366ca86ea43846073a27eebad068695
+          BASELINE: f1696009e3d859d21d31d4caf79c69b10c93e1d3
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -109,15 +116,24 @@ jobs:
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
+      - uses: actions/download-artifact@v8
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 52874820332
+      - name: Replay the matching synthetic ARM processor cases
+        run: |
+          result=0
+          ./harness.sh processor --notes "$RUNNER_TEMP/notes" > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
+          grep -aE '^(high calls|PC-relative memory|fixed branches|full jump table|saved branch|instructions on registers:|loads and stores:|[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-175 || true
+          exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: boots snapshots
+          SUITE: jit
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in boots snapshots; do
-            echo "container: suite $SUITE"
-            result=0
+          result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-            if [ "$result" -ne 0 ]; then exit "$result"; fi
-          done
+          exit "$result"

@@ -467,7 +467,7 @@ priv fn profile_initdb(t: Tools, base: str, revs: [Revision]) needs { Machine, s
 /// instructions separately so the counters do not perturb the launch.
 /// An empty path disables both translation files, including inherited
 /// LINUX_BOOT_CODE. Keep the console pipes that carry the shell prompt.
-fn Tools.boot_trial(t: Tools, file: str) -> Program {
+priv fn Tools.boot_trial(t: Tools, file: str) -> Program {
     t.fresh_machine().set("LINUX_CODE", file)
 }
 
@@ -511,7 +511,6 @@ priv fn profile_boots(t: Tools, base: str, dir: str) needs { Machine } fails { F
         }
         paired_report(label, samples[0], samples[1])?
     }
-    t.boot_profile(dir, input)?
 }
 
 priv fn profile_snapshots(t: Tools, base: str) needs { Machine } fails { Failure } {
