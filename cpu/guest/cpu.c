@@ -32,7 +32,7 @@ enum { GUARDS_AT = 303104, STARTS_AT = 327680 }; // Of the tables, as in block.b
 void wasm2blood_cpu_slots(uint64_t *s, size_t sn, uint64_t count);
 void wasm2blood_cpu_empty(uint64_t *s, size_t sn);
 void wasm2blood_cpu_begin(uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn);
-uint32_t wasm2blood_cpu_plain(uint8_t *m, size_t mn, uint64_t cpu, uint64_t regs);
+uint32_t wasm2blood_cpu_plain(uint8_t *m, size_t mn, uint64_t *cache, size_t size, uint64_t cpu, uint64_t regs);
 uint32_t wasm2blood_cpu_run(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn, uint8_t *k, size_t kn, uint64_t cpu, uint64_t regs);
 uint32_t wasm2blood_kw_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs);
 
@@ -423,7 +423,8 @@ static uint64_t digest(const uint8_t *r) {
 static uint32_t run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
     if (ready == -2) {
         globals = g;
-        return wasm2blood_cpu_plain(m, mn, cpu, regs);
+        static uint64_t cache[8192];
+        return wasm2blood_cpu_plain(m, mn, cache, 8192, cpu, regs);
     }
     if (ready < 0) return wasm2blood_kw_run(m, mn, g, cpu, regs);
     globals = g; memory = m; memory_size = mn;
