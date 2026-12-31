@@ -8,7 +8,7 @@ fn image_recipe(base: str) -> str {
 
 const EXEC_SAMPLES: u64 = 31
 
-priv fn Tools.go_image(t: Tools, op: str, dir: str, cache: str) -> Program {
+fn Tools.go_image(t: Tools, op: str, dir: str, cache: str) -> Program {
     program(t.build("golinux-oci"), [op.clone(), "$dir/alpine.tar", cache.clone()])
 }
 

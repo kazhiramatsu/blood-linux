@@ -63,9 +63,11 @@ The [WebAssembly test](cpu/shared/threadmem.wat) uses separate globals and one s
 3. Exercise the maximum CPU count, then run images with two and three CPUs, including a Dockerfile RUN step. Check that each launch gets the requested CPUs, that command arguments survive parsing and that a nonzero exit code reaches the caller.
 4. With `--docker`, start an image on two CPUs through a private Docker endpoint. Check inspect, live exec and shutdown, verify the ext4 disk and read its data on three CPUs. This part needs the Docker CLI and e2fsprogs.
 
-Two manual [Profile](.github/workflows/profile.yml) suites use a single revision. Select `smp-layout` to [compare one guest and two independent guests](CONTAINER-PERFORMANCE.md#one-guest-or-two). Select `smp-postgres` for a [PostgreSQL check](harness/blood/smp_postgres.blood) with TCP and Unix socket clients. This starts an empty database on two CPUs, commits two concurrent updates, reopens the volume on three CPUs and checks its filesystem after both shutdowns. The default single-CPU database benchmark keeps its usual timeouts.
+Each of these manual [Profile](.github/workflows/profile.yml) suites uses a single revision. Select `smp-layout` to [compare one guest and two independent guests](CONTAINER-PERFORMANCE.md#one-guest-or-two). Select `smp-postgres` for a [PostgreSQL check](harness/blood/smp_postgres.blood) with TCP and Unix socket clients. This starts an empty database on two CPUs, commits two concurrent updates, reopens the volume on three CPUs and checks its filesystem after both shutdowns. The default single-CPU database benchmark keeps its usual timeouts.
 
-The [regular performance comparisons](CONTAINER-PERFORMANCE.md) use one CPU. For multi-CPU changes, select `smp-pairs` in Profile and choose a baseline revision that supports `--cpus`. Both builds and all timings stay on one runner. The harness checks the guest CPU count and both workers' sums before reporting results.
+For [multi-CPU containers](CONTAINER-PERFORMANCE.md#multi-cpu-container-comparisons), select `smp-containers`. It compares Alpine on two and four CPUs with go-linux and, on Linux arm64, native Docker. The published performance history uses one CPU.
+
+For multi-CPU changes, select `smp-pairs` in Profile and choose a baseline revision that supports `--cpus`. Both builds and all timings stay on one runner. The harness checks the guest CPU count and both workers' sums before reporting results.
 
 ## Reading the results
 

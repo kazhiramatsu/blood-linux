@@ -92,6 +92,8 @@ Set `LINUX_TRY` to representative input for the guest program. The [implementati
 
 The [kernel builder](harness/blood/kernel.blood) extracts the initramfs and translates unkernel's WebAssembly kernel to Blood. The [host](machine/) supplies the console, disks, clocks, randomness, task stacks and snapshots. On a single CPU the [guest CPU](cpu/guest/) translates arm64 Linux programs while they run. Instructions outside the translator's supported set go to unkernel's emulator one at a time.
 
+The Linux scheduler can switch tasks on each guest CPU in either execution mode. The single-CPU builder installs the translator at a function named `kw_run`. The pinned shared kernel has no function with that name. A multi-CPU translator would also need to invalidate cached mappings and translated code on the other CPUs when Linux changes a mapping or another task writes to a code page. The arm64 and x86-64 details below describe the single-CPU build.
+
 ### On arm64
 
 Many instructions use the host instruction directly after register renumbering. The guest kernel still controls address translation, permissions and faults.

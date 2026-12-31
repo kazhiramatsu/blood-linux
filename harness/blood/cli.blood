@@ -74,6 +74,7 @@ const HARNESS_USAGE: str = "usage: blood-linux COMMAND
   blood [--update]                 is there a newer release of Blood? --update pins it
   profile containers --baseline DIR  pair two prepared worktrees in one Actions job
   profile database                 sample initdb and fresh psql connections with perf
+  profile smp-containers           compare two and four CPUs with go-linux and native Docker
   profile smp-layout               compare two jobs in one or two guests with and without JIT
   profile smp-postgres             verify clients and a database volume on two and three CPUs
   profile starts|order|WORKLOAD    where the time goes (Linux with `perf`)
@@ -139,6 +140,6 @@ test "help describes the public commands and leaves guest arguments alone" {
     }
     assert usage("run").contains("--mount") && usage("volume").contains("clone")
     for topic in ["run", "build", "exec"] { assert usage(topic).contains("--cpus N") }
-    for task in ["smp-layout", "smp-postgres"] { assert usage("harness").contains("profile $task") }
+    for task in ["smp-layout", "smp-postgres", "smp-containers"] { assert usage("harness").contains("profile $task") }
     assert usage("missing").is_empty()
 }

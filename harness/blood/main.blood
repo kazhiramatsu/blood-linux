@@ -145,6 +145,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
                 }
                 "smp-layout" => t.profile_layout()?
                 "smp-postgres" => t.smp_postgres()?
+                "smp-containers" => t.smp_containers()?
                 "database" => t.profile_database()?
                 "starts" => t.profile_starts()?
                 "order" => t.profile_order()?

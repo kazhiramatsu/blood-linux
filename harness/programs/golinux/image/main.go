@@ -35,6 +35,17 @@ func run(args []string) error {
 		return nil
 	}
 	cfg := linux.Config{Image: image, CPU: linux.CPUConfig{JIT: linux.BasicBlockJIT}}
+	if args[0] == "smp" {
+		if len(args) < 5 {
+			return fmt.Errorf("expected CPU count and a command")
+		}
+		n, err := strconv.Atoi(args[3])
+		if err != nil || n < 2 || n > linux.MaxCPUs {
+			return fmt.Errorf("invalid CPU count %q", args[3])
+		}
+		cfg.CPU.Count = n
+		cfg.Limits.MemoryBytes = 256 << 20
+	}
 	if args[0] == "postgres" {
 		cfg.Limits.MemoryBytes = 1 << 30
 		cfg.Process.Env = []string{"POSTGRES_PASSWORD=" + os.Getenv("POSTGRES_PASSWORD"), "POSTGRES_INITDB_ARGS=" + os.Getenv("POSTGRES_INITDB_ARGS")}
@@ -46,6 +57,10 @@ func run(args []string) error {
 	defer vm.Close()
 	ctx := context.Background()
 	switch args[0] {
+	case "smp":
+		cmd := vm.Command(args[4], args[5:]...)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		return cmd.Run(ctx)
 	case "postgres":
 		if len(args) < 6 {
 			return fmt.Errorf("expected private directory, port and server arguments")

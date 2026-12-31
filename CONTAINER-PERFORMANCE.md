@@ -2,7 +2,7 @@
 
 The goal is to beat both comparison engines on every measured operation. Start with the latest [arm64 report](https://github.com/kazhiramatsu/blood-linux/blob/kpi/KPI.md) and [x86-64 report](https://github.com/kazhiramatsu/blood-linux/blob/kpi/x86-64/KPI.md). The [container guide](CONTAINERS.md) describes the supported runtime and Dockerfile features.
 
-All published comparisons use the default single-CPU machine. The [multi-CPU tests](DEVELOPMENT.md#multi-cpu-tests) exercise concurrency and device correctness separately. The single-CPU performance ratios do not predict how a multi-CPU workload will scale.
+The published KPI history measures the default single-CPU machine. [Multi-CPU tests](DEVELOPMENT.md#multi-cpu-tests) check concurrency and devices. Use [multi-CPU container comparisons](#multi-cpu-container-comparisons) for the effect of selecting more processors.
 
 ## Open goals and next experiments
 
@@ -48,6 +48,13 @@ In the [first arm64 comparison](https://github.com/kazhiramatsu/blood-linux/acti
 The same job also ran a diagnostic build of the shared kernel with only one worker. Its two tasks took 1,642.81 ms. Even without contention, synchronizing individual memory operations was expensive. A [separate sampling job](https://github.com/kazhiramatsu/blood-linux/actions/runs/52994706279/job/164085802055) attributed about 46% of user CPU samples to mutex code with both two and four processors. The sampling excludes time spent asleep.
 
 An image also needs enough working memory to start its first process. The [initial check](https://github.com/kazhiramatsu/blood-linux/actions/runs/52994706279/job/164085802055) and [boundary cases](https://github.com/kazhiramatsu/blood-linux/actions/runs/52998243084/job/164097641723) ran Alpine 3.22 with explicit RAM sizes. Ten CPUs answered at 128 MiB. Twelve timed out at 140 MiB and answered at 148 MiB. Sixteen timed out at 180 MiB and answered at 184 MiB with about 7 MiB available. The [launcher](harness/blood/runtime.blood) rejects undersized configurations before loading the image. The [Alpine check](https://github.com/kazhiramatsu/blood-linux/actions/runs/53003732173/job/164116092399) started a fresh guest at every documented minimum from 10 to 16 CPUs. Recheck those cases when changing the pinned kernel.
+
+### Multi-CPU container comparisons
+
+Run `smp-containers` in [Profile](.github/workflows/profile.yml). The [driver](harness/blood/smp_containers.blood) uses the same local arm64 Alpine image and 256 MiB for each engine. With both 2 and 4 CPUs it checks an echo and two simultaneous shell sums. Both sums must equal 79,800. Each measurement starts a fresh container. It ends at the checked reply, with process exit reported separately. The harness discards one warmup, alternates the launch order seven times and reports the ratio of the two medians. The highest ratio in each series is the one to beat.
+
+- **Direct commands** compare `blood-linux run` with the [go-linux driver](harness/programs/golinux/image/main.go) using [`CPU.Count`](https://github.com/goccy/go-linux/blob/v0.4.1/README.md) and its basic block JIT. Each engine must expose the requested online CPU list. Counters include the process tree through exit when available.
+- **Docker CLI** runs on Linux arm64. The same installed Docker client targets the private blood-linux socket and the native daemon. The harness checks the quota recorded by each endpoint and the online CPUs in the blood-linux guest. Docker's [`--cpus`](https://docs.docker.com/engine/containers/resource_constraints/#cpu) limits CPU time on the host. It can leave other CPUs visible inside a container. The profile skips counts above the daemon's capacity. Client counters alone would omit the servers, so this series reports time only.
 
 ### Controls for the first multi-CPU change
 
@@ -110,6 +117,7 @@ gh run view RUN_ID --log | grep 'container:'
 | `smp` | Run [multi-CPU correctness checks](DEVELOPMENT.md#multi-cpu-tests) on one revision. The baseline is unused. |
 | `smp-layout` | Compare [one guest or two](#one-guest-or-two) on one revision. Measure startup and two simultaneous jobs separately with and without JIT, then check a shared two-CPU guest. |
 | `smp-postgres` | Start a fresh PostgreSQL 16 Alpine database on two CPUs through the private Docker endpoint. Require password rejection, SQL over TCP and a Unix socket, two concurrent updates, clean shutdown and persistence on three CPUs. The readiness probe has a two-second timeout and two seconds between attempts. |
+| `smp-containers` | [Compare Alpine launches and two shell computations](#multi-cpu-container-comparisons) with go-linux and, on arm64, native Docker. |
 | `smp-pairs` | Choose two revisions with `build --cpus 2` and `exec --cpus N`. Alternate seven pairs after a warmup on two and four CPUs. Compare a fresh BusyBox reply and two concurrent shell computations with checked results. |
 | `direct` | 13 imports with first starts, 21 repeated starts, five exec batches and nine builds. |
 | `cli` | 51 execs, 21 starts and nine builds using the same Docker CLI against two blood-linux daemons. |

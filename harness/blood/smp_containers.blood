@@ -1,0 +1,116 @@
+/// Compare whole CPU counts on one runner. Keep direct launches and
+/// launches through Docker separate, as in the single-CPU benchmark.
+namespace harness
+
+priv fn smp_run(cli: Program, image: str, n: u64, docker: bool) -> Program {
+    let launch = cli.clone().with(["run", "--rm", "--pull", "never"])
+    // Direct runs already have no host network. Only Docker accepts this flag.
+    if docker { launch = launch.with(["--network", "none"]) }
+    launch.with(["--cpus", "$n", "-m", "256m", image.clone()])
+}
+
+priv fn smp_topology(p: Program, n: u64) needs { Machine } fails { Failure } {
+    let seen = output(p.clone().with(["/bin/cat", "/sys/devices/system/cpu/online"]))?
+    if seen.trim() != "0-${n - 1}" { fail bad("expected $n online guest CPUs") }
+}
+
+/// The Docker option specifies a quota on a native host. Check what
+/// each endpoint recorded separately from the guest topology probe.
+priv fn smp_quota(cli: Program, image: str, n: u64) needs { Machine } fails { Failure } {
+    let id = output(cli.clone().with(["create", "--pull", "never", "--network", "none", "--cpus", "$n", "-m", "256m", image.clone(), "/bin/true"]))?.trim().clone()
+    defer clean_docker(cli, ["rm", id.clone()])
+    let nano = output(cli.clone().with(["inspect", "-f", "{{.HostConfig.NanoCpus}}", id.clone()]))?
+    if whole(nano)? != n * 1000000000 { fail bad("the Docker endpoint changed the CPU setting") }
+}
+
+priv fn compare_smp(a: Program, b: Program, n: u64, docker: bool) -> f64 needs { Machine } fails { Failure } {
+    let r = Results.new()
+    let worst = 0.0
+    let peer = if docker { "docker" } else { "golinux" }
+    let api = if docker { "Docker CLI" } else { "direct" }
+    for task in ["start", "workers"] {
+        let args: Vec<str> = if task == "start" { ["/bin/echo", "ready"] } else { ["/bin/sh", "-eu", "-c", SMP_WORK] }
+        let cmds = [a.clone().with(args), b.clone().with(args)]
+        let samples = [ImageTimes {}, ImageTimes {}]
+        for i in 0..8 {
+            for k in 0..2 {
+                let j = (i + k) % 2
+                if i == 0 {
+                    let warm = ImageTimes {}
+                    warm.start(cmds[j])?
+                } else { samples[j].start(cmds[j])? }
+            }
+        }
+        // Neither client sees the daemon's instructions.
+        if docker || samples[0].instructions.len() != 7 || samples[1].instructions.len() != 7 {
+            if !docker { say("container: direct $n CPUs $task counters unavailable") }
+            for j in 0..2 { samples[j].instructions = [] }
+        }
+        image_pair(samples[0], samples[1], "$peer.$n.$task", "$api $n CPUs $task", peer, mut r)
+        worst = std.num.max(worst, median(samples[0].ms) / median(samples[1].ms))
+    }
+    worst
+}
+
+fn Tools.smp_containers(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready(2)?
+    t.build_go_image()?
+    let dir = temporary()?
+    defer discard(dir)
+    let store = Store { root: "$dir/store" }
+    let image = alpine(store)?
+    write_bytes("$dir/alpine.tar", image.save() catch { e => fail runtime_error(e) })?
+    run(t.go_image("load", dir, "$dir/converted"))?
+    let blood = t.other([])?.set("BLOOD_IMAGE_STORE", store.root)
+    let direct = 0.0
+    for n in [2u64, 4] {
+        let a = smp_run(blood, "alpine", n, false)
+        let b = t.go_image("smp", dir, "$dir/converted").with(["$n"])
+        smp_topology(a, n)?
+        smp_topology(b, n)?
+        direct = std.num.max(direct, compare_smp(a, b, n, false)?)
+    }
+    say("container: multi-CPU direct worst ratio blood-linux/golinux ${fixed(direct, 4)}")
+    if !std.os.linux() || !(std.os.host_cpu() is .Aarch64) {
+        say("container: native arm64 Docker comparison unavailable on this host")
+        return
+    }
+    make_dir("$dir/config")?
+    let native = docker_client(dir, "/var/run/docker.sock", "1")
+    let arch = output(native.clone().with(["version", "-f", "{{.Server.Os}}/{{.Server.Arch}}"]))?
+    if arch.trim() != "linux/arm64" { fail bad("expected native arm64 Docker") }
+    let available = whole(output(native.clone().with(["info", "-f", "{{.NCPU}}"]))?)?
+    let socket = "$dir/blood.sock"
+    let cli = docker_client(dir, socket, "0")
+    let tag = "blood-${linux.hash_text(dir)[7..19]}-smp:local"
+    defer clean_docker(native, ["image", "rm", tag.clone()])
+    native_image(native, store, dir, tag, move image)?
+    let daemon = t.start_daemon(socket, store)?
+    defer stop_daemon(daemon)
+    let worst = 0.0
+    for n in [2u64, 4] {
+        if n > available { say("container: native Docker $n CPUs unavailable on $available processors"); continue }
+        smp_quota(cli, tag, n)?
+        smp_quota(native, tag, n)?
+        let a = smp_run(cli, tag, n, true)
+        smp_topology(a, n)?
+        worst = std.num.max(worst, compare_smp(a, smp_run(native, tag, n, true), n, true)?)
+    }
+    if worst > 0.0 {
+        say("container: multi-CPU Docker CLI worst ratio blood-linux/docker ${fixed(worst, 4)}")
+        say("container: worst measured multi-CPU ratio ${fixed(std.num.max(direct, worst), 4)}")
+    }
+}
+
+test "both Docker clients use the same local image, memory and CPU settings" {
+    let cli = docker_client("/tmp", "/tmp/blood.sock", "0")
+    let native = docker_client("/tmp", "/var/run/docker.sock", "1")
+    for n in [2u64, 4] {
+        let direct = smp_run(program("blood-linux", []), "sample", n, false)
+        assert direct.arguments == ["run", "--rm", "--pull", "never", "--cpus", "$n", "-m", "256m", "sample"]
+        let a = smp_run(cli, "sample", n, true)
+        let b = smp_run(native, "sample", n, true)
+        assert a.arguments == b.arguments && a.environment != b.environment
+        assert a.arguments == ["run", "--rm", "--pull", "never", "--network", "none", "--cpus", "$n", "-m", "256m", "sample"]
+    }
+}

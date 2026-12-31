@@ -681,12 +681,8 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool, memory
     }
 }
 
-/// Measure the complete exec command through its reply and exit. Each pair
-/// gets fresh machines of the same size. The shell workers do equal work.
-priv fn profile_smp(revs: [Revision]) needs { Machine } fails { Failure } {
-    let work = r#"set -eu
-test "$(grep -c '^processor' /proc/cpuinfo)" = "$1"
-worker() {
+/// Each of the two BusyBox shells must finish the same sum.
+const SMP_WORK: str = r#"worker() {
   i=0
   n=0
   while [ "$i" -lt 400 ]; do
@@ -700,6 +696,14 @@ job=$!
 worker
 wait "$job"
 echo ready"#
+
+/// Measure the complete exec command through its reply and exit. Each pair
+/// gets fresh machines of the same size. The shell workers do equal work.
+priv fn profile_smp(revs: [Revision]) needs { Machine } fails { Failure } {
+    let work = r#"set -eu
+test "$(grep -c '^processor' /proc/cpuinfo)" = "$1"
+"#
+    work.push(SMP_WORK)
     for n in [2u64, 4] {
         for name in ["boot", "workers"] {
             let cmd: Vec<str> = ["exec", "--cpus", "$n", "--timeout-ms", "90000"]
