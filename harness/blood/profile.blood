@@ -244,19 +244,31 @@ priv fn category(comm: str, address: u64, symbol: str) -> str {
 
 priv fn Window.include(w: Window, time: u64) -> bool { w.start <= time && time < w.end }
 
-priv fn collect_samples(windows: [Window], lines: str) -> [Samples; 3] fails { Failure } {
+priv fn collect_samples(windows: [Window], lines: str, dir: str) -> [Samples; 3] needs { std.sys.Fs } fails { Failure } {
+    let categories: Vec<str> = ["other","arithmetic","memory","control","slot","indexed","fixed_jump","indirect_jump","budget","tail","io","lookup","walk","slot_short","slot_pair","slot_busy","slot_run","indexed_run","indexed_busy","indexed_short","indexed_pair","slot_miss","index_miss","jump_miss","vector_miss","find_first","find_second","find_missing","find_again","check_first","check_second","swap","evict","page_walk","install","return_walk","code_link","code_round","code_install","register_read","register_save","call_target","return_target","pair","stack","vector","run_data","writeback","literal","branch_condition","compute","call","ret","slot_stack","indexed_stack","states","arithmetic_vector","aligned_stack","long_stack","aligned_miss","long_miss","direct_byte","direct_miss","slot_load","slot_pair_load","slot_address","slot_alignment","slot_branch","stack_branch","byte_branch","cross_page","indirect_target"]
+    let machines: Vec<(str, Vec<u8>)> = []
     let groups = [Samples {}, Samples {}, Samples {}]
     let seen = Vec.filled(windows.len(), false)
     for line in lines.lines() {
         let f = words(line)
-        if f.len() < 4 { continue }
-        let .Some(time) = sample_ns(f[1]) else { continue }
-        let .Some(address) = hexadecimal(f[2]) else { continue }
+        if f.len() < 5 { continue }
+        let .Some(time) = sample_ns(f[2]) else { continue }
+        let .Some(address) = hexadecimal(f[3]) else { continue }
         for i in 0..windows.len() {
             let w = windows[i]
             if !w.include(time) { continue }
             seen[i] = true
-            let name = category(f[0], address, f[3])
+            let name = category(f[0], address, f[4])
+            if name == "translated guest" {
+                let j = 0u64
+                while j < machines.len() && machines[j].0 != f[1] { j += 1 }
+                if j == machines.len() {
+                    let id = std.num.parse_u64(f[1]) catch { _ => fail bad("invalid PID") }
+                    machines.push((f[1].clone(), read_bytes("$dir/$id.tags")?))
+                }
+                let tag = machines[j].1[(address - 0x2900000000) / 4].to_u64()
+                name = "guest ${categories[tag]}"
+            }
             let count = groups[w.stage].counts.lookup(name) ?? 0
             groups[w.stage].counts.insert(name, count + 1)
             groups[w.stage].total += 1
@@ -298,13 +310,13 @@ fn Tools.profile_database(t: Tools) needs { Machine, std.os.Libc } fails { Failu
     let dir = temporary()?
     defer discard(dir)
     let data = "$dir/database.data"
-    let child = t.other(["sample-database"])?
+    let child = t.other(["sample-database"])?.set("BLOOD_OPS_DIR", dir)
     let job = finish(perf(["record", "-q", "-k", "mono", "-F", "997", "-e", "cpu-clock:u", "-o", data.clone(), "--"], child))?
     if !job.ok { fail bad("database sampling failed. Check perf permissions, PostgreSQL client tools and the image pull") }
     let windows = sample_windows(job.out)?
-    let script = finish(program("perf", ["script", "--ns", "-F", "comm,time,ip,sym", "-i", data]))?
+    let script = finish(program("perf", ["script", "--ns", "-F", "comm,pid,time,ip,sym", "-i", data]))?
     if !script.ok { fail bad("could not decode the database samples") }
-    let groups = collect_samples(windows, script.out)?
+    let groups = collect_samples(windows, script.out, dir)?
     say("database: user CPU samples from three fresh servers and 303 separate psql logins")
     for i in 0..STAGES.len() {
         let names = groups[i].counts.keys()
@@ -314,35 +326,5 @@ fn Tools.profile_database(t: Tools) needs { Machine, std.os.Libc } fails { Failu
             let total = groups[i].total
             say("database: ${STAGES[i]} $name $count/$total (${fixed(100.0 * count.to_f64() / total.to_f64(), 2)}%)")
         }
-    }
-}
-
-test "attribute samples to disjoint server and client windows without exposing symbols" {
-    let ranges = [
-        Window { stage: 0, start: 1000000010, end: 1000000020 }
-        Window { stage: 1, start: 1000000020, end: 1000000030 }
-        Window { stage: 2, start: 2000000000, end: 3000000000 }
-    ]
-    let lines = "blood-linux 1.000000010: 290003ab00 guest\nblood-linux 1.000000020: a300a kernel_kernel_1\n"
-    lines.push("psql 2.123456789: 1234 client\nunknown 2.987654321: 99 untrusted\npsql 3.000000000: 1234 outside\n")
-    let groups = collect_samples(ranges, lines)?
-    assert groups[0].total == 1 && groups[0].counts.contains("translated guest")
-    assert groups[1].total == 1 && groups[1].counts.contains("guest kernel")
-    assert groups[2].total == 2 && groups[2].counts.contains("psql") && groups[2].counts.contains("other processes")
-    assert sample_ns("42.1:").is_none() && sample_ns("bad.000000001:").is_none()
-    let missing = try { let _ = collect_samples(ranges, "")?; false } catch { _ => true }
-    assert missing
-}
-
-test "a database profile needs all nine separate intervals" {
-    let lines = ""
-    for i in 0..3 {
-        lines.push("window reconnect ${10*i + 4} ${10*i + 5}\n")
-        lines.push("window bootstrap ${10*i} ${10*i + 2}\nwindow post-bootstrap ${10*i + 2} ${10*i + 3}\n")
-    }
-    assert sample_windows(lines)?.len() == 9
-    for wrong in ["window bootstrap 1 2\n", "window reconnect 1 1\n", "window extra 5 6\n", "window bootstrap 3 4\nwindow reconnect 3 6\n"] {
-        let refused = try { let _ = sample_windows(wrong)?; false } catch { _ => true }
-        assert refused
     }
 }

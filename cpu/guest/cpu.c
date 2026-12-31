@@ -1,5 +1,6 @@
 // The guest's processor: memory for translated code, and the ways into it and back.
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -204,6 +205,24 @@ static void counts(void) {
 static struct { uint64_t kind, pc, at; } last[64];
 static unsigned long long lasts;
 static void note(uint64_t kind, uint64_t pc, uint64_t at) { last[lasts % 64].kind = kind; last[lasts % 64].pc = pc; last[lasts++ % 64].at = at; }
+
+// Per-instruction categories only. Leave address resolution to the profiler.
+void wasm2blood_cpu_labels(uint64_t start, uint64_t end, uint32_t id) {
+    static uint8_t *tags;
+    if (!tags) {
+        const char *dir = getenv("BLOOD_OPS_DIR");
+        if (!dir) return;
+        char path[512];
+        int n = snprintf(path, sizeof path, "%s/%ld.tags", dir, (long)getpid());
+        if (n < 0 || (size_t)n >= sizeof path) abort();
+        int fd = open(path, O_RDWR | O_CLOEXEC | O_CREAT | O_EXCL, 0600);
+        if (fd < 0 || ftruncate(fd, CODE_WORDS)) abort();
+        tags = mmap(NULL, CODE_WORDS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (tags == MAP_FAILED) abort();
+    }
+    for (uint64_t i = start; i < end && i < CODE_WORDS; ++i) if (!tags[i]) tags[i] = (uint8_t)id;
+}
 
 static void on_end(int signal) {
     counts();
