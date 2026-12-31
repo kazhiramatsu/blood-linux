@@ -544,6 +544,7 @@ priv fn profile_snapshots(t: Tools, base: str) needs { Machine } fails { Failure
     }
     say("container: 800 starts per revision, with 60 separate instruction counts when available")
     paired_report("restored shell", all[0], all[1])?
+    if std.os.linux() { t.restore_profile(t.build("profile-snapshot"))? }
 }
 
 /// Keep individual process peaks as well as the median. A changing
