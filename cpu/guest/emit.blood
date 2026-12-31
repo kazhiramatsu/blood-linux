@@ -72,7 +72,7 @@ const JUMP_BITS: u32 = 11
 const JUMP_ENTRIES: u64 = 1 << JUMP_BITS.to_u64()
 /// How often each slot was wrong. At the limit the access is translated so that it does without.
 const WRONG: u32 = 438272
-const WRONG_BITS: u32 = 10
+const WRONG_BITS: u32 = 14
 
 // Why translated code came back.
 const LOOKUP: u32 = 1
