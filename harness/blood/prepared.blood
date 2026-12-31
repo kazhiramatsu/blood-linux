@@ -267,11 +267,11 @@ priv fn Store.checked_layer(s: Store, d: linux.Descriptor) -> std.ReadMap needs 
     move bytes
 }
 
-priv fn Store.apply_range(s: Store, mut tree: linux.Tree, source: ImageSource, lo: u64, hi: u64) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn Store.apply_range(s: Store, mut tree: linux.Tree, source: ImageSource, lo: u64, hi: u64, reserved: u64 = 0) needs { Machine, std.os.Libc } fails { Failure } {
     for i in lo..hi {
         let bytes = s.checked_layer(source.pending[i])?
         defer { std.ReadMap.close(move bytes) catch { _ => () } }
-        tree.apply_layer(bytes.view_of(), source.image.diffs[i]) catch { e => fail runtime_error(e) }
+        tree.apply_layer(bytes.view_of(), source.image.diffs[i], reserved) catch { e => fail runtime_error(e) }
     }
 }
 
@@ -294,12 +294,30 @@ priv fn Store.expand_source(s: Store, source: ImageSource, dir: str) -> Prepared
         defer { std.ReadMap.close(move bytes) catch { _ => () } }
         if move part_worker(fd, 0, bytes.len()) is .Some(worker) {
             let prior: Option<Failure> = .None
-            s.apply_range(mut tree, source, 0, big) catch { e => prior = .Some(e) }
-            // Decompress within the remaining limit while the worker
-            // checks its input. Parse the tar only after both digests pass.
+            let input = bytes.view_of()
+            let cap = if big == 0 { 0u64 } else { linux.expansion_hint(input) }
             let raw: Vec<u8> = []
-            if prior is .None {
-                raw = tree.expand_layer(bytes.view_of()) catch { e => { prior = .Some(runtime_error(e)); [] } }
+            if cap != 0 {
+                // The prefix and the worker have disjoint byte budgets.
+                // Join both workers even if an earlier layer is invalid.
+                raw = scope(max_concurrency = 2) {
+                    let ready = fork { linux.preview_layer(input, cap) catch { _ => [] } }
+                    s.apply_range(mut tree, source, 0, big, cap) catch { e => prior = .Some(e) }
+                    std.tasks.Task.join_ok(move ready)
+                }
+                // A small trailer on a multi-member stream may be only
+                // the last member's length. Retry in order on a bad hint.
+                if raw.len() != cap {
+                    raw = []
+                    tree = linux.Tree.empty()
+                    prior = .None
+                }
+            }
+            if raw.is_empty() {
+                s.apply_range(mut tree, source, 0, big) catch { e => prior = .Some(e) }
+                if prior is .None {
+                    raw = tree.expand_layer(input) catch { e => { prior = .Some(runtime_error(e)); [] } }
+                }
             }
             let (data, sum) = std.sys.Thread.join(move worker)
             std.ReadMap.close(move data) catch { _ => () }

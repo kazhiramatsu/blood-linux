@@ -128,14 +128,32 @@ priv fn Image.extend(image: Image, move tree: Tree) -> Tree fails { Error } {
     tree
 }
 
+/// How much of the image budget to reserve for a concurrent expansion.
+/// A gzip trailer is only a hint. The decoder enforces this cap and
+/// returns an error if a stream requires more.
+pub fn expansion_hint(bytes: [u8]) -> u64 {
+    if bytes.len() < 4 || std.bytes.load_u32_le(bytes, 0) == 0xfd2fb528 { return 0 }
+    let size = if std.bytes.load_u16_le(bytes, 0) == 0x8b1f {
+        std.bytes.load_u32_le(bytes, bytes.len() - 4).to_u64()
+    } else { bytes.len() }
+    if size > MAX_TAR { 0 } else { size }
+}
+
+pub fn preview_layer(bytes: [u8], limit: u64) -> Vec<u8> fails { Error } {
+    if limit > MAX_TAR { fail invalid("invalid layer limit") }
+    expand(bytes, limit)?
+}
+
 /// Expand with the remaining byte budget before interpreting any tar entries.
-pub fn Tree.expand_layer(tree: Tree, bytes: [u8]) -> Vec<u8> fails { Error } {
-    expand(bytes, MAX_TAR - tree.bytes)?
+pub fn Tree.expand_layer(tree: Tree, bytes: [u8], reserved: u64 = 0) -> Vec<u8> fails { Error } {
+    let left = MAX_TAR - tree.bytes
+    if reserved > left { fail invalid("image layers exceed the size limit") }
+    expand(bytes, left - reserved)?
 }
 
 /// Check the diff ID and keep only the expanded tar in the tree.
-pub fn Tree.apply_layer(mut tree: Tree, bytes: [u8], diff: str) fails { Error } {
-    let raw = tree.expand_layer(bytes)?
+pub fn Tree.apply_layer(mut tree: Tree, bytes: [u8], diff: str, reserved: u64 = 0) fails { Error } {
+    let raw = tree.expand_layer(bytes, reserved)?
     tree.apply_expanded(move raw, diff)?
 }
 
