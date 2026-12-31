@@ -501,12 +501,12 @@ priv fn profile_initdb(t: Tools, base: str, revs: [Revision], count: u64) needs 
     let hw = std.perf.HwCounters.open_inherited()
     defer hw.close()
     let pg = [PgTimes {}, PgTimes {}]
-    say("container: same binary, new empty databases, server sizing at initdb on the second side")
+    say("container: same binary, new empty databases, reduced planner statistics on the second side for diagnosis only")
     let whole = [ImageTimes {}, ImageTimes {}]
     for i in 0..count {
         for k in 0..2 {
             let j = (i + k) % 2
-            let args = if j == 0 { PG_INIT } else { "$PG_INIT --set=shared_buffers=8MB --set=max_connections=10 --set=jit=off" }
+            let args = if j == 0 { PG_INIT } else { "$PG_INIT --set=default_statistics_target=1" }
             let begin = hw.read().instructions
             let start = std.perf.now_ns()
             t.database_once(revs[j].store, "profile-postgres", 27632 + 2*i + j, mut pg[j], .Timed, args)?
