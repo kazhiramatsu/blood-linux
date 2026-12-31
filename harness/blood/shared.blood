@@ -77,6 +77,8 @@ priv fn Tools.boot_shared(t: Tools) needs { Machine } fails { Failure } {
         "$host/main.c", "$host/tasks.c", "$host/host.c", "$host/shared.c", lib.clone(), "-fuse-ld=lld", "-pthread", "-lm", "-o", machine.clone()
     ]).in_dir(root))?
     say("smp: starting two processors")
+    // Keep both background jobs and their waits in a single noninteractive
+    // shell. A prompt may reap jobs before the next command is read.
     // The echoed input cannot itself satisfy either check.
     let lines = r#"
 if [ "$(cat /sys/devices/system/cpu/online)" = "0-1" ]; then echo 'online:'two; fi
@@ -84,6 +86,13 @@ if [ "$(grep -c '^processor' /proc/cpuinfo)" = 2 ]; then echo 'processors:'two; 
 if [ -x /blood-enter ]; then echo 'pin:'available; fi
 cat >/tmp/worker <<'END_WORK'
 expected=$1
+other=$((1 - expected))
+: > /tmp/pinned"$expected" || exit 6
+i=0
+while [ ! -e /tmp/pinned"$other" ]; do
+    i=$((i + 1))
+    [ "$i" -lt 5000 ] || exit 7
+done
 i=0
 n=0
 while [ "$i" -lt 100 ]; do
@@ -97,12 +106,15 @@ shift 38 || exit 4
 [ "$1" = "$expected" ] || exit 5
 echo "$n" > /tmp/cpu"$expected"
 END_WORK
+cat >/tmp/both <<'END_BOTH'
 /blood-enter 0 /bin/sh /tmp/worker 0 &
 a=$!
 /blood-enter 1 /bin/sh /tmp/worker 1 &
 b=$!
 wait "$a" && echo 'cpu0:'done || echo "exit0:$?"
 wait "$b" && echo 'cpu1:'done || echo "exit1:$?"
+END_BOTH
+/bin/sh /tmp/both
 if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'shared:'visible; fi
 "#
     let path = "$root/commands"
@@ -117,7 +129,7 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
         let processors = done.out.contains("processors:two")
         let helper = done.out.contains("pin:available")
         let status = "ok"
-        for n in [2u64, 3, 4, 5, 22, 38, 126, 127] {
+        for n in [2u64, 3, 4, 5, 6, 7, 22, 38, 126, 127] {
             if done.out.contains("exit0:$n") || done.out.contains("exit1:$n") { status = "$n" }
         }
         let first = done.out.contains("cpu0:done")
