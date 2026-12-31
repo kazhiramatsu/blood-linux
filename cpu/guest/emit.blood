@@ -213,7 +213,6 @@ fn common(mut c: [u32]) -> Common {
     put(mut c, mut o, 0xd61f0000 | T0 << 5)
     // Looks for the address in T0 in its second place in the table of jumps, and goes there.
     made.second = o.at
-    count_path(mut c, mut o, 19)
     put(mut c, mut o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | T0 << 5 | T1)
     add(mut c, mut o, T1, ST, T1, 5)
     put(mut c, mut o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
@@ -221,7 +220,6 @@ fn common(mut c: [u32]) -> Common {
     sub(mut c, mut o, T1, T1, T0)
     put(mut c, mut o, 0xb5000000 | 2 << 5 | T1)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
-    count_path(mut c, mut o, 20)
     find_code(mut c, mut o)
     number(mut c, mut o, T1, LOOKUP.to_u64())
     // T0: the guest's address, T1: why, T2: where to go on.

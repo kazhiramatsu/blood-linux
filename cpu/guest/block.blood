@@ -1169,7 +1169,6 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         put(mut c, mut b.o, 0xd1000000 | LEFT << 5 | LEFT)
         put(mut c, mut b.o, 0xb7f80000 | LEFT)
         part(mut p, mut b, SPENT, first, 0, 0, 0)
-        count_path(mut c, mut b.o, 0)
         let how = ON
         while how == ON {
             b.at = b.o.at
@@ -1187,9 +1186,6 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
             leave(mut c, mut b, b.pc, INTERPRET.to_u64())
         }
         c[begin] = c[begin] | b.done << 10
-        let group = if b.done < 27 { b.done } else { 27u32 }
-        c[begin + 3] |= (36 + group) << 10
-        c[begin + 5] |= (36 + group) << 10
         for i in b.first_part..b.parts {
             let at = PARTS_AT + i * PART_WORDS + PART_DONE
             p[at] = p[at] << 8 | b.done - p[at]
@@ -1263,7 +1259,6 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
             go_known(mut c, mut p, mut b, pc)
         }
         MISSING => {
-            count_path(mut c, mut b.o, if p[at + PART_REGISTER] == 30 { 17 } else { 18 })
             if p[at + PART_REGISTER] != T0 { copy_to(mut c, mut b.o, T0, p[at + PART_REGISTER]) }
             jump(mut c, mut b.o, b.common.second)
         }
