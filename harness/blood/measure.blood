@@ -105,12 +105,16 @@ fn Tools.other(t: Tools, arguments: Vec<str>) -> Program needs { std.sys.Process
 /// Whether the machine works, without measuring anything. Returns what failed.
 fn Tools.try_out(t: Tools) -> Vec<str> needs { Machine, std.os.Libc } fails { Failure } {
     let r = Results.new()
+    t.boots(mut r)?
+    t.sessions(mut r)?
+    t.images_test(mut r)?
+    t.build_checks(mut r)?
     let failed: Vec<str> = []
-    for i in 0..24 {
-        say("boot-round: ${i + 1}")
-        t.boots(mut r)?
-        if r.number("boots.failed") != .Some(0.0) { failed.push("boots") }
-    }
+    if r.number("boots.failed") != .Some(0.0) { failed.push("boots") }
+    if r.number("sessions.failed") != .Some(0.0) { failed.push("guest sessions") }
+    if r.number("images.failed") != .Some(0.0) { failed.push("images") }
+    if r.number("dockerfile.failed") != .Some(0.0) { failed.push("Dockerfile") }
+    if t.processes()? != 0 { failed.push("processes in a snapshot") }
     failed
 }
 
