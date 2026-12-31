@@ -27,6 +27,7 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   definitions                      print what each KPI means
   blood [--update]                 is there a newer release of Blood? --update pins it
   profile containers --baseline DIR  pair two prepared worktrees in one Actions job
+  profile database                sample initdb and fresh psql connections with perf
   profile starts|order|WORKLOAD    where the time goes (Linux with `perf`)
 
 `build` takes several minutes and 11 GB of memory. The heavy commands are meant for GitHub Actions (.github/workflows/ci.yml).
@@ -124,12 +125,14 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
                     let .Some(base) = option(words, "--baseline") else { fail bad("missing --baseline DIR") }
                     t.profile_containers(base, option(words, "--suite") ?? "all")?
                 }
+                "database" => t.profile_database()?
                 "starts" => t.profile_starts()?
                 "order" => t.profile_order()?
                 _ => t.profile_work(what)?
             }
         }
         // Steps of `measure` and `profile` that run as separate processes.
+        "sample-database" => t.sample_database()?
         "processor" => {
             let failed = t.processor(notes)?
             let r = Results.new()

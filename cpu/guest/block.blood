@@ -406,21 +406,14 @@ fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64) {
         put(mut c, mut b.o, 0x91400000 | high << 10 | ST << 5 | T1)
         jump_at(mut c, mut p, mut b, T0, low & 127)
     } else {
-        // Use the same base for two independent loads when the
-        // displacement would exceed the signed range of a pair.
-        put(mut c, mut b.o, 0x91400000 | at / 512 << 10 | ST << 5 | T1)
-        put(mut c, mut b.o, 0xf9400000 | low + 1 << 10 | T1 << 5 | T2)
-        put(mut c, mut b.o, 0xf9400000 | low << 10 | T1 << 5 | T1)
-        jump_if_equal(mut c, mut p, mut b, T0)
+        put(mut c, mut b.o, 0xd2800000 | at << 5 | T1)
+        add(mut c, mut b.o, T1, ST, T1, 3)
+        jump_at(mut c, mut p, mut b, T0, 0)
     }
 }
 
 fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
     put(mut c, mut b.o, 0xa9400000 | offset << 15 | T2 << 10 | T1 << 5 | T1)
-    jump_if_equal(mut c, mut p, mut b, to)
-}
-
-priv fn jump_if_equal(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
     sub(mut c, mut b.o, T1, T1, to)
     put(mut c, mut b.o, 0xb5000000 | T1)
     part(mut p, mut b, MISSING, 0, b.done, to, 0)
