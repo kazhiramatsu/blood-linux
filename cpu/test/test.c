@@ -1070,7 +1070,7 @@ static int high_calls(void) {
 
 // A return or register branch can change its target on every call.
 static int indirect_targets(void) {
-    const u64 pc = GUEST + 0x33000, blocks = CODE + 0x33000;
+    const u64 pc = 0x7ffff1033000ull, blocks = CODE + 0x33000;
     u32 *code = (u32 *)(m + blocks);
     code[0] = 0xd61f0220; // br x17
     code[1] = 0xd65f03c0; // ret
@@ -1086,12 +1086,29 @@ static int indirect_targets(void) {
         for (int i = 0; i < 12; i++) {
             int k = 1 + ((i / 2) & 1);
             u64 target = pc + 4096*k;
-            regs_t r = {.pc = pc + (i & 1)*4, .sp = STACK};
-            r.x[i & 1 ? 30 : 17] = target;
-            if (guest_run(&r, 10) != 1 || r.x[0] != (u64)(k + pass*10) || r.pc != target + 4) bad++;
+            u32 flags = (u32)i << 28;
+            regs_t r = {.pc = pc + (i & 1)*4, .sp = STACK, .nzcv = flags};
+            int reg = i & 1 ? 30 : 17;
+            u64 address = target | (i == 8 || i == 9 ? 0xab00000000000000ull : 0);
+            r.x[reg] = address;
+            if (guest_run(&r, 10) != 1 || r.x[0] != (u64)(k + pass*10) ||
+                r.pc != target + 4 || r.x[reg] != address || r.nzcv != flags) bad++;
+        }
+        for (int i = 0; i < 2; i++) {
+            regs_t r = {.pc = pc + i*4, .sp = STACK};
+            r.x[i ? 30 : 17] = pc + 4097;
+            if (guest_run(&r, 10) != 5 || r.x[0] || r.pc != pc + 4097) bad++;
         }
     }
-    for (int k = 0; k < 3; k++) map_page(pc + 4096*k, 0, 0);
+    map_page(pc + 4096, 0, 0);
+    wasm2blood_guest_flush(pc + 4096, pc + 8192);
+    for (int i = 0; i < 2; i++) {
+        regs_t r = {.pc = pc + i*4, .sp = STACK};
+        r.x[i ? 30 : 17] = pc + 4096;
+        if (guest_run(&r, 10) != 2 || r.x[0] || r.pc != pc + 4096) bad++;
+    }
+    map_page(pc, 0, 0);
+    map_page(pc + 8192, 0, 0);
     wasm2blood_guest_flush(0, ~0ull);
     printf("register targets: %d errors after switching addresses and code\n", bad);
     return bad;
