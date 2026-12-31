@@ -162,13 +162,36 @@ priv fn profile_copy(revs: [Revision], dir: str) needs { Machine } fails { Failu
     paired_report("32 MiB COPY build", samples[0], samples[1])?
 }
 
+/// The longer builder comparison keeps the usual CLI start and exec
+/// controls. Each series also runs one untimed pair before counting.
+priv fn direct_trials(suite: str) -> Vec<(str, u64)> {
+    match suite {
+        "sessions" => [("exec", 41u64)]
+        "builds" => [("build", 23u64)]
+        "builders" => [("build", 51u64)]
+        _ => [("start", 21u64), ("exec", 5u64), ("build", 9u64)]
+    }
+}
+
+priv fn socket_trials(suite: str) -> Vec<(str, u64)> {
+    if suite == "scale" { return [("start", 101u64), ("exec", 81u64), ("build", 9u64)] }
+    let builds = if suite == "builders" { 61u64 } else { 9 }
+    [("exec", 51u64), ("start", 21u64), ("build", builds)]
+}
+
+test "longer builder comparisons keep both CLI controls and the normal suite sizes" {
+    assert direct_trials("builders") == [("build", 51u64)]
+    assert socket_trials("builders") == [("exec", 51u64), ("start", 21u64), ("build", 61u64)]
+    assert direct_trials("builds") == [("build", 23u64)]
+    assert direct_trials("direct") == [("start", 21u64), ("exec", 5u64), ("build", 9u64)]
+    assert socket_trials("cli") == [("exec", 51u64), ("start", 21u64), ("build", 9u64)]
+    assert socket_trials("scale") == [("start", 101u64), ("exec", 81u64), ("build", 9u64)]
+}
+
 priv fn profile_direct(revs: [Revision], dir: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
     if suite == "imports" { return profile_imports(revs, dir, 51)? }
-    if suite != "sessions" && suite != "builds" { profile_imports(revs, dir, 13)? }
-    let trials: Vec<(str, u64)> = if suite == "sessions" { [("exec", 41u64)] }
-        else if suite == "builds" { [("build", 23u64)] }
-        else { [("start", 21u64), ("exec", 5u64), ("build", 9u64)] }
-    for (op, count) in trials {
+    if suite == "all" || suite == "direct" { profile_imports(revs, dir, 13)? }
+    for (op, count) in direct_trials(suite) {
         let samples = [ImageTimes {}, ImageTimes {}]
         let wanted = ""
         for i in 0..count+1 {
@@ -273,9 +296,7 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
         for cli in clients { run(cli.clone().with(["run", "-d", "--name", "probe", "alpine", "sleep", "300"]))? }
         // In the longer series, exec must find one running machine among
         // the records left by more than a hundred auto-removed containers.
-        let trials = if suite == "scale" { [("start", 101u64), ("exec", 81u64), ("build", 9u64)] }
-            else { [("exec", 51u64), ("start", 21u64), ("build", 9u64)] }
-        for (op, count) in trials {
+        for (op, count) in socket_trials(suite) {
             let samples = [ImageTimes {}, ImageTimes {}]
             let id = ""
             for i in 0..count+1 {
@@ -300,7 +321,7 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
             run(cli.clone().with(["rm", "-f", "probe"]))?
         }
     }
-    if suite == "cli" || suite == "scale" { return }
+    if suite == "cli" || suite == "scale" || suite == "builders" { return }
     let pg = [PgTimes {}, PgTimes {}]
     let whole = [ImageTimes {}, ImageTimes {}]
     for i in 0..5 {
@@ -446,7 +467,7 @@ priv fn profile_initdb(t: Tools, base: str, revs: [Revision]) needs { Machine, s
 /// instructions separately so the counters do not perturb the launch.
 /// An empty path disables both translation files, including inherited
 /// LINUX_BOOT_CODE. Keep the console pipes that carry the shell prompt.
-priv fn Tools.boot_trial(t: Tools, file: str) -> Program {
+fn Tools.boot_trial(t: Tools, file: str) -> Program {
     t.fresh_machine().set("LINUX_CODE", file)
 }
 
@@ -490,6 +511,7 @@ priv fn profile_boots(t: Tools, base: str, dir: str) needs { Machine } fails { F
         }
         paired_report(label, samples[0], samples[1])?
     }
+    t.boot_profile(dir, input)?
 }
 
 priv fn profile_snapshots(t: Tools, base: str) needs { Machine } fails { Failure } {
@@ -523,6 +545,7 @@ priv fn profile_snapshots(t: Tools, base: str) needs { Machine } fails { Failure
     }
     say("container: 800 starts per revision, with 60 separate instruction counts when available")
     paired_report("restored shell", all[0], all[1])?
+    if std.os.linux() { t.restore_profile(t.build("profile-snapshot"))? }
 }
 
 /// Keep individual process peaks as well as the median. A changing
@@ -600,7 +623,7 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool, memory
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "boots", "imports", "builds", "copy", "initdb", "jit"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "boots", "imports", "builds", "builders", "copy", "initdb", "jit"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
@@ -628,7 +651,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     if suite == "direct" || suite == "sessions" || suite == "imports" || suite == "builds" {
         return profile_direct(revs, dir, suite)?
     }
-    if suite == "all" { profile_direct(revs, dir, suite)? }
+    if suite == "all" || suite == "builders" { profile_direct(revs, dir, suite)? }
     if database_only || suite == "all" {
         let pg = database_image(revs[0].store)?
         pg.tags = ["profile-postgres:latest"]

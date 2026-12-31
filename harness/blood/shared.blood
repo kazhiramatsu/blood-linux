@@ -120,7 +120,7 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
     let path = "$root/commands"
     write_text(path, "$lines$POWER_OFF_FAST")?
     let vm = program(machine, []).set("LINUX_INITRD", "$root/test-initrd").set("BLOOD_THREADS", "2")
-        .set("LINUX_CMDLINE", "console=hvc0 rdinit=/init norandmaps maxcpus=2").reading(path)
+        .set("LINUX_MEMORY_MIB", "256").set("LINUX_CMDLINE", "console=hvc0 rdinit=/init norandmaps maxcpus=2").reading(path)
     for i in 1..4 {
         let c = vm.command()
         c.timeout_ns = 180000000000
