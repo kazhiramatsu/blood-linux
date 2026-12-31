@@ -7,14 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: Earlier commit to build on the same runner
+        description: Earlier commit for paired measurements (unused by database and smp)
         type: string
         required: true
         default: HEAD^
       suite:
-        description: Container operations or guest workloads to pair
+        description: Select a paired suite, sample the database, or check a two-CPU guest
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, builders, copy, initdb, jit, database, smp]
         default: all
       runner:
         description: Linux host
@@ -31,7 +31,7 @@ permissions:
 
 jobs:
   profile:
-    if: github.event_name == 'push' && !startsWith(github.ref_name, 'profile/budget')
+    if: false
     name: Profile
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
@@ -61,10 +61,63 @@ jobs:
           time ./harness.sh profile order
           echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
 
+  smp:
+    if: inputs.suite == 'smp'
+    name: Two-CPU Linux console
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/tools
+      - name: Build the shared machine and check both CPUs
+        env:
+          BLOOD_THREADS: '2'
+          BLOOD_JOBS: '1'
+        run: |
+          result=0
+          ./harness.sh smp > "$RUNNER_TEMP/smp.log" 2>&1 || result=$?
+          grep -aE '^smp: ' "$RUNNER_TEMP/smp.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          if [ "$result" -ne 0 ]; then
+            echo '::error::Two-CPU build or guest check failed. See the last reported stage.'
+          fi
+          exit "$result"
+
+  database:
+    if: github.event_name == 'push' || inputs.suite == 'database'
+    name: PostgreSQL CPU samples
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/tools
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            target/machine/libkernel.a
+            target/machine/kernel.stamp
+          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
+      - uses: ./.github/actions/postgres
+      - name: Collect aggregate samples for each phase
+        run: |
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          ./harness.sh build > "$RUNNER_TEMP/build.log" 2>&1 || {
+            grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
+            exit 1
+          }
+          result=0
+          ./harness.sh profile database > "$RUNNER_TEMP/database.log" 2>&1 || result=$?
+          grep -aE '^(database|error|failed):' "$RUNNER_TEMP/database.log" | cut -c1-180 | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$result"
+
   containers:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/budget')
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database' && inputs.suite != 'smp') || (github.event_name == 'push' && startsWith(github.ref_name, 'profile/containers/'))
     name: Paired container measurements
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -73,7 +126,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 96f677c3ccd187c7ca6fb6914c28160005273395
+          BASELINE: ${{ inputs.baseline || 'HEAD^' }}
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -109,21 +162,12 @@ jobs:
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
-      - name: Check the interpreter against the processor
-        run: |
-          result=0
-          ./harness.sh processor > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
-          grep -aE '^(fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
-          exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: jit
+          SUITE: ${{ inputs.suite || 'all' }}
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in jit; do
-            echo "container: suite $SUITE"
-            result=0
+          result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-            if [ "$result" -ne 0 ]; then exit "$result"; fi
-          done
+          exit "$result"

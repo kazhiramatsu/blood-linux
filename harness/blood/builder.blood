@@ -28,6 +28,7 @@ priv fn Builder.begin(mut b: Builder, store: Store, step: linux.Instruction) nee
     }
     let image = if base == "scratch" { linux.Image.new(linux.Config {}, [], []) }
         else if b.index.lookup(base) is .Some(i) { b.stages[i].clone() }
+        else if n == 0 { store.source(base, b.options.pull)?.first_stage(store, mut b.cache)? }
         else { store.obtain(base, b.options.pull, b.stages)? }
     b.index.insert("$n", n)
     if !alias.is_empty() { b.index.insert(alias.clone(), n) }
