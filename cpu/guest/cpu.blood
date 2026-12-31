@@ -249,6 +249,15 @@ priv fn flush(mut s: [u64], mut p: [u32], from: u64, to: u64) {
     }
 }
 
+/// A single-page update cannot change a different stack mapping.
+@inline
+priv fn drop_stack(mut s: [u64], page: u64) {
+    let tag = if unit(s) == 4 { page } else { page << 12 }
+    let start = STACK_PAIR.to_u64() / 8
+    if s[start] == tag { empty_pair(mut s, start) }
+    if s[start + 2] == tag { empty_pair(mut s, start + 2) }
+}
+
 /// Does that for all changes since the last time.
 priv fn see_changes(mut s: [u64], mut p: [u32]) {
     let count = s[CHANGED]
@@ -260,9 +269,12 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
         let start = (SLOTS / 8).to_u64()
         std.slice.fill(mut s[start..LINKS.to_u64()], 0u64)
     }
-    // A remap or permission change can affect either stack mapping.
-    empty_pair(mut s, STACK_PAIR.to_u64() / 8)
-    empty_pair(mut s, STACK_PAIR.to_u64() / 8 + 2)
+    if count == 1 && s[CHANGES + 1] > s[CHANGES] && (s[CHANGES + 1] - 1) >> 12 == s[CHANGES] >> 12 {
+        drop_stack(mut s, s[CHANGES] >> 12)
+    } else {
+        empty_pair(mut s, STACK_PAIR.to_u64() / 8)
+        empty_pair(mut s, STACK_PAIR.to_u64() / 8 + 2)
+    }
     if count > CHANGES_MOST {
         flush(mut s, mut p, 0, ~0u64)
         return
@@ -427,9 +439,7 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
 /// Runs the guest from its registers until something happens, as the kernel's kw_run.
 @export("wasm2blood_cpu_run") @overflow(wrap)
 pub fn run(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8], cpu: u64, regs: u64) -> u32 {
-    // The machine provides STATE_WORDS words for a processor. Bound
-    // the state once so constant offsets in the loop stay in range.
-    provide { Machine } { go_on(mut m, mut s[0..61440], mut c, mut p, mut k, cpu, regs) }
+    provide { Machine } { go_on(mut m, mut s, mut c, mut p, mut k, cpu, regs) }
 }
 
 /// The record of the page of `pc`, which has just run.
@@ -472,9 +482,21 @@ priv fn take_care(mut s: [u64], mut c: [u32], mut p: [u32], made: Common, bits: 
     empty_jumps(mut s)
 }
 
+// Bound the 31 integer registers, SP and PC once in each direction.
+// Use the byte operations even when the guest register area is unaligned.
+@inline @overflow(wrap)
+priv fn read_words(src: [u8], mut dst: [u64]) {
+    for i in 0u64..33u64 { dst[i] = word(src, i * 8) }
+}
+
+@inline @overflow(wrap)
+priv fn write_words(mut dst: [u8], src: [u64]) {
+    for i in 0u64..33u64 { std.bytes.store_u64_le_slice(mut dst, i * 8, src[i]) }
+}
+
 @overflow(wrap)
 priv fn get_registers(m: [u8], mut s: [u64], regs: u64) {
-    for i in 0u64..33u64 { s[i] = word(m, regs + i * 8) }
+    read_words(m[regs..regs + 264], mut s[0..33])
     s[FLAGS / 8] = std.bytes.load_u32_le(m, regs + 264).to_u64()
     s[FPCR / 8] = std.bytes.load_u32_le(m, regs + 268).to_u64()
     s[FPSR / 8] = std.bytes.load_u32_le(m, regs + 272).to_u64()
@@ -484,7 +506,7 @@ priv fn get_registers(m: [u8], mut s: [u64], regs: u64) {
 
 @overflow(wrap)
 priv fn put_registers(mut m: [u8], s: [u64], regs: u64) {
-    for i in 0u64..33u64 { std.bytes.store_u64_le_slice(mut m, regs + i * 8, s[i]) }
+    write_words(mut m[regs..regs + 264], s[0..33])
     std.bytes.store_u32_le_slice(mut m, regs + 264, s[FLAGS / 8].to_u32() & 0xf0000000)
     std.bytes.store_u32_le_slice(mut m, regs + 268, s[FPCR / 8].to_u32())
     std.bytes.store_u32_le_slice(mut m, regs + 272, s[FPSR / 8].to_u32())
@@ -502,7 +524,7 @@ priv fn event(mut m: [u8], cpu: u64, kind: u32, access: u64, va: u64, left: u64,
     kind
 }
 
-@inline @overflow(wrap)
+@overflow(wrap)
 priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8], cpu: u64, regs: u64) -> u32 needs { Machine } {
     let budget = word(m, cpu + 24)
     let waiting = word(m, cpu + 16)
