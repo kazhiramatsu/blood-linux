@@ -80,7 +80,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: eddd679bc38f3e81bbf9091b1ba514e21626103a
+          BASELINE: 057d3ecfbf36fad2547cca5e6fb806046ac04a32
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -121,7 +121,7 @@ jobs:
           name: notes
           path: ${{ runner.temp }}/notes
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: 52874820332
+          run-id: 52882441254
       - name: Replay the matching synthetic ARM processor cases
         run: |
           result=0
@@ -130,7 +130,7 @@ jobs:
           exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: jit
+          SUITE: boots jit
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
           result=0

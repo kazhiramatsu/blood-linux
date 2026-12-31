@@ -21,7 +21,11 @@ fn prepare_image(image: linux.Image, dir: str) -> linux.Tree fails { Failure } {
 }
 
 fn prepared(tree: linux.Tree) -> Prepared {
-    Prepared { bytes: std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(tree.image_archive())), expanded: tree.bytes, accounts: tree.accounts() }
+    prepared_archive(tree, tree.image_archive())
+}
+
+priv fn prepared_archive(tree: linux.Tree, move bytes: Vec<u8>) -> Prepared {
+    Prepared { bytes: std.ReadMap.from_bytes(std.bytes.Bytes.from_vec(move bytes)), expanded: tree.bytes, accounts: tree.accounts() }
 }
 
 /// Keep each part at least 2 MiB and align its start to a mapping
@@ -267,11 +271,11 @@ priv fn Store.checked_layer(s: Store, d: linux.Descriptor) -> std.ReadMap needs 
     move bytes
 }
 
-priv fn Store.apply_range(s: Store, mut tree: linux.Tree, source: ImageSource, lo: u64, hi: u64) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn Store.apply_range(s: Store, mut tree: linux.Tree, source: ImageSource, lo: u64, hi: u64, reserved: u64 = 0) needs { Machine, std.os.Libc } fails { Failure } {
     for i in lo..hi {
         let bytes = s.checked_layer(source.pending[i])?
         defer { std.ReadMap.close(move bytes) catch { _ => () } }
-        tree.apply_layer(bytes.view_of(), source.image.diffs[i]) catch { e => fail runtime_error(e) }
+        tree.apply_layer(bytes.view_of(), source.image.diffs[i], reserved) catch { e => fail runtime_error(e) }
     }
 }
 
@@ -294,12 +298,30 @@ priv fn Store.expand_source(s: Store, source: ImageSource, dir: str) -> Prepared
         defer { std.ReadMap.close(move bytes) catch { _ => () } }
         if move part_worker(fd, 0, bytes.len()) is .Some(worker) {
             let prior: Option<Failure> = .None
-            s.apply_range(mut tree, source, 0, big) catch { e => prior = .Some(e) }
-            // Decompress within the remaining limit while the worker
-            // checks its input. Parse the tar only after both digests pass.
+            let input = bytes.view_of()
+            let cap = if big == 0 { 0u64 } else { linux.expansion_hint(input) }
             let raw: Vec<u8> = []
-            if prior is .None {
-                raw = tree.expand_layer(bytes.view_of()) catch { e => { prior = .Some(runtime_error(e)); [] } }
+            if cap != 0 {
+                // The prefix and the worker have disjoint byte budgets.
+                // Join both workers even if an earlier layer is invalid.
+                raw = scope(max_concurrency = 2) {
+                    let ready = fork { linux.expand_bounded(input, cap) catch { _ => [] } }
+                    s.apply_range(mut tree, source, 0, big, cap) catch { e => prior = .Some(e) }
+                    std.tasks.Task.join_ok(move ready)
+                }
+                // A small trailer on a multi-member stream may be only
+                // the last member's length. Retry in order on a bad hint.
+                if raw.len() != cap {
+                    raw = []
+                    tree = linux.Tree.empty()
+                    prior = .None
+                }
+            }
+            if raw.is_empty() {
+                s.apply_range(mut tree, source, 0, big) catch { e => prior = .Some(e) }
+                if prior is .None {
+                    raw = tree.expand_layer(input) catch { e => { prior = .Some(runtime_error(e)); [] } }
+                }
             }
             let (data, sum) = std.sys.Thread.join(move worker)
             std.ReadMap.close(move data) catch { _ => () }
@@ -553,14 +575,24 @@ test "only verified prepared files from the requested image can be reused" {
 /// that cannot be created, and a full disk use the normal launch path.
 fn Store.import_images(s: Store, raw: [u8]) -> Vec<linux.Image> needs { Machine, std.os.Libc } fails { Failure } {
     let (images, tree) = linux.load_with_files(raw) catch { e => fail runtime_error(e) }
-    for image in images { s.put(image)? }
     if tree is .Some(files) {
         let image = images[0]
         let dir = if image.spec.workdir.is_empty() { "/" } else { image.spec.workdir.clone() }
-        files.prepare(dir) catch { _ => return images }
-        let p = prepared(files)
+        files.prepare(dir) catch { _ => { s.put(image)?; return images } }
+        // Build the private archive while installing the verified blobs.
+        // Only a successful store write may publish the derived cache.
+        let error: Option<Failure> = .None
+        let bytes = scope(max_concurrency = 2) {
+            let archive = fork { files.image_archive() }
+            s.put(image) catch { e => error = .Some(e) }
+            std.tasks.Task.join_ok(move archive)
+        }
+        if error is .Some(e) { fail e }
+        let p = prepared_archive(files, move bytes)
         defer Prepared.close(move p)
         s.remember(image, mut p) catch { _ => () }
+    } else {
+        for image in images { s.put(image)? }
     }
     images
 }
@@ -578,6 +610,46 @@ test "the first run after import can consume the tree verified during load" {
         let hit = store.read_prepared(image.config.info.id, image.manifest_json())?
         defer Prepared.close(move hit)
         assert hit.bytes.view_of() == prepare_image(image, "/work")?.image_archive().view_of()
+    }
+}
+
+test "a failed image store cannot publish an archive even with inline workers" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let store = Store { root: dir.clone() }
+        let tar = linux.Tar {}
+        tar.file("message", std.bytes.of_str("hello"), 420)?
+        let image = linux.Image.single(linux.Config {}, tar.finish())
+        let input = image.save()?
+        let id = image.config.info.id.clone()
+        atomic("$dir/manifests", [])?
+        let rejected = try { let _ = store.import_images(input)?; false } catch { _ => true }
+        assert rejected && !store.has_prepared(id)
+        provide { std.sys.Threads.Denied, std.tasks.Tasks.Deterministic } {
+            let failed = try { let _ = store.import_images(input)?; false } catch { _ => true }
+            assert failed && !store.has_prepared(id)
+            remove("$dir/manifests")?
+            assert store.import_images(input)?.len() == 1
+            let hit = store.read_prepared(id, image.manifest_json())?
+            defer Prepared.close(move hit)
+            assert hit.bytes.view_of() == prepare_image(image, "/")?.image_archive().view_of()
+        }
+    }
+}
+
+test "an unusable default workdir prevents caching but still allows import" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let store = Store { root: dir.clone() }
+        let tar = linux.Tar {}
+        tar.file("message", std.bytes.of_str("hello"), 420)?
+        let image = linux.Image.single(linux.Config { workdir: "/message" }, tar.finish())
+        let id = image.config.info.id.clone()
+        assert store.import_images(image.save()?)?.len() == 1
+        assert !store.has_prepared(id)
+        assert store.get(id)?.manifest_json() == image.manifest_json()
     }
 }
 

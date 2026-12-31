@@ -1104,6 +1104,21 @@ static int long_budget(void) {
             return 1;
         }
     }
+    // A conditional branch at the start of a long translation needs
+    // both the exit and its jump table miss handler, even on a cold page.
+    const u64 next = GUEST + 4096;
+    code[0] = 0x34000000 | 1024 << 5; // cbz w0,next
+    code[1024] = 0xd4000001;
+    map_page(next, CODE + 4096, 0x5b);
+    wasm2blood_guest_flush(0, ~0ull);
+    for (int i = 0; i < 2; i++) {
+        r.pc = GUEST;
+        r.x[0] = 0;
+        if (guest_run(&r, 2) != 1 || r.pc != next || handed != before + 1) {
+            puts("budget: long conditional branch missed the next page");
+            return 1;
+        }
+    }
     return 0;
 }
 // Restoring translations starts with an empty TLB. Exercise a saved

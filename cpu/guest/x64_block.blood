@@ -258,8 +258,8 @@ fn go_anywhere(mut c: [u32], mut p: [u32], mut b: guest.Block) {
 fn go(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
         if guest.linked(p, to) is .Some((index, there)) {
-            // The following block has its own saved copies of the
-            // guest flags. Test the individual byte of the page bitmap.
+            // The guest flags are already saved. TEST checks one bit
+            // in memory without consuming a temporary register.
             long(mut c, mut b.o, 0xf6, false, 0, state(guest.X86_LINKS * 8 + index / 8), 1)
             bytes(mut c, mut b.o, 1u64 << (index & 7).to_u64(), 1)
             let _miss = jump_if(mut c, mut b.o, ZERO, 0)
