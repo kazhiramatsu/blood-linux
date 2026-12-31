@@ -520,9 +520,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let busy = b.pc <= b.run_last && b.run_last != 0
-    // A site that has needed a full bounds check can keep its slot
-    // when the address stays on a page but is not naturally aligned.
-    let masked = size & (size - 1) == 0 && (size <= 8 || size == 64 || busy) && !alone(p, b)
+    let masked = size & (size - 1) == 0 && (size <= 8 || size == 64 || busy)
     let half: u32 = if writes { 1 } else { 0 }
     let single = (offset & 15) + size.to_i64() <= 16
     if stack && (single || !busy) {

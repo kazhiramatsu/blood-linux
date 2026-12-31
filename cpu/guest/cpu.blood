@@ -337,6 +337,15 @@ priv fn fill(m: [u8], mut s: [u64], cpu: u64, va: u64, writes: bool) -> bool {
 /// Which 64 bytes of a page the translation depends on.
 priv fn lines_of(p: [u32], number: u32) -> u64 { p[LINES_AT + number * 2].to_u64() | p[LINES_AT + number * 2 + 1].to_u64() << 32 }
 
+/// Bound both lines once before comparing all eight words. Keep the
+/// test exact and read only lines used to translate this page.
+@inline @overflow(wrap)
+priv fn same_line(original: [u8], current: [u8]) -> bool {
+    let differs: u64 = 0
+    for i in 0u64..8u64 { differs |= word(original, i * 8) ^ word(current, i * 8) }
+    differs == 0
+}
+
 /// Whether those of the page number `number` are what they were.
 @overflow(wrap)
 priv fn unchanged(p: [u32], k: [u8], now: [u8], number: u32) -> bool {
@@ -345,9 +354,7 @@ priv fn unchanged(p: [u32], k: [u8], now: [u8], number: u32) -> bool {
     while lines != 0 {
         let at = lines.trailing_zeros() * 64
         lines = lines & (lines - 1)
-        let differs: u64 = 0
-        for i in 0u64..8u64 { differs = differs | (word(k, copy + at + i * 8) ^ word(now, at + i * 8)) }
-        if differs != 0 { return false }
+        if !same_line(k[copy + at..copy + at + 64], now[at..at + 64]) { return false }
     }
     true
 }
@@ -607,14 +614,11 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                 let va = s[ADDRESS / 8]
                 let size = info >> 16 & 0xffff
                 if va >> 48 == 0 { empty_if_unused(mut s, tlb_entry(va >> 12)) }
-                let stuck = s[WANDERED / 8]
+                let stuck = s[WANDERED / 8] != 0
                 s[WANDERED / 8] = 0
-                if stuck != 0 && (va & 4095) + (size & 4095) <= 4096 {
-                    // On ARM the miss handler leaves the slot's byte offset
-                    // for a correct page and a counter address for repeated
-                    // changes. A single unaligned access only needs bounds.
-                    let table = if unit(s) == 4 && stuck < TLB.to_u64() && size < 4096 { CAREFUL_AT } else { WANDERS_AT }
-                    take_care(mut s, mut c, mut p, made, table, pc_page(p, s, s[PC / 8]), s[PC / 8], info >> 32 & 255)
+                if stuck && (va & 4095) + (size & 4095) <= 4096 {
+                    // Translate the block again, this access without a slot.
+                    take_care(mut s, mut c, mut p, made, WANDERS_AT, pc_page(p, s, s[PC / 8]), s[PC / 8], info >> 32 & 255)
                     s[LIVE / 8] = 0
                     break
                 }
