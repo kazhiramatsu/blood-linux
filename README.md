@@ -1,10 +1,21 @@
 # blood-linux
 
-blood-linux runs a Linux machine inside one ordinary process. The kernel is Linux itself, compiled to WebAssembly by [unkernel](https://github.com/pithings/unkernel) and translated to [Blood](https://blood-lang.org) by its sister project [wasm2blood](https://github.com/kazhiramatsu/wasm2blood). It needs no root, no KVM and no daemon.
+blood-linux runs a Linux machine inside one ordinary process. [unkernel](https://github.com/pithings/unkernel) compiles the Linux kernel to WebAssembly, and [wasm2blood](https://github.com/kazhiramatsu/wasm2blood) translates it to [Blood](https://blood-lang.org).
 
-The idea comes from goccy's [go-linux](https://github.com/goccy/go-linux), which does the same with Go. blood-linux is about speed: how much faster can the same kernel run the same programs?
+The idea comes from goccy's [go-linux](https://github.com/goccy/go-linux), which does the same with Go.
 
 > This is an experiment. [What works](#what-works) says what is missing, and that is a lot.
+
+## Design principles
+
+Our goal is to run the same kernel and programs faster while preserving six properties.
+
+- **Rootless** — You can boot Linux and run containers as a regular host user, even when a program runs as root inside the guest.
+- **Daemonless** — The built-in commands run without a background service. The [Docker CLI endpoint](CONTAINERS.md#use-the-docker-cli) is optional.
+- **Hypervisor-free** — The [guest CPU](#the-guests-processor) translates or interprets arm64 instructions in software, without KVM or hardware virtualization.
+- **Self-contained** — The guest kernel, CPU and virtual devices all run in the same host process.
+- **Independent kernels** — Each [container](CONTAINERS.md) boots its own Linux kernel with its own memory and process tree.
+- **Portable** — The same Linux arm64 programs run on Linux (arm64 or x86-64) and macOS (Apple silicon).
 
 ## Performance
 
