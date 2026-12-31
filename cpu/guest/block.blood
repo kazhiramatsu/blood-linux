@@ -554,16 +554,15 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
             add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64())
         }
         put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
-    } else if size == 1 || size == 8 && !writes && !busy && va != T0 && !stack {
-        // An aligned eight-byte load cannot cross the page either.
-        // The upper twelve bits of an inverted page tag are set, so
-        // an empty slot misses even for a noncanonical guest address.
+    } else if size == 1 {
+        // A byte cannot cross a page. Cache its translation without
+        // a dependent TLB lookup. A zeroed pair cannot match the
+        // inverted page number, even for address zero.
         let key = ((b.pc >> 2 ^ b.pc >> 12) & (DIRECT_WORDS / 4 - 1).to_u64()).to_u32()
         slot = SLOTS / 8 + key * 4 + half * 2
         load(mut c, mut b.o, T1, slot * 8)
         load(mut c, mut b.o, T2, slot * 8 + 8)
         put(mut c, mut b.o, 0xca600000 | va << 16 | 12 << 10 | T1 << 5 | T1)
-        if size == 8 { put(mut c, mut b.o, 0xaa000000 | va << 16 | 61 << 10 | T1 << 5 | T1) }
     } else {
         // Those of the two halves of the TLB are never mixed: what may be read may not always be written.
         let n = b.slot + ((b.slot ^ half) & 1)
@@ -1277,8 +1276,8 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                 put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
                 put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
                 sub(mut c, mut b.o, T1, va, T1)
-                let size = p[at + PART_SIZE] & 4095
-                if slot == STACK_PAIR / 8 + 1 || direct && size > 1 {
+                if slot == STACK_PAIR / 8 + 1 {
+                    let size = p[at + PART_SIZE] & 4095
                     add_number(mut c, mut b.o, RUN, T1, (size - 1).to_i64())
                     put(mut c, mut b.o, 0xaa000000 | RUN << 16 | T1 << 5 | T1)
                 }

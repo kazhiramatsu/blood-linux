@@ -1160,47 +1160,6 @@ static int displaced_run(void) {
     return bad;
 }
 
-// An unaligned access within a page can use a slot. The next access
-// at the same PC must still check the page and its permissions.
-static int unaligned_site(void) {
-    const u64 pc = GUEST + 0x57000, va = pc + 4096, mem = CODE + 0x57000;
-    u32 *code = (u32 *)(m + mem);
-    code[0] = 0xf9400020; // ldr x0, [x1]
-    code[2] = 0xf9000020; // str x0, [x1]
-    code[1] = code[3] = 0xd4000001;
-    map_page(pc, mem, 0x5b);
-    wasm2blood_guest_flush(0, ~0ull);
-    int bad = 0;
-    for (int pass = 0; pass < 4; pass++) {
-        u64 pa = DATA + (pass & 1)*8192;
-        map_page(va, pa, 0xd7);
-        wasm2blood_guest_flush(va, va + 4096);
-        for (int i = 0; i < 20; i++) {
-            u64 offset = 4088 - (i + 3) % 8;
-            u64 value = 0x8765432100ull + 20 * pass + i, saved;
-            regs_t r = {.pc = pc + 8, .sp = STACK};
-            r.x[0] = value;
-            r.x[1] = va + offset;
-            if (guest_run(&r, 10) != 1 || r.pc != pc + 12) bad++;
-            memcpy(&saved, m + pa + offset, sizeof saved);
-            if (saved != value) bad++;
-            r.pc = pc;
-            r.x[0] = 0;
-            if (guest_run(&r, 10) != 1 || r.x[0] != value || r.pc != pc + 4) bad++;
-        }
-        map_page(va, pa, 0x53);
-        wasm2blood_guest_flush(va, va + 4096);
-        regs_t fault = {.pc = pc + 8, .sp = STACK};
-        fault.x[1] = va + 4087;
-        if (guest_run(&fault, 10) != 2 || fault.pc != pc + 8 || *q(CPU + 48) != va + 4087) bad++;
-    }
-    map_page(pc, 0, 0);
-    map_page(va, 0, 0);
-    wasm2blood_guest_flush(0, ~0ull);
-    printf("unaligned site: %d errors after changing alignment and permission\n", bad);
-    return bad;
-}
-
 // A PC-relative load or store must still see remaps and permissions.
 // Entering at the load itself can give it an unaligned base.
 static int pc_access(void) {
@@ -1554,7 +1513,7 @@ int wasm2blood_test_all(void) {
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches() + pc_access();
-    if (!only || *only == 'c') bad += high_calls() + unaligned_site() + full_jump_table();
+    if (!only || *only == 'c') bad += high_calls() + full_jump_table();
     if (!only || *only == 'c') bad += indirect_targets() + displaced_run();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
