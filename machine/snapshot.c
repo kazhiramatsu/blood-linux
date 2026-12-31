@@ -102,7 +102,7 @@ int wasm2blood_net_again(const uint64_t known[2]);
 // waited for.
 int wasm2blood_timing(void) { static int on = -1; if (on < 0) on = getenv("LINUX_TIME") != NULL; return on; }
 static struct { const char *what; uint64_t at; } stamps[16];
-static struct { const char *what; uint64_t at, took, wanted; char text[41]; } events[4000];
+static struct { const char *what; uint64_t at, took, wanted; char text[41]; } events[16000];
 static int stamped, happened;
 static uint64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
 void wasm2blood_stamp(const char *what) {
@@ -113,7 +113,7 @@ void wasm2blood_stamp(const char *what) {
 int wasm2blood_restoring(void);
 uint64_t wasm2blood_now(void) { return now(); }
 void wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const uint8_t *text, size_t size) {
-    if (happened == 4000) return;
+    if (happened == 16000) return;
     events[happened].what = what; events[happened].at = since; events[happened].took = now() - since; events[happened].wanted = wanted;
     for (size_t i = 0; i < size && i < 40; i++) events[happened].text[i] = text[i] < 32 || text[i] > 126 ? '.' : (char)text[i];
     happened++;

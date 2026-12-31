@@ -163,9 +163,12 @@ priv fn boot_reply(log: str, translator_us: f64) -> (f64, f64, f64) fails { Fail
     let guest = 0.0
     let last = 0.0
     let calls = 0u64
+    let writes = 0u64
+    let events = 0u64
     for row in log.lines() {
         let .Some((stamp, tail)) = cut(row, " ms ") else { continue }
         let .Some((event, text)) = cut(tail, " ms ") else { continue }
+        events += 1
         let parts = words(event)
         if parts.len() != 2 || parts[0] != "guest" && parts[0] != "write" { continue }
         let start = std.num.parse_f64(stamp.trim()) catch { _ => fail bad("invalid boot event clock") }
@@ -178,6 +181,7 @@ priv fn boot_reply(log: str, translator_us: f64) -> (f64, f64, f64) fails { Fail
             guest += took * 1000.0
             calls += 1
         } else {
+            writes += 1
             answer.push(text)
             if answer.contains("ready") {
                 let delay = start * 1000.0 - translator_us
@@ -186,7 +190,7 @@ priv fn boot_reply(log: str, translator_us: f64) -> (f64, f64, f64) fails { Fail
             }
         }
     }
-    fail bad("missing timed shell reply")
+    fail bad("missing timed shell reply after $events events, $calls calls, $writes writes, ${answer.len()} characters".trim().clone())
 }
 
 test "time guest calls only until a complete reply from the shell" {
