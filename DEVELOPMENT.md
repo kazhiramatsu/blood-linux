@@ -60,7 +60,7 @@ This experiment interprets guest programs. It has no disks, network, containers,
 
 ## Reading the results
 
-See the latest [arm64 report](../kpi/KPI.md) and [x86-64 report](../kpi/x86-64/KPI.md). [kpi.blood](harness/blood/kpi.blood) defines the limits. The reports distinguish required checks, goals and measurements recorded for reference. CI can pass while a goal remains open.
+See the latest [arm64 report](https://github.com/kazhiramatsu/blood-linux/blob/kpi/KPI.md) and [x86-64 report](https://github.com/kazhiramatsu/blood-linux/blob/kpi/x86-64/KPI.md). [kpi.blood](harness/blood/kpi.blood) defines the limits. The reports distinguish required checks, goals and measurements recorded for reference. CI can pass while a goal remains open.
 
 Judge speed by ratios within a single job. A ratio below 1 means blood-linux was faster. For regression checks the harness compares ratios on the same processor model. Elapsed times from different runners are unsuitable for comparison.
 
@@ -68,7 +68,7 @@ Judge speed by ratios within a single job. A ratio below 1 means blood-linux was
 
 All six workloads must give matching outputs. With translation enabled, blood-linux must beat go-linux and unkernel in Node.js on time and use less peak memory than unkernel. With translation disabled, blood-linux must also beat unkernel on time.
 
-For peak memory, the harness runs nine fresh processes per engine for blood-linux and unkernel with translation. Each process runs the same three rounds. The ratio uses the median peak resident set size of each engine. The first process supplies time and instruction counts. The remaining pairs alternate engine order and verify every checksum. See `run.ENGINE.WORKLOAD.peak_mb.sample.0` through `.8` in [results.tsv](../kpi/results.tsv). Earlier history used one process per workload.
+For peak memory, the harness runs nine fresh processes per engine for blood-linux and unkernel with translation. Each process runs the same three rounds. The ratio uses the median peak resident set size of each engine. The first process supplies time and instruction counts. The remaining pairs alternate engine order and verify every checksum. See `run.ENGINE.WORKLOAD.peak_mb.sample.0` through `.8` in [results.tsv](https://github.com/kazhiramatsu/blood-linux/blob/kpi/results.tsv). Earlier history used one process per workload.
 
 ### Startup
 

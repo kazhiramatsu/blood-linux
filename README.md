@@ -10,7 +10,9 @@ Try an Alpine shell, build a Dockerfile or give two tests independent copies of 
 
 ## Quick start
 
-The first build takes about five minutes and needs **11 GB of memory**. You need Git, curl, tar, shasum, cpio and Clang. On Linux, you also need lld, binutils and the static glibc libraries.
+The first build needs **11 GB of memory**. In [fresh checkouts on GitHub Actions](https://github.com/kazhiramatsu/blood-linux/actions/runs/52930389524), it took about 5–7 minutes from cloning the repository to seeing `ready`.
+
+You need Git, curl, tar, shasum, cpio and Clang. On Linux, you also need lld, binutils and the static glibc libraries.
 
 <details>
 <summary>Install prerequisites on Ubuntu or macOS</summary>
@@ -139,30 +141,43 @@ GitHub Actions measures both Linux hosts on every push to `main`. The [container
 
 | Host | Latest measurements | History | Charts |
 |---|---|---|---|
-| arm64 | [KPI.md](../kpi/KPI.md) | [history.tsv](../kpi/history.tsv) | [Run time and memory](../kpi/speed-light.svg) · [Start](../kpi/start-light.svg) · [Progress](../kpi/progress-light.svg) · [Containers](../kpi/containers-light.svg) |
-| x86-64 | [KPI.md](../kpi/x86-64/KPI.md) | [history.tsv](../kpi/x86-64/history.tsv) | [Run time and memory](../kpi/x86-64/speed-light.svg) · [Start](../kpi/x86-64/start-light.svg) · [Progress](../kpi/x86-64/progress-light.svg) · [Containers](../kpi/x86-64/containers-light.svg) |
+| arm64 | [KPI.md][arm64-kpi] | [history.tsv][arm64-history] | [Run time and memory][arm64-speed] · [Start][arm64-start] · [Progress][arm64-progress] · [Containers][arm64-containers] |
+| x86-64 | [KPI.md][x86-64-kpi] | [history.tsv][x86-64-history] | [Run time and memory][x86-64-speed] · [Start][x86-64-start] · [Progress][x86-64-progress] · [Containers][x86-64-containers] |
+
+[arm64-kpi]: https://github.com/kazhiramatsu/blood-linux/blob/kpi/KPI.md
+[arm64-history]: https://github.com/kazhiramatsu/blood-linux/blob/kpi/history.tsv
+[arm64-speed]: https://github.com/kazhiramatsu/blood-linux/blob/kpi/speed-light.svg
+[arm64-start]: https://github.com/kazhiramatsu/blood-linux/blob/kpi/start-light.svg
+[arm64-progress]: https://github.com/kazhiramatsu/blood-linux/blob/kpi/progress-light.svg
+[arm64-containers]: https://github.com/kazhiramatsu/blood-linux/blob/kpi/containers-light.svg
+[x86-64-kpi]: https://github.com/kazhiramatsu/blood-linux/blob/kpi/x86-64/KPI.md
+[x86-64-history]: https://github.com/kazhiramatsu/blood-linux/blob/kpi/x86-64/history.tsv
+[x86-64-speed]: https://github.com/kazhiramatsu/blood-linux/blob/kpi/x86-64/speed-light.svg
+[x86-64-start]: https://github.com/kazhiramatsu/blood-linux/blob/kpi/x86-64/start-light.svg
+[x86-64-progress]: https://github.com/kazhiramatsu/blood-linux/blob/kpi/x86-64/progress-light.svg
+[x86-64-containers]: https://github.com/kazhiramatsu/blood-linux/blob/kpi/x86-64/containers-light.svg
 
 <details>
 <summary>Show arm64 charts for workloads, startup, history and containers</summary>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../kpi/speed-dark.svg">
-  <img alt="Run time and peak memory of each workload relative to unkernel, with marks for go-linux" src="../kpi/speed-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kazhiramatsu/blood-linux/kpi/speed-dark.svg">
+  <img alt="Run time and peak memory of each workload relative to unkernel, with marks for go-linux" src="https://raw.githubusercontent.com/kazhiramatsu/blood-linux/kpi/speed-light.svg">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../kpi/start-dark.svg">
-  <img alt="Time from starting a program until its shell answers" src="../kpi/start-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kazhiramatsu/blood-linux/kpi/start-dark.svg">
+  <img alt="Time from starting a program until its shell answers" src="https://raw.githubusercontent.com/kazhiramatsu/blood-linux/kpi/start-light.svg">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../kpi/progress-dark.svg">
-  <img alt="Run time, memory and starting times from the first commit to the latest" src="../kpi/progress-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kazhiramatsu/blood-linux/kpi/progress-dark.svg">
+  <img alt="Run time, memory and starting times from the first commit to the latest" src="https://raw.githubusercontent.com/kazhiramatsu/blood-linux/kpi/progress-light.svg">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../kpi/containers-dark.svg">
-  <img alt="Container build, start, import, exec and PostgreSQL times relative to go-linux and native Docker" src="../kpi/containers-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/kazhiramatsu/blood-linux/kpi/containers-dark.svg">
+  <img alt="Container build, start, import, exec and PostgreSQL times relative to go-linux and native Docker" src="https://raw.githubusercontent.com/kazhiramatsu/blood-linux/kpi/containers-light.svg">
 </picture>
 
 </details>

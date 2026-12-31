@@ -1,6 +1,6 @@
 # Container performance
 
-The goal is to beat both comparison engines on every measured operation. Start with the latest [arm64 report](../kpi/KPI.md) and [x86-64 report](../kpi/x86-64/KPI.md). The [container guide](CONTAINERS.md) describes the supported runtime and Dockerfile features.
+The goal is to beat both comparison engines on every measured operation. Start with the latest [arm64 report](https://github.com/kazhiramatsu/blood-linux/blob/kpi/KPI.md) and [x86-64 report](https://github.com/kazhiramatsu/blood-linux/blob/kpi/x86-64/KPI.md). The [container guide](CONTAINERS.md) describes the supported runtime and Dockerfile features.
 
 ## Open goals and next experiments
 
@@ -34,7 +34,7 @@ Each ratio is the blood-linux median divided by the comparison median on **one r
 - `image.*` compares the direct process interface with [go-linux v0.4.1](harness/programs/golinux/go.mod) on both architectures. The [Go driver](harness/programs/golinux/image/main.go) loads the same arm64 image, converts it to EROFS and runs it in go-linux. The build uses the same Blood frontend on both sides. Only the guest executing RUN changes. The resulting IDs must match and both images must run.
 - `native.*` compares two Docker sockets through the same Docker client on a native arm64 Linux runner. The Docker server uses BuildKit. The blood-linux server supports the classic API. Both build with `--no-cache --network none` from a local base. Both results must print `ready`. No cross-architecture Docker emulation enters this series.
 - `image.worst` and `native.worst` take the largest time ratio in each group. `container.worst` covers all twenty-two pairs on arm64. A tie or a loss on any operation misses the goal. A successful workflow can still have open speed goals. `container.missing` fails CI for absent, nonpositive or nonfinite required times. x86-64 has no native Docker or combined ratio.
-- In the source results, direct times start with `image.` and Docker client times start with `docker.`. For example, compare `docker.query.blood.ms` with `docker.query.docker.ms`. Through-exit uses `start.*.end`. The report and [container chart](../kpi/containers-light.svg) use the same pairs.
+- In the source results, direct times start with `image.` and Docker client times start with `docker.`. For example, compare `docker.query.blood.ms` with `docker.query.docker.ms`. Through-exit uses `start.*.end`. The report and [container chart](https://github.com/kazhiramatsu/blood-linux/blob/kpi/containers-light.svg) use the same pairs.
 
 | Operation | Input and timed interval |
 |---|---|
