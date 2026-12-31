@@ -163,17 +163,41 @@ priv fn Tools.others(t: Tools) -> Vec<str> needs { Machine } fails { Failure } {
     found
 }
 
+/// Only publish the failing check and a fixed category. A detailed diagnostic
+/// may contain the guest console or a host command and stays on this runner.
+priv fn boot_problem(message: str) -> str {
+    let line = if cut(message, "\n") is .Some((first, _)) { first.clone() } else { message.clone() }
+    if line.starts_with("a boot without an answer") { return "no-answer" }
+    if line.starts_with("a machine kept") { return "late-output" }
+    if line.contains("took too long") { return "timeout" }
+    if line.contains("Signal") { return "signal" }
+    if line.contains("failed (") { return "exit" }
+    if line.starts_with("the machine that waits") { return "peer" }
+    if line.starts_with("ping is ") { return "ping" }
+    if line.contains(" is \"") { return "mismatch" }
+    "other"
+}
+
+test "boot failures do not publish commands or classify guest output as the cause" {
+    assert boot_problem("host/path failed (Signal(11))\ntext") == "signal"
+    assert boot_problem("a boot without an answer:\nSignal") == "no-answer"
+    assert boot_problem("got is \"missing\" and not \"expected\":\ntook too long") == "mismatch"
+    assert boot_problem("unknown detail\nfailed (Signal(11))") == "other"
+}
+
 /// Boots again and again, with and without kept code. Half of these machines have random addresses, and so what goes wrong with
 /// them is random too.
 priv fn Tools.boots(t: Tools, mut r: Results) needs { Machine } fails { Failure } {
     let failed = 0u64
     remove(t.build("code"))? // The first of these leaves its own for the others.
     for i in 0..BOOTS {
+        let mode = ["blood", "first", "random", "random.first"][i % 4]
         try {
-            let u = t.session(["blood", "first", "random", "random.first"][i % 4], "uname -a\nls /\nls -l /bin | head -3\n")?
+            let u = t.session(mode, "uname -a\nls /\nls -l /bin | head -3\n")?
             if u.line("Linux ").is_none() { fail Failure { message: "a boot without an answer:\n${u.out}" } }
         } catch {
             Failure { message } => {
+                warn("boot-check: $mode ${i + 1} ${boot_problem(message)}")
                 warn(message)
                 failed += 1
             }
@@ -181,24 +205,28 @@ priv fn Tools.boots(t: Tools, mut r: Results) needs { Machine } fails { Failure 
     }
     try { t.unfinished_lines()? } catch {
         Failure { message } => {
+            warn("boot-check: console ${boot_problem(message)}")
             warn(message)
             failed += 1
         }
     }
     try { t.disks()? } catch {
         Failure { message } => {
+            warn("boot-check: disks ${boot_problem(message)}")
             warn("disks: $message")
             failed += 1
         }
     }
     try { t.networks()? } catch {
         Failure { message } => {
+            warn("boot-check: network ${boot_problem(message)}")
             warn("network: $message")
             failed += 1
         }
     }
     try { t.sockets()? } catch {
         Failure { message } => {
+            warn("boot-check: vsock ${boot_problem(message)}")
             warn("AF_VSOCK: $message")
             failed += 1
         }
