@@ -12,6 +12,7 @@ shareable extern service Host {
 
 priv struct Wake { ready: std.sync.Latch, idle: std.sync.Atomic<i64>, address: std.sync.Atomic<u64> }
 
+@inline(never)
 priv fn ram_of(g: G) -> view SharedMemory { g.shared[0] }
 
 priv fn start_cpu(g: G, cpu: i32, idle: i64) -> i32 {

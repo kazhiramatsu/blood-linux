@@ -69,5 +69,17 @@ jobs:
           result=0
           /usr/bin/time -f "resources: %e seconds, %M KiB" ./harness.sh smp-boot > "$RUNNER_TEMP/boot.log" 2>&1 || result=$?
           grep -aE '^(smp:|resources:|error:|failed:|clang:|ld.lld:|\[[a-z_]+\] (rejected|unsupported|unknown|expected|refused))' "$RUNNER_TEMP/boot.log" | cut -c1-175 |head -12 || :
+          if [ "$result" -ne 0 ]; then
+            awk '
+              /^\[[[:alnum:]_-]+\]/ {
+                print "smp: compiler stage", $1, ($2 ~ /^[[:alpha:]_:-]+$/ ? $2 : "diagnostic"), ($3 ~ /^[[:alpha:]_:-]+$/ ? $3 : "")
+              }
+              /LinearAtExit/ { print "smp: unconsumed linear value" }
+              /use after|use_after/ { print "smp: reference to consumed resource" }
+              /LLVM ERROR/ { print "smp: LLVM error" }
+              /failed to|[eE]rror/ { if ($1 ~ /^[a-zA-Z_.-]+:?$/) print "smp: diagnostic", $1 }
+            ' "$RUNNER_TEMP/boot.log" | head -12 || :
+            grep -aEo '([a-z_]+ error:|rejected [a-z_]+|unsupported [a-z_]+|definition.s. refused| at kernel/[a-z_0-9]+.blood:[0-9]+:[0-9]+|BIR [a-z_]+ rule [A-Za-z]+|LLVM [[:alpha:] ]{1,48}|^[[][^] ]+[]] [a-zA-Z_ -]{1,72})' "$RUNNER_TEMP/boot.log" | cut -c1-100 | head -12 || :
+          fi
           free -mh
           exit "$result"
