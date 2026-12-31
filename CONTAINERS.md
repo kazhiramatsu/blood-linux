@@ -4,7 +4,7 @@ Run a Linux arm64 image inside a fresh single-CPU Linux machine. The built-in co
 
 ## Run an image
 
-The [usual build prerequisites](README.md#usage) apply. GitHub Actions builds the kernel and runs the integration tests. A checkout with the machine already built can run these examples.
+Follow the [quick start](README.md#quick-start) to build the machine. Run the examples below from the same checkout.
 
 ```sh
 ./harness.sh pull alpine:3.22
@@ -170,6 +170,6 @@ The GitHub Actions harness runs `./harness.sh postgres` against the pinned arm64
 4. Read the committed row again with the guest's own `psql` over a Unix socket.
 5. Request a fast PostgreSQL shutdown and require exit status zero.
 
-The guest has a writable tmpfs at `/dev/shm` for interprocess shared memory. Each container uses a single guest CPU. The [two-CPU Linux experiment](README.md#development) runs a separate console machine with shared WebAssembly memory and atomic operations.
+The guest has a writable tmpfs at `/dev/shm` for interprocess shared memory. Each container uses a single guest CPU. The [two-CPU Linux experiment](DEVELOPMENT.md#two-cpu-console) runs a separate console machine with shared WebAssembly memory and atomic operations.
 
 Use `--repeat N` for fresh databases and `--with-go-linux` for an interleaved comparison. The [performance guide](CONTAINER-PERFORMANCE.md) describes the measurements, the upstream CLI cases, and how to reproduce a change on GitHub Actions.

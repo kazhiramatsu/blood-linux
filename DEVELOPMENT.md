@@ -1,0 +1,81 @@
+# Developing blood-linux
+
+[Quick start](README.md#quick-start) · [Machine guide](MACHINE.md) · [Containers](CONTAINERS.md) · [Performance experiments](CONTAINER-PERFORMANCE.md)
+
+Run commands from the repository root. [harness.sh](harness.sh) downloads the pinned Blood compiler, builds the [harness](harness/blood/) and runs it. Use `./harness.sh setup` to fetch the pinned versions of wasm2blood and unkernel.
+
+## Harness commands
+
+For a quick local check, build the guest translator with `./harness.sh translator` or run the [CPU tests](#cpu-tests). Use [GitHub Actions](.github/workflows/ci.yml) for kernel builds, repeated boots, integration tests and measurements. Keep generated kernels, BusyBox, initramfs files, snapshots and translated code out of commits, logs and CI artifacts. See [THIRD-PARTY.md](THIRD-PARTY.md).
+
+### Correctness
+
+| Command | What it checks |
+|---|---|
+| `./harness.sh check --notes DIR` | Types, lint, harness tests, the network and the guest CPU. An arm64 host writes the reference results to `DIR`. An x86-64 host reads them. |
+| `./harness.sh network` | The network stack with a simulated guest, including packet loss, malformed frames and socket behavior. |
+| `./harness.sh shared` | Two WebAssembly instances sharing memory. Requires `wat2wasm` from WABT. |
+| `./harness.sh smp` | The [two-CPU console](#two-cpu-console) on Linux. |
+| `./harness.sh boots` | Repeated boots, console input, disks, networking, snapshots, processes, images and Dockerfiles. |
+| `./harness.sh docker-tests` | [Ten upstream Docker CLI tests](CONTAINER-PERFORMANCE.md#inputs-and-correctness) on Linux, the example Dockerfile and a command in a running container. |
+| `./harness.sh postgres` | A [PostgreSQL 16 smoke test](CONTAINERS.md#postgresql-smoke-test) with the host's `psql` and `pg_isready`. |
+| `./harness.sh volume-tests` | Named volumes and independent clones without Docker. |
+| `./harness.sh volume-tests --postgres` | Persistence and parallel database clones through a private blood-linux socket. Requires the Docker CLI, PostgreSQL clients and `e2fsprogs`. |
+
+The [volume suite](.github/actions/volumes/action.yml) runs on all three hosts. It verifies that a committed row survives container removal and recreation, starts two clones concurrently, and checks that their writes stay independent. After shutdown, `e2fsck -fn` checks all three disks without changing them. The Linux jobs add `--repeat 5` to time [five paired starts](CONTAINER-PERFORMANCE.md#initialized-postgresql-volumes).
+
+### Measurements
+
+| Command | Purpose |
+|---|---|
+| `./harness.sh definitions` | Lists the performance indicators and how the harness calculates them. |
+| `./harness.sh measure --docker` | Full arm64 Linux suite, including native Docker. |
+| `./harness.sh measure --notes DIR` | Full x86-64 Linux suite with the arm64 reference results. |
+| `./harness.sh image-starts` | Alpine builds, startup, live exec and import against go-linux. |
+| `./harness.sh docker-times` | Both Engine sockets through the Docker CLI on arm64 Linux. |
+| `./harness.sh profile starts` | Where startup spends time, using Linux `perf`. |
+| `./harness.sh profile containers --baseline DIR --suite all` | Paired measurements of two prepared checkouts on one runner. |
+
+To investigate a change, follow the [paired experiment guide](CONTAINER-PERFORMANCE.md#reproduce-a-change-on-github-actions). The [New Blood workflow](.github/workflows/blood.yml) checks daily for a newer compiler and tests and measures it when available. Run `./harness.sh blood` to check the version or `./harness.sh blood --update` to update the pin.
+
+## CPU tests
+
+An error in translated code can surface much later as a guest crash. The [CPU suite](cpu/test/) compares individual instructions, memory faults, branches, sequences, functions and complete programs with hardware results. Add a regression test that exposes the failure before fixing the translator.
+
+On arm64, `./harness.sh check` can compare directly with the host processor. For x86-64, [CI](.github/workflows/ci.yml) passes the Linux arm64 job's `--notes` directory to the x86-64 jobs. For programs that use BusyBox, the notes contain only output checksums.
+
+## Shared memory
+
+Programs in the default single-CPU guest can share memory through `/dev/shm`. Two other checks exercise the implementation at different levels.
+
+The [WebAssembly test](cpu/shared/threadmem.wat) uses separate globals and one shared memory. It checks atomic updates, waiting, notification and a polling loop on two workers. On first use, `./harness.sh shared` builds its own pinned wasm2blood.
+
+### Two-CPU console
+
+Select `smp` in the [Profile workflow](.github/workflows/profile.yml). The [harness](harness/blood/shared.blood) loads the shared module from the pinned SDK, builds a separate Linux console under `target/smp` and boots it three times with 256 MiB of shared memory.
+
+On every boot, two shell processes pin themselves to different guest CPUs, wait for each other, compute a sum, verify their CPU in `/proc/self/stat` and exchange results through files. Both must exit successfully before shutdown.
+
+This experiment interprets guest programs. It has no disks, network, containers, saved code or snapshots. The regular speed comparisons exclude it.
+
+## Reading the results
+
+See the latest [arm64 report](../kpi/KPI.md) and [x86-64 report](../kpi/x86-64/KPI.md). [kpi.blood](harness/blood/kpi.blood) defines the limits. The reports distinguish required checks, goals and measurements recorded for reference. CI can pass while a goal remains open.
+
+Judge speed by ratios within a single job. A ratio below 1 means blood-linux was faster. For regression checks the harness compares ratios on the same processor model. Elapsed times from different runners are unsuitable for comparison.
+
+### Workloads
+
+All six workloads must give matching outputs. With translation enabled, blood-linux must beat go-linux and unkernel in Node.js on time and use less peak memory than unkernel. With translation disabled, blood-linux must also beat unkernel on time.
+
+For peak memory, the harness runs nine fresh processes per engine for blood-linux and unkernel with translation. Each process runs the same three rounds. The ratio uses the median peak resident set size of each engine. The first process supplies time and instruction counts. The remaining pairs alternate engine order and verify every checksum. See `run.ENGINE.WORKLOAD.peak_mb.sample.0` through `.8` in [results.tsv](../kpi/results.tsv). Earlier history used one process per workload.
+
+### Startup
+
+The goal is a first shell response from a [snapshot](MACHINE.md#starting-from-a-snapshot) within 2.5 times the native BusyBox `sh` time. The small [launcher](harness/programs/start.c) alternates the restored machine and the native shell 200 times each and compares the medians. It polls for output to minimize wake-up delays and stops timing when the answer arrives.
+
+### Containers
+
+The goal is to win every one of the eleven operations, including the first PostgreSQL login and fresh connections to a running server. A tie misses the goal. The worst ratio summarizes the full set. Missing required pairs fail CI.
+
+The built-in commands compete with go-linux on both Linux hosts. The separate native Docker comparison includes the Docker CLI on both sides and runs on arm64 Linux. The [container performance guide](CONTAINER-PERFORMANCE.md) tracks individual results, open targets and the next experiments.
