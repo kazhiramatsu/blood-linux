@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 9981065566e152b44a11483f3ae337c824386fc4
+          BASELINE: 5eed35846366ca86ea43846073a27eebad068695
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -109,12 +109,18 @@ jobs:
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
+      - name: Check grouped reconnects and interleaved database orders
+        run: |
+          result=0
+          ./harness.sh check > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
+          grep -aE '^(.*reconnect comparisons|.*paired profiles|.*initdb progress|.*test.*failed|fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
+          exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: snapshots
+          SUITE: initdb-long postgres
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in snapshots; do
+          for SUITE in initdb-long postgres; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
