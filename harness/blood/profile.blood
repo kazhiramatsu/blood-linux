@@ -146,7 +146,7 @@ test "restore stages ignore echo and reject incomplete or reversed clocks" {
     }
 }
 
-test "boot stages distinguish archive loading and the first guest call" {
+test "boot stages separate memory, the archive and the guest translator" {
     let row = "stamps: program 0 ms, code 1 ms, ram 2 ms, data 5 ms, initrd 6 ms, output 8 ms, loaded 9 ms, guest 22 ms, translator 24 ms, end 30 ms"
     assert stage_intervals(row, BOOT_POINTS)? == [1000.0, 1000.0, 3000.0, 1000.0, 3000.0, 13000.0, 2000.0]
     for invalid in [row.replace("loaded", "unknown"), row.replace("data", "guest"), row.replace("translator 24", "translator 21")] {
@@ -158,7 +158,7 @@ test "boot stages distinguish archive loading and the first guest call" {
 /// The same split spelling as the shell test keeps a terminal echo
 /// distinct from the reply. Use only timed console writes. A single
 /// answer can arrive across several writes, interleaved with other events.
-priv fn boot_reply(log: str, translator_us: f64) -> (f64, f64, f64) fails { Failure } {
+priv fn boot_reply(log: str, translator_us: f64, mut exits: Samples) -> (f64, f64, f64) fails { Failure } {
     let answer = ""
     let guest = 0.0
     let last = 0.0
@@ -180,6 +180,19 @@ priv fn boot_reply(log: str, translator_us: f64) -> (f64, f64, f64) fails { Fail
         if parts[0] == "guest" {
             guest += took * 1000.0
             calls += 1
+            // Count the reason for returning to the kernel. Keep raw
+            // registers, arguments and terminal output out of the report.
+            let .Some((reason, registers)) = cut(text, ": ") else { fail bad("missing guest exit") }
+            let event_id = std.num.parse_u64(reason) catch { _ => fail bad("invalid guest exit") }
+            let name = "event $event_id"
+            if event_id == 1 {
+                let .Some((call, _)) = cut(registers, "(") else { fail bad("missing system call number") }
+                let id = std.num.parse_u64(call) catch { _ => fail bad("invalid system call number") }
+                name = "syscall $id"
+            }
+            let n = exits.counts.lookup(name) ?? 0
+            exits.counts.insert(name, n + 1)
+            exits.total += 1
         } else {
             writes += 1
             answer.push(text)
@@ -190,15 +203,17 @@ priv fn boot_reply(log: str, translator_us: f64) -> (f64, f64, f64) fails { Fail
             }
         }
     }
-    fail bad("missing timed shell reply after $events events, $calls calls, $writes writes, ${answer.len()} characters".trim().clone())
+    fail bad("missing timed shell reply after $events events, $calls calls, $writes writes, ${answer.len()} characters")
 }
 
 test "time guest calls only until a complete reply from the shell" {
-    let log = "0.125 ms write 0.001 ms echo re''ady.\n2.125 ms guest 0.750 ms syscall\n3.000 ms write 0.003 ms re\n3.250 ms guest 0.250 ms syscall\n4.000 ms write 0.003 ms ady.\n4.100 ms guest 1.200 ms shutdown\n"
-    assert boot_reply(log, 2000.0)? == (2000.0, 1000.0, 1000.0)
+    let log = "0.125 ms write 0.001 ms echo re''ady.\n2.125 ms guest 0.750 ms 1: 64(10, 20, 30)\n3.000 ms write 0.003 ms re\n3.250 ms guest 0.250 ms 2: 0(11, 22, 33)\n4.000 ms write 0.003 ms ady.\n4.100 ms guest 1.200 ms shutdown\n"
+    let exits = Samples {}
+    assert boot_reply(log, 2000.0, mut exits)? == (2000.0, 1000.0, 1000.0)
+    assert exits.total == 2 && exits.counts.lookup("syscall 64") == .Some(1) && exits.counts.lookup("event 2") == .Some(1)
     for bad_log in [log.replace("write 0.003 ms ady", "read 0.002 ms ady"), log.replace("0.750", "NaN"),
-        log.replace("3.250", "1.750"), log.replace("0.750", "4.000")] {
-        let rejected = try { let _ = boot_reply(bad_log, 2000.0)?; false } catch { _ => true }
+        log.replace("3.250", "1.750"), log.replace("0.750", "4.000"), log.replace("64(", "bad(")] {
+        let rejected = try { let _ = boot_reply(bad_log, 2000.0, mut exits)?; false } catch { _ => true }
         assert rejected
     }
 }
@@ -219,6 +234,7 @@ fn Tools.boot_profile(t: Tools, dir: str, input: str) needs { Machine } fails { 
         }
         let timed = machine.set("LINUX_TIME", "1")
         let samples: [Vec<f64>; 7] = [[], [], [], [], [], [], []]
+        let exits = Samples {}
         let reply: [Vec<f64>; 3] = [[], [], []]
         for _ in 0..21 {
             let result = finish(timed)?
@@ -229,7 +245,7 @@ fn Tools.boot_profile(t: Tools, dir: str, input: str) needs { Machine } fails { 
                 samples[i].push(stages[i])
                 translator += stages[i]
             }
-            let (delay, guest, rest) = boot_reply(result.err, translator)?
+            let (delay, guest, rest) = boot_reply(result.err, translator, mut exits)?
             reply[0].push(delay)
             reply[1].push(guest)
             reply[2].push(rest)
@@ -240,6 +256,14 @@ fn Tools.boot_profile(t: Tools, dir: str, input: str) needs { Machine } fails { 
         }
         for (i, what) in [(0u64, "translator to reply"), (1, "inside guest calls"), (2, "outside guest calls")] {
             say("container: $label boot $what ${fixed(median(reply[i]), 1)} us")
+        }
+        let names = exits.counts.keys()
+        names.sort()
+        for name in names {
+            let count = exits.counts.lookup(name) ?? 0
+            if count * 100 >= exits.total {
+                say("container: $label boot $name $count/${exits.total} returns across 21 boots")
+            }
         }
     }
 }
