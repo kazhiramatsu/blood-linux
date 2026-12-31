@@ -27,6 +27,7 @@ runs:
         # A compiler diagnostic can quote the translated kernel.
         result=0
         ./harness.sh measure "${notes[@]}" --out "$out" > "$RUNNER_TEMP/measure.log" 2>&1 || result=$?
+        grep -aEx 'boot-check: ((blood|first|random|random\.first) [0-9]+|console|disks|network|vsock) [a-z-]+' "$RUNNER_TEMP/measure.log" || true
         # Keep completed comparisons visible if a later check fails.
         grep -aE '^(sessions|images|dockerfile|docker-cli|postgres|container):' "$RUNNER_TEMP/measure.log" | cut -c1-180 || true
         if test "$result" != 0; then

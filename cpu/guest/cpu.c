@@ -65,7 +65,7 @@ static void *map_at(uint64_t place, size_t by, size_t size, int prot) {
 // the last page starts and the copies of the pages. Each is one mapping. The file has to be
 // from this build, which whoever names it sees to: then the code that all blocks share is what this one would make.
 enum { PART = 16384, SLOT_COUNT = 4000 }; // SLOT_COUNT as in emit.blood.
-#define TRANSLATED "translated 21"
+#define TRANSLATED "translated 22"
 typedef struct {
     char magic[16];
     uint64_t host, next_word, next_page, round, next_slot, slots, common, walks, finds;
@@ -179,7 +179,6 @@ static void large_code(void) {
 #if defined(__linux__)
     const char *small = getenv("LINUX_SMALL");
     size_t files = loaded ? up(head.next_word * UNIT) : 0; // This much is the file's.
-    if (files < 8u << 20) files = 8u << 20;
     if (!small || !*small) madvise((uint8_t *)code + files, CODE_WORDS * 4ul - files, MADV_HUGEPAGE);
 #endif
 }

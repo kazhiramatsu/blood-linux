@@ -1033,7 +1033,7 @@ fn leave(mut c: [u32], mut b: Block, pc: u64, why: u64) {
 @overflow(wrap)
 fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u64 {
     // Where the processor begins to read, so that a loop is as fast in one place as in another. Nothing runs through these words.
-    while b.o.at % 8 != 0 { put(mut c, mut b.o, 0) }
+    while b.o.at % 4 != 0 { put(mut c, mut b.o, 0) }
     let start = b.o.at
     let blocks: u32 = 0
     while true {
