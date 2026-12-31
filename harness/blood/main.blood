@@ -61,7 +61,11 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         }
         "translate" => t.translate()?
         "translator" => t.build_translator()?
-        "shared" => t.shared()?
+        "shared" => {
+            if words.len() > 2 || words.len() == 2 && words[1] != "--sanitize" { fail bad("expected shared [--sanitize]") }
+            t.shared()?
+            if words.len() == 2 { t.sanitize_ram()? }
+        }
         "smp" => {
             if words.len() > 2 || words.len() == 2 && words[1] != "--docker" { fail bad("expected smp [--docker]") }
             t.smp(words.len() == 2)?

@@ -85,8 +85,8 @@ jobs:
       - name: Shared Wasm memory
         timeout-minutes: 5
         run: |
-          sudo apt-get install -y --no-install-recommends wabt
-          ./blood-linux shared
+          sudo apt-get install -y --no-install-recommends wabt libclang-rt-dev
+          ./blood-linux shared --sanitize
 
   # Whether the machine works on macOS too. Times of a runner there say little, so nothing is measured.
   machine-macos:

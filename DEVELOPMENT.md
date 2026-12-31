@@ -16,7 +16,7 @@ For a quick local check, build the guest translator with `blood-linux translator
 |---|---|
 | `blood-linux check --notes DIR` | Types, lint, harness tests, the network and the guest CPU. An arm64 host writes the reference results to `DIR`. An x86-64 host reads them. |
 | `blood-linux network` | The network stack with a simulated guest, including packet loss, malformed frames and socket behavior. |
-| `blood-linux shared` | Two WebAssembly instances sharing memory. Requires `wat2wasm` from WABT. |
+| `blood-linux shared [--sanitize]` | Shared WebAssembly memory and the host RAM adapter. Requires `wat2wasm` from WABT. |
 | `blood-linux smp [--docker]` | [Multi-CPU tests](#multi-cpu-tests) for the console, processes, devices and containers. |
 | `blood-linux boots` | Repeated boots, console input, disks, networking, snapshots, processes, images and Dockerfiles. |
 | `blood-linux docker-tests` | [Ten upstream Docker CLI tests](CONTAINER-PERFORMANCE.md#inputs-and-correctness) on Linux, the example Dockerfile and a command in a running container. |
@@ -50,7 +50,9 @@ On arm64, `blood-linux check` can compare directly with the host processor. For 
 
 Processes can share memory through `/dev/shm` with any CPU count. Two other checks exercise the implementation at different levels.
 
-The [WebAssembly test](cpu/shared/threadmem.wat) uses separate globals and one shared memory. It checks atomic updates, waiting, notification and a polling loop on two workers. On first use, `blood-linux shared` builds its own pinned wasm2blood.
+The [WebAssembly test](cpu/shared/threadmem.wat) uses separate globals and one shared memory. It checks atomic updates, waiting, notification and a polling loop on two workers. On first use, `blood-linux shared` builds its own pinned wasm2blood. A [second probe](cpu/shared/ram.blood) runs the same module through the [machine's RAM adapter](machine/ram.c) on four workers. It covers overlapping copies, neighboring writes, accesses that span two words, atomic updates, wait and notify, and a deliberate out-of-bounds trap.
+
+The Linux x86-64 test job adds `--sanitize`. It runs the [C stress test](cpu/shared/stress.c) with AddressSanitizer and UndefinedBehaviorSanitizer, then ThreadSanitizer. Eight threads in seven successive groups check for lost or torn values. Returning to the host must release a worker's access to RAM even if it reads another word before waiting. The test requires Clang's sanitizer runtimes and `timeout`. It exercises the adapter without a Linux guest.
 
 <a id="two-cpu-console"></a>
 

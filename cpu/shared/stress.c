@@ -1,0 +1,99 @@
+// Run the RAM adapter alone under C sanitizers. Beginning new groups of
+// threads also exercises the fallback when all fast slots have been used.
+#include <assert.h>
+#include <stdint.h>
+#include <stdatomic.h>
+#include <pthread.h>
+#include <string.h>
+#include <sched.h>
+
+void wasm2blood_ram_init(int32_t);
+uint64_t wasm2blood_read_ram(uint64_t, uint64_t);
+void wasm2blood_write_ram(uint64_t, uint64_t, uint64_t);
+int64_t wasm2blood_exclusive(int64_t (*)(uint8_t *, size_t));
+
+int64_t wasm2blood_update_ram(uint64_t, uint64_t, int64_t (*)(uint8_t *, size_t));
+void wasm2blood_enter_guest(void);
+void wasm2blood_quiesce(void);
+void wasm2blood_leave_guest(void);
+
+static int64_t add_one(uint8_t *p, size_t size) {
+    assert(size == 4 || size == 2);
+    uint64_t before = 0;
+    memcpy(&before, p, size);
+    const uint64_t after = before + 1;
+    memcpy(p, &after, size);
+    return (int64_t)before;
+}
+
+enum { COUNT = 8192, THREADS = 8 };
+#define A UINT64_C(0x55aa5500aa557766)
+#define B (~A)
+static _Atomic unsigned ready, done;
+
+static int64_t sample(uint8_t *ram, size_t size) {
+    assert(size == 65536);
+    uint64_t x, n;
+    memcpy(&x, ram + 80, sizeof x);
+    assert(x == A || x == B);
+    memcpy(&x, ram + 61, sizeof x);
+    assert(x == A || x == B);
+    memcpy(&n, ram, sizeof n);
+    n++;
+    memcpy(ram, &n, sizeof n);
+    return 42;
+}
+static void *worker(void *arg) {
+    uintptr_t id = (uintptr_t)arg;
+    atomic_fetch_add(&ready, 1);
+    while (atomic_load(&ready) != THREADS) sched_yield();
+    wasm2blood_enter_guest();
+    for (unsigned i = 0; i < COUNT; i++) {
+        uint64_t v = (i + id) & 1 ? A : B;
+        wasm2blood_write_ram(80, 8, v);
+        uint64_t read = wasm2blood_read_ram(80, 8);
+        assert(read == A || read == B);
+        wasm2blood_write_ram(16 + id, 1, i + id);
+        assert(wasm2blood_read_ram(16 + id, 1) == (uint8_t)(i + id));
+        assert(wasm2blood_update_ram(128 + id * 2, 2, add_one) == i);
+        assert(wasm2blood_update_ram(160, 4, add_one) < THREADS * COUNT);
+        if (i % 13 == 0) {
+            wasm2blood_write_ram(61, 8, v);
+            read = wasm2blood_read_ram(61, 8);
+            assert(read == A || read == B);
+        }
+        if (i % 103 == 0) {
+            wasm2blood_quiesce();
+            sched_yield();
+        }
+        if (i % 16 == 0) assert(wasm2blood_exclusive(sample) == 42);
+    }
+    wasm2blood_leave_guest();
+    // The worker can block here. No permit must survive a return to the host.
+    assert(wasm2blood_read_ram(16 + id, 1) == (uint8_t)(COUNT - 1 + id));
+    atomic_fetch_add(&done, 1);
+    while (atomic_load(&done) != THREADS) sched_yield();
+    if (id == 0) assert(wasm2blood_exclusive(sample) == 42);
+    return NULL;
+}
+int main(void) {
+    wasm2blood_ram_init(1);
+    for (unsigned i = 0; i < 7; ++i) {
+        atomic_store(&ready, 0);
+        atomic_store(&done, 0);
+        wasm2blood_write_ram(0, 8, 0);
+        wasm2blood_write_ram(61, 8, A);
+        wasm2blood_write_ram(80, 8, A);
+        for (unsigned j = 128; j < 168; j += 8) wasm2blood_write_ram(j, 8, 0);
+        pthread_t threads[THREADS];
+        for (uintptr_t id = 0; id < THREADS; id++)
+            assert(!pthread_create(&threads[id], NULL, worker, (void *)id));
+        for (unsigned id = 0; id < THREADS; id++) assert(!pthread_join(threads[id], NULL));
+        for (unsigned id = 0; id < THREADS; ++id) assert(wasm2blood_read_ram(128 + id * 2, 2) == COUNT);
+        assert(wasm2blood_read_ram(160, 8) == THREADS * COUNT);
+        assert(wasm2blood_read_ram(0, 8) == THREADS * (COUNT / 16) + 1);
+        for (unsigned id = 0; id < THREADS; id++)
+            assert(wasm2blood_read_ram(16 + id, 1) == (uint8_t)(COUNT - 1 + id));
+    }
+    return 0;
+}

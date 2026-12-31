@@ -10,6 +10,13 @@ shareable extern service Host {
     fn network() -> i32 = "wasm2blood_net"
     fn next_irq() -> i32 = "wasm2blood_next_irq"
     fn wake_idle() = "wasm2blood_wake_idle"
+    fn read_ram(at: u64, size: u64) -> u64 = "wasm2blood_read_ram"
+    fn write_ram(at: u64, size: u64, value: u64) = "wasm2blood_write_ram"
+    fn update_ram(at: u64, size: u64, change: (mut [u8]) -> i64) -> i64 = "wasm2blood_update_ram"
+    fn enter_guest() = "wasm2blood_enter_guest"
+    fn leave_guest() = "wasm2blood_leave_guest"
+    fn quiesce() = "wasm2blood_quiesce"
+    fn exclusive(use: (mut [u8]) -> i64) -> i64 = "wasm2blood_exclusive"
     HOST_CALLS
 }
 
@@ -25,14 +32,15 @@ priv fn Wake.send(w: Wake, value: i64) -> bool {
 
 priv fn Wake.receive(w: Wake) -> i64 { w.ready.wait(); w.value.load(.Acquire) }
 
-priv fn start_cpu(g: G, cpu: i32, idle: i64) -> i32 {
+priv fn start_cpu(g: G, cpu: i32, idle: i64) -> i32 needs { Host } {
     if cpu < 1 || cpu.to_u64() >= g.wake.len() || idle == 0 || g.index != 0 { return -22 }
     // A second initialization would overwrite live kernel data.
     let at = g.marker
     assert at != 0 && at % 4 == 0
-    g.shared.state.with_mutex { mut lock => lock.access { mut bytes, _ =>
+    let _ = Host.exclusive { mut bytes =>
         assert std.bytes.load_u32_le(bytes, at) == 2
-    } }
+        0i64
+    }
     if g.wake[cpu.to_u64()].with({ w => w.send(idle) }) { 0 } else { -16 }
 }
 
@@ -49,10 +57,11 @@ priv fn deliver(shared: SharedMemory, irq: i32) needs { Host } {
     assert at != 0 && at % 4 == 0
     while true {
         let bits = Host.next_irq().to_u32()
-        shared.state.with_mutex { mut lock => lock.access { mut bytes, _ =>
+        let _ = Host.exclusive { mut bytes =>
             let old = std.bytes.load_u32_le(bytes, at)
             std.bytes.store_u32_le_slice(mut bytes, at, old | bits)
-        } }
+            0i64
+        }
         let _ = shared.notify(irq, 0, -1)
         Host.wake_idle()
     }
@@ -83,6 +92,7 @@ priv fn take_cpu(token: u64) -> G {
     provide { Host } {
         let i = Instance { mem: [], g: take_cpu(saved) }
         ret_from_fork(mut i, prev, next)
+        Host.leave_guest()
         close_instance(move i)
         assert false
     }
@@ -96,9 +106,10 @@ priv fn poll(g: G, input: i32, output: i32, n: i32, count: i32) -> i32 needs { H
     let events = n * 32
     let scratch = std.Vec.zeroed_u8((subscriptions + events + 4).to_u64())
     let start = input.to_u32().to_u64()
-    g.shared.state.with_mutex { mut lock => lock.access { mut bytes, _ =>
+    let _ = Host.exclusive { mut bytes =>
         let _ = std.slice.copy_from(mut scratch[0..subscriptions.to_u64()], bytes[start..start + subscriptions.to_u64()])
-    } }
+        0i64
+    }
     let result = Host.poll_oneoff(mut scratch, 0, subscriptions, n, subscriptions + events)
     if result != 0 { return result }
     let at = (subscriptions + events).to_u64()
@@ -106,11 +117,12 @@ priv fn poll(g: G, input: i32, output: i32, n: i32, count: i32) -> i32 needs { H
     assert found <= n.to_u32()
     let end = output.to_u32().to_u64()
     let length = found.to_u64() * 32
-    g.shared.state.with_mutex { mut lock => lock.access { mut bytes, _ =>
+    let _ = Host.exclusive { mut bytes =>
         let _ = std.slice.copy_from(mut bytes[end..end + length], scratch[subscriptions.to_u64()..subscriptions.to_u64() + length])
         let where = count.to_u32().to_u64()
         let _ = std.slice.copy_from(mut bytes[where..where + 4], scratch[at..at + 4])
-    } }
+        0i64
+    }
     0
 }
 
@@ -135,11 +147,13 @@ priv fn poll(g: G, input: i32, output: i32, n: i32, count: i32) -> i32 needs { H
                 cpu.g.index = index
                 cpu.g.marker = __wasm_init_memory_flag(cpu).to_u32().to_u64()
                 cpu.g.irq = wasm_host_irqs(cpu).to_u32().to_u64()
+                Host.enter_guest()
                 if index == 0 {
                     let at = cpu.g.irq
                     assert wake[0].with({ w => w.send(at.to_i64()) })
                     _start(mut cpu)
                 } else { kw_secondary_entry(mut cpu, idle) }
+                Host.leave_guest()
                 close_instance(move cpu)
             }
             // Shutdown exits the process. Returning would strand the others.

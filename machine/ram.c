@@ -1,0 +1,156 @@
+// One fixed little-endian memory, sized in 64 KiB pages. Concurrent
+// accesses use aligned atomic 64-bit words, including subword writes.
+// Host callbacks, bulk operations and accesses spanning two words
+// need exclusive access to the bytes. Close admission to the atomic
+// path and wait for every active worker to leave before touching them.
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Enough slots for the boot CPU, secondary CPUs and device worker.
+// Extra threads take the exclusive path. A slot is never reassigned.
+enum { SLOTS = 32 };
+typedef struct { _Alignas(128) _Atomic unsigned active; } slot;
+static slot slots[SLOTS];
+static _Atomic unsigned assigned, closed;
+static _Thread_local unsigned own;
+static _Thread_local int in_guest;
+static _Thread_local slot *active;
+static pthread_mutex_t exclusive = PTHREAD_MUTEX_INITIALIZER;
+static size_t length;
+static uint8_t *memory;
+
+void wasm2blood_ram_init(int32_t pages) {
+    if (memory || pages <= 0 || pages > 65536) abort();
+    length = (size_t)pages << 16;
+    memory = calloc(1, length);
+    if (!memory) { perror("shared RAM"); exit(1); }
+}
+
+// A running interpreter checks for exclusive requests at each memory
+// access. Leave before any blocking call, task change, wait or host import.
+void wasm2blood_enter_guest(void) { in_guest = 1; }
+
+void wasm2blood_quiesce(void) {
+    if (active) {
+        atomic_store_explicit(&active->active, 0, memory_order_release);
+        active = NULL;
+    }
+}
+
+// After the guest returns, the worker can enter the pool or execute
+// host code that waits for other workers between two memory accesses.
+void wasm2blood_leave_guest(void) {
+    wasm2blood_quiesce();
+    in_guest = 0;
+}
+
+static void take_all(void) {
+    wasm2blood_quiesce();
+    if (pthread_mutex_lock(&exclusive)) abort();
+    atomic_store(&closed, 1);
+    unsigned n = atomic_load(&assigned);
+    if (n > SLOTS) n = SLOTS;
+    for (unsigned i = 0; i < n; i++)
+        while (atomic_load(&slots[i].active)) sched_yield();
+}
+
+static void release_all(void) {
+    atomic_store(&closed, 0);
+    if (pthread_mutex_unlock(&exclusive)) abort();
+}
+
+int64_t wasm2blood_exclusive(int64_t (*use)(uint8_t *, size_t)) {
+    take_all();
+    int64_t result = use(memory, length);
+    release_all();
+    return result;
+}
+
+// Publishing the slot before observing 'closed' uses the same total order
+// as closing before observing the slots. One side must see the other.
+// The exclusive mutex lets a blocked worker sleep during long host calls.
+static inline slot *enter(uint64_t at, uint64_t size) {
+    if (!size || size > 8 || at >= length || size > length - at) abort();
+    if (active) {
+        if ((at & 7) + size <= 8 && !atomic_load(&closed)) return active;
+        wasm2blood_quiesce();
+    }
+    if (!own) own = atomic_fetch_add(&assigned, 1) + 1;
+    if (own > SLOTS || (at & 7) + size > 8) { take_all(); return NULL; }
+    slot *s = &slots[own - 1];
+    for (;;) {
+        atomic_store(&s->active, 1);
+        if (!atomic_load(&closed)) {
+            if (in_guest) active = s;
+            return s;
+        }
+        atomic_store(&s->active, 0);
+        if (pthread_mutex_lock(&exclusive) || pthread_mutex_unlock(&exclusive)) abort();
+    }
+}
+
+typedef uint64_t word __attribute__((may_alias));
+static inline word *lane(uint64_t at) { return (word *)(memory + (at & ~UINT64_C(7))); }
+static inline uint64_t mask(uint64_t size) { return UINT64_MAX >> ((8 - size) * 8); }
+
+uint64_t wasm2blood_read_ram(uint64_t at, uint64_t size) {
+    slot *s = enter(at, size);
+    if (!s) {
+        uint64_t v = 0;
+        memcpy(&v, memory + at, size);
+        release_all();
+        return v;
+    }
+    uint64_t v = __atomic_load_n(lane(at), __ATOMIC_SEQ_CST);
+    if (!active) atomic_store_explicit(&s->active, 0, memory_order_release);
+    return (v >> (8 * (at & 7))) & mask(size);
+}
+
+void wasm2blood_write_ram(uint64_t at, uint64_t size, uint64_t value) {
+    slot *s = enter(at, size);
+    if (!s) {
+        memcpy(memory + at, &value, size);
+        release_all();
+        return;
+    }
+    word *p = lane(at);
+    if (size == 8) __atomic_store_n(p, value, __ATOMIC_SEQ_CST);
+    else {
+        unsigned shift = (at & 7) * 8;
+        uint64_t bits = mask(size) << shift;
+        uint64_t old = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+        uint64_t part = (value << shift) & bits;
+        while (!__atomic_compare_exchange_n(p, &old, (old & ~bits) | part, 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+    }
+    if (!active) atomic_store_explicit(&s->active, 0, memory_order_release);
+}
+
+// Run one bounded Wasm update on a private copy of the addressed bytes.
+// The callback only changes these bytes and can run again on a failed
+// compare-exchange. Other bytes of the same word must survive the update.
+int64_t wasm2blood_update_ram(uint64_t at, uint64_t size, int64_t (*change)(uint8_t *, size_t)) {
+    slot *s = enter(at, size);
+    if (!s) {
+        int64_t result = change(memory + at, size);
+        release_all();
+        return result;
+    }
+    word *p = lane(at);
+    unsigned shift = (at & 7) * 8;
+    uint64_t bits = mask(size) << shift;
+    uint64_t old = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+    for (;;) {
+        uint64_t part = (old & bits) >> shift;
+        int64_t result = change((uint8_t *)&part, size);
+        uint64_t next = (old & ~bits) | ((part << shift) & bits);
+        if (__atomic_compare_exchange_n(p, &old, next, 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            if (!active) atomic_store_explicit(&s->active, 0, memory_order_release);
+            return result;
+        }
+    }
+}

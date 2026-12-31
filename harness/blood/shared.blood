@@ -9,7 +9,7 @@ fn Tools.shared(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
     defer discard(dir)
     let module = "$dir/threadmem.wasm"
     run(program("wat2wasm", ["--enable-threads", t.at("cpu/shared/threadmem.wat"), "-o", module.clone()]))?
-    run(program(t.converter(SHARED_COMMIT)?, [module, "--shared", "-o", "$dir/threadmem"]))?
+    run(program(t.converter(SHARED_COMMIT)?, [module.clone(), "--shared", "-o", "$dir/threadmem"]))?
     make_dir("$dir/probe")?
     write_text("$dir/workspace.blood", "Workspace { members: [\"threadmem\", \"probe\"] }\n")?
     write_text("$dir/probe/package.blood", r#"Package {
@@ -25,6 +25,7 @@ fn Tools.shared(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
     run(t.blood(["build", "probe.main", "--release", "-o", binary.clone()]).in_dir("$dir/probe"))?
     run(program(binary, []).set("BLOOD_THREADS", "2"))?
     say("shared: two instances, 32768 atomic increments, a polling loop and wait/notify passed")
+    t.check_ram(module)?
 }
 
 /// Ask the pinned SDK for its shared module. The SDK returns a compiled
@@ -88,7 +89,7 @@ fn Tools.build_shared(t: Tools, rebuild: bool = true) needs { Machine, std.os.Li
     let output = t.machine(2)
     let link = program("clang", [
         "-DBLOOD_SHARED", "-O2", "-Wall", "-fno-stack-protector", "-ffunction-sections", "-fdata-sections"
-        "$host/main.c", "$host/tasks.c", "$host/host.c", "$host/shared.c", "$host/disk.c", "$host/net.c", lib, net, "-pthread", "-lm", "-o", "$output.new"
+        "$host/main.c", "$host/tasks.c", "$host/host.c", "$host/shared.c", "$host/ram.c", "$host/disk.c", "$host/net.c", lib, net, "-pthread", "-lm", "-o", "$output.new"
     ]).in_dir(root)
     warn("smp: linking the machine")
     run(if std.os.linux() { link.with(["-Wl,--gc-sections", "-fuse-ld=lld"]) } else { link })?
@@ -291,4 +292,54 @@ cat /data/online /sys/devices/system/cpu/online"#
     store.check_ext4("disk")?
     smp_expect(cli.with(["run", "--cpus=3", "--pull", "never", "-v", "disk:/data:ro", "blood-test", "cat /data/online /sys/devices/system/cpu/online"]), "reopen disk", "0-1\n0-2")?
     say("smp: PASS Docker CPU setting, live exec, exit, clean ext4 and read-only reopen on three CPUs")
+}
+
+/// Compile the same standalone module with the host's memory adapter.
+/// The reference test above still exercises the unmodified converter.
+priv fn Tools.check_ram(t: Tools, input: str) needs { Machine, std.os.Libc } fails { Failure } {
+    let dir = temporary()?
+    defer discard(dir)
+    let package = "$dir/kernel"
+    run(program(t.converter(SHARED_COMMIT)?, [input.clone(), "--shared", "-o", package.clone(), "--name", "kernel"]))?
+    for name in names(package) {
+        if !name.ends_with(".blood") || name == "package.blood" { continue }
+        let path = "$package/$name"
+        let src = shared_accesses(read_text(path)?)?
+        if name == "runtime.blood" { src = host_memory(src)? }
+        if name == "lib.blood" || name.starts_with("code_") { src = needs_host(src) }
+        write_text(path, src)?
+    }
+    let host = read_text(t.at("machine/shared.blood"))?
+    let calls = between(host, "    fn read_ram(", "    HOST_CALLS")?
+    let probe = read_text(t.at("cpu/shared/ram.blood"))?
+    write_text("$package/probe.blood", probe.replace("RAM_CALLS", "fn read_ram($calls"))?
+    write_text("$package/package.blood", "Package { name: \"kernel\", version: \"0.1.0\", caps: [.Scheduler], ffi: Ffi { symbols: [\"wasm2blood_*\"] } }\n")?
+    let lib = "$dir/libprobe.a"
+    run(t.blood(["build", "kernel", "--release", "--opt", "1", "--emit", "staticlib", "--rt-prefix", "kernel", "-o", lib.clone()]).in_dir(package))?
+    let checker = "$dir/check-ram"
+    run(program("clang", ["-O2", "-Wall", t.at("machine/ram.c"), t.at("cpu/shared/ram.c"), lib, "-pthread", "-lm", "-o", checker.clone()]))?
+    let cmd = program(checker, []).set("BLOOD_THREADS", "4")
+    run(cmd)?
+    run(cmd.clone().with(["overrun"]))?
+    say("shared: four workers, cross-line accesses, atomics, bulk memory and bounds passed")
+}
+
+/// Check the synchronization in the C adapter separately from the Blood
+/// runtime and the generated code. No Linux guest is involved in this test.
+fn Tools.sanitize_ram(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    let dir = temporary()?
+    defer discard(dir)
+    let exe = "$dir/stress"
+    for check in ["undefined,address", "thread"] {
+        run(program("clang", [
+            "-std=c11", "-O1", "-g", "-Wall", "-Werror", "-fno-omit-frame-pointer"
+            "-fsanitize=$check", "-fno-sanitize-recover=all", "-pthread"
+            t.at("machine/ram.c"), t.at("cpu/shared/stress.c"), "-o", exe.clone()
+        ]))?
+        let result = finish(program("timeout", ["90", exe.clone()]))?
+        if !result.ok {
+            fail bad("shared RAM ($check) exited with ${result.code ?? 125}: ${result.err.trim()}")
+        }
+        say("shared: $check passed on eight threads in seven groups")
+    }
 }

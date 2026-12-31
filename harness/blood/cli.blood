@@ -56,7 +56,7 @@ Without an image, boot the built-in console. Image runs discard their machine on
 const HARNESS_USAGE: str = "usage: blood-linux COMMAND
 
   translator                       build only the translator of the guest's code
-  shared                           check shared Wasm memory on two workers (requires wat2wasm)
+  shared [--sanitize]              check shared Wasm memory on two and four workers (requires wat2wasm)
   smp [--docker]                   check multi-CPU boots, parallel processes, devices and images
   network                          test the network, without a kernel
   boots                            boot the machine many times, and try its disks, its network and its snapshots
@@ -105,6 +105,7 @@ priv fn usage(topic: str) -> str {
         "build" => "usage: blood-linux build [--cpus N] [-t NAME] [-f FILE] [--build-arg KEY=VALUE] [--target STAGE] DIR\n       blood-linux build [--cpus N]\nGive each RUN 1 to $MAX_CPUS CPUs. Omit DIR to build the machine itself."
         "exec" => "usage: blood-linux exec [-it] [-e KEY=VALUE] [-w DIR] [-u USER] [--cpus N] PROGRAM [ARG...]\nStart BusyBox with 1 to $MAX_CPUS CPUs (default 1). SMP uses the interpreter."
         "dockerd" => "usage: blood-linux dockerd [-H unix:///absolute/socket/path]\nUse 'blood-linux build --cpus 2' before serving multi-CPU containers."
+        "shared" => "usage: blood-linux shared [--sanitize]\nCheck Wasm memory and the machine RAM adapter. On Linux, --sanitize adds a standalone test with Clang sanitizers."
         "smp" => "usage: blood-linux smp [--docker]\nCheck shared Linux machines. Add --docker to test the Docker CLI and ext4."
         "postgres" => "usage: blood-linux postgres [--repeat N] [--with-go-linux]\nRequires psql and pg_isready on the host."
         "version" => "usage: blood-linux version"
