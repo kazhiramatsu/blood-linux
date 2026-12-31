@@ -1113,7 +1113,7 @@ static int rewritten(void) {
 static int long_budget(void) {
     u32 *code = (u32 *)(m + CODE);
     for (int i = 0; i < 768; i++)
-        code[i] = 0xa9400000 | 1 << 15 | 13 << 10 | 12 << 5 | 12; // ldp x12,x13,[x12,#8]
+        code[i] = 0xa9400000 | 1 << 15 | 17 << 10 | 16 << 5 | 16; // ldp x16,x17,[x16,#8]
     code[768] = 0xd4000001;
     regs_t r = {.pc = GUEST, .sp = STACK};
     u64 before = handed;
