@@ -274,11 +274,11 @@ static uint64_t features(void) { return 0; }
 #endif
 
 
-static unsigned long long total, bins[34], borrowed;
-void wasm2blood_cpu_sample(unsigned group) { bins[group]++; }
+static unsigned long long total, bins[66], borrowed;
+void wasm2blood_cpu_sample(unsigned group) { bins[group]++; if (group >= 32 && group < 64) bins[64]++; }
 static void plain_end(void) {
-    fprintf(stderr, "\nplaincount guest=%llu kernel=%llu supported=%llu svc=%llu\n", total, borrowed, bins[32], bins[33]);
-    for (int i=0; i<32; i++) if (bins[i] >= 1000) fprintf(stderr, "plaincount group=%d count=%llu\n", i, bins[i]);
+    fprintf(stdout, "\nplaincount guest=%llu kernel=%llu supported=%llu svc=%llu\n", total, borrowed, bins[64], bins[65]);
+    for (int i=0; i<64; i++) if (bins[i] >= 1000) fprintf(stdout, "plaincount group=%d count=%llu\n", i, bins[i]);
 }
 /// Before the first program runs, in the memory `m`.
 void wasm2blood_guest_begin(uint8_t *m) {
