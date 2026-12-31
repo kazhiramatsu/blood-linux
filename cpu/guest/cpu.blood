@@ -23,9 +23,6 @@ const MEMORY: u32 = 4064
 const CODE: u32 = 4065
 const HOST: u32 = 4066
 const NEXT_WORD: u32 = 4067
-// Where to continue emitting ARM blocks, before their longer exits.
-const NEXT_BLOCK: u32 = 54417
-const BLOCK_LIMIT: u32 = 54418
 const NEXT_PAGE: u32 = 50
 const ROUND: u32 = 51
 /// How many entries of the table of jumps were filled since it was emptied. The first of them are listed.
@@ -101,6 +98,19 @@ priv fn empty_tlb(mut s: [u64]) {
     }
 }
 
+priv fn unlink_pages(mut s: [u64]) {
+    if unit(s) == 4 {
+        std.slice.fill(mut s[LINKS..LINKS + LINK_WORDS], 0u64)
+    }
+}
+
+@inline
+priv fn link_page(mut s: [u64], p: [u32], index: u32) {
+    if unit(s) == 4 && p[RETIRED_AT + index] == 0 {
+        s[LINKS + index / 64] |= 1u64 << (index & 63).to_u64()
+    }
+}
+
 priv fn empty_jumps(mut s: [u64]) {
     let used = s[JUMPS_USED]
     s[JUMPS_USED] = 0
@@ -146,9 +156,8 @@ priv fn note_jump(mut s: [u64], pc: u64, at: u64) {
 /// Forgets all translated code.
 priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
     s[NEXT_WORD] = words
-    s[NEXT_BLOCK] = 0
-    s[BLOCK_LIMIT] = 0
     s[NEXT_PAGE] = 0
+    unlink_pages(mut s)
     s[ROUND] = 1
     for i in 0u32..BUCKETS { p[i] = 0 }
     empty_jumps(mut s)
@@ -158,7 +167,7 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
 /// start empty on both a new machine and a restored one.
 priv fn ready_slots(mut s: [u64], count: u64) {
     let start = s[SLOTS_READY]
-    if unit(s) == 4 && start < DIRECT_WORDS.to_u64() { start = DIRECT_WORDS.to_u64() }
+    if unit(s) == 4 && start < (DIRECT_WORDS + LINK_WORDS).to_u64() { start = (DIRECT_WORDS + LINK_WORDS).to_u64() }
     if count <= start { return }
     for i in start..count { s[(SLOTS / 8).to_u64() + i] = s[ITSELF / 8] + TLB.to_u64() + (i & 1) * 16 }
     s[SLOTS_READY] = count
@@ -202,6 +211,7 @@ priv fn flush(mut s: [u64], mut p: [u32], from: u64, to: u64) {
     if to >> 48 != 0 || pages > 64 {
         empty_tlb(mut s)
         empty_jumps(mut s)
+        unlink_pages(mut s)
         s[ROUND] += 1
         return
     }
@@ -214,6 +224,10 @@ priv fn flush(mut s: [u64], mut p: [u32], from: u64, to: u64) {
         while of != 0 {
             let record = PAGES_AT + (of - 1) * PAGE_WORDS
             if p[record].to_u64() | p[record + 1].to_u64() << 32 == page && p[record + 3].to_u64() == s[ROUND] {
+                if unit(s) == 4 {
+                    let index = of - 1
+                    s[LINKS + index / 64] &= ~(1u64 << (index & 63).to_u64())
+                }
                 p[record + 3] = 0
                 empty_jumps(mut s)
             }
@@ -351,6 +365,7 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
                 if guard == 0 { guard = Machine.guard(at) }
                 p[GUARDS_AT + of - 1] = guard
                 p[record + 3] = round
+                link_page(mut s, p, of - 1)
                 return of
             }
         }
@@ -375,6 +390,11 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
         p[record + 2] = p[bucket]
         p[bucket] = number + 1
         p[PLACES_AT + number] = (at >> 12).to_u32()
+        p[RETIRED_AT + number] = 0
+        link_page(mut s, p, number)
+    } else if unit(s) == 4 {
+        p[RETIRED_AT + number] = 1
+        s[LINKS + number / 64] &= ~(1u64 << (number & 63).to_u64())
     }
     p[PAGES_AT + number * PAGE_WORDS + 3] = round
     p[GUARDS_AT + number] = 0
@@ -493,6 +513,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
     while true {
         if s[STALE] != 0 {
             s[STALE] = 0
+            unlink_pages(mut s)
             s[ROUND] += 1
             empty_jumps(mut s)
         }
@@ -522,27 +543,10 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     let entry = walk(m, cpu, pc)
                     let from = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
                     let b = Block { o: Out { at: s[NEXT_WORD] }, common: made, host, page: page - 1, pc, slot: s[NEXT_SLOT].to_u32() }
-                    if unit(s) == 4 && s[NEXT_WORD] >= 524288 && s[NEXT_WORD] + 98304 < c.len() {
-                        // Keep TBZ targets close to the branch. The other
-                        // exits can be up to 1 MiB away in either direction.
-                        if s[NEXT_BLOCK] + 8192 > s[BLOCK_LIMIT] || s[NEXT_WORD] - s[NEXT_BLOCK] > 180224 {
-                            s[NEXT_BLOCK] = s[NEXT_WORD]
-                            s[BLOCK_LIMIT] = s[NEXT_WORD] + 32768
-                            s[NEXT_WORD] = s[BLOCK_LIMIT]
-                        }
-                        b.o.at = s[NEXT_BLOCK]
-                        b.cold = s[NEXT_WORD]
-                    }
                     let known = lines_of(p, page - 1)
                     Machine.open()
                     at = if unit(s) == 1 { x64.translate(m, from, mut c, mut p, mut b) } else { translate(m, from, mut c, mut p, mut b) }
-                    if b.cold == 0 {
-                        Machine.close(c, at, b.o.at)
-                    } else {
-                        s[NEXT_BLOCK] = b.hot_end
-                        Machine.close(c, at, b.hot_end)
-                        if b.o.at != b.cold { Machine.close(c, b.cold, b.o.at) }
-                    }
+                    Machine.close(c, at, b.o.at)
                     let fresh = lines_of(p, page - 1) & ~known
                     while fresh != 0 {
                         let line = fresh.trailing_zeros() * 64
@@ -655,6 +659,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     return event(mut m, cpu, FAULT_EVENT, direction(w), s[ADDRESS / 8], rest, counted - rest)
                 }
                 if w & 0xffffffe0 == 0xd50b7520 {
+                    unlink_pages(mut s)
                     s[ROUND] += 1
                     empty_jumps(mut s)
                 }

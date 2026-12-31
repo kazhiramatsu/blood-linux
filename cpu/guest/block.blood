@@ -19,6 +19,11 @@ const LINES_AT: u32 = 294912
 const GUARDS_AT: u32 = 303104
 /// And for each page the one of the memory that it was translated from.
 const PLACES_AT: u32 = 307200
+/// A record reused for different code can never validate an older
+/// direct branch. Keep this information with the saved translations.
+const RETIRED_AT: u32 = PLACES_AT + PAGES_MAX
+const LINK_WORDS: u32 = PAGES_MAX / 64
+const LINKS: u32 = SLOTS / 8 + DIRECT_WORDS
 /// For each page and each of its instructions, where its code starts. The last part, as only as much of it is used as there are pages.
 const STARTS_AT: u32 = 327680
 /// The longest run of accesses, in bytes.
@@ -51,8 +56,6 @@ const MOST_BLOCKS: u32 = 12
 @derive(Copy)
 struct Block {
     o: Out
-    cold: u64 = 0
-    hot_end: u64 = 0
     common: Common
     host: u32
     page: u32
@@ -422,9 +425,33 @@ fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
     put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
 }
 
+/// Check the exact page record of a known block, then jump to its code
+/// directly. A miss still uses the normal checked lookup for this PC.
+priv fn known_block(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> bool {
+    let page = to >> 12
+    let of = p[page & 1023]
+    while of != 0 {
+        let index = of - 1
+        let at = PAGES_AT + index * PAGE_WORDS
+        if p[at].to_u64() | p[at + 1].to_u64() << 32 == page && p[RETIRED_AT + index] == 0 {
+            let there = p[STARTS_AT + index * 1024 + (to & 4095).to_u32() / 4]
+            if there != 0 {
+                load(mut c, mut b.o, T1, (LINKS + index / 64) * 8)
+                put(mut c, mut b.o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
+                part(mut p, mut b, GO, to, b.done, 0, 0)
+                jump(mut c, mut b.o, there.to_u64())
+                return true
+            }
+        }
+        of = p[at + 2]
+    }
+    false
+}
+
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
+        if known_block(mut c, mut p, mut b, to) { return ENDED }
         constant(mut c, mut p, mut b, T0, to)
         go_known(mut c, mut p, mut b, to)
         return ENDED
@@ -502,7 +529,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     } else {
         // Those of the two halves of the TLB are never mixed: what may be read may not always be written.
         let n = b.slot + ((b.slot ^ half) & 1)
-        if n < DIRECT_WORDS || n >= SLOT_COUNT { n = DIRECT_WORDS + half }
+        if n < DIRECT_WORDS + LINK_WORDS || n >= SLOT_COUNT { n = DIRECT_WORDS + LINK_WORDS + half }
         b.slot = n + 1
         slot = SLOTS / 8 + n
         load(mut c, mut b.o, T1, slot * 8)
@@ -1084,17 +1111,11 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
     }
     // An exit can take up to 32 words. On long translations put exits
     // reached by bit tests first, before the memory miss handlers.
-    if b.cold != 0 || b.o.at - start + b.parts.to_u64() * 32 >= 8192 {
+    if b.o.at - start + b.parts.to_u64() * 32 >= 8192 {
         for short in [true, false] {
-            if !short && b.cold != 0 {
-                b.hot_end = b.o.at
-                b.o.at = b.cold
-            }
-            let i: u32 = 0
-            while i < b.parts {
+            for i in 0u32..b.parts {
                 let from = p[PARTS_AT + i * PART_WORDS + PART_FROM]
                 if (c[from] >> 25 & 63 == 27) == short { finish(mut c, mut p, mut b, i) }
-                i += 1
             }
         }
         return start
