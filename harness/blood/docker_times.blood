@@ -92,12 +92,13 @@ fn Database.launch_command(db: Database, image: str, volume: str, cpus: u64 = 1)
     start.with([image.clone()]).with(pg_command())
 }
 
-fn Database.start(db: Database, image: str, mut times: PgTimes, volume: str = "") needs { Machine } fails { Failure } {
-    let start = db.launch_command(image, volume)
+fn Database.start(db: Database, image: str, mut times: PgTimes, volume: str = "", cpus: u64 = 1) needs { Machine } fails { Failure } {
+    let start = db.launch_command(image, volume, cpus)
     let began = std.perf.now_ns()
     run(start)?
     times.mounted.push(elapsed_ms(began))
     probe_database("", db.port, db.password, began, mut times)?
+    if cpus > 1 { check_cpu_quota(db.cli, db.name, cpus)? }
 }
 
 fn Database.stop(db: Database) needs { Machine } fails { Failure } {
@@ -109,19 +110,19 @@ fn Database.remove(db: Database) needs { Machine } {
     clean_docker(db.cli, ["rm", "-fv", db.name.clone()])
 }
 
-fn cli_postgres(cli: Program, name: str, port: u64, image: str, mut times: PgTimes) needs { Machine } fails { Failure } {
+fn cli_postgres(cli: Program, name: str, port: u64, image: str, mut times: PgTimes, cpus: u64 = 1) needs { Machine } fails { Failure } {
     let db = database(cli, name, port)
     defer db.remove()
-    db.start(image, mut times)?
+    db.start(image, mut times, "", cpus)?
     db.stop()?
 }
 
-priv fn database_trials(blood: Program, native: Program, name: str, image: str, mut r: Results) needs { Machine } fails { Failure } {
+priv fn database_trials(blood: Program, native: Program, name: str, image: str, mut r: Results, cpus: u64 = 1) needs { Machine } fails { Failure } {
     let (a, b) = (PgTimes {}, PgTimes {})
     for i in 0..5 {
-        if i % 2 == 0 { cli_postgres(native, name, 26432 + i, image, mut b)? }
-        cli_postgres(blood, name, 26442 + i, image, mut a)?
-        if i % 2 == 1 { cli_postgres(native, name, 26432 + i, image, mut b)? }
+        if i % 2 == 0 { cli_postgres(native, name, 26432 + i, image, mut b, cpus)? }
+        cli_postgres(blood, name, 26442 + i, image, mut a, cpus)?
+        if i % 2 == 1 { cli_postgres(native, name, 26432 + i, image, mut b, cpus)? }
     }
     compare_databases(a, b, "docker", "docker", mut r)
 }

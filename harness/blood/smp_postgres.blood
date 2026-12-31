@@ -99,3 +99,64 @@ test "the shared database profile keeps CPU options and timeouts out of the defa
     assert multi.environment.contains("PGCONNECT_TIMEOUT=100")
     assert probe.environment.contains("PGSSLMODE=disable") && multi.environment.contains("PGSSLMODE=disable")
 }
+
+priv fn Results.database_worst(r: Results, peer: str) -> f64 fails { Failure } {
+    let worst = 0.0
+    for op in ["ready", "query", "connect", "reconnect"] {
+        let .Some((blood, reference)) = container_times(r, peer, op) else { fail bad("missing $peer database timing for $op") }
+        worst = std.num.max(worst, blood / reference)
+    }
+    worst
+}
+
+/// Use the same client probes, timeouts and fresh directories as the
+/// published benchmark. Only the requested processor count changes.
+/// Keep this separate from the volume and CPU migration check above.
+fn Tools.smp_databases(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    let r = Results.new()
+    say("container: PostgreSQL 16 with 2 CPUs and 1 GiB, direct commands")
+    t.postgres(5, true, mut r, 2)?
+    let direct = r.database_worst("golinux")?
+    say("container: 2 CPUs database worst ratio blood-linux/golinux ${fixed(direct, 4)}")
+    if !std.os.linux() || !(std.os.host_cpu() is .Aarch64) {
+        say("container: native arm64 Docker comparison unavailable on this host")
+        return
+    }
+    let dir = temporary()?
+    defer discard(dir)
+    make_dir("$dir/config")?
+    let native = docker_client(dir, "/var/run/docker.sock", "1")
+    if native_cpu_count(native)? < 2 {
+        say("container: native Docker comparison needs two CPUs")
+        return
+    }
+    let store = Store { root: "$dir/store" }
+    let socket = "$dir/postgres.sock"
+    let cli = docker_client(dir, socket, "0")
+    let key = "blood-${linux.hash_text(dir)[7..19]}-pg"
+    let tag = "$key:local"
+    defer clean_docker(native, ["image", "rm", tag.clone()])
+    native_image(native, store, dir, tag, database_image(store)?)?
+    let daemon = t.start_daemon(socket, store)?
+    defer stop_daemon(daemon)
+    say("container: PostgreSQL 16 with 2 CPUs and 1 GiB, Docker CLI")
+    database_trials(cli, native, key, tag, mut r, 2)?
+    let docker = r.database_worst("docker")?
+    say("container: 2 CPUs database worst ratio blood-linux/docker ${fixed(docker, 4)}")
+    say("container: worst two-CPU database ratio ${fixed(std.num.max(direct, docker), 4)}")
+}
+
+test "the two-CPU database comparison requires all connections from the same interface" {
+    let r = Results.new()
+    for op in ["ready", "query", "connect", "reconnect"] {
+        r.set("image.$op.blood.ms", 1.0)
+        r.set("image.$op.golinux.ms", 2.0)
+        r.set("docker.$op.blood.ms", 1.0)
+        if op != "reconnect" { r.set("docker.$op.docker.ms", 4.0) }
+    }
+    assert r.database_worst("golinux")? == 0.5
+    let missing = try { let _ = r.database_worst("docker")?; false } catch { _ => true }
+    assert missing
+    r.set("docker.reconnect.docker.ms", 0.5)
+    assert r.database_worst("docker")? == 2.0
+}

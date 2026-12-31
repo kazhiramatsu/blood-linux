@@ -69,6 +69,8 @@ Each of these manual [Profile](.github/workflows/profile.yml) suites uses a sing
 
 Select `smp-postgres` for a [PostgreSQL check](harness/blood/smp_postgres.blood) with TCP and Unix socket clients. This starts an empty database on two CPUs, commits two concurrent updates, reopens the volume on three CPUs and checks its filesystem after both shutdowns. The default single-CPU database benchmark keeps its usual timeouts.
 
+Use `smp-databases` to compare fresh PostgreSQL containers on two CPUs with go-linux and, on arm64, native Docker. It uses the single-CPU probes and timeouts. Each engine initializes five empty directories. The harness times TCP readiness, launch to first SQL, the first login and 25 reconnects. The Docker comparison uses the same CLI on both sockets.
+
 For [multi-CPU containers](CONTAINER-PERFORMANCE.md#multi-cpu-container-comparisons), select `smp-containers`. It compares Alpine on two and four CPUs with go-linux and, on Linux arm64, native Docker. Check both time to output and time through exit. Both count toward the worst ratio. The published performance history uses one CPU.
 
 For multi-CPU changes, select `smp-pairs` in Profile and choose a baseline revision that supports `--cpus`. Both builds and all timings stay on one runner. The harness checks the guest CPU count and both workers' sums before reporting results. A separate step collects [CPU samples](CONTAINER-PERFORMANCE.md#shared-memory-cpu-samples) for each build after timing.

@@ -24,7 +24,7 @@ priv fn check_layout(vm: Running, cpus: u64) needs { std.os.Libc } fails { Failu
     let result = vm.guest.exec(linux.Command {
         args: ["cat", "/sys/devices/system/cpu/online"], timeout_ms: 30000
     }) catch { e => fail runtime_error(e) }
-    let expected = if cpus == 2 { "0-1\n" } else { "0\n" }
+    let expected = if cpus == 1 { "0\n" } else { "0-${cpus - 1}\n" }
     if result.status() != 0 || result.stdout != std.bytes.of_str(expected) { fail bad("unexpected processor count") }
 }
 

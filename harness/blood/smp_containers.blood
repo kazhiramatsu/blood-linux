@@ -14,13 +14,23 @@ priv fn smp_topology(p: Program, n: u64) needs { Machine } fails { Failure } {
     if seen.trim() != "0-${n - 1}" { fail bad("expected $n online guest CPUs") }
 }
 
+priv fn native_cpu_count(cli: Program) -> u64 needs { Machine } fails { Failure } {
+    let arch = output(cli.clone().with(["version", "-f", "{{.Server.Os}}/{{.Server.Arch}}"]))?
+    if arch.trim() != "linux/arm64" { fail bad("expected native arm64 Docker") }
+    whole(output(cli.clone().with(["info", "-f", "{{.NCPU}}"]))?)?
+}
+
+priv fn check_cpu_quota(cli: Program, id: str, n: u64) needs { Machine } fails { Failure } {
+    let nano = output(cli.clone().with(["inspect", "-f", "{{.HostConfig.NanoCpus}}", id.clone()]))?
+    if whole(nano)? != n * 1000000000 { fail bad("the Docker endpoint changed the CPU setting") }
+}
+
 /// The Docker option specifies a quota on a native host. Check what
 /// each endpoint recorded separately from the guest topology probe.
 priv fn smp_quota(cli: Program, image: str, n: u64) needs { Machine } fails { Failure } {
     let id = output(cli.clone().with(["create", "--pull", "never", "--network", "none", "--cpus", "$n", "-m", "256m", image.clone(), "/bin/true"]))?.trim().clone()
     defer clean_docker(cli, ["rm", id.clone()])
-    let nano = output(cli.clone().with(["inspect", "-f", "{{.HostConfig.NanoCpus}}", id.clone()]))?
-    if whole(nano)? != n * 1000000000 { fail bad("the Docker endpoint changed the CPU setting") }
+    check_cpu_quota(cli, id, n)?
 }
 
 /// A quick reply can hide a slow exit. Keep both intervals and
@@ -118,9 +128,7 @@ fn Tools.smp_containers(t: Tools) needs { Machine, std.os.Libc } fails { Failure
     }
     make_dir("$dir/config")?
     let native = docker_client(dir, "/var/run/docker.sock", "1")
-    let arch = output(native.clone().with(["version", "-f", "{{.Server.Os}}/{{.Server.Arch}}"]))?
-    if arch.trim() != "linux/arm64" { fail bad("expected native arm64 Docker") }
-    let available = whole(output(native.clone().with(["info", "-f", "{{.NCPU}}"]))?)?
+    let available = native_cpu_count(native)?
     let socket = "$dir/blood.sock"
     let cli = docker_client(dir, socket, "0")
     let tag = "blood-${linux.hash_text(dir)[7..19]}-smp:local"

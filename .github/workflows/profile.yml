@@ -14,7 +14,7 @@ on:
       suite:
         description: Select a paired suite, a database profile or a multi-CPU check
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, builders, copy, initdb, initdb-long, jit, database, smp, smp-pairs, smp-layout, smp-postgres, smp-containers]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, builders, copy, initdb, initdb-long, jit, database, smp, smp-pairs, smp-layout, smp-postgres, smp-containers, smp-databases]
         default: all
       runner:
         description: Linux host
@@ -63,7 +63,7 @@ jobs:
           echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
 
   smp:
-    if: inputs.suite == 'smp' || inputs.suite == 'smp-layout' || inputs.suite == 'smp-postgres' || inputs.suite == 'smp-containers'
+    if: inputs.suite == 'smp' || inputs.suite == 'smp-layout' || inputs.suite == 'smp-postgres' || inputs.suite == 'smp-databases' || inputs.suite == 'smp-containers'
     name: Multi-CPU Linux
     runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
@@ -75,7 +75,7 @@ jobs:
       - uses: ./.github/actions/smp
         if: inputs.suite == 'smp'
       - uses: ./.github/actions/postgres
-        if: inputs.suite == 'smp-postgres'
+        if: inputs.suite == 'smp-postgres' || inputs.suite == 'smp-databases'
       - name: Run the selected multi-CPU profile
         if: inputs.suite != 'smp'
         env:
@@ -123,7 +123,7 @@ jobs:
           exit "$result"
 
   containers:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database' && inputs.suite != 'smp' && inputs.suite != 'smp-layout' && inputs.suite != 'smp-postgres' && inputs.suite != 'smp-containers') || (github.event_name == 'push' && startsWith(github.ref_name, 'profile/containers/'))
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database' && inputs.suite != 'smp' && inputs.suite != 'smp-layout' && inputs.suite != 'smp-postgres' && inputs.suite != 'smp-databases' && inputs.suite != 'smp-containers') || (github.event_name == 'push' && startsWith(github.ref_name, 'profile/containers/'))
     name: Paired container measurements
     runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: ${{ inputs.suite == 'smp-pairs' && 90 || 45 }}
