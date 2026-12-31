@@ -104,22 +104,24 @@ priv fn words(line: str) -> Vec<str> {
 /// stamps, including terminal echo, can occur between these points.
 priv const RESTORE_POINTS: [str; 8] = ["program", "head", "ram", "cpu", "code", "private", "mapped", "guest"]
 
-priv fn restore_intervals(log: str) -> Vec<f64> fails { Failure } {
+priv const BOOT_POINTS: [str; 8] = ["program", "code", "ram", "initrd", "loaded", "guest", "translator", "first"]
+
+priv fn stage_intervals(log: str, points: [str; 8]) -> Vec<f64> fails { Failure } {
     let times: Vec<f64> = []
     for row in log.lines() {
         if !row.starts_with("stamps: ") { continue }
-        if !times.is_empty() { fail bad("duplicate restore timings") }
+        if !times.is_empty() { fail bad("duplicate machine timings") }
         let last = 0.0
         let fields = row[8..row.len()].clone()
         for field in fields.split(", ") {
             let parts = words(field)
-            if parts.len() != 3 || parts[2] != "ms" { fail bad("invalid restore timing") }
-            let now = std.num.parse_f64(parts[1]) catch { _ => fail bad("invalid restore clock") }
-            if !std.f64.is_finite(now) || now < last { fail bad("invalid restore clock") }
-            for name in RESTORE_POINTS {
+            if parts.len() != 3 || parts[2] != "ms" { fail bad("invalid machine timing") }
+            let now = std.num.parse_f64(parts[1]) catch { _ => fail bad("invalid machine clock") }
+            if !std.f64.is_finite(now) || now < last { fail bad("invalid machine clock") }
+            for name in points {
                 if parts[0] != name { continue }
-                if times.len() >= RESTORE_POINTS.len() || parts[0] != RESTORE_POINTS[times.len()] {
-                    fail bad("unexpected restore stage")
+                if times.len() >= points.len() || parts[0] != points[times.len()] {
+                    fail bad("unexpected machine stage")
                 }
                 times.push(now)
                 break
@@ -127,7 +129,7 @@ priv fn restore_intervals(log: str) -> Vec<f64> fails { Failure } {
             last = now
         }
     }
-    if times.len() != RESTORE_POINTS.len() || times[0] != 0.0 { fail bad("missing restore timings") }
+    if times.len() != points.len() || times[0] != 0.0 { fail bad("missing machine timings") }
     // Subtract within each run before taking medians.
     let intervals: Vec<f64> = []
     for i in 1..times.len() { intervals.push((times[i] - times[i-1]) * 1000.0) }
@@ -136,11 +138,49 @@ priv fn restore_intervals(log: str) -> Vec<f64> fails { Failure } {
 
 test "restore stages ignore echo and reject incomplete or reversed clocks" {
     let row = "stamps: program 0 ms, head 1 ms, ram 3 ms, cpu 6 ms, code 7 ms, private 7 ms, mapped 10 ms, output 11 ms, guest 12 ms, end 14 ms"
-    assert restore_intervals("noise\n$row\n")? == [1000.0, 2000.0, 3000.0, 1000.0, 0.0, 3000.0, 2000.0]
+    assert stage_intervals("noise\n$row\n", RESTORE_POINTS)? == [1000.0, 2000.0, 3000.0, 1000.0, 0.0, 3000.0, 2000.0]
     for invalid in ["", "$row\n$row", row.replace("cpu", "ignored"), row.replace("cpu", "ram"),
         row.replace("guest 12", "guest 10"), row.replace("14 ms", "NaN ms"), row.replace("code 7 ms", "code 7 us")] {
-        let failed = try { let _ = restore_intervals(invalid)?; false } catch { _ => true }
+        let failed = try { let _ = stage_intervals(invalid, RESTORE_POINTS)?; false } catch { _ => true }
         assert failed
+    }
+}
+
+test "boot stages distinguish archive loading and the first guest call" {
+    let row = "stamps: program 0 ms, code 1 ms, ram 2 ms, initrd 6 ms, output 8 ms, loaded 9 ms, guest 22 ms, translator 24 ms, first 25 ms, end 30 ms"
+    assert stage_intervals(row, BOOT_POINTS)? == [1000.0, 1000.0, 4000.0, 3000.0, 13000.0, 2000.0, 1000.0]
+    for invalid in [row.replace("loaded", "unknown"), row.replace("first", "guest"), row.replace("first 25", "first 23")] {
+        let failed = try { let _ = stage_intervals(invalid, BOOT_POINTS)?; false } catch { _ => true }
+        assert failed
+    }
+}
+
+/// Run after both sets of paired trials. The instrumented machines use
+/// a separate code file and the same input as the normal boot tests.
+fn Tools.boot_profile(t: Tools, dir: str, input: str) needs { Machine } fails { Failure } {
+    if !std.os.linux() { return }
+    let path = "$dir/boot-input"
+    write_text(path, input)?
+    for reuse in [false, true] {
+        let label = if reuse { "saved" } else { "fresh" }
+        let code = if reuse { "$dir/timed-code" } else { "" }
+        let machine = t.boot_trial(code).reading(path)
+        if reuse {
+            let prime = finish(machine)?
+            if !prime.ok || !prime.out.contains("ready") || !exists(code) { fail bad("failed to prime instrumented boot") }
+        }
+        let timed = machine.set("LINUX_TIME", "1")
+        let samples: [Vec<f64>; 7] = [[], [], [], [], [], [], []]
+        for _ in 0..21 {
+            let result = finish(timed)?
+            if !result.ok || !result.out.contains("ready") { fail bad("instrumented boot did not answer") }
+            let stages = stage_intervals(result.err, BOOT_POINTS)?
+            for i in 0..stages.len() { samples[i].push(stages[i]) }
+        }
+        say("container: after, 21 separate instrumented $label boots, medians in microseconds")
+        for i in 0..samples.len() {
+            say("container: $label boot ${BOOT_POINTS[i]} to ${BOOT_POINTS[i + 1]} ${fixed(median(samples[i]), 1)} us")
+        }
     }
 }
 
@@ -154,7 +194,7 @@ fn Tools.restore_profile(t: Tools, snapshot: str) needs { Machine } fails { Fail
     for _ in 0..51 {
         let result = finish(machine)?
         if !result.ok || !result.out.contains("ready") { fail bad("instrumented restore did not answer") }
-        let stages = restore_intervals(result.err)?
+        let stages = stage_intervals(result.err, RESTORE_POINTS)?
         for i in 0..stages.len() { samples[i].push(stages[i]) }
     }
     say("container: after, 51 separate instrumented restores, medians in microseconds")

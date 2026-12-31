@@ -575,11 +575,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     s[NEXT_SLOT] = last
                     s[COUNT_TRANSLATED] += 1
                 }
-                if link & LINK_REGISTER != 0 {
-                    Machine.open()
-                    patch_register(mut c, p, link, pc, page - 1, at)
-                    Machine.close(c, link & WORD_MASK, (link & WORD_MASK) + 8)
-                } else if link & LINK_PENDING != 0 {
+                if link & LINK_PENDING != 0 {
                     let site = link & ~LINK_PENDING
                     Machine.open()
                     let end = if unit(s) == 1 {

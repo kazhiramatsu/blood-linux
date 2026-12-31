@@ -492,6 +492,7 @@ void *__wrap_calloc(size_t count, size_t size) {
     // A machine that boots writes to thousands of pages. With large ones it takes a tenth more memory, and a sixth less time.
     const char *small = getenv("LINUX_SMALL");
     if (!small || !*small) madvise(memory, count * size, MADV_HUGEPAGE);
+    wasm2blood_stamp("ram");
     return memory;
 }
 void __wrap_free(void *p) {
@@ -590,7 +591,7 @@ void wasm2blood_restore(void) {
     memory_is_next = !path;
 #endif
     wasm2blood_disks(path || getenv("LINUX_SAVE"));
-    if (!path) { take_code(); return; }
+    if (!path) { take_code(); wasm2blood_stamp("code"); return; }
     int f = open(path, O_RDONLY | O_CLOEXEC);
     struct stat s;
     if (f < 0 || fstat(f, &s)) fail(path);

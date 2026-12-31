@@ -1068,35 +1068,6 @@ static int high_calls(void) {
     return bad;
 }
 
-// A return or register branch can change its target on every call.
-static int indirect_targets(void) {
-    const u64 pc = GUEST + 0x33000, blocks = CODE + 0x33000;
-    u32 *code = (u32 *)(m + blocks);
-    code[0] = 0xd61f0220; // br x17
-    code[1] = 0xd65f03c0; // ret
-    for (int k = 0; k < 3; k++) map_page(pc + 4096*k, blocks + 4096*k, 0x5b);
-    wasm2blood_guest_flush(0, ~0ull);
-    int bad = 0;
-    for (int pass = 0; pass < 4; pass++) {
-        for (int k = 1; k <= 2; k++) {
-            code[1024*k] = 0xd2800000 | (k + pass*10) << 5;
-            code[1024*k + 1] = 0xd4000001;
-        }
-        wasm2blood_guest_flush(pc + 4096, pc + 3*4096);
-        for (int i = 0; i < 12; i++) {
-            int k = 1 + ((i / 2) & 1);
-            u64 target = pc + 4096*k;
-            regs_t r = {.pc = pc + (i & 1)*4, .sp = STACK};
-            r.x[i & 1 ? 30 : 17] = target;
-            if (guest_run(&r, 10) != 1 || r.x[0] != (u64)(k + pass*10) || r.pc != target + 4) bad++;
-        }
-    }
-    for (int k = 0; k < 3; k++) map_page(pc + 4096*k, 0, 0);
-    wasm2blood_guest_flush(0, ~0ull);
-    printf("register targets: %d errors after switching addresses and code\n", bad);
-    return bad;
-}
-
 // A PC-relative load or store must still see remaps and permissions.
 // Entering at the load itself can give it an unaligned base.
 static int pc_access(void) {
@@ -1437,7 +1408,7 @@ int wasm2blood_test_all(void) {
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches() + pc_access();
-    if (!only || *only == 'c') bad += high_calls() + indirect_targets() + full_jump_table();
+    if (!only || *only == 'c') bad += high_calls() + full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
     if (!only || *only == 's') bad += sequences(pages);

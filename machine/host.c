@@ -262,6 +262,7 @@ int32_t wasm2blood_fd_read(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, ui
 
 int32_t wasm2blood_fd_close(int32_t fd) {
     if (fd != INITRD || !initrd_open) return BADF;
+    wasm2blood_stamp("loaded");
     initrd_open = 0;
     drop(initrd, initrd + prefix_size);
     if (image) drop(image, image + (initrd_size - prefix_size));
@@ -293,6 +294,7 @@ int32_t wasm2blood_path_open(uint8_t *m, size_t len, int32_t dir, uint32_t path,
     }
     if (!initrd || size != 6 || memcmp(p, "initrd", 6)) return NOENT;
     if (flags & 2) return NOTDIR;
+    wasm2blood_stamp("initrd");
     initrd_open = 1;
     initrd_at = 0;
     put32(m + opened, INITRD);

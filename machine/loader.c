@@ -64,6 +64,7 @@ uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint
     if (word) wasm2blood_net_interrupts(word);
     if (wasm2blood_watching && why == 1) wasm2blood_called(x[8]);
     if (!wasm2blood_timing()) return why;
+    wasm2blood_stamp("first");
     char text[41];
     int size = snprintf(text, sizeof text, "%u: %llu(%llx, %llx, %llx)", why, (unsigned long long)x[8], (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2]);
     wasm2blood_event("guest", since, 0, (uint8_t *)text, (size_t)size);
