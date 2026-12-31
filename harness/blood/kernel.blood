@@ -63,7 +63,7 @@ priv fn section(mut out: Vec<u8>, id: u8, body: Vec<u8>) {
 
 /// Replaces the imported memory by one of the module's own, `pages` of 64 KiB, and takes the custom sections out. wasm2blood
 /// brings an implementation of WASI, but the kernel wants the one of `machine/`. So its imports get another module's name.
-priv fn prepare(module: Vec<u8>, pages: u64) -> Parts fails { Failure } {
+priv fn prepare(module: Vec<u8>, pages: u64, shared: bool = false) -> Parts fails { Failure } {
     let r = Reader { bytes: module.clone(), at: 0 }
     let head = r.take(8)?
     if head != [0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0] { fail Failure { message: "not a WebAssembly module" } }
@@ -74,9 +74,9 @@ priv fn prepare(module: Vec<u8>, pages: u64) -> Parts fails { Failure } {
         let size = r.number()?
         let body = r.take(size)?
         if id >= 6 && id <= 12 && !placed && memory {
-            let own: Vec<u8> = [1, 1]
+            let own: Vec<u8> = [1, if shared { 3 } else { 1 }]
             push_number(mut own, pages)
-            push_number(mut own, 65536)
+            push_number(mut own, if shared { pages } else { 65536 })
             section(mut parts.wasm, 5, own)
             placed = true
         }
@@ -106,8 +106,11 @@ priv fn prepare(module: Vec<u8>, pages: u64) -> Parts fails { Failure } {
                     kept.push_bytes(body.view_of()[start..b.at])
                 } else if kind == 2 {
                     let flags = b.byte()?
-                    let _ = b.number()?
-                    if flags & 1 != 0 { let _ = b.number()? }
+                    let first = b.number()?
+                    let most = if flags & 1 != 0 { b.number()? } else { 65536 }
+                    if memory || (shared && (flags != 3 || pages < first || pages > most || most > 65536)) || (!shared && flags & 2 != 0) {
+                        fail bad("unexpected memory import for this machine")
+                    }
                     memory = true
                 } else {
                     fail Failure { message: "the kernel imports something of kind $kind" }
@@ -121,7 +124,7 @@ priv fn prepare(module: Vec<u8>, pages: u64) -> Parts fails { Failure } {
             section(mut parts.wasm, id, body)
         }
     }
-    if !placed || parts.functions.len() != KNOWN.len() {
+    if !placed || (!shared && parts.functions.len() != KNOWN.len()) {
         fail Failure { message: "this is not the kernel that blood-linux knows: no imported memory, or not all functions" }
     }
     parts
@@ -230,7 +233,7 @@ priv fn import_body(name: str, result: str) -> str fails { Failure } {
     if result.is_empty() { "assert false" } else { "assert false\n  0$result" }
 }
 
-priv fn imports(source: str) -> str fails { Failure } {
+priv fn imports(source: str, shared: bool = false) -> str fails { Failure } {
     let out = ""
     let inside = false
     for line in source.lines() {
@@ -240,7 +243,9 @@ priv fn imports(source: str) -> str fails { Failure } {
         } else if line.starts_with("priv fn import_") && line.ends_with(" {") {
             let head = line[0..line.len() - 2].clone()
             let result = if cut(head, ") -> ") is .Some((_, r)) { r } else { "" }
-            out.push("$head needs { Host } {\n  ${import_body(between(head, "priv fn import_", "(")?, result)?}\n}\n")
+            let name = between(head, "priv fn import_", "(")?
+            let body = if shared { shared_body(name, result)? } else { import_body(name, result)? }
+            out.push("$head needs { Host } {\n  $body\n}\n")
             inside = true
         } else {
             out.push("$line\n")
@@ -508,4 +513,157 @@ fn Tools.translate(t: Tools) needs { Machine } fails { Failure } {
     run(program(t.wasm2blood()?, [t.build("kernel.wasm"), "-o", package.clone(), "--name", "kernel"]))?
     take_data(package, t.build("data"))?
     connect(package, t.at("machine"), parts)?
+}
+
+fn Tools.translate_shared(t: Tools, file: str) needs { Machine } fails { Failure } {
+    let root = t.at("target/smp")
+    let package = "$root/kernel"
+    let parts = prepare(read_bytes(file)?, 4096, true)?
+    make_dir(root)?
+    remove(package)?
+    write_bytes("$root/kernel.wasm", parts.wasm)?
+    let initrd = false
+    for e in parts.extras {
+        if e.name == "initrd" {
+            write_bytes("$root/initrd", e.bytes)?
+            initrd = true
+        }
+    }
+    if !initrd { fail bad("a shared module needs an initramfs") }
+    say("smp: prepared a fixed shared memory")
+    run(program(t.converter(SHARED_COMMIT)?, ["$root/kernel.wasm", "--shared", "-o", package.clone(), "--name", "kernel"]))?
+    let lib = read_text("$package/lib.blood")?
+    if !lib.contains("pub fn kw_secondary_entry(") || !lib.contains("pub fn new_in(") { fail bad("missing shared kernel entry") }
+    say("smp: translated both processor entries")
+    // The two workers each own a passive segment buffer. The Wasm
+    // initialization protocol decides when to copy it to shared RAM.
+    if !lib.contains("  data_0(mut g.passive)") || exists("$package/data_1.blood") {
+        fail bad("expected one passive data file in the shared module")
+    }
+    let data = read_text("$package/data_0.blood")?
+    if !data.contains("unpack(mut m, ") || data.contains("std.slice.fill(") { fail bad("unsupported shared data initialization") }
+    take_data(package, "$root/data")?
+    connect_shared(package, t.at("machine"))?
+    write_text("$root/workspace.blood", "Workspace { members: [\"kernel\"] }\n")?
+    say("smp: connected the shared host")
+}
+
+/// Shared imports borrow the memory for just the host call. Control transfers
+/// and waiting for work must never hold the memory lock.
+priv fn shared_body(name: str, result: str) -> str fails { Failure } {
+    match name {
+        "unkernel_wasm_cpu_count" => return "2i32"
+        "unkernel_wasm_cpu_start" => return "start_cpu(g, p0, p1)"
+        "unkernel_wasm_init_flag" => return "g.marker.to_i64()"
+        "unkernel_wasm_stack_drop" => return "Host.stack_drop(p0)"
+        "unkernel_wasm_switch_to" => return "hand_over(mut g, p0, p1, p2, p3)"
+        "unkernel_wasm_snapshot_point" => return "-38$result"
+        "unkernel_wasm_driver_block_info" | "unkernel_wasm_driver_block_submit" => return "-19$result"
+        "wasi_poll_oneoff" => return "poll(g, p0, p1, p2, p3)"
+        _ => {}
+    }
+    if name.starts_with("unkernel_wasm_driver_") && name.ends_with("_init") { return "-19$result" }
+    if name.ends_with("_rx_len") || name.ends_with("_keep") { return "0$result" }
+    if name.starts_with("unkernel_wasm_driver_") && (name.ends_with("_send") || name.ends_with("_recv")) { return "-19$result" }
+    let body = import_body(name, result)?
+    if !body.contains("mut m") { return body }
+    "g.shared.state.with_mutex { mut lock => lock.access { mut m, _ => provide { Host } { $body } } }"
+}
+
+/// Use a private empty handle while the live CPU state belongs to the next task.
+/// It owns no guest RAM and is closed when the task resumes.
+priv fn parked_cpu(lib: str) -> str fails { Failure } {
+    let shape = between(lib, "pub linear struct G { ", " }")?
+    let fields: Vec<str> = []
+    for field in shape.split(", ") {
+        let .Some((head, kind)) = cut(field, ": ") else { fail bad("unexpected shared global") }
+        let .Some(("", key)) = cut(head, "priv ") else { fail bad("expected a private global") }
+        let zero = if kind == "SharedMemory" { "shared_memory(0, 0)" } else if kind.starts_with("Vec<") { "[]" } else if kind == "i32" || kind == "i64" { "0$kind" } else { fail bad("unknown shared global type") }
+        fields.push("$key: $zero")
+    }
+    "G { ${std.text.join(fields, ", ")} }"
+}
+
+/// The shared converter batches adjacent operations in a critical
+/// section. On a large guest, expanding those closures at every site
+/// exceeds the compiler's memory budget. Use the converter's locking
+/// helper for each operation, including each whole atomic update.
+priv fn lock_individually(source: str) -> str fails { Failure } {
+    let out = ""
+    let group = false
+    for line in source.lines() {
+        if line.trim() == "g.shared.state.with_mutex { mut lock => lock.access { mut ram, pages =>" {
+            if group { fail bad("nested group of shared accesses") }
+            group = true
+            continue
+        }
+        if group && line.trim() == "} }" { group = false; continue }
+        if group {
+            let call = line.replace("_held(mut ram, ", "_in(g.shared, ").replace("_held(ram, ", "_in(g.shared, ").replace(", pages)", ")")
+            if call.contains("_held(") || call.contains("mut ram") || call.contains(", pages)") { fail bad("unexpected grouped access") }
+            out.push(call)
+        } else if line.contains("_in(handle: SharedMemory, ") {
+            out.push(line.replace("@inline(always) ", ""))
+        } else { out.push(line) }
+        out.push("\n")
+    }
+    if group { fail bad("unterminated group of shared accesses") }
+    out
+}
+
+priv fn connect_shared(package: str, machine: str) needs { std.sys.Fs } fails { Failure } {
+    let service = read_text("$machine/host.blood")?
+    let initial = line_at(service, place(service, "fn initial_pages(", "missing page count")?)
+    let io = between(service, "    fn args_sizes_get(", "    fn snapshot(")?
+    let stack = line_at(service, place(service, "fn dump_stacktrace(", "missing dump")?)
+    let calls = "$initial\n    fn args_sizes_get($io"
+    if !calls.contains(stack) { fail bad("shared host needs stack dumps") }
+    let host = read_text("$machine/shared.blood")?.replace("HOST_CALLS", calls.trim())
+    let parked = ""
+    let released = false
+    for name in names(package) {
+        if !name.ends_with(".blood") || name == "package.blood" { continue }
+        let path = "$package/$name"
+        let raw = read_text(path)?
+        let source = lock_individually(raw)?
+        if name == "lib.blood" {
+            parked = parked_cpu(source)?
+            source = source.replace("priv shared: SharedMemory", "priv shared: SharedMemory, priv wake: Vec<std.sync.Shared<Wake>> = [], priv marker: u64 = 0")
+        }
+        if name == "imports.blood" { source = imports(source, true)? }
+        if name == "lib.blood" || name.starts_with("code_") { source = needs_host(source) }
+        if source.contains("let G { shared, .. } = move g") {
+            source = source.replace("let G { shared, .. } = move g", "let G { shared, wake, .. } = move g")
+                .replace("  shared.release()", "  shared.release()\n  std.Vec.drain_with(move wake) { move signal => std.sync.Shared.release(move signal) }")
+            released = true
+        }
+        write_text(path, source)?
+    }
+    if !released || parked.is_empty() { fail bad("unrecognized shared instance layout") }
+    write_text("$package/shared_host.blood", host.replace("EMPTY_CPU", parked))?
+    write_text("$package/package.blood", "Package { name: \"kernel\", version: \"0.1.0\", caps: [.Scheduler], ffi: Ffi { symbols: [\"wasm2blood_*\"] } }\n")?
+}
+
+test "a shared memory import becomes fixed and keeps its shared flag" {
+    // One imported memory, two to eight pages, followed by an empty export section.
+    let wasm: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0, 2, 7, 1, 0, 0, 2, 3, 2, 8, 7, 1, 0]
+    let parts = prepare(wasm, 4, true)?
+    assert parts.wasm == [0u8, 97, 115, 109, 1, 0, 0, 0, 2, 1, 0, 5, 4, 1, 3, 4, 4, 7, 1, 0]
+    for pages in [1u64, 9] {
+        let outside = try { let _ = prepare(wasm, pages, true)?; false } catch { _ => true }
+        assert outside
+    }
+    wasm[14] = 1
+    let unshared = try { let _ = prepare(wasm, 4, true)?; false } catch { _ => true }
+    assert unshared
+}
+
+test "shared access conversion refuses open, nested and unknown locked operations" {
+    let open = "g.shared.state.with_mutex { mut lock => lock.access { mut ram, pages =>"
+    let converted = lock_individually("$open\n  store_held(mut ram, a, v, pages)\n  read_held(ram, a, pages)\n} }\n")?
+    assert converted.trim() == "store_in(g.shared, a, v)\n  read_in(g.shared, a)"
+    for src in ["$open\n", "$open\n$open\n} }\n", "$open\nother_held(mut ram)\n} }\n"] {
+        let rejected = try { let _ = lock_individually(src)?; false } catch { _ => true }
+        assert rejected
+    }
 }

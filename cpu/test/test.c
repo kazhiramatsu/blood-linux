@@ -966,6 +966,47 @@ static int nowhere(void) {
     printf("faults: %d of %d accesses to pages that are not there went wrong\n", bad, done);
     return bad;
 }
+// Two fixed branches target a different page. First run the target
+// itself so that both branches can see an existing translation. Reuse
+// their code across a missing page, two mappings and a change of bytes.
+static int fixed_branches(void) {
+    const u64 target = GUEST + 0x14080, page = target & ~4095ull;
+    const u64 original = CODE + 0x14000, other = original + 4096;
+    u32 *code = (u32 *)(m + CODE);
+    for (int i = 0; i < 600; i++) code[i] = 0xd4000001; // SVC
+    for (int i = 0; i < 2; i++) code[i] = 0x14000000 | (u32)((target - GUEST) / 4 - i);
+    u64 count = handed;
+    int bad = 0;
+    for (int i = 0; i < 6; i++) {
+        u64 at = i & 1 ? other : original;
+        u32 *body = (u32 *)(m + at + 128);
+        body[0] = 0xd2800000 | (i + 5) << 5; // MOV X0,#imm
+        body[1] = 0xd4000001;
+        map_page(page, at, 0x5b);
+        if (i % 3 == 0) wasm2blood_guest_flush(0, ~0ull);
+        else wasm2blood_guest_flush(page, page + 4096);
+        for (int k = !i ? -1 : 0; k < 8; k++) {
+            regs_t r = {.pc = k < 0 ? target : GUEST + (k & 1) * 4, .sp = STACK};
+            if (guest_run(&r, 10) != 1 || r.x[0] != (u64)i + 5 || r.pc != target + 4) bad++;
+        }
+        if (i == 2) for (int k = 2; k < 600; k++) {
+            regs_t r = {.pc = GUEST + k * 4, .sp = STACK};
+            if (guest_run(&r, 10) != 1) bad++;
+        }
+        if (i == 2 || i == 4) {
+            map_page(page, 0, 0);
+            wasm2blood_guest_flush(page, page + 4096);
+            regs_t r = {.pc = GUEST + 4, .sp = STACK};
+            if (guest_run(&r, 10) != 2 || r.x[0] || r.pc != target) bad++;
+        }
+    }
+    map_page(page, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    if (handed != count) bad++;
+    printf("fixed branches: %d errors after remapping a direct target\n", bad);
+    return bad;
+}
+
 // Force a full jump-table reset, then branch indirectly to address zero.
 // Its bucket has two ways. Neither zero tag can stand for an empty entry.
 static int full_jump_table(void) {
@@ -1100,6 +1141,37 @@ static int kept_data(int restored) {
     if (guest_run(&r, 10) != 1 || *q(DATA) != 0x12cd) { puts("saved byte store wrote the wrong data"); return 1; }
     return 0;
 }
+// A saved branch must validate the destination in this process, even
+// when the caller is unchanged and the target has the same address.
+static int kept_branch(int restored) {
+    const u64 pc = GUEST + 0xb000, target = pc + 4096;
+    u32 *caller = (u32 *)(m + CODE + 0xb000);
+    u32 *body = caller + 1024;
+    u32 want = restored ? 63 : 22;
+    caller[0] = 0x14000400; // b .+4096
+    body[0] = 0xd2800000 | want << 5;
+    body[1] = 0xd4000001;
+    map_page(pc, CODE + 0xb000, 0x5b);
+    if (restored) {
+        map_page(target, 0, 0);
+        regs_t fault = {.pc = pc, .sp = STACK};
+        if (guest_run(&fault, 10) != 2 || fault.x[0] || fault.pc != target) {
+            puts("saved branch entered an absent page");
+            return 1;
+        }
+    }
+    map_page(target, CODE + 0xc000, 0x5b);
+    wasm2blood_guest_flush(target, target + 4096);
+    for (int i = 0; i < 3; i++) {
+        regs_t r = {.pc = i || restored ? pc : target, .sp = STACK};
+        if (guest_run(&r, 10) != 1 || r.x[0] != want || r.pc != target + 4) {
+            puts("saved branch used the previous target");
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // A guard is local to one machine. First translate a page until it has a
 // guard and save it. In the next machine give a different page the same
 // guard number through an alias, then execute it at the old address.
@@ -1124,7 +1196,7 @@ static int kept_guard(const char *save, const char *load) {
             return 1;
         }
     }
-    if (kept_data(load != NULL)) return 1;
+    if (kept_data(load != NULL) || kept_branch(load != NULL)) return 1;
     if (save) {
         int f = open(save, O_RDWR | O_CREAT | O_TRUNC, 0600);
         if (f < 0 || !wasm2blood_guest_save(f, 0) || close(f)) { perror("KEEP"); return 1; }
@@ -1161,6 +1233,7 @@ int wasm2blood_test_all(void) {
     if (!only || *only == 'r') bad += registers(pages, host);
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
+    if (!only || *only == 'c') bad += fixed_branches();
     if (!only || *only == 'c') bad += full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);

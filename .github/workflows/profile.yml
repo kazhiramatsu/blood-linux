@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: eddd679bc38f3e81bbf9091b1ba514e21626103a
+          BASELINE: c84e84e988e206ff07c4e7c0c95207d6171d685e
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -109,12 +109,18 @@ jobs:
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
+      - name: Check the interpreter against the processor
+        run: |
+          result=0
+          ./harness.sh processor > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
+          grep -aE '^(fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
+          exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: imports preparation
+          SUITE: boots jit
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in imports preparation; do
+          for SUITE in boots jit; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?

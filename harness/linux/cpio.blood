@@ -55,27 +55,25 @@ pub fn Tree.image_archive(t: Tree) -> Vec<u8> {
     newc(mut b, "image", Entry { name: "", inode: 1, kind: DIRECTORY, mode: 493 }, 2, [])
     let paths = t.files.keys()
     paths.sort()
-    // Only a hard link can reuse an inode. Record its count and the
-    // index of its last name, where newc expects the file contents.
-    let links: Map<u64, (u64, u64)> = Map.new()
-    if t.has_links {
-        for i in 0..paths.len() {
-            let e = t.files.get(paths[i]) catch { _ => continue() }
-            if e.kind == FILE {
-                let (count, _) = links.get(e.inode) ?? (0u64, 0u64)
-                links.insert(e.inode, (count + 1, i))
-            }
+    let links: Map<u64, u64> = Map.new()
+    for name in paths {
+        let e = t.files.get(name) catch { _ => continue() }
+        if e.kind == FILE {
+            let count = links.get(e.inode) ?? 0
+            links.insert(e.inode, count + 1)
         }
     }
-    for i in 0..paths.len() {
-        let name = paths[i]
+    let left = links.clone()
+    for name in paths {
         let e = t.files.get(name) catch { _ => continue() }
         let path = "image/$name"
         if e.kind == LINK {
             newc(mut b, path, e, 1, std.bytes.of_str(e.link))
         } else if e.kind == FILE {
-            let (n, last) = if t.has_links { links.get(e.inode) ?? (1u64, i) } else { (1u64, i) }
-            if i == last { newc(mut b, path, e, n, t.data(e)) }
+            let n = links.get(e.inode) ?? 1
+            let remaining = (left.get(e.inode) ?? 1) - 1
+            left.insert(e.inode, remaining)
+            if remaining == 0 { newc(mut b, path, e, n, t.data(e)) }
             else { newc(mut b, path, e, n, []) }
         } else {
             newc(mut b, path, e, 2, [])

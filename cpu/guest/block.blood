@@ -19,6 +19,13 @@ const LINES_AT: u32 = 294912
 const GUARDS_AT: u32 = 303104
 /// And for each page the one of the memory that it was translated from.
 const PLACES_AT: u32 = 307200
+/// A record reused for different code can never validate an older
+/// direct branch. Keep this information with the saved translations.
+const RETIRED_AT: u32 = PLACES_AT + PAGES_MAX
+/// ARM keeps the page bits after the direct byte entries in the state.
+const LINK_WORDS: u32 = PAGES_MAX / 64
+const LINKS: u32 = SLOTS / 8 + DIRECT_WORDS
+const FIRST_POINTER: u32 = DIRECT_WORDS + LINK_WORDS
 /// For each page and each of its instructions, where its code starts. The last part, as only as much of it is used as there are pages.
 const STARTS_AT: u32 = 327680
 /// The longest run of accesses, in bytes.
@@ -420,11 +427,63 @@ fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
     put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
 }
 
+/// Check the exact page record of a known block, then jump to its code
+/// directly. A miss still uses the normal checked lookup for this PC.
+priv fn known_block(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> bool {
+    let page = to >> 12
+    let of = p[page & 1023]
+    while of != 0 {
+        let index = of - 1
+        let at = PAGES_AT + index * PAGE_WORDS
+        if p[at].to_u64() | p[at + 1].to_u64() << 32 == page && p[RETIRED_AT + index] == 0 {
+            let there = p[STARTS_AT + index * 1024 + (to & 4095).to_u32() / 4]
+            if there != 0 {
+                load(mut c, mut b.o, T1, (LINKS + index / 64) * 8)
+                put(mut c, mut b.o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
+                part(mut p, mut b, GO, to, b.done, 0, 0)
+                jump(mut c, mut b.o, there.to_u64())
+                return true
+            }
+        }
+        of = p[at + 2]
+    }
+    false
+}
+
+/// A cross-page branch can lead to code that we have not translated
+/// yet. Save the site in the high half of the normal lookup request.
+const LINK_PENDING: u64 = 0x80000000
+
+priv fn pending_branch(mut c: [u32], mut b: Block, pc: u64) {
+    let site = b.o.at
+    put(mut c, mut b.o, 0x14000003)
+    put(mut c, mut b.o, 0)
+    put(mut c, mut b.o, 0)
+    leave(mut c, mut b, pc, LOOKUP.to_u64() | (site | LINK_PENDING) << 32)
+}
+
+/// The cold lookup stays after the new three-word branch. Use it
+/// again if a later mapping refers to a different physical page.
+fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there: u64, second: u64) -> u64 {
+    let o = Out { at: site }
+    if p[RETIRED_AT + index] != 0 {
+        // A rewritten page always uses an address lookup. The original
+        // site plus its cold exit has room for the full address.
+        number(mut c, mut o, T0, pc)
+        jump(mut c, mut o, second)
+    } else {
+        load(mut c, mut o, T1, (LINKS + index / 64) * 8)
+        put(mut c, mut o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | 2 << 5 | T1)
+        jump(mut c, mut o, there)
+    }
+    o.at
+}
+
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
-        constant(mut c, mut p, mut b, T0, to)
-        go_known(mut c, mut p, mut b, to)
+        if known_block(mut c, mut p, mut b, to) { return ENDED }
+        pending_branch(mut c, mut b, to)
         return ENDED
     }
     let there = start_of(p, b, to)
@@ -500,7 +559,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     } else {
         // Those of the two halves of the TLB are never mixed: what may be read may not always be written.
         let n = b.slot + ((b.slot ^ half) & 1)
-        if n < DIRECT_WORDS || n >= SLOT_COUNT { n = DIRECT_WORDS + half }
+        if n < FIRST_POINTER || n >= SLOT_COUNT { n = FIRST_POINTER + half }
         b.slot = n + 1
         slot = SLOTS / 8 + n
         load(mut c, mut b.o, T1, slot * 8)
@@ -1072,7 +1131,8 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         if how != FOLLOW { break }
         // TBZ and TBNZ have a signed 14-bit displacement. Stop following
         // at half the forward range to leave room for a final block of
-        // 64 instructions and up to two short exits per block.
+        // 64 instructions and up to two short exits per block
+        // plus the final cross-page branch.
         if blocks >= MOST_BLOCKS || b.parts > 1200 || b.o.at - start >= 4096 {
             put(mut c, mut b.o, 0x14000000)
             b.done = 0
