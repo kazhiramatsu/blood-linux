@@ -190,9 +190,9 @@ echo counted"#
     let cmd = linux.Command { args: ["/bin/sh", "-c", script], timeout_ms: 120000 }
     let result = vm.guest.exec(cmd) catch { e => fail runtime_error(e) }
     if result.status() != 0 || result.stdout != std.bytes.of_str("counted\n") {
-        fail bad("shared counter or topology failed (exit ${result.status()})")
+        fail bad("shared counter, topology or task migration failed (exit ${result.status()})")
     }
-    say("smp: PASS four online CPUs, futex barrier and 4096 shared atomic increments")
+    say("smp: PASS four online CPUs, futex barrier, 4096 shared atomic increments and 16 task migrations")
     // Let the guest return to idle. Only a new device interrupt can
     // deliver the next command, including while the first CPU is asleep.
     pause_ms(100)

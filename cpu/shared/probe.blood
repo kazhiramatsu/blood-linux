@@ -16,6 +16,8 @@ pub fn main() {
     assert threadmem.park(mut control, 80, 1, -1) == 1
     assert threadmem.park(mut control, 80, 0, 1000000) == 2
     assert threadmem.wake(mut control, 80, 1) == 0
+    assert threadmem.park_wide(mut control, 40, 1, 1000000) == 1
+    assert threadmem.park_wide(mut control, 40, (1i64 << 40) | 1, 1000000) == 2
     provide { std.tasks.PoolTasks } {
         let results = std.tasks.run_workers(2) { index =>
             let cpu = threadmem.new_in(memory)

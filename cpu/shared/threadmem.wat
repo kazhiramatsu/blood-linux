@@ -20,6 +20,8 @@
     (i32.atomic.rmw.cmpxchg (local.get 0) (local.get 1) (local.get 2)))
   (func (export "park") (param i32 i32 i64) (result i32)
     (memory.atomic.wait32 (local.get 0) (local.get 1) (local.get 2)))
+  (func (export "park_wide") (param i32 i64 i64) (result i32)
+    (memory.atomic.wait64 (local.get 0) (local.get 1) (local.get 2)))
   (func (export "wake") (param i32 i32) (result i32)
     (memory.atomic.notify (local.get 0) (local.get 1)))
   (func (export "send_value") (param i32 i32)

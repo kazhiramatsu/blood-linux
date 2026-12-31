@@ -37,7 +37,7 @@ jobs:
           blood-linux run --help | grep '^usage: blood-linux run'
           blood-linux volume --help | grep '^usage: blood-linux volume'
       - run: ./harness.sh check --notes "$RUNNER_TEMP/notes"
-      - name: Shared Wasm memory across two workers
+      - name: Shared Wasm memory
         if: matrix.os == 'ubuntu-24.04-arm'
         timeout-minutes: 5
         run: |
@@ -82,6 +82,11 @@ jobs:
           name: notes
           path: ${{ runner.temp }}/notes
       - run: PATH="$PWD/bin:$PATH" blood-linux check --notes "$RUNNER_TEMP/notes"
+      - name: Shared Wasm memory
+        timeout-minutes: 5
+        run: |
+          sudo apt-get install -y --no-install-recommends wabt
+          ./blood-linux shared
 
   # Whether the machine works on macOS too. Times of a runner there say little, so nothing is measured.
   machine-macos:

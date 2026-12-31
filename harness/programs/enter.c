@@ -67,7 +67,20 @@ static void shared_counter(unsigned cpus) {
         check(call5(WAIT4, -1, (long)&status, 0, 0, 0));
         if (status != 0) end(121);
     }
-    end(__atomic_load_n(words + 1, __ATOMIC_ACQUIRE) == cpus * 1024 ? 0 : 122);
+    if (__atomic_load_n(words + 1, __ATOMIC_ACQUIRE) != cpus * 1024) end(122);
+
+    // Force the same task to resume on every CPU. Its syscall results,
+    // stack and the mapping inherited by the children must survive each move.
+    enum { GETCPU = 168 };
+    pin(cpus - 1);
+    for (unsigned i = 0; i < 4 * cpus; ++i) {
+        unsigned current = cpus;
+        pin(i % cpus);
+        check(call(GETCPU, (long)&current, 0, 0));
+        if (current != i % cpus) end(123);
+        if (__atomic_load_n(words + 1, __ATOMIC_ACQUIRE) != cpus * 1024) end(124);
+    }
+    end(0);
 }
 
 __attribute__((used)) static void run(word *stack) {
