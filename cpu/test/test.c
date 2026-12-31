@@ -832,12 +832,8 @@ static int nowhere(void) {
         for (int pass = 0; pass < 4; pass++) {
             u64 at = DATA + (pass & 1) * 4096;
             map_page(va, at, flags[pass]);
-            wasm2blood_guest_flush(va + (pass == 1 ? 4095 : 0), va + 4096);
-            if (pass == 3) wasm2blood_guest_flush(va + 0x10000, va + 0x11000);
+            wasm2blood_guest_flush(va, va + 4096);
             for (int repeat = 0; repeat < 2; repeat++) {
-                // Keep any earlier cached mapping live over a change
-                // to a different page, then revoke it in the next pass.
-                if (repeat) wasm2blood_guest_flush(va + 4096, va + 8192);
                 u8 old = 145 + pass + repeat;
                 m[at + 4095] = old;
                 regs_t r = {.x = {[1] = va + 4095}, .pc = GUEST, .sp = STACK};
@@ -1072,6 +1068,31 @@ static int high_calls(void) {
     return bad;
 }
 
+// A single changed instruction anywhere in a recorded line must
+// invalidate the old translation, including both ends of the line.
+static int changed_line(void) {
+    const u64 va = GUEST + 0x5d000, mem = CODE + 0x5d000;
+    u32 *code = (u32 *)(m + mem);
+    map_page(va, mem, 0x5b);
+    int bad = 0;
+    for (int line = 0; line < 64; line += 31) {
+        int start = line*16;
+        for (int k = 0; k < 16; k++) code[start + k] = 0xd2800000 | k; // mov xk,#0
+        code[start + 16] = 0xd4000001;
+        for (int i = 0; i <= 16; i++) {
+            if (i) code[start + i - 1] ^= 1u << (5 + (i - 1)%16);
+            wasm2blood_guest_flush(va, va + 4096);
+            regs_t r = {.pc = va + 4*start, .sp = STACK};
+            if (guest_run(&r, 32) != 1 || r.pc != va + 4*start + 64) bad++;
+            for (int k = 0; k < 16; k++) if (r.x[k] != (k < i ? 1ull << k : 0)) bad++;
+        }
+    }
+    map_page(va, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    printf("changed lines: %d errors across three code lines\n", bad);
+    return bad;
+}
+
 // A return or register branch can change its target on every call.
 static int indirect_targets(void) {
     const u64 pc = 0x7ffff1033000ull, blocks = CODE + 0x33000;
@@ -1198,8 +1219,6 @@ static int pc_access(void) {
         map_page(va, where, i < 2 ? 0xd7 : 0x53);
         wasm2blood_guest_flush(va, va + 4096);
         for (int k = 0; k < 4; k++) {
-            if (k == 2) wasm2blood_guest_flush(va + 4096, va + 8192);
-            if (k == 3) wasm2blood_guest_flush(va + 0x10000, va + 0x11000);
             regs_t r = {.pc = GUEST + ((k & 1) ? 32 : 0), .sp = STACK};
             if (guest_run(&r, 10) != 1 || r.x[0] != 40u + i) bad++;
             regs_t colliding = {.pc = GUEST + 48, .sp = STACK};
@@ -1520,7 +1539,7 @@ int wasm2blood_test_all(void) {
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches() + pc_access();
     if (!only || *only == 'c') bad += high_calls() + full_jump_table();
-    if (!only || *only == 'c') bad += indirect_targets() + displaced_run();
+    if (!only || *only == 'c') bad += indirect_targets() + displaced_run() + changed_line();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
     if (!only || *only == 's') bad += sequences(pages);

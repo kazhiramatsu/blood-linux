@@ -257,15 +257,8 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
     // Direct and fixed entries hold a copy of the mapping. A TLB flush alone
     // cannot invalidate the copy when a guest changes permissions.
     if unit(s) == 4 {
-        // Every direct or fixed fill marks its guest page bucket. A
-        // collision may clear other entries too. A clear bucket proves
-        // no mapping for this single page can remain in either cache.
-        let one = count == 1 && s[CHANGES + 1] > s[CHANGES] && (s[CHANGES + 1] - 1) >> 12 == s[CHANGES] >> 12
-        if !one || s[MAPPED_BUCKETS.to_u64() + (~(s[CHANGES] >> 12) & 15)] != 0 {
-            let start = (SLOTS / 8).to_u64()
-            std.slice.fill(mut s[start..LINKS.to_u64()], 0u64)
-            std.slice.fill(mut s[MAPPED_BUCKETS..MAPPED_BUCKETS + 16], 0u64)
-        }
+        let start = (SLOTS / 8).to_u64()
+        std.slice.fill(mut s[start..LINKS.to_u64()], 0u64)
     }
     // A remap or permission change can affect either stack mapping.
     empty_pair(mut s, STACK_PAIR.to_u64() / 8)
@@ -344,6 +337,17 @@ priv fn fill(m: [u8], mut s: [u64], cpu: u64, va: u64, writes: bool) -> bool {
 /// Which 64 bytes of a page the translation depends on.
 priv fn lines_of(p: [u32], number: u32) -> u64 { p[LINES_AT + number * 2].to_u64() | p[LINES_AT + number * 2 + 1].to_u64() << 32 }
 
+/// Compare all bytes of one line without assuming any alignment of
+/// the backing arrays. The input slices are exactly 64 bytes long.
+@inline
+priv fn line_matches(a: [u8], b: [u8]) -> bool {
+    let first = std.simd.u64x2.load(a, 0) ^ std.simd.u64x2.load(b, 0)
+    let second = std.simd.u64x2.load(a, 16) ^ std.simd.u64x2.load(b, 16)
+    let third = std.simd.u64x2.load(a, 32) ^ std.simd.u64x2.load(b, 32)
+    let last = std.simd.u64x2.load(a, 48) ^ std.simd.u64x2.load(b, 48)
+    std.simd.u64x2.reduce_max((first | second) | (third | last)) == 0
+}
+
 /// Whether those of the page number `number` are what they were.
 @overflow(wrap)
 priv fn unchanged(p: [u32], k: [u8], now: [u8], number: u32) -> bool {
@@ -352,9 +356,7 @@ priv fn unchanged(p: [u32], k: [u8], now: [u8], number: u32) -> bool {
     while lines != 0 {
         let at = lines.trailing_zeros() * 64
         lines = lines & (lines - 1)
-        let differs: u64 = 0
-        for i in 0u64..8u64 { differs = differs | (word(k, copy + at + i * 8) ^ word(now, at + i * 8)) }
-        if differs != 0 { return false }
+        if !line_matches(k[copy + at..copy + at + 64], now[at..at + 64]) { return false }
     }
     true
 }
