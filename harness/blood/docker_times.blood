@@ -215,14 +215,14 @@ fn Tools.native_phases(t: Tools) needs { Machine, std.os.Libc } fails { Failure 
     let daemon = t.start_daemon(socket, store)?
     defer stop_daemon(daemon)
     native_image(native, store, dir, image, database_image(store)?)?
+    let clients = [native.clone(), blood]
     let pg = [PgTimes {}, PgTimes {}]
     let empty = [ImageTimes {}, ImageTimes {}, ImageTimes {}, ImageTimes {}, ImageTimes {}]
     let phases = [empty.clone(), empty]
     for i in 0..7 {
         for k in 0..2 {
             let j = (i + k) % 2
-            let cli = if j == 0 { native.clone() } else { blood.clone() }
-            let db = database(cli, "$key-$i-$j", 26432 + 2 * i + j)
+            let db = database(clients[j], "$key-$i-$j", 26432 + 2 * i + j)
             attached_postgres(db, image, mut pg[j], mut phases[j])?
         }
     }
