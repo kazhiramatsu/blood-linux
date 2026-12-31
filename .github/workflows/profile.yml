@@ -117,10 +117,10 @@ jobs:
           exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: jit
+          SUITE: snapshots boots jit
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in jit; do
+          for SUITE in snapshots boots jit; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?

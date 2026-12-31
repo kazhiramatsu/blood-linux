@@ -1141,6 +1141,37 @@ static int kept_data(int restored) {
     if (guest_run(&r, 10) != 1 || *q(DATA) != 0x12cd) { puts("saved byte store wrote the wrong data"); return 1; }
     return 0;
 }
+// A saved branch must validate the destination in this process, even
+// when the caller is unchanged and the target has the same address.
+static int kept_branch(int restored) {
+    const u64 pc = GUEST + 0xb000, target = pc + 4096;
+    u32 *caller = (u32 *)(m + CODE + 0xb000);
+    u32 *body = caller + 1024;
+    u32 want = restored ? 63 : 22;
+    caller[0] = 0x14000400; // b .+4096
+    body[0] = 0xd2800000 | want << 5;
+    body[1] = 0xd4000001;
+    map_page(pc, CODE + 0xb000, 0x5b);
+    if (restored) {
+        map_page(target, 0, 0);
+        regs_t fault = {.pc = pc, .sp = STACK};
+        if (guest_run(&fault, 10) != 2 || fault.x[0] || fault.pc != target) {
+            puts("saved branch entered an absent page");
+            return 1;
+        }
+    }
+    map_page(target, CODE + 0xc000, 0x5b);
+    wasm2blood_guest_flush(target, target + 4096);
+    for (int i = 0; i < 3; i++) {
+        regs_t r = {.pc = i || restored ? pc : target, .sp = STACK};
+        if (guest_run(&r, 10) != 1 || r.x[0] != want || r.pc != target + 4) {
+            puts("saved branch used the previous target");
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // A guard is local to one machine. First translate a page until it has a
 // guard and save it. In the next machine give a different page the same
 // guard number through an alias, then execute it at the old address.
@@ -1165,7 +1196,7 @@ static int kept_guard(const char *save, const char *load) {
             return 1;
         }
     }
-    if (kept_data(load != NULL)) return 1;
+    if (kept_data(load != NULL) || kept_branch(load != NULL)) return 1;
     if (save) {
         int f = open(save, O_RDWR | O_CREAT | O_TRUNC, 0600);
         if (f < 0 || !wasm2blood_guest_save(f, 0) || close(f)) { perror("KEEP"); return 1; }

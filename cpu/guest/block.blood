@@ -22,8 +22,10 @@ const PLACES_AT: u32 = 307200
 /// A record reused for different code can never validate an older
 /// direct branch. Keep this information with the saved translations.
 const RETIRED_AT: u32 = PLACES_AT + PAGES_MAX
+/// ARM keeps the page bits after the direct byte entries in the state.
 const LINK_WORDS: u32 = PAGES_MAX / 64
 const LINKS: u32 = SLOTS / 8 + DIRECT_WORDS
+const FIRST_POINTER: u32 = DIRECT_WORDS + LINK_WORDS
 /// For each page and each of its instructions, where its code starts. The last part, as only as much of it is used as there are pages.
 const STARTS_AT: u32 = 327680
 /// The longest run of accesses, in bytes.
@@ -529,7 +531,7 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     } else {
         // Those of the two halves of the TLB are never mixed: what may be read may not always be written.
         let n = b.slot + ((b.slot ^ half) & 1)
-        if n < DIRECT_WORDS + LINK_WORDS || n >= SLOT_COUNT { n = DIRECT_WORDS + LINK_WORDS + half }
+        if n < FIRST_POINTER || n >= SLOT_COUNT { n = FIRST_POINTER + half }
         b.slot = n + 1
         slot = SLOTS / 8 + n
         load(mut c, mut b.o, T1, slot * 8)
@@ -1101,7 +1103,8 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         if how != FOLLOW { break }
         // TBZ and TBNZ have a signed 14-bit displacement. Stop following
         // at half the forward range to leave room for a final block of
-        // 64 instructions and up to two short exits per block.
+        // 64 instructions and up to two short exits per block
+        // plus the final cross-page branch.
         if blocks >= MOST_BLOCKS || b.parts > 1200 || b.o.at - start >= 4096 {
             put(mut c, mut b.o, 0x14000000)
             b.done = 0
