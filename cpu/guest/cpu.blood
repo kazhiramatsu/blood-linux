@@ -113,7 +113,6 @@ priv fn empty_jumps(mut s: [u64]) {
     for i in 0u64..used {
         let entry = s[JUMPS_LIST + i]
         s[entry] = ((entry - (JUMPS / 8).to_u64()) / 4 ^ 1) << 2
-        if unit(s) == 4 { s[entry + 1] = 0 }
     }
 }
 
