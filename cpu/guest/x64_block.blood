@@ -523,11 +523,12 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
         let split = !writes || fp || held(rt) || rt == 31
         check(mut c, mut p, mut b, T2, T0, 0, 1u32 << scale, writes, split)
         let rm = guest.bits(w, 16, 5)
-        if !writes && w & 4096 != 0 && scale == 2 && guest.bits(w, 13, 2) == 3 && rm != 31 && held(rn) && held(rm) {
+        let by = if w & 4096 == 0 { 0u32 } else { scale }
+        if split && !writes && by <= 3 && guest.bits(w, 13, 2) == 3 && rm != 31 && held(rn) && held(rm) {
             // The check still uses the full guest address. Keep the
-            // scaled table index independent of the translation offset.
+            // index independent of the load of the translation offset.
             ins(mut c, mut b.o, ADD, true, T2, reg(HOME[rn]))
-            place = sum(T2, HOME[rm], scale, 0)
+            place = sum(T2, HOME[rm], by, 0)
         } else if split { place = sum(T2, T0, 0, 0) }
     }
     if fp { transfer_vector(mut c, mut b, scale, writes, rt, place) } else { transfer(mut c, mut b, scale, opc, rt, place) }
