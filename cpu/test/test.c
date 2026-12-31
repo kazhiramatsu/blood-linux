@@ -1090,14 +1090,14 @@ static int pc_access(void) {
     code[28] = 0x58000000 | (16384 + 4092 - 112) / 4 << 5; // crosses a page
     code[17] = code[21] = code[26] = code[29] = code[2];
     code[32] = code[0];
-    code[33] = 0x91000022 | 4088 << 10; // add x2, x1, #4088
-    code[34] = 0xf9400040; // ldr x0, [x2]
-    code[35] = code[2];
-    code[36] = code[0];
-    code[37] = 0x91400423; // add x3, x1, #1, lsl #12
-    code[38] = 0xd1002063; // sub x3, x3, #8
-    code[39] = 0xf9400060;
-    code[40] = code[2];
+    code[33] = 0xf9400024 | 500 << 10; // ldr x4, [x1, #4000]
+    code[34] = 0xf9400025 | 501 << 10; // ldr x5, [x1, #4008]
+    code[35] = code[1];
+    code[36] = code[2];
+    code[40] = code[0];
+    code[41] = code[1];
+    code[42] = 0xf9400021 | 512 << 10; // second access on the missing page
+    code[43] = code[2];
     map_page(alias, DATA + 8192, 0xd7);
     *q(DATA + 8192 + 4088) = 1234;
     map_page(va + 4096, 0, 0);
@@ -1125,10 +1125,10 @@ static int pc_access(void) {
         regs_t split = {.pc = GUEST + 112, .sp = STACK};
         guest_run(&split, 10);
         if (split.pc != GUEST + 112 || split.x[0]) bad++;
-        for (int j = 32; j <= 36; j += 4) {
-            regs_t add = {.pc = GUEST + 4*j, .sp = STACK};
-            if (guest_run(&add, 10) != 1 || add.x[0] != 40u + i) bad++;
-        }
+        regs_t run = {.pc = GUEST + 128, .sp = STACK};
+        if (guest_run(&run, 10) != 1 || run.x[4] != *q(where + 4000) || run.x[5] != 500u + i || run.x[0] != 40u + i) bad++;
+        regs_t span = {.pc = GUEST + 160, .sp = STACK};
+        if (guest_run(&span, 10) != 2 || span.x[0] != 40u + i || span.pc != GUEST + 168) bad++;
         regs_t store = {.pc = GUEST + 16, .sp = STACK};
         store.x[0] = 900;
         if (guest_run(&store, 10) != (i < 2 ? 1u : 2u) || *q(where + 4088) != (i < 2 ? 900u : 40u + i)) bad++;

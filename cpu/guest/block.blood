@@ -288,12 +288,21 @@ fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u3
     let run = run_of(m, page, mut p, b, w, a)
     if !run.ok { return false }
     let rn = bits(w, 5, 5)
-    let va = address(mut c, mut b, rn, run.low)
-    check(mut c, mut p, mut b, va, (run.high - run.low).to_u32(), run.writes, rn == 31, run.low)
+    let size = (run.high - run.low).to_u32()
+    let fixed = false
+    if b.done != 0 && b.known_until == b.pc && b.known_register == rn && b.known >> 48 == 0 {
+        let low = (b.known.to_i64() + run.low).to_u64()
+        fixed = fixed_check(mut c, mut p, mut b, low, size, run.writes)
+        if fixed { add_number(mut c, mut b.o, RUN, T2, (low & 4095).to_i64() - run.low) }
+    }
+    if !fixed {
+        let va = address(mut c, mut b, rn, run.low)
+        check(mut c, mut p, mut b, va, size, run.writes, rn == 31, run.low)
+        add(mut c, mut b.o, RUN, va, T2, 0)
+        if run.low != 0 { add_number(mut c, mut b.o, RUN, RUN, 0 - run.low) }
+    }
     let of = PARTS_AT + (b.parts - 1) * PART_WORDS + PART_SIZE
     p[of] = p[of] | 4096
-    add(mut c, mut b.o, RUN, va, T2, 0)
-    if run.low != 0 { add_number(mut c, mut b.o, RUN, RUN, 0 - run.low) }
     b.run_last = run.last
     b.run_base = rn
     b.run_moved = 0
@@ -652,14 +661,6 @@ fn copy(mut c: [u32], mut p: [u32], mut b: Block, w: u32, how: u32) -> u32 {
     let out = w
     let rd = bits(w, 0, 5)
     let rn = bits(w, 5, 5)
-    if b.known_until == b.pc && b.done != 0 && rn == b.known_register && rd != 31 && w & 0x9f800000 == 0x91000000 {
-        // A 64-bit immediate ADD or SUB preserves a known base. The
-        // actual instruction still sets the register and any flags.
-        let delta = bits(w, 10, 12).to_i64() << (bits(w, 22, 1) * 12).to_i64()
-        b.known = (b.known.to_i64() + (if bits(w, 30, 1) == 1 { 0 - delta } else { delta })).to_u64()
-        b.known_register = rd
-        b.known_until = b.pc + 4
-    }
     if how & RN != 0 { out = out & ~(31u32 << 5) | value(mut c, mut b.o, rn, T0) << 5 }
     if how & RN_SP != 0 { out = out & ~(31u32 << 5) | base(mut c, mut b.o, rn, T0) << 5 }
     if how & RM != 0 { out = out & ~(31u32 << 16) | value(mut c, mut b.o, bits(w, 16, 5), T1) << 16 }
@@ -685,8 +686,8 @@ fn copy(mut c: [u32], mut p: [u32], mut b: Block, w: u32, how: u32) -> u32 {
 /// Each guest page keeps its slot for the life of the code. A
 /// collision uses a normal dynamically checked access. Only the
 /// virtual page assignment can be kept with the code.
-priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, form: u32, rt: u32, size: u32, writes: bool) -> bool {
-    if addr >> 48 != 0 || addr & (size - 1).to_u64() != 0 { return false }
+priv fn fixed_check(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, size: u32, writes: bool) -> bool {
+    if addr >> 48 != 0 || (addr & 4095) + size.to_u64() > 4096 { return false }
     let page = addr >> 12
     let key = ((page ^ page >> 7 ^ page >> 14) & (FIXED_PAGES - 1).to_u64()).to_u32()
     let at = FIXED_AT + key * 2
@@ -699,6 +700,12 @@ priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, form: u3
     put(mut c, mut b.o, 0xb4000000 | T2)
     let offset = (addr & 4095).to_u32()
     part(mut p, mut b, if writes { MISS_WRITE } else { MISS_READ }, b.pc, b.done, offset, size | slot << 16)
+    true
+}
+
+priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, form: u32, rt: u32, size: u32, writes: bool) -> bool {
+    if addr & (size - 1).to_u64() != 0 || !fixed_check(mut c, mut p, mut b, addr, size, writes) { return false }
+    let offset = (addr & 4095).to_u32()
     let w = 0x39000000 | form & 0xc4c00000 | offset / size << 10 | T2 << 5
     if form & (1 << 26) != 0 { put(mut c, mut b.o, w | rt) } else if writes {
         let src = value(mut c, mut b.o, rt, T1)
@@ -791,7 +798,7 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
         sum_of(mut c, mut b, w)
     } else {
         // A separate entry at the load cannot assume it followed an
-        // ADR or ADRP and any immediately following offset arithmetic.
+        // ADR or ADRP. Only use the immediately preceding instruction.
         if b.done != 0 && b.known_until == b.pc && b.known_register == rn && b.known >> 48 == 0 && bits(w, 24, 2) == 1 {
             let addr = b.known + n.to_u64()
             if fixed_page(mut c, mut p, mut b, addr, w, rt, 1u32 << scale, writes) { return ON }
