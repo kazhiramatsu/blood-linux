@@ -37,6 +37,17 @@ jobs:
       - name: Build and boot the two-processor console
         timeout-minutes: 59
         run: |
+          awk '
+            /priv fn x88\(/ { inspect=1; start=NR }
+            inspect && /return / { returns++ }
+            inspect && /\.shared\[/ { loads++ }
+            inspect && /assert false/ { traps++ }
+            inspect && /mut g,/ { calls++ }
+            inspect && /_in\(/ { accesses++ }
+            inspect && /if / { branches++ }
+            inspect && /let m = own/ { owns++ }
+            inspect && /^}/ { printf "smp: inspect body, start=%d length=%d returns=%d shared=%d traps=%d calls=%d accesses=%d branches=%d views=%d\n",start,NR-start,returns,loads,traps,calls,accesses,branches,owns; exit }
+          ' target/smp/kernel/code_0.blood
           free -mh
           avail=$(df -BG "$RUNNER_TEMP" | awk 'NR==2{print $4+0}')
           if test "$avail" -gt 45 && test "$(awk '$1=="SwapTotal:" {print $2}' /proc/meminfo)" -lt 8388608; then

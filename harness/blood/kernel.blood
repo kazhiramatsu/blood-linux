@@ -634,6 +634,9 @@ priv fn connect_shared(package: str, machine: str) needs { std.sys.Fs } fails { 
                 .replace("shared: owner.share()", "shared: [owner.share()]")
         }
         if name == "imports.blood" { source = imports(source, true)? }
+        if name.starts_with("code_") {
+            source = source.replace("@inline(always) @overflow(wrap)", "@overflow(wrap)")
+        }
         if name == "lib.blood" || name.starts_with("code_") { source = needs_host(source) }
         if source.contains("let G { shared, .. } = move g") {
             source = source.replace("let G { shared, .. } = move g", "let G { shared, wake, .. } = move g")
