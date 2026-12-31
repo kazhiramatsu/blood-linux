@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 757d12ad4eb7b6eec39b079a4d7c83ed80fd2045
+          BASELINE: 5725f402385054caed0e750c530e258cd2b963a4
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -113,7 +113,7 @@ jobs:
         run: |
           result=0
           ./harness.sh processor > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
-          grep -aE '^(fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
+          grep -aE '^(PC-relative memory:|fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
           exit "$result"
       - name: Measure interleaved trials and check outputs
         env:

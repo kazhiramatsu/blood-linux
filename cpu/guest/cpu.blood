@@ -227,12 +227,8 @@ priv fn flush(mut s: [u64], mut p: [u32], from: u64, to: u64) {
     }
     for page in first..first + pages {
         for place in [tlb_entry(page), tlb_entry(page ^ TLB_SECOND)] {
-            // The two buckets can hold unrelated pages. Either
-            // permission can have an empty tag, so inspect both.
-            if s[place] == page << 12 || s[place + 2] == page << 12 {
-                empty_pair(mut s, place)
-                empty_pair(mut s, place + 2)
-            }
+            empty_pair(mut s, place)
+            empty_pair(mut s, place + 2)
         }
         let of = p[(page & 1023)]
         while of != 0 {

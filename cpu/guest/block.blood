@@ -50,6 +50,7 @@ const GO: u32 = 16
 const MISSING: u32 = 17
 const VECTORS_NEEDED: u32 = 18
 const CONSTANT: u32 = 19
+const UNLINKED: u32 = 20
 
 const MOST_IN_BLOCK: u32 = 64
 const MOST_BLOCKS: u32 = 12
@@ -440,7 +441,7 @@ priv fn known_block(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> bool {
             if there != 0 {
                 load(mut c, mut b.o, T1, (LINKS + index / 64) * 8)
                 put(mut c, mut b.o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
-                part(mut p, mut b, GO, to, b.done, 0, 0)
+                part(mut p, mut b, UNLINKED, to, b.done, 0, 0)
                 jump(mut c, mut b.o, there.to_u64())
                 return true
             }
@@ -508,7 +509,7 @@ fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
 /// processor need not know the address to get there, and goes on with a guess while it computes one from the other.
 /// The slot may lead to any page, also to the next one, so both ends of the access have to be in it. For one that is a
 /// multiple of its size a single mask tells; others lose their slot.
-fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: bool, stack: bool = false, offset: i64 = 0) {
+fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: bool, stack: bool = false, offset: i64 = 0, one_page: bool = false) {
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let busy = b.pc <= b.run_last && b.run_last != 0
@@ -546,8 +547,8 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
             add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64())
         }
         put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
-    } else if size == 1 {
-        // A byte cannot cross a page. Cache its translation without
+    } else if size == 1 || one_page {
+        // If the access stays in one page, cache its translation without
         // a dependent TLB lookup. A zeroed pair cannot match the
         // inverted page number, even for address zero.
         let key = ((b.pc >> 2 ^ b.pc >> 12) & (DIRECT_WORDS / 4 - 1).to_u64()).to_u32()
@@ -687,9 +688,10 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
         if !fp && opc == 3 { return ON }
         if fp && opc == 3 { return NOT_DONE }
         if fp { need_vectors(mut c, mut p, mut b) }
-        constant(mut c, mut p, mut b, T0, (b.pc.to_i64() + signed(w, 5, 19) * 4).to_u64())
+        let addr = (b.pc.to_i64() + signed(w, 5, 19) * 4).to_u64()
+        constant(mut c, mut p, mut b, T0, addr)
         let size: u32 = if fp { 4u32 << opc } else if opc == 1 { 8 } else { 4 }
-        check(mut c, mut p, mut b, T0, size, false)
+        check(mut c, mut p, mut b, T0, size, false, false, 0, (addr & 4095) + size.to_u64() <= 4096)
         let form: u32 = if fp { match opc { 0 => 0x84400000, 1 => 0xc4400000, _ => 0x04c00000 } } else { match opc { 0 => 0x80400000, 1 => 0xc0400000, _ => 0x80800000 } }
         access(mut c, mut b, form, T0, rt)
         return ON
@@ -745,7 +747,12 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
     } else {
         va = address(mut c, mut b, rn, if way == 1 { 0 } else { n })
     }
-    check(mut c, mut p, mut b, va, 1u32 << scale, writes, !indexed && rn == 31, if way == 1 { 0 } else { n })
+    // Within one straight-line block, ADRP produced a page-aligned
+    // base. The unsigned offset scales by the size of the access.
+    // Entry at the load itself must still check the whole address.
+    let aligned = b.done != 0 && rn != 31 && bits(w, 24, 2) == 1 &&
+        read(m, page, mut p, b, b.pc - 4) & 0x9f00001f == 0x90000000 | rn
+    check(mut c, mut p, mut b, va, 1u32 << scale, writes, !indexed && rn == 31, if way == 1 { 0 } else { n }, aligned)
     access(mut c, mut b, w, va, rt)
     if way & 1 == 1 { write_back(mut c, mut p, mut b, rn, n) }
     ON
@@ -1186,10 +1193,13 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
     let _near = aim(mut c, from, b.o.at)
     match why {
         GO => {
-            if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, LOOKUP.to_u64() | (from + 1) << 32) } else {
-                number(mut c, mut b.o, T0, pc)
-                go_known(mut c, mut p, mut b, pc)
-            }
+            if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, LOOKUP.to_u64() | (from + 1) << 32) }
+            else { pending_branch(mut c, mut b, pc) }
+        }
+        // An existing link whose guard failed still needs a checked lookup.
+        UNLINKED => {
+            number(mut c, mut b.o, T0, pc)
+            go_known(mut c, mut p, mut b, pc)
         }
         MISSING => {
             if p[at + PART_REGISTER] != T0 { copy_to(mut c, mut b.o, T0, p[at + PART_REGISTER]) }

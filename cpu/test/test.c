@@ -1004,6 +1004,8 @@ static int fixed_branches(void) {
     map_page(page, 0, 0);
     const u64 cold = page + 16384;
     code[600] = 0x14000000 | (u32)((cold + 512 - GUEST) / 4 - 600);
+    code[601] = 0x34000001 | (u32)((cold + 512 - GUEST) / 4 - 601) << 5; // cbz w1,cold
+    code[602] = 0xd4000001;
     for (int i = 0; i < 5; i++) {
         u64 at = i & 1 ? original : other;
         u32 *body = (u32 *)(m + at + 512);
@@ -1013,17 +1015,58 @@ static int fixed_branches(void) {
         if (i == 0 || i == 3) wasm2blood_guest_flush(0, ~0ull);
         else wasm2blood_guest_flush(cold, cold + 4096);
         for (int k = 0; k < 10; k++) {
-            regs_t r = {.pc = GUEST + 600 * 4, .sp = STACK};
+            regs_t r = {.pc = GUEST + (600 + (k & 1)) * 4, .sp = STACK};
             if (guest_run(&r, 10) != 1 || r.x[0] != (u64)i + 10 || r.pc != cold + 516) bad++;
         }
         map_page(cold, 0, 0);
         wasm2blood_guest_flush(cold, cold + 4096);
         regs_t r = {.pc = GUEST + 600 * 4, .sp = STACK};
         if (guest_run(&r, 10) != 2 || r.pc != cold + 512) bad++;
+        regs_t taken = {.pc = GUEST + 601 * 4, .sp = STACK};
+        if (guest_run(&taken, 10) != 2 || taken.pc != cold + 512) bad++;
+        regs_t fallthrough = {.pc = GUEST + 601 * 4, .sp = STACK};
+        fallthrough.x[1] = 1;
+        if (guest_run(&fallthrough, 10) != 1 || fallthrough.pc != GUEST + 602 * 4) bad++;
     }
     wasm2blood_guest_flush(0, ~0ull);
     if (handed != count) bad++;
     printf("fixed branches: %d errors after remapping a direct target\n", bad);
+    return bad;
+}
+
+// A PC-relative load or store must still see remaps and permissions.
+// Entering at the load itself can give it an unaligned base.
+static int pc_access(void) {
+    const u64 va = GUEST + 16384;
+    u32 *code = (u32 *)(m + CODE);
+    code[0] = code[4] = 0x90000021; // adrp x1, .+16384
+    code[1] = 0xf9400020 | 511 << 10; // ldr x0, [x1, #4088]
+    code[5] = 0xf9000020 | 511 << 10; // str x0, [x1, #4088]
+    code[8] = 0x58000000 | (16384 + 4088 - 32) / 4 << 5; // ldr x0, literal
+    code[2] = code[6] = code[9] = 0xd4000001;
+    map_page(va + 4096, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    int bad = 0;
+    for (int i = 0; i < 4; i++) {
+        u64 where = DATA + (i & 1) * 4096;
+        *q(where + 4088) = 40 + i;
+        map_page(va, where, i < 2 ? 0xd7 : 0x53);
+        wasm2blood_guest_flush(va, va + 4096);
+        for (int k = 0; k < 4; k++) {
+            regs_t r = {.pc = GUEST + ((k & 1) ? 32 : 0), .sp = STACK};
+            if (guest_run(&r, 10) != 1 || r.x[0] != 40u + i) bad++;
+        }
+        regs_t store = {.pc = GUEST + 16, .sp = STACK};
+        store.x[0] = 900;
+        if (guest_run(&store, 10) != (i < 2 ? 1u : 2u) || *q(where + 4088) != (i < 2 ? 900u : 40u + i)) bad++;
+        regs_t edge = {.pc = GUEST + 4, .sp = STACK};
+        edge.x[1] = va + 1;
+        guest_run(&edge, 10);
+        if (edge.pc != GUEST + 4 || edge.x[0]) bad++;
+    }
+    map_page(va, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    printf("PC-relative memory: %d errors after remapping a page\n", bad);
     return bad;
 }
 
@@ -1124,8 +1167,8 @@ static int long_budget(void) {
             return 1;
         }
     }
-    // A conditional branch at the start of a long translation needs
-    // both the exit and its jump table miss handler, even on a cold page.
+    // A conditional branch at the start of a long translation must
+    // reach a cold target both before and after the first lookup.
     const u64 next = GUEST + 4096;
     code[0] = 0x34000000 | 1024 << 5; // cbz w0,next
     code[1024] = 0xd4000001;
@@ -1279,6 +1322,7 @@ int wasm2blood_test_all(void) {
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches();
+    if (!only || *only == 'c') bad += pc_access();
     if (!only || *only == 'c') bad += full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
