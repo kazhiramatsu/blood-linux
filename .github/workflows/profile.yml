@@ -16,7 +16,7 @@ jobs:
       - name: Require a failing remap check without page invalidation
         run: |
           result=0
-          ./harness.sh processor > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
+          ./harness.sh check > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
           grep -aE '^(fixed branches: |full jump table: |saved branch |moved code:|failed:|error:)' "$RUNNER_TEMP/cpu.log" |cut -c1-130 |head -12 || true
           test "$result" -ne 0
           grep -aEq '^fixed branches: [1-9][0-9]* errors' "$RUNNER_TEMP/cpu.log"
