@@ -52,6 +52,8 @@ The [example](examples/hello/Dockerfile) runs a command in a build stage, then c
 
 ### What gets reused
 
+During a Dockerfile build, `RUN` and `COPY --from` can use a single copy of the verified base layers. Each command gets its own file index. Changes from a RUN enter the image as a new layer. Runtime directories and another stage's changes stay out of the base. `COPY --chown` resolves names in the destination stage, even when the source stage has different user and group files.
+
 A single-image import prepares the image files while the verified layer tree is available. A pull can prepare them on first use. The store keeps `prepared-v1/<image-id>.files` and `.json` for that image. The metadata binds the manifest, expanded size, account records and payload digest. The prepared files contain only the image payload. The machine, boot archive, guest helper and running state stay separate.
 
 Each launch verifies the configuration and layer digests, checks the prepared data and passes the checked file descriptor to a fresh machine. A damaged cache is rebuilt from verified layers. A different working directory bypasses the cache. Deleting the last image reference removes its prepared files. This detects accidental corruption. Only the trusted owner of the store should have write access.
@@ -99,6 +101,6 @@ The GitHub Actions harness runs `./harness.sh postgres` against the pinned arm64
 4. Read the committed row again with the guest's own `psql` over a Unix socket.
 5. Request a fast PostgreSQL shutdown and require exit status zero.
 
-The guest has a writable tmpfs at `/dev/shm` for interprocess shared memory. Multi-CPU execution still depends on shared WebAssembly memory and atomic instructions in the translator.
+The guest has a writable tmpfs at `/dev/shm` for interprocess shared memory. Each container uses a single guest CPU. The [two-CPU Linux experiment](README.md#development) runs a separate console machine with shared WebAssembly memory and atomic operations.
 
 Use `--repeat N` for fresh databases and `--with-go-linux` for an interleaved comparison. The [performance guide](CONTAINER-PERFORMANCE.md) describes the measurements, the upstream CLI cases, and how to reproduce a change on GitHub Actions.

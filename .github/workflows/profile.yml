@@ -64,22 +64,16 @@ jobs:
   containers:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/postgres')
     name: Paired container measurements
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
-      - name: Check for hardware counters before rebuilding
-        run: |
-          if [ ! -r /sys/bus/event_source/devices/cpu/type ]; then
-            echo "This runner has no CPU counters. Retry on a fresh runner."
-            exit 1
-          fi
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: eddd679bc38f3e81bbf9091b1ba514e21626103a
+          BASELINE: 757d12ad4eb7b6eec39b079a4d7c83ed80fd2045
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -115,12 +109,21 @@ jobs:
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
+      - name: Check the interpreter against the processor
+        run: |
+          result=0
+          ./harness.sh processor > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
+          grep -aE '^(fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
+          exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: jit
+          SUITE: jit snapshots
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          result=0
+          for SUITE in jit snapshots; do
+            echo "container: suite $SUITE"
+            result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-          exit "$result"
+            if [ "$result" -ne 0 ]; then exit "$result"; fi
+          done

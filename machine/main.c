@@ -5,7 +5,7 @@ void wasm2blood_main(void);
 int32_t kernel_last_trap_code(void);
 const char *kernel_last_trap_msg(void);
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(BLOOD_SHARED)
 void *__dso_handle; // Of the start files that are left out.
 #endif
 

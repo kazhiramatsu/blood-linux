@@ -45,9 +45,10 @@ fn enter_elf(object: [u8]) -> Vec<u8> fails { Failure } {
     b.into_vec()
 }
 
-fn Tools.enter_program(t: Tools, dir: str) -> Vec<u8> needs { Machine } fails { Failure } {
+fn Tools.enter_program(t: Tools, dir: str, pin: bool = false) -> Vec<u8> needs { Machine } fails { Failure } {
     let path = "$dir/enter.o"
-    run(program("clang", ["--target=aarch64-linux-gnu", "-Oz", "-ffreestanding", "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-c", t.at("harness/programs/enter.c"), "-o", path.clone()]))?
+    let cc = program("clang", ["--target=aarch64-linux-gnu", "-Oz", "-ffreestanding", "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-c", t.at("harness/programs/enter.c"), "-o", path.clone()])
+    run(if pin { cc.with(["-DBLOOD_PIN_CPU"]) } else { cc })?
     enter_elf(read_bytes(path)?)?
 }
 
@@ -59,5 +60,8 @@ test "guest entry point is a static arm64 Linux executable" {
         let elf = t.enter_program(dir)?
         assert std.bytes.load_u64_le(elf, 24) == 0x400078 && std.bytes.load_u64_le(elf, 96) == elf.len()
         assert (enter_elf(elf) ?? []).is_empty()
+        let helper = t.enter_program(dir, true)?
+        assert std.bytes.load_u64_le(helper, 24) == 0x400078 && std.bytes.load_u64_le(helper, 96) == helper.len()
+        assert helper != elf
     }
 }

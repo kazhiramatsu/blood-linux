@@ -98,6 +98,28 @@ priv fn empty_tlb(mut s: [u64]) {
     }
 }
 
+/// Only this process has checked these pages. The bits never enter
+/// a saved translation, even when it includes a direct branch.
+priv fn unlink_pages(mut s: [u64]) {
+    if unit(s) == 4 {
+        std.slice.fill(mut s[LINKS..LINKS + LINK_WORDS], 0u64)
+    }
+}
+
+@inline
+priv fn link_page(mut s: [u64], p: [u32], index: u32) {
+    if unit(s) == 4 && p[RETIRED_AT + index] == 0 {
+        s[LINKS + index / 64] |= 1u64 << (index & 63).to_u64()
+    }
+}
+
+@inline
+priv fn unlink_page(mut s: [u64], index: u32) {
+    if unit(s) == 4 {
+        s[LINKS + index / 64] &= ~(1u64 << (index & 63).to_u64())
+    }
+}
+
 priv fn empty_jumps(mut s: [u64]) {
     let used = s[JUMPS_USED]
     s[JUMPS_USED] = 0
@@ -144,16 +166,18 @@ priv fn note_jump(mut s: [u64], pc: u64, at: u64) {
 priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
     s[NEXT_WORD] = words
     s[NEXT_PAGE] = 0
+    unlink_pages(mut s)
     s[ROUND] = 1
     for i in 0u32..BUCKETS { p[i] = 0 }
     empty_jumps(mut s)
 }
 
-/// Initialize the pointer slots through `count`. ARM byte entries
-/// start empty on both a new machine and a restored one.
+/// Keep the pointer slots separate from the direct byte entries and
+/// verified code pages. Both start empty in a fresh or restored machine.
 priv fn ready_slots(mut s: [u64], count: u64) {
     let start = s[SLOTS_READY]
-    if unit(s) == 4 && start < DIRECT_WORDS.to_u64() { start = DIRECT_WORDS.to_u64() }
+    let first = FIRST_POINTER.to_u64()
+    if unit(s) == 4 && start < first { start = first }
     if count <= start { return }
     for i in start..count { s[(SLOTS / 8).to_u64() + i] = s[ITSELF / 8] + TLB.to_u64() + (i & 1) * 16 }
     s[SLOTS_READY] = count
@@ -197,18 +221,24 @@ priv fn flush(mut s: [u64], mut p: [u32], from: u64, to: u64) {
     if to >> 48 != 0 || pages > 64 {
         empty_tlb(mut s)
         empty_jumps(mut s)
+        unlink_pages(mut s)
         s[ROUND] += 1
         return
     }
     for page in first..first + pages {
         for place in [tlb_entry(page), tlb_entry(page ^ TLB_SECOND)] {
-            empty_pair(mut s, place)
-            empty_pair(mut s, place + 2)
+            // The two buckets can hold unrelated pages. Either
+            // permission can have an empty tag, so inspect both.
+            if s[place] == page << 12 || s[place + 2] == page << 12 {
+                empty_pair(mut s, place)
+                empty_pair(mut s, place + 2)
+            }
         }
         let of = p[(page & 1023)]
         while of != 0 {
             let record = PAGES_AT + (of - 1) * PAGE_WORDS
             if p[record].to_u64() | p[record + 1].to_u64() << 32 == page && p[record + 3].to_u64() == s[ROUND] {
+                unlink_page(mut s, of - 1)
                 p[record + 3] = 0
                 empty_jumps(mut s)
             }
@@ -346,6 +376,7 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
                 if guard == 0 { guard = Machine.guard(at) }
                 p[GUARDS_AT + of - 1] = guard
                 p[record + 3] = round
+                link_page(mut s, p, of - 1)
                 return of
             }
         }
@@ -370,6 +401,13 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
         p[record + 2] = p[bucket]
         p[bucket] = number + 1
         p[PLACES_AT + number] = (at >> 12).to_u32()
+        p[RETIRED_AT + number] = 0
+        link_page(mut s, p, number)
+    } else if unit(s) == 4 {
+        // Branches compiled before the rewrite still point to the old
+        // code. Keep this record on the checked path until a full reset.
+        p[RETIRED_AT + number] = 1
+        unlink_page(mut s, number)
     }
     p[PAGES_AT + number * PAGE_WORDS + 3] = round
     p[GUARDS_AT + number] = 0
@@ -488,6 +526,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
     while true {
         if s[STALE] != 0 {
             s[STALE] = 0
+            unlink_pages(mut s)
             s[ROUND] += 1
             empty_jumps(mut s)
         }
@@ -534,7 +573,12 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     s[NEXT_SLOT] = last
                     s[COUNT_TRANSLATED] += 1
                 }
-                if link != 0 {
+                if link & LINK_PENDING != 0 {
+                    let site = link & ~LINK_PENDING
+                    Machine.open()
+                    let end = resolve_branch(mut c, p, site, pc, page - 1, at, made.second)
+                    Machine.close(c, site, end)
+                } else if link != 0 {
                     Machine.open()
                     let site = link - 1
                     if unit(s) == 1 { x64.aim(mut c, site, at) } else if !aim(mut c, site, at) {
@@ -633,6 +677,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     return event(mut m, cpu, FAULT_EVENT, direction(w), s[ADDRESS / 8], rest, counted - rest)
                 }
                 if w & 0xffffffe0 == 0xd50b7520 {
+                    unlink_pages(mut s)
                     s[ROUND] += 1
                     empty_jumps(mut s)
                 }

@@ -19,6 +19,7 @@ Translating the kernel to another language does not change its licence. These ar
 
 - the generated Blood package `target/machine/kernel`,
 - the program `target/machine/blood-linux`,
+- the shared WebAssembly module, generated package, initramfs, library and two-CPU machine under `target/smp/`,
 - snapshots, which hold a copy of the kernel's memory and of every program that was running.
 
 **You may build and run them without further obligations. If you give one to others, the GPL applies**: among other things you have to offer the complete corresponding source, which includes unkernel's sources, Linux with its patches, BusyBox, this repository and wasm2blood. This is a summary, not legal advice.
@@ -31,7 +32,7 @@ These are used to build, test or compare, and are not part of the machine:
 - [WABT](https://github.com/WebAssembly/wabt) supplies `wat2wasm` for the standalone shared-memory test.
 - [wasm2blood](https://github.com/kazhiramatsu/wasm2blood), which translates WebAssembly to Blood.
 - [go-linux](https://github.com/goccy/go-linux) v0.4.1 (MIT) with [linuxwasm2go](https://github.com/goccy/linuxwasm2go) (GPL-2.0-only), only for measuring.
-- [Node.js](https://nodejs.org), only for measuring.
+- [Node.js](https://nodejs.org) for measuring and for loading the shared module from the pinned SDK in the two-CPU experiment.
 
 ## Container tests
 
