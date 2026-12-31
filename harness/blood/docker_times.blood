@@ -86,7 +86,7 @@ fn Database.command(db: Database, image: str, attached: bool) -> Program {
     let mode: Vec<str> = if attached { ["-a", "stdout", "-a", "stderr"] } else { ["-d"] }
     db.cli.clone().set("POSTGRES_PASSWORD", db.password).with(["run", "--pull", "never"]).with(mode).with([
         "--name", db.name.clone(), "-m", "1g", "-p", "127.0.0.1:${db.port}:5432",
-        "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_INITDB_ARGS=$PG_INIT --set=log_duration=on", image.clone()
+        "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_INITDB_ARGS=$PG_INIT --set=log_duration=on --set=log_min_duration_statement=0", image.clone()
     ]).with(pg_command())
 }
 
@@ -223,43 +223,33 @@ fn Tools.native_phases(t: Tools) needs { Machine, std.os.Libc } fails { Failure 
     let pg = [PgTimes {}, PgTimes {}]
     let empty = [ImageTimes {}, ImageTimes {}, ImageTimes {}, ImageTimes {}, ImageTimes {}]
     let phases = [empty.clone(), empty]
-    for i in 0..5 {
+    for i in 0..2 {
         for k in 0..2 {
             let j = (i + k) % 2
             let db = database(clients[j], "$key-$i-$j", 26432 + 2 * i + j)
             attached_postgres(db, image, mut pg[j], mut phases[j])?
         }
     }
-    report_phases(pg, phases)?
+    say("container: position check complete, no timings retained")
 }
 
-/// Aggregate durations only. No statement text, credentials or database output.
+/// Check query positions in the post-bootstrap window independently of
+/// timings. Emit only fixed category names and ordinal numbers.
 priv fn duration_summary(data: [u8], port: u64) needs { std.sys.Stdio } fails { Failure } {
     let raw = std.text.from_utf8_lossy(data)
     let .Some((_, post)) = cut(raw, "post-bootstrap") else { fail bad("missing post-bootstrap marker") }
     let .Some((during, _)) = cut(post, "syncing data") else { fail bad("missing syncing marker") }
-    let times: Vec<f64> = []
-    let total = 0.0f64
+    let n = 0u64
+    let tags = ["pg_import_system_collations(", "VACUUM FREEZE", "ANALYZE;", "CREATE DATABASE template0", "CREATE DATABASE postgres", "WITH funcdescs", "CREATE EXTENSION plpgsql", "UPDATE pg_collation", "UPDATE pg_class", "COPY information_schema.sql_features", "VACUUM pg_database"]
+    let names = ["collation", "freeze", "analyze", "template0", "postgres", "descriptions", "plpgsql", "versions", "privileges", "features", "vacuum_database"]
     for line in during.lines() {
         let .Some((_, msg)) = cut(line, "duration: ") else { continue }
-        let .Some((field, _)) = cut(msg, " ms") else { continue }
-        let ms = std.num.parse_f64(field) catch { _ => fail bad("invalid duration") }
-        total += ms
-        times.push(ms)
-    }
-    let n = times.len()
-    say("container: statements $port $n ${fixed(total, 3)}")
-    if n < 16 { fail bad("standalone backend reported too few durations") }
-    let group = 0.0f64
-    for i in 0..n {
-        let remaining = n - i
-        group += times[i]
-        if i % 25 == 24 || i + 1 == n {
-            say("container: group $port $i ${fixed(group, 3)}")
-            group = 0.0
+        let .Some((_, tail)) = cut(msg, " ms") else { continue }
+        for k in 0..tags.len() {
+            if tail.contains(tags[k]) { say("container: tagged $port $n ${names[k]}") }
         }
-        if times[i] >= 3.0 || remaining <= 16 {
-            say("container: cost $port $i $remaining ${fixed(times[i], 3)}")
-        }
+        n += 1
     }
+    say("container: count $port $n")
+    if n != 700 { fail bad("unexpected number of statements") }
 }
