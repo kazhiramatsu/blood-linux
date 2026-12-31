@@ -483,9 +483,9 @@ priv fn extended(mut c: [u32], mut b: guest.Block, rm: u32, option: u32, wide: b
     T1
 }
 
-/// Loads and stores.
+/// Resolve an aligned fixed address to an x86 memory operand.
 priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: guest.Block, addr: u64, size: u32, writes: bool) -> Option<Rm> {
-    if guest.fixed_key(mut p, addr, size, writes) is .Some(key) {
+    if guest.fixed_key(mut p, addr, size, writes, guest.X86_FIXED_PAGES) is .Some(key) {
         let slot = guest.X86_FIXED + key
         let offset = (addr & 4095).to_i64()
         load(mut c, mut b.o, T2, slot * 8)

@@ -169,8 +169,11 @@ priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
     s[NEXT_WORD] = words
     s[NEXT_PAGE] = 0
     std.slice.fill(mut p[FIXED_AT..FIXED_AT + FIXED_PAGES * 2], 0u32)
-    let at = if unit(s) == 4 { FIXED } else { X86_FIXED }
-    std.slice.fill(mut s[at..at + FIXED_PAGES * 2], 0u64)
+    if unit(s) == 4 {
+        std.slice.fill(mut s[FIXED..LINKS], 0u64)
+    } else {
+        std.slice.fill(mut s[X86_FIXED..X86_FIXED + X86_FIXED_PAGES * 2], 0u64)
+    }
     unlink_pages(mut s)
     s[ROUND] = 1
     for i in 0u32..BUCKETS { p[i] = 0 }
@@ -259,7 +262,7 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
         let start = (SLOTS / 8).to_u64()
         std.slice.fill(mut s[start..LINKS.to_u64()], 0u64)
     } else {
-        std.slice.fill(mut s[X86_FIXED..X86_FIXED + FIXED_PAGES * 2], 0u64)
+        std.slice.fill(mut s[X86_FIXED..X86_FIXED + X86_FIXED_PAGES * 2], 0u64)
     }
     // A remap or permission change can affect either stack mapping.
     empty_pair(mut s, STACK_PAIR.to_u64() / 8)
