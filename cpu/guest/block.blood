@@ -396,12 +396,14 @@ fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) needs { Machin
     put(mut c, mut b.o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | to << 5 | T1)
     add(mut c, mut b.o, T1, ST, T1, 5)
     put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
+    labels(b.o.at - 3, b.o.at, 80)
+    for k in 0u64..4u64 { labels(b.o.at + k, b.o.at + k + 1, 81 + k.to_u32()) }
     jump_at(mut c, mut p, mut b, to, JUMPS % 4096 / 8)
 }
 
 /// A direct branch across pages needs the same address check, but its
 /// jump table index is known before the branch runs. T0 holds the target.
-fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64) {
+fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64) needs { Machine } {
     let at = jump_entry(pc).to_u32()
     let low = at % 512
     if low < 64 || low >= 448 {
@@ -414,6 +416,7 @@ fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64) {
         add(mut c, mut b.o, T1, ST, T1, 3)
         jump_at(mut c, mut p, mut b, T0, 0)
     }
+    for k in 0u64..4u64 { labels(b.o.at - 4 + k, b.o.at - 3 + k, 76 + k.to_u32()) }
 }
 
 fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
@@ -528,7 +531,15 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     } else {
         if stack { 53 } else if busy { 15 } else if size <= 8 { 13 } else { 14 }
     }
-    labels(in_check, b.o.at, group)
+    if group == 13 {
+        for k in 0u64..4u64 { labels(in_check + k, in_check + k + 1, 63 + k.to_u32()) }
+        labels(in_check + 4, b.o.at, 67)
+    } else if group == 19 {
+        labels(in_check, in_check + 4, 87)
+        labels(in_check + 4, in_check + 5, 88)
+        labels(in_check + 5, b.o.at - 1, 89)
+        labels(b.o.at - 1, b.o.at, 90)
+    } else { labels(in_check, b.o.at, group) }
 }
 
 /// Leaves translated code after this instruction if the stack pointer is no longer a multiple of 16.
@@ -1058,7 +1069,8 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         put(mut c, mut b.o, 0xd1000000 | LEFT << 5 | LEFT)
         put(mut c, mut b.o, 0xb7f80000 | LEFT)
         part(mut p, mut b, SPENT, first, 0, 0, 0)
-        labels(begin, b.o.at, 8)
+        labels(begin, begin + 1, if blocks == 0 { 72 } else { 74 })
+        labels(begin + 1, b.o.at, if blocks == 0 { 73 } else { 75 })
         let how = ON
         while how == ON {
             b.at = b.o.at
@@ -1075,6 +1087,9 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
             } else if group & 14 == 10 {
                 if w >> 26 == 37 { 51 } else if w & 0xfffffc1f == 0xd65f0000 { 52 } else { 3 }
             } else if group & 7 == 7 { 56 } else { 1 }
+            if cat == 3 && w >> 24 == 0x54 { labels(b.at, b.o.at, 93) }
+            if cat == 3 && w >> 24 & 0x7e == 0x36 { labels(b.at, b.o.at, 94) }
+            if cat == 3 && w >> 24 & 0x7e == 0x34 { labels(b.at, b.o.at, 95) }
             labels(b.at, b.o.at, cat)
             if how == ON {
                 if b.pc < b.run_last { b.run_moved += effect(w, b.host, b.run_base).by }
@@ -1134,7 +1149,7 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
 }
 
 /// Makes the part `i`.
-fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
+fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) needs { Machine } {
     let at = PARTS_AT + i * PART_WORDS
     let from = p[at + PART_FROM].to_u64()
     let why = p[at + PART_WHY]
@@ -1180,6 +1195,7 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
             if direct || slot == STACK_PAIR / 8 || slot == STACK_PAIR / 8 + 1 {
                 // Populate the fast pair only after checking the primary
                 // TLB entry with the requested access permission.
+                let refill_start = b.o.at
                 let half: u32 = if why == MISS_WRITE { 1 } else { 0 }
                 number_of(mut c, mut b.o, T1, va)
                 add(mut c, mut b.o, T1, ST, T1, 5)
@@ -1203,6 +1219,10 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                     put(mut c, mut b.o, 0xa9000000 | (STACK_PAIR / 8 + half * 2) << 15 | T2 << 10 | ST << 5 | T1)
                 }
                 jump(mut c, mut b.o, from + 1)
+                if direct {
+                    labels(refill_start, miss + 1, 91)
+                    labels(miss + 1, b.o.at, 92)
+                }
                 let _other = aim(mut c, miss, b.o.at)
                 slot = 0
             }
