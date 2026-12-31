@@ -652,15 +652,35 @@ fn copy(mut c: [u32], mut p: [u32], mut b: Block, w: u32, how: u32) -> u32 {
     let out = w
     let rd = bits(w, 0, 5)
     let rn = bits(w, 5, 5)
-    if how & RN != 0 { out = out & ~(31u32 << 5) | value(mut c, mut b.o, rn, T0) << 5 }
-    if how & RN_SP != 0 { out = out & ~(31u32 << 5) | base(mut c, mut b.o, rn, T0) << 5 }
-    if how & RM != 0 { out = out & ~(31u32 << 16) | value(mut c, mut b.o, bits(w, 16, 5), T1) << 16 }
+    // The previous instruction may have ended by spilling its result.
+    // Forward it only within a block, across an integer instruction
+    // that cannot fault or need T2 as a separate input.
+    let recent = 32u32
+    if b.done != 0 && how & (VECTOR | RA) == 0 {
+        let last = c[b.o.at - 1]
+        if last & ~(31u32 << 10) == (0xf9000000 | ST << 5 | T2) {
+            let r = bits(last, 10, 5)
+            if r < 31 && (how & READS_RD == 0 || r == rd) {
+                recent = r
+                if how & (RD | RD_SP) != 0 && rd == recent { b.o.at -= 1 }
+            }
+        }
+    }
+    if how & (RN | RN_SP) != 0 {
+        let from = if rn == recent { T2 } else if how & RN != 0 { value(mut c, mut b.o, rn, T0) } else { base(mut c, mut b.o, rn, T0) }
+        out = out & ~(31u32 << 5) | from << 5
+    }
+    if how & RM != 0 {
+        let rm = bits(w, 16, 5)
+        let from = if rm == recent { T2 } else { value(mut c, mut b.o, rm, T1) }
+        out = out & ~(31u32 << 16) | from << 16
+    }
     if how & RA != 0 { out = out & ~(31u32 << 10) | value(mut c, mut b.o, bits(w, 10, 5), T2) << 10 }
     let stack = how & RD_SP != 0 && rd == 31
     if stack {
         out = out & ~31u32 | HOST_SP
     } else if how & (RD | RD_SP) != 0 {
-        if how & READS_RD != 0 { let _from = value(mut c, mut b.o, rd, T2) }
+        if how & READS_RD != 0 && rd != recent { let _from = value(mut c, mut b.o, rd, T2) }
         out = out & ~31u32 | target(rd, T2)
     }
     put(mut c, mut b.o, out)
