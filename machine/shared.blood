@@ -12,9 +12,6 @@ shareable extern service Host {
 
 priv struct Wake { ready: std.sync.Latch, idle: std.sync.Atomic<i64>, address: std.sync.Atomic<u64> }
 
-@inline(never)
-priv fn ram_of(g: G) -> view SharedMemory { g.shared[0] }
-
 priv fn start_cpu(g: G, cpu: i32, idle: i64) -> i32 {
     if cpu != 1 || idle == 0 { return -22 }
     g.wake[0].with { w =>
@@ -61,7 +58,7 @@ priv fn poll(g: G, input: i32, output: i32, n: i32, count: i32) -> i32 needs { H
     let events = n * 32
     let scratch = std.Vec.zeroed_u8((subscriptions + events + 4).to_u64())
     let start = input.to_u32().to_u64()
-    g.shared[0].state.with_mutex { mut lock => lock.access { mut bytes, _ =>
+    g.shared.state.with_mutex { mut lock => lock.access { mut bytes, _ =>
         let _ = std.slice.copy_from(mut scratch[0..subscriptions.to_u64()], bytes[start..start + subscriptions.to_u64()])
     } }
     let result = Host.poll_oneoff(mut scratch, 0, subscriptions, n, subscriptions + events)
@@ -71,7 +68,7 @@ priv fn poll(g: G, input: i32, output: i32, n: i32, count: i32) -> i32 needs { H
     assert found <= n.to_u32()
     let end = output.to_u32().to_u64()
     let length = found.to_u64() * 32
-    g.shared[0].state.with_mutex { mut lock => lock.access { mut bytes, _ =>
+    g.shared.state.with_mutex { mut lock => lock.access { mut bytes, _ =>
         let _ = std.slice.copy_from(mut bytes[end..end + length], scratch[subscriptions.to_u64()..subscriptions.to_u64() + length])
         let where = count.to_u32().to_u64()
         let _ = std.slice.copy_from(mut bytes[where..where + 4], scratch[at..at + 4])

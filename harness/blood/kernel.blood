@@ -567,18 +567,18 @@ priv fn shared_body(name: str, result: str) -> str fails { Failure } {
     if name.starts_with("unkernel_wasm_driver_") && (name.ends_with("_send") || name.ends_with("_recv")) { return "-19$result" }
     let body = import_body(name, result)?
     if !body.contains("mut m") { return body }
-    "g.shared[0].state.with_mutex { mut lock => lock.access { mut m, _ => provide { Host } { $body } } }"
+    "g.shared.state.with_mutex { mut lock => lock.access { mut m, _ => provide { Host } { $body } } }"
 }
 
-/// A parked stack holds no open handles. An empty vector takes the place
-/// of the active CPU's one handle while its state lives in another task.
+/// Use a private empty handle while the live CPU state belongs to the next task.
+/// It owns no guest RAM and is closed when the task resumes.
 priv fn parked_cpu(lib: str) -> str fails { Failure } {
     let shape = between(lib, "pub linear struct G { ", " }")?
     let fields: Vec<str> = []
     for field in shape.split(", ") {
         let .Some((head, kind)) = cut(field, ": ") else { fail bad("unexpected shared global") }
         let .Some(("", key)) = cut(head, "priv ") else { fail bad("expected a private global") }
-        let zero = if kind.starts_with("Vec<") { "[]" } else if kind == "i32" || kind == "i64" { "0$kind" } else { fail bad("unknown shared global type") }
+        let zero = if kind == "SharedMemory" { "shared_memory(0, 0)" } else if kind.starts_with("Vec<") { "[]" } else if kind == "i32" || kind == "i64" { "0$kind" } else { fail bad("unknown shared global type") }
         fields.push("$key: $zero")
     }
     "G { ${std.text.join(fields, ", ")} }"
@@ -626,23 +626,15 @@ priv fn connect_shared(package: str, machine: str) needs { std.sys.Fs } fails { 
         let path = "$package/$name"
         let raw = read_text(path)?
         let source = lock_individually(raw)?
-        if name.starts_with("code_") {
-            source = source.replace("g.shared", "ram_of(g)")
-        } else {
-            source = source.replace("g.shared", "g.shared[0]")
-        }
         if name == "lib.blood" {
-            source = source.replace("priv shared: SharedMemory", "priv shared: Vec<SharedMemory>")
             parked = parked_cpu(source)?
-            source = source
-                .replace("priv shared: Vec<SharedMemory>", "priv shared: Vec<SharedMemory>, priv wake: Vec<std.sync.Shared<Wake>> = [], priv marker: u64 = 0")
-                .replace("shared: owner.share()", "shared: [owner.share()]")
+            source = source.replace("priv shared: SharedMemory", "priv shared: SharedMemory, priv wake: Vec<std.sync.Shared<Wake>> = [], priv marker: u64 = 0")
         }
         if name == "imports.blood" { source = imports(source, true)? }
         if name == "lib.blood" || name.starts_with("code_") { source = needs_host(source) }
         if source.contains("let G { shared, .. } = move g") {
             source = source.replace("let G { shared, .. } = move g", "let G { shared, wake, .. } = move g")
-                .replace("  shared.release()", "  std.Vec.drain_with(move shared) { move item => item.release() }\n  std.Vec.drain_with(move wake) { move signal => std.sync.Shared.release(move signal) }")
+                .replace("  shared.release()", "  shared.release()\n  std.Vec.drain_with(move wake) { move signal => std.sync.Shared.release(move signal) }")
             released = true
         }
         write_text(path, source)?

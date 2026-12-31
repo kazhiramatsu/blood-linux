@@ -40,7 +40,7 @@ jobs:
           awk '
             /priv fn x88\(/ { inspect=1; start=NR }
             inspect && /return / { returns++ }
-            inspect && /ram_of\(/ { loads++ }
+            inspect && /g\.shared/ { loads++ }
             inspect && /\.wait[36]/ { waits++ }
             inspect && /\.notify/ { notes++ }
             inspect && /\.pages/ { pages++ }
@@ -73,6 +73,11 @@ jobs:
             awk '
               /^\[[[:alnum:]_-]+\]/ {
                 print "smp: compiler stage", $1, ($2 ~ /^[[:alpha:]_:-]+$/ ? $2 : "diagnostic"), ($3 ~ /^[[:alpha:]_:-]+$/ ? $3 : "")
+              }
+              /^\[lower\] (malformed|unsupported)/ {
+                line=substr($0,1,240)
+                gsub(/[^[:alnum:]_ .:,\[\]()-]/, " ", line)
+                print "smp: lower diagnostic",line
               }
               /LinearAtExit/ { print "smp: unconsumed linear value" }
               /use after|use_after/ { print "smp: reference to consumed resource" }
