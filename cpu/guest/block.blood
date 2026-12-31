@@ -84,7 +84,7 @@ struct Block {
     run_moved: i64 = 0
     /// Not 0: the run is of accesses to one address, the sum of two registers.
     run_index: u32 = 0
-    /// Displacement of RUN from the original guest base.
+    // For a host with x86-64 only. Where the run begins, from its base register as it was then:
     run_low: i64 = 0
     /// What the host's flags are: 0: nothing of the guest's, 1: its flags, 2: its flags, but the carry is a borrow.
     flags: u32 = 0
@@ -293,10 +293,7 @@ fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u3
     let of = PARTS_AT + (b.parts - 1) * PART_WORDS + PART_SIZE
     p[of] = p[of] | 4096
     add(mut c, mut b.o, RUN, va, T2, 0)
-    // At a multiple of 16 every previously scaled displacement
-    // stays scaled. In 256 bytes even the narrowest pair still fits.
-    b.run_low = if run.low & 15 == 0 && run.high - run.low <= 256 { run.low } else { 0 }
-    if b.run_low == 0 && run.low != 0 { add_number(mut c, mut b.o, RUN, RUN, 0 - run.low) }
+    if run.low != 0 { add_number(mut c, mut b.o, RUN, RUN, 0 - run.low) }
     b.run_last = run.last
     b.run_base = rn
     b.run_moved = 0
@@ -363,8 +360,7 @@ fn sum_of(mut c: [u32], mut b: Block, w: u32) {
 fn in_run(mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> u32 {
     let rt = bits(w, 0, 5)
     let second = bits(w, 10, 5)
-    // Account for both the checked displacement and guest writeback.
-    let n = b.run_moved + a.offset() - b.run_low
+    let n = b.run_moved + a.offset()
     let size = 1i64 << a.scale.to_i64()
     let from = RUN
     let whole = n & (size - 1) == 0
