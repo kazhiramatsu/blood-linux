@@ -72,17 +72,21 @@ fn Tools.smp_postgres(t: Tools) needs { Machine, std.os.Libc } fails { Failure }
     let cli = docker_client(dir, socket, "0")
     run(cli.clone().with(["volume", "create", "-o", "size=512m", "pg"]))?
     let db = database(cli, "database", 27652)
-    for n in [2u64, 3] {
+    // First hold topology fixed to isolate reuse of an initialized
+    // volume, then change just the CPU count on another clean restart.
+    for (n, seeded) in [(2u64, false), (2, true), (3, true)] {
+        let volume = if seeded { "initialized" } else { "empty" }
+        say("smp: PostgreSQL volume $volume on $n CPUs")
         errdefer db.remove()
         db.multi_start(n, hw)?
-        if n == 2 { db.multi_write()? }
+        if !seeded { db.multi_write()? }
         else if db.multi_query("SELECT n FROM smp")? != "2" { fail bad("the restored row changed") }
         db.stop()?
         run(cli.clone().with(["rm", db.name.clone()]))?
         store.check_ext4("pg")?
     }
     run(cli.clone().with(["volume", "rm", "pg"]))?
-    say("smp: PASS two clean shutdowns and the committed row on three CPUs")
+    say("smp: PASS three clean shutdowns and the committed row on two and three CPUs")
 }
 
 test "the shared database profile keeps CPU options and timeouts out of the default comparison" {
