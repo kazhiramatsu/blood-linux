@@ -257,6 +257,16 @@ fn go_anywhere(mut c: [u32], mut p: [u32], mut b: guest.Block) {
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
+        if guest.linked(p, to) is .Some((index, there)) {
+            // The following block has its own saved copies of the
+            // guest flags. Test the individual byte of the page bitmap.
+            long(mut c, mut b.o, 0xf6, false, 0, state(guest.X86_LINKS * 8 + index / 8), 1)
+            bytes(mut c, mut b.o, 1u64 << (index & 7).to_u64(), 1)
+            let _miss = jump_if(mut c, mut b.o, ZERO, 0)
+            part(mut p, mut b, guest.GO, to, b.done, 0, 0, 0)
+            let _direct = jump(mut c, mut b.o, there.to_u64())
+            return guest.ENDED
+        }
         number(mut c, mut b.o, T0, to)
         go_anywhere(mut c, mut p, mut b)
         return guest.ENDED
