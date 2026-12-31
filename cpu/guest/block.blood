@@ -488,21 +488,11 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
             add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64())
         }
         put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
-    } else if !busy && (size == 8) {
-        // Keep page number and alignment bits. Rotate the low bits
-        // above the page number, where they can only break a match.
-        // A zero tag still cannot match as the masked bits are zero.
-        let key = ((b.pc >> 2 ^ b.pc >> 12) & ((DIRECT_WORDS - BYTE_WORDS) / 4 - 1).to_u64()).to_u32()
-        slot = SLOTS / 8 + BYTE_WORDS + key * 4 + half * 2
-        load(mut c, mut b.o, T1, slot * 8)
-        load(mut c, mut b.o, T2, slot * 8 + 8)
-        put(mut c, mut b.o, 0x92400000 | 52 << 16 | (51 + size.trailing_zeros()) << 10 | va << 5 | RUN)
-        put(mut c, mut b.o, 0xcae00000 | RUN << 16 | 12 << 10 | T1 << 5 | T1)
     } else if size == 1 {
         // A byte cannot cross a page. Cache its translation without
         // a dependent TLB lookup. A zeroed pair cannot match the
         // inverted page number, even for address zero.
-        let key = ((b.pc >> 2 ^ b.pc >> 12) & (BYTE_WORDS / 4 - 1).to_u64()).to_u32()
+        let key = ((b.pc >> 2 ^ b.pc >> 12) & (DIRECT_WORDS / 4 - 1).to_u64()).to_u32()
         slot = SLOTS / 8 + key * 4 + half * 2
         load(mut c, mut b.o, T1, slot * 8)
         load(mut c, mut b.o, T2, slot * 8 + 8)
@@ -1162,7 +1152,7 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                 put(mut c, mut b.o, 0x91400000 | TLB / 4096 << 10 | T1 << 5 | T1)
                 put(mut c, mut b.o, 0xa9400000 | half * 2 << 15 | T2 << 10 | T1 << 5 | T1)
                 sub(mut c, mut b.o, T1, va, T1)
-                if slot == STACK_PAIR / 8 + 1 || direct && slot >= SLOTS / 8 + BYTE_WORDS {
+                if slot == STACK_PAIR / 8 + 1 {
                     let size = p[at + PART_SIZE] & 4095
                     add_number(mut c, mut b.o, RUN, T1, (size - 1).to_i64())
                     put(mut c, mut b.o, 0xaa000000 | RUN << 16 | T1 << 5 | T1)
