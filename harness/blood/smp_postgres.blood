@@ -1,7 +1,76 @@
-/// Optional end-to-end check on a fresh PostgreSQL volume. The interpreter
-/// can take minutes to initialize a database. Keep its startup and client
-/// timeouts separate from the single-CPU benchmarks.
+/// PostgreSQL CPU profiles. Use the standard probes for fresh database
+/// comparisons. Give the separate volume and migration check longer
+/// timeouts for slow initialization and the first client.
 namespace harness
+
+// Each execution mode runs twice in each position. Keep the first trial
+// for each mode, including any first-use work on the local image.
+const DATABASE_ORDERS: [[u64; 3]; 6] = [
+    [0, 1, 2], [2, 1, 0], [1, 2, 0], [0, 2, 1], [2, 0, 1], [1, 0, 2]
+]
+
+/// Measure a fresh database on the default machine with and without
+/// guest translation, then on the shared machine. The PostgreSQL server
+/// settings, including its own SQL JIT setting, stay fixed in all cases.
+fn Tools.profile_database_cpus(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready(1)?
+    t.ready(2)?
+    let dir = temporary()?
+    defer discard(dir)
+    let store = Store { root: "$dir/images" }
+    let image = database_image(store)?
+    let cases = [
+        Layout { name: "one CPU JIT" }
+        Layout { name: "one CPU interpreter", interpret: true }
+        Layout { name: "two CPUs interpreter", cpus: 2, interpret: true }
+    ]
+    let pg = [PgTimes {}, PgTimes {}, PgTimes {}]
+    let whole = [ImageTimes {}, ImageTimes {}, ImageTimes {}]
+    let hw = std.perf.HwCounters.open_inherited()
+    defer hw.close()
+    for i in 0..DATABASE_ORDERS.len() {
+        for j in DATABASE_ORDERS[i] {
+            let c = cases[j]
+            let before = hw.read().instructions
+            let start = std.perf.now_ns()
+            t.database_once(store, image.tags[0], 27432 + 3 * i + j, mut pg[j], .CpuProfile(c.interpret), c.cpus)?
+            whole[j].ms.push(elapsed_ms(start))
+            if delta(before, hw.read().instructions) is .Some(n) { whole[j].instructions.push(n) }
+            say("smp: ${c.name} trial ${i + 1} first SQL ${fixed(pg[j].sql[i], 1)} ms")
+        }
+    }
+    let r = Results.new()
+    for j in 0..cases.len() {
+        let label = cases[j].name
+        if whole[j].instructions.len() != whole[j].ms.len() {
+            whole[j].instructions = []
+            say("container: $label instruction counters unavailable")
+        }
+        whole[j].report("total.$j", "$label through cleanup", mut r)
+        for (name, samples) in [
+            ("mount", pg[j].mounted.clone()), ("bootstrap", pg[j].bootstrap.clone()),
+            ("post-bootstrap", pg[j].post_bootstrap.clone()), ("TCP ready", pg[j].ready.clone()),
+            ("first SQL", pg[j].sql.clone()), ("login", pg[j].connect.clone()),
+            ("reconnect", pg[j].reconnect.clone())
+        ] {
+            ImageTimes { ms: samples.clone() }.report("$name.$j", "$label $name", mut r)
+        }
+    }
+}
+
+test "the database CPU profile balances trial order and cannot omit a mode" {
+    for mode in 0u64..3 {
+        let positions = [0u64, 0, 0]
+        for order in DATABASE_ORDERS {
+            let count = 0u64
+            for i in 0..order.len() {
+                if order[i] == mode { positions[i] += 1; count += 1 }
+            }
+            assert count == 1
+        }
+        assert positions == [2, 2, 2]
+    }
+}
 
 priv fn Database.multi_client(db: Database, sql: str) -> Program {
     psql_client(db.password, db.port, sql, 100)

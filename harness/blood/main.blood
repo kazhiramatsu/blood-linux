@@ -148,6 +148,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
                     t.profile_containers(base, option(words, "--suite") ?? "all")?
                 }
                 "smp-layout" => t.profile_layout()?
+                "smp-initdb" => t.profile_database_cpus()?
                 "smp-postgres" => t.smp_postgres()?
                 "smp-databases" => t.smp_databases()?
                 "smp-containers" => t.smp_containers()?

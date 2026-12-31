@@ -103,10 +103,10 @@ fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgT
     if accepted { fail bad("PostgreSQL accepted a wrong password") }
 }
 
-priv fn query_database(c: Container, dir: str, port: u64, password: str, began: u64, mut times: PgTimes, sample: bool, cpus: u64) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn query_database(c: Container, dir: str, port: u64, password: str, began: u64, mut times: PgTimes, mode: DatabaseMode, cpus: u64) needs { Machine, std.os.Libc } fails { Failure } {
     probe_database(dir, port, password, began, mut times)?
-    if cpus > 1 { check_layout(c.vm, cpus)? }
-    if sample {
+    if cpus > 1 || mode is .CpuProfile(_) { check_layout(c.vm, cpus)? }
+    if mode is .Sample {
         let from = std.perf.now_ns()
         for _ in 0..101 { verify_identity(password, port)? }
         say("window reconnect $from ${std.perf.now_ns()}")
@@ -173,7 +173,8 @@ fn pg_command() -> Vec<str> {
     ["postgres", "-c", "shared_buffers=8MB", "-c", "max_connections=10", "-c", "jit=off", "-c", "listen_addresses=*"]
 }
 
-enum DatabaseMode { Normal, Timed, Sample }
+// CpuProfile records initdb phases too. Its flag disables the guest JIT.
+enum DatabaseMode { Normal, Timed, Sample, CpuProfile(bool) }
 
 fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: PgTimes, mode: DatabaseMode = .Normal, cpus: u64 = 1) needs { Machine, std.os.Libc } fails { Failure } {
     let dir = temporary()?
@@ -187,6 +188,7 @@ fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: 
         user: ""
     }, .None) catch { e => fail runtime_error(e) }
     let resources = Resources { memory_mib: 1024, cpus }
+    if mode is .CpuProfile(interpret) { resources.interpret = interpret }
     resources.publish("127.0.0.1:$port:5432")?
     let c = t.image_with(dir, store, move source, cmd, resources)?
     defer c.close()
@@ -198,7 +200,7 @@ fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: 
     let child = talk(t.other(args)?)?
     defer reap_process(child)
     say("postgres: started the image entrypoint in blood-linux")
-    query_database(c, dir, port, password, began, mut times, mode is .Sample, cpus) catch { Failure { message } => { pg_diagnostics(dir); fail bad(message) } }
+    query_database(c, dir, port, password, began, mut times, mode, cpus) catch { Failure { message } => { pg_diagnostics(dir); fail bad(message) } }
     if !(mode is .Normal) {
         let stamps: Vec<u64> = std.json.decode(read_text("$dir/times")?) catch { _ => fail bad("invalid database frame times") }
         let frames = bounded("$dir/log", 4194304)?
