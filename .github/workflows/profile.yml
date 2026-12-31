@@ -14,7 +14,7 @@ on:
       suite:
         description: Select a paired suite, sample the database, or check a two-CPU guest
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, builders, copy, initdb, jit, database, smp]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, builders, copy, initdb, initdb-long, jit, database, smp]
         default: all
       runner:
         description: Linux host
@@ -158,7 +158,7 @@ jobs:
           fi
           (cd "$before" && ./harness.sh setup && build_machine before)
       - uses: ./.github/actions/postgres
-        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'initdb' || inputs.suite == 'jit'
+        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'initdb' || inputs.suite == 'initdb-long' || inputs.suite == 'jit'
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static

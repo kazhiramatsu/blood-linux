@@ -90,6 +90,7 @@ gh run view RUN_ID --log | grep 'container:'
 | `postgres` | Five fresh databases per revision. Inspect detached start, TCP readiness, first SQL, first login, 25 fresh reconnects and cleanup separately. |
 | `database` | Sample user CPU time during bootstrap, post-bootstrap and 303 authenticated logins on one revision. This is a separate Actions job. The paired baseline is unused. |
 | `initdb` | Use the same instrumented harness with both machines. Alternate eleven fresh databases each. Check mount, bootstrap, post-bootstrap, TCP, SQL and full cleanup including instruction counts. |
+| `initdb-long` | Repeat `initdb` with 25 new databases and 125 reconnects per revision. Use this to check a small change or a split result. |
 | `connections` | Alternate 51 fresh authenticated clients per revision after two independent servers have started. No pooling. |
 | `workloads` | Compare the six standard machine workloads on seven independent machines per revision. Verify all three rounds in each VM and compare the fastest round. Instruction counts cover the full machine lifetime. |
 | `memory` | Rotate both revisions and unkernel through 15 fresh VMs each per workload. Use all three KPI rounds, check every output and report median, minimum and maximum peak RSS and the median of each ratio. This diagnostic leaves the normal KPI unchanged. |
@@ -97,6 +98,8 @@ gh run view RUN_ID --log | grep 'container:'
 | `interpreter` | Run the same six workloads with the guest JIT disabled. Check one round per VM, seven VMs per workload. |
 | `boots` | Pair 31 first boots and 61 boots with saved translations. Each revision primes its own file. Time to the same first shell reply as the KPI, count instructions through shutdown. |
 | `snapshots` | Compare four sets of 200 shell restores with native sh. Collect instruction counts separately from 60 more restores per revision. On Linux, break down 51 extra restores on the current revision. |
+
+The database pairs retain the first cold launch and alternate which side goes first. Check both launch orders separately. Both ratios are candidate divided by baseline. Also compare the median of the five new clients on each database, pairing one server with one server. In an [arm64 control with identical machines](https://github.com/kazhiramatsu/blood-linux/actions/runs/52895962869/job/163759082988) the 25 TCP pairs gave a median ratio of 1.0015, with 12 wins. The medians for the two launch orders were 1.0074 and 0.9994. Reconnects grouped by server gave 1.0104 with seven wins. Repeat small differences before crediting a change.
 
 A socket profile opens counters **before** spawning both daemons. Counts include the client, the two process trees and the idle peer. The native Docker KPI intentionally omits client-only instruction counts. A measured improvement should have a paired run, revision IDs, trial count, time and instructions in the commit. If counters are unavailable, repeat on a fresh runner. Confirm the full test workflow before merging. Keep regressions and cold costs visible.
 
