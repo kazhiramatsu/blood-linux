@@ -22,12 +22,36 @@ Each run gets a private root filesystem. The program runs with the image's entry
 | `-i`, `-t` | Forward stdin or request a guest terminal. A terminal combines output streams. |
 | `-u USER[:GROUP]`, `-w DIR` | Use numeric IDs or names from the image, and an absolute working directory. |
 | `-e KEY=VALUE`, `-e KEY` | Supply a value or explicitly pass an existing host variable. |
+| `-v NAME:/dir[:ro]`, `--mount type=volume,src=NAME,dst=/dir` | Attach a [named volume](#named-volumes) inside this guest. |
 | `-m 1g` | Set guest RAM. The default is 256 MiB and increases for larger images. Supported sizes are 128 through 4095 MiB. |
 | `-p 127.0.0.1:25432:5432` | Publish a TCP port on the host loopback interface. The shorter form `-p 25432:5432` also binds only to loopback. |
 | `--timeout-ms N`, `--max-output BYTES` | Bound a command or its combined output. Zero means unlimited. |
 | `--rm` | Accepted for compatibility. Direct runs always discard their machine on exit. |
 
 `./harness.sh exec PROGRAM` starts a fresh machine with the small built-in userspace. For another command on a **running** container use `docker exec` with the socket below.
+
+## Named volumes
+
+A named volume is a sparse ext4 disk in `$BLOOD_IMAGE_STORE/volumes-v1`. The default store is `.images` under the checkout. Set the same absolute `BLOOD_IMAGE_STORE` for commands and the optional Engine to share volumes. Keep it private. Only the guest mounts the disk. The host needs no loop device, privileged mount or Docker service.
+
+Install `e2fsprogs` to create disks. On macOS, `brew install e2fsprogs` works with the standard Homebrew prefixes. If you have an older machine binary, rebuild with `./harness.sh build` so it can inherit volume descriptors. Pick unused names for the examples below.
+
+```sh
+./harness.sh volume create --size 512m seed
+./harness.sh volume ls
+./harness.sh volume inspect seed
+./harness.sh run -v seed:/work alpine:3.22 sh -c 'echo saved > /work/value'
+./harness.sh volume clone seed branch
+./harness.sh run --mount type=volume,src=branch,dst=/db alpine:3.22 cat /db/value
+./harness.sh volume rm branch seed
+```
+
+- Names start with an ASCII letter or digit and can also contain `.`, `_` and `-`. The limit is 255 characters. Mounting a name that does not yet exist creates a 256 MiB disk. Creating an existing name leaves it intact. An explicit size must agree with the existing capacity. Use bytes, `m` for MiB or `g` for GiB, in whole MiB of at least 32 MiB. Allow space for ext4 metadata and the journal.
+- The first writable mount copies an existing image directory into the volume. Use `-v seed:/work:nocopy` or `--mount type=volume,src=seed,dst=/work,volume-nocopy` to start empty. This initialization happens once. A first read-only mount exposes an empty directory and leaves initialization to the first writer.
+- Use `:ro` or `readonly` for read-only access. One writer or several readers can attach a disk. A writer excludes readers. A machine accepts up to 16 distinct volumes at non-overlapping absolute directories. The target must be below the image root and outside `/dev`, `/proc` and `/sys`. No path component can be a symlink. Host bind mounts and anonymous volumes are unsupported.
+- Stop all users of the source before `volume clone SOURCE DESTINATION`. The destination must be new. On a filesystem that supports cloning, APFS or Linux reflinks share blocks until the first write. Elsewhere the harness streams a sparse copy. Use `volume clone --verbose SOURCE DESTINATION` to see which method ran. Both paths publish the complete disk by rename. Cloning preserves the filesystem identity, permissions and contents, including any credentials. It copies no processes or memory.
+- A normal exit synchronizes and unmounts the guest disk before releasing its lock. With a named volume, foreground runs forward `SIGINT`, `SIGTERM` and `SIGHUP` to the guest command. Wait for database shutdown before cloning. A forced machine or host shutdown can require filesystem and application recovery on the next writable mount.
+- Direct runs, `--rm`, `docker rm -v` and daemon shutdown leave named data in place. `volume rm` deletes the disk permanently and refuses active disks and references from existing containers, including stopped ones. Remove the container first. The disk has no host mountpoint.
 
 ## Build and transfer images
 
@@ -45,7 +69,7 @@ Each run gets a private root filesystem. The program runs with the image's entry
 The [example](examples/hello/Dockerfile) runs a command in a build stage, then copies its output into a second stage. The command above prints `welcome from Linux`. Pass `--build-arg BASE=...` to select a different local Alpine reference. Each RUN executes inside a guest. The builder computes added, changed and deleted files before publishing the result. Stages within a build can share a verified base tree. A new build executes its RUN steps again.
 
 - Supply a directory with a Dockerfile and optional `.dockerignore`, or `-` for a Dockerfile or tar context on stdin. Use `-f FILE`, `--target STAGE`, `--build-arg KEY=VALUE`, `--pull` and `-t NAME` as needed.
-- The subset includes FROM, named stages, scratch, ARG, ENV, WORKDIR, USER, SHELL, RUN, COPY, local ADD, ENTRYPOINT and CMD. COPY supports `--from`, `--chown` and numeric `--chmod`. LABEL, EXPOSE, VOLUME and STOPSIGNAL are image metadata. A VOLUME declaration creates no persistent storage here.
+- The subset includes FROM, named stages, scratch, ARG, ENV, WORKDIR, USER, SHELL, RUN, COPY, local ADD, ENTRYPOINT and CMD. COPY supports `--from`, `--chown` and numeric `--chmod`. LABEL, EXPOSE, VOLUME and STOPSIGNAL are image metadata. Use an explicit named mount at run time to persist data under a VOLUME path.
 - Unsupported features include remote contexts and ADD sources, BuildKit directives, network package installation in RUN, secrets, cache mounts and reusing RUN results from a previous build. An unsupported instruction fails the build. A failed RUN leaves the previous tag intact.
 - Pulls use anonymous HTTPS registry access. Pin a reference with `@sha256:…` for repeatability. The loader accepts Docker save tar files and OCI layouts in tar form. It checks stored blob sizes and digests, uncompressed layer IDs and archive paths. Large images may exceed the 512 MiB archive or expanded layer budget. The loader does not reproduce every Linux file attribute.
 - The local store defaults to the ignored `.images/` directory. Set `BLOOD_IMAGE_STORE` to isolate a project. Removing tags and manifests can leave unreferenced blobs on disk. A prepared image can be reused after the archive and source layers have been verified. The host can check these concurrently. Keep the store private. Never check an image, guest archive or snapshot into Git.
@@ -87,9 +111,53 @@ In another terminal in the same checkout, use a subshell to leave the normal Doc
 )
 ```
 
-The endpoint supports basic image operations and container create, start, attach, list, inspect, rename, exec, logs, wait, stop, kill and removal. A running container keeps its files between commands. Container records and logs live only for the lifetime of this server. Create a new container after exit.
+The endpoint supports basic image operations and container create, start, attach, list, inspect, rename, exec, logs, wait, stop, kill and removal. The Docker CLI can create, list, inspect and remove local volumes. Use `docker volume create -o size=512m NAME` to choose the size. Cloning is a built-in `./harness.sh volume clone` command. A running container keeps its files between commands. Container records and logs live only for the lifetime of this server. Create a new container after exit.
 
-This is an experimental subset. Use trusted images and contexts. The socket has owner-only permissions. There is no remote API, BuildKit service, persistent volume manager, bind mount support, registry login, push, privileged mode, automatic restart or full Compose support. API options outside the tested subset may be rejected or ignored. The VM and image loader have not been audited as a security boundary.
+This is an experimental subset. Use trusted images and contexts. The socket has owner-only permissions. There is no remote API, BuildKit service, remote volume driver, bind mount support, registry login, push, privileged mode, automatic restart or full Compose support. API options outside the tested subset may be rejected or ignored. The VM and image loader have not been audited as a security boundary.
+
+## Clone a PostgreSQL database
+
+The Linux check in GitHub Actions runs `./harness.sh volume-tests --postgres --repeat 5`. It uses the official PostgreSQL 16 Alpine image, inserts a row, removes the container and reattaches the same disk to a new container. It verifies the row and PostgreSQL system identifier, starts two clones on separate loopback ports, updates both concurrently running databases and checks the original through a daemonless run. The optional `--repeat N` adds [paired trials](CONTAINER-PERFORMANCE.md#initialized-postgresql-volumes) of empty and cloned disks after the correctness checks.
+
+To try it by hand, start the private [Engine](#use-the-docker-cli) in a separate terminal. In the same checkout, use new volume names and a temporary password. The following commands use the same store for both interfaces.
+
+```sh
+unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_API_VERSION
+export DOCKER_HOST="unix://$PWD/.images/docker.sock"
+export POSTGRES_PASSWORD="$(openssl rand -hex 20)"
+./harness.sh pull postgres:16-alpine
+docker volume create pg-base
+docker run -d --name seed --pull never -m 1g -e POSTGRES_PASSWORD \
+  -v pg-base:/var/lib/postgresql/data postgres:16-alpine
+docker exec seed pg_isready -h 127.0.0.1 -U postgres
+```
+
+Wait until `pg_isready` reports that the server accepts connections. Insert a row and stop the database cleanly. Check that `docker wait` returns zero before continuing.
+
+```sh
+docker exec seed psql -U postgres -c "CREATE TABLE sample AS SELECT 'base' AS value"
+docker kill -s INT seed
+docker wait seed
+docker rm -v seed
+./harness.sh volume clone pg-base test-a
+./harness.sh volume clone pg-base test-b
+docker run -d --name a --pull never -m 1g -e POSTGRES_PASSWORD \
+  -v test-a:/var/lib/postgresql/data postgres:16-alpine
+docker run -d --name b --pull never -m 1g -e POSTGRES_PASSWORD \
+  -v test-b:/var/lib/postgresql/data postgres:16-alpine
+```
+
+Once both servers are ready, update only `a`. The query on `b` should still print `base`. Each clone inherits the original password. Changing `POSTGRES_PASSWORD` on a later launch does not reset an initialized cluster.
+
+```sh
+docker exec a psql -U postgres -c "UPDATE sample SET value = 'changed'"
+docker exec b psql -U postgres -Atc "SELECT value FROM sample"
+docker kill -s INT a b
+docker wait a b
+docker rm a b
+./harness.sh volume rm test-a test-b pg-base
+unset POSTGRES_PASSWORD
+```
 
 ## PostgreSQL smoke test
 

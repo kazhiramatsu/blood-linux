@@ -66,7 +66,18 @@ Run a command directly, or give it a Linux arm64 image. The first image run pull
 ./harness.sh run example
 ```
 
-[Working with containers](CONTAINERS.md) covers Dockerfiles, archives, PostgreSQL, the local Docker CLI endpoint and its limitations. The [performance guide](CONTAINER-PERFORMANCE.md) explains the comparisons and open targets.
+[Named volumes](CONTAINERS.md#named-volumes) keep selected files when a machine exits. Clone a stopped database or other seed data for independent tests. Each copy can run in its own Linux kernel. Creating the disk requires `mke2fs` from `e2fsprogs`. Use fresh names for this example.
+
+```sh
+./harness.sh volume create seed
+./harness.sh run --rm -v seed:/db alpine:3.22 sh -c 'echo original > /db/value'
+./harness.sh volume clone seed trial
+./harness.sh run --rm -v trial:/db alpine:3.22 sh -c 'echo changed > /db/value'
+./harness.sh run --rm -v seed:/db:ro alpine:3.22 cat /db/value  # original
+./harness.sh volume rm trial seed
+```
+
+[Working with containers](CONTAINERS.md) covers Dockerfiles, archives, [PostgreSQL clones](CONTAINERS.md#clone-a-postgresql-database), the local Docker CLI endpoint and its limitations. The [performance guide](CONTAINER-PERFORMANCE.md) explains the comparisons and open targets.
 
 The machine is `target/machine/blood-linux`. `poweroff -f` ends it, and `echo o > /proc/sysrq-trigger` does so without starting a program. It takes its settings from the environment:
 
@@ -167,6 +178,7 @@ A machine restored from a snapshot should answer within 2.5 times the native Bus
 ./harness.sh network          # test the network without a kernel (seconds)
 ./harness.sh boots            # boot many times, try disks, network and snapshots, measure nothing
 ./harness.sh docker-tests     # upstream Docker CLI cases, the example build and live exec
+./harness.sh volume-tests     # run the named volume checks, add --postgres for the full Linux suite
 ./harness.sh postgres         # connect to a new PostgreSQL 16 database, write and read a row
 ./harness.sh image-starts     # time Alpine build, start, live exec and import vs go-linux
 ./harness.sh docker-times     # compare both Docker Engine sockets on an arm64 GitHub runner
@@ -179,7 +191,7 @@ A machine restored from a snapshot should answer within 2.5 times the native Bus
 
 The harness is written in Blood, like most of blood-linux. `harness.sh` downloads the pinned compiler, builds the harness with it, and runs it.
 
-GitHub Actions runs CI, including kernel builds, repeated boots, Docker tests, PostgreSQL and performance measurements. The PostgreSQL check needs `psql` and `pg_isready` on the runner.
+GitHub Actions runs CI, including kernel builds, repeated boots, Docker tests, PostgreSQL and performance measurements. The PostgreSQL check needs `psql` and `pg_isready` on the runner. The volume suite also uses `mke2fs` and, on Linux, the Docker client against a private blood-linux socket.
 
 For the six workload memory comparisons, GitHub Actions runs nine fresh processes each for blood-linux and unkernel with translation. Each process runs the same three rounds. The memory ratio uses the median of each engine's peak RSS. Only the first process supplies time and instruction counts. Additional pairs alternate engine order and check every checksum. See `run.ENGINE.WORKLOAD.peak_mb.sample.0` through `.8` in [results.tsv](../kpi/results.tsv) for individual peaks. Earlier rows in the history used one process per workload.
 

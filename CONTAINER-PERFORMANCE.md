@@ -110,6 +110,14 @@ A socket profile opens counters **before** spawning both daemons. Counts include
 - The direct smoke test checks the server identity, rejection of a bad password, table creation, insert, reconnect, the committed row, guest Unix-socket access and a clean stop. The Docker timing check verifies identity, denial of a bad password and exit status on both sockets. Never reuse a database, credentials or a running server in a cold trial.
 - Only reports, charts and timing data belong on the KPI branch. Follow [THIRD-PARTY.md](THIRD-PARTY.md) for guest code and binaries.
 
+### Initialized PostgreSQL volumes
+
+The [volume suite](.github/actions/volumes/action.yml) runs separately after measurement on both Linux hosts. `./harness.sh volume-tests --postgres` uses a private store and socket. Its `volumes:` lines time a first launch on a new ext4 disk, reattachment after removal, and two launches from that idle disk's clones. Each launch reports time through the detached Docker client returning, TCP readiness and the first authenticated SQL query. The second clone starts with the first still running. Each clone timing includes the built-in command, file copy or reflink, sync and publication. Instruction counts, when available, cover the clone command.
+
+The single launches above test behavior. For comparable times use `./harness.sh volume-tests --postgres --repeat 5` as CI does. After the checks, the harness alternates which case starts first in each pair. The image, running Engine and PostgreSQL settings stay the same. Each trial uses a new disk and a new machine. A fresh cluster must have a different identifier. A clone must retain both the identifier and the seed row. Both must pass authentication checks and shut down cleanly.
+
+For each trial add the time of `volume create` or `volume clone` to launch through the first successful SQL query. Report the median for each case and divide the clone median by the create median. Later reconnects, data checks, shutdown and deletion are outside this interval. The seed was initialized once before the trials. The clone cases skip `initdb`. This measures the benefit of reusing an initialized cluster within blood-linux. Keep all eleven comparisons against go-linux and Docker on their existing inputs.
+
 ## Source map
 
 | Task | Start here |
@@ -119,6 +127,7 @@ A socket profile opens counters **before** spawning both daemons. Counts include
 | Import and verify | [Archive reader](harness/linux/archive.blood), [image store](harness/blood/store.blood), [prepared files](harness/blood/prepared.blood), [newc output](harness/linux/cpio.blood) |
 | Build an image | [Dockerfile](harness/linux/dockerfile.blood), [builder](harness/blood/builder.blood), [tree cache](harness/linux/image.blood), [layer changes](harness/linux/layers.blood) |
 | Start and attach | [Machine launch](harness/blood/container.blood), [image reads](machine/host.c), [requests](harness/blood/attach.blood), [records](harness/blood/containers.blood) |
+| Named volumes | [Store and clone](harness/blood/volumes.blood), [guest mounts](harness/blood/volume_runtime.blood), [Engine API](harness/blood/volume_api.blood), [PostgreSQL validation](harness/blood/volume_postgres.blood) |
 | Live commands and network | [AF_VSOCK sessions](harness/linux/session.blood), [host sockets](machine/net.c), [network stack](net/stack) |
 | Translator changes | [Page identity and dispatch](cpu/guest/cpu.blood), [ARM blocks](cpu/guest/block.blood), [x86-64 blocks](cpu/guest/x64_block.blood), [native tests](cpu/test/test.c) |
 | Report a new metric | [KPI definitions](harness/blood/kpi.blood), [charts](harness/blood/chart.blood), [publication](.github/actions/kpi/action.yml) |
