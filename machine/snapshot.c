@@ -428,7 +428,7 @@ static void reached(int to) {
 #endif
     wasm2blood_watching = phase < LAST;
 }
-void wasm2blood_output(void) { if (answer == 1) answer = 2; } // Before that, there is only the echo of the input.
+void wasm2blood_output(void) { if (answer == 1) { wasm2blood_stamp("response"); answer = 2; } } // Before that, there is only the echo of the input.
 void wasm2blood_called(uint64_t call) {
     enum { WRITE = 64, WRITEV = 66, REBOOT = 142, CLONE = 220, CLONE3 = 435 };
     if (call == CLONE || call == CLONE3) reached(PROGRAM);
@@ -602,6 +602,7 @@ void wasm2blood_restore(void) {
     wasm2blood_disks_known(disks);
     if (memcmp(h->disks, disks, sizeof disks)) { fprintf(stderr, "snapshot: %s was made with other disks, or they have changed\n", path); exit(5); }
     if (!wasm2blood_net_again(h->network)) { fprintf(stderr, "snapshot: %s was made with%s a network and with%s AF_VSOCK\n", path, h->network[0] & 1 ? "" : "out", h->network[0] & 2 ? "" : "out"); exit(5); }
+    wasm2blood_stamp("head");
     uint8_t *m = mmap((void *)MEMORY, h->length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (m == MAP_FAILED) fail("memory");
     if (h->stacks) {
@@ -622,6 +623,7 @@ void wasm2blood_restore(void) {
             done += (uint64_t)n;
         }
     }
+    wasm2blood_stamp("ram");
     area[0].at = m;
     area[0].size = h->length;
     int translated = h->translated && wasm2blood_learning() != TRANSLATE;
@@ -639,16 +641,29 @@ void wasm2blood_restore(void) {
         for (int i = 0; i < 4; i++) { area[2 + i].at = at[i]; area[2 + i].size = at[i] ? size[i] : 0; }
     }
 #endif
+    wasm2blood_stamp("cpu");
     if (translated) wasm2blood_guest_load(f, h->translated);
     else close(f);
 #if defined(__linux__)
+    wasm2blood_stamp("code");
     if (known) populate(h, 0, h->until[START]);
+    wasm2blood_stamp("private");
     wasm2blood_watching = known || (same && wasm2blood_learning() == NOTE);
 #endif
     if (translated) wasm2blood_guest_begin(m);
     wasm2blood_start = now() - h->clock;
     wasm2blood_stamp("mapped");
     memcpy(globals, h->globals, sizeof globals);
+    if (known && wasm2blood_timing() && !strcmp(getenv("LINUX_TIME"), "detail")) {
+        int parts[8] = {0}, n[8] = {0};
+        for (uint64_t i = 0; i < h->until[START]; i++) {
+            unsigned k = h->span[i].page / AREA;
+            parts[k]++;
+            n[k] += h->span[i].pages;
+        }
+        fprintf(stderr, "timing: runs %llu, stacks %llu\n", (unsigned long long)h->runs, (unsigned long long)h->stacks);
+        for (int k = 0; k < 7; k++) fprintf(stderr, "timing: area %d spans %d pages %d\n", k, parts[k], n[k]);
+    }
     if (h->stacks) {
         static int64_t stack[STACKS][3];
         memcpy(stack, h->stack, h->stacks * sizeof *stack);

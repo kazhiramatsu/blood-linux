@@ -10,35 +10,12 @@ fn Tools.profile_starts(t: Tools) needs { Machine } fails { Failure } {
     // What the kernel wrote, read and waited for, once.
     let once = t.build("once.sh")
     write_text(once, "echo re''ady\npoweroff -f\n")?
-    say(finish(t.new_machine().set("LINUX_SNAPSHOT", snapshot).set("LINUX_TIME", "1").set("LINUX_COUNTS", "1").reading(once))?.err)
-    // Snapshots that learned the pages of a start from other input, by turns, and one without these pages. Each machine answers
-    // and ends in one of two ways: `echo` and a program that switches off, or a program and the shell itself switches off.
-    let all: Vec<Starter> = [Starter { name: "native", program: program(t.native_busybox()?, ["sh"]), input: ANSWER }]
-    for (name, learned) in [("nothing", ""), ("line", "\n"), ("uname", "uname -a\n"), ("uname-end", "uname -a\npoweroff -f\n")] {
-        let known = name == "nothing"
-        let from = if known { "$snapshot" } else { t.snapshot("snapshot-$name", learned)? }
-        for (kind, input) in [("echo", "$ASK$POWER_OFF"), ("uname", "uname -a\n$POWER_OFF_FAST")] {
-            let machine = t.new_machine().set("LINUX_SNAPSHOT", from).set("LINUX_HOT", if known { "0" } else { "1" })
-            all.push(Starter { name: "$name,$kind", program: machine, input: input.clone() })
+    for i in 0..51 {
+        let entry = finish(t.new_machine().set("LINUX_SNAPSHOT", snapshot).set("LINUX_TIME", if i == 0 { "detail" } else { "1" }).reading(once))?
+        for row in entry.err.lines() {
+            if i == 0 && row.starts_with("timing: ") || i != 0 && row.starts_with("stamps: ") { say(row) }
         }
     }
-    say("What was learned before the snapshot, and what the machine is told:")
-    for s in t.take_turns(all, 150)? {
-        say("start ${s.name}: answer after ${fixed(median(s.answer), 2)} ms, end after ${fixed(median(s.end), 2)} ms; best answer ${fixed(least(s.answer), 2)} ms")
-    }
-    t.faults(snapshot, once)?
-    let data = t.build("starts.data")
-    let again: Vec<Starter> = [Starter { name: "snapshot", program: t.new_machine().set("LINUX_SNAPSHOT", snapshot), input: "$ASK$POWER_OFF" }]
-    let events = "page-faults,minor-faults,context-switches,cycles:u,cycles:k,instructions:u,instructions:k"
-    say(finish(perf(["stat", "-e", events], t.starter(again, 200)?))?.err)
-    run(perf(["record", "-q", "-F", "15000", "-o", data.clone()], t.starter(again, 300)?))?
-    for keys in ["comm,dso", "comm,dso,symbol"] { report(data, keys, 70)? }
-    // What the host's kernel does for a machine, with all that it calls.
-    run(perf(["record", "-q", "-g", "-F", "15000", "-o", data.clone()], t.starter(again, 300)?))?
-    say("Of all samples, with what is called:")
-    show(output(program("perf", [
-        "report", "--stdio", "--children", "-g", "none", "--percent-limit", "0.2", "--comm", "blood-linux", "--sort", "symbol", "-i", data
-    ]))?, 140)
 }
 
 priv fn least(values: Vec<f64>) -> f64 {

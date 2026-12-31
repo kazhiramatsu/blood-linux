@@ -220,19 +220,10 @@ priv fn flush(mut s: [u64], mut p: [u32], from: u64, to: u64) {
     let pages = (to + 4095 >> 12) - first
     if to >> 48 != 0 || pages > 64 {
         empty_tlb(mut s)
-        empty_pair(mut s, STACK_PAIR.to_u64() / 8)
-        empty_pair(mut s, STACK_PAIR.to_u64() / 8 + 2)
         empty_jumps(mut s)
         unlink_pages(mut s)
         s[ROUND] += 1
         return
-    }
-    // The stack copies are independent of the indexed TLB. Drop
-    // only those covered by this change, checking both permissions.
-    // ARM stores a page number and x86-64 stores the aligned address.
-    let shift = if unit(s) == 4 { 0u64 } else { 12 }
-    for half in [STACK_PAIR.to_u64() / 8, STACK_PAIR.to_u64() / 8 + 2] {
-        if (s[half] >> shift) - first < pages { empty_pair(mut s, half) }
     }
     for page in first..first + pages {
         for place in [tlb_entry(page), tlb_entry(page ^ TLB_SECOND)] {
@@ -263,6 +254,9 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
         let start = (SLOTS / 8).to_u64()
         std.slice.fill(mut s[start..start + DIRECT_WORDS.to_u64()], 0u64)
     }
+    // A remap or permission change can affect either stack mapping.
+    empty_pair(mut s, STACK_PAIR.to_u64() / 8)
+    empty_pair(mut s, STACK_PAIR.to_u64() / 8 + 2)
     if count > CHANGES_MOST {
         flush(mut s, mut p, 0, ~0u64)
         return
@@ -575,7 +569,12 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     s[NEXT_SLOT] = last
                     s[COUNT_TRANSLATED] += 1
                 }
-                if link != 0 {
+                if link & LINK_PENDING != 0 {
+                    let site = link & ~LINK_PENDING
+                    Machine.open()
+                    let end = resolve_branch(mut c, p, site, pc, page - 1, at, made.second)
+                    Machine.close(c, site, end)
+                } else if link != 0 {
                     Machine.open()
                     let site = link - 1
                     if unit(s) == 1 { x64.aim(mut c, site, at) } else if !aim(mut c, site, at) {

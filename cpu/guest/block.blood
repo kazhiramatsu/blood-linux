@@ -450,12 +450,39 @@ priv fn known_block(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> bool {
     false
 }
 
+/// Resolve a fixed destination on its first jump. The site index fits
+/// in 24 bits. Bit 31 of the index distinguishes a cross-page link.
+const LINK_PENDING: u64 = 0x80000000
+
+priv fn pending_branch(mut c: [u32], mut b: Block, pc: u64) {
+    let site = b.o.at
+    // The request in T1 takes at most three words. Reserve exactly
+    // three so a successful lookup can replace it with a guarded jump.
+    number(mut c, mut b.o, T1, LOOKUP.to_u64() | (site | LINK_PENDING) << 32)
+    if b.o.at < site + 3 { put(mut c, mut b.o, 0xd503201f) }
+    number(mut c, mut b.o, T0, pc)
+    jump(mut c, mut b.o, b.common.leave)
+}
+
+/// Once patched, a miss uses the shared lookup without writing back
+/// to a page of saved code. Only a validated mapping can take the jump.
+fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there: u64, second: u64) -> u64 {
+    let o = Out { at: site }
+    if p[RETIRED_AT + index] == 0 {
+        load(mut c, mut o, T1, (LINKS + index / 64) * 8)
+        put(mut c, mut o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | 2 << 5 | T1)
+        jump(mut c, mut o, there)
+    }
+    number(mut c, mut o, T0, pc)
+    jump(mut c, mut o, second)
+    o.at
+}
+
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
         if known_block(mut c, mut p, mut b, to) { return ENDED }
-        constant(mut c, mut p, mut b, T0, to)
-        go_known(mut c, mut p, mut b, to)
+        pending_branch(mut c, mut b, to)
         return ENDED
     }
     let there = start_of(p, b, to)
