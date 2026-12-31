@@ -13,11 +13,9 @@ priv fn Tools.build_network(t: Tools) needs { Machine } fails { Failure } { t.bu
 
 /// Compiles a package to a library whose runtime has names of its own, so that several fit into one program.
 priv fn Tools.build_library(t: Tools, name: str, dir: str, package: str) needs { Machine } fails { Failure } {
-    let build = t.blood([
+    run(t.blood([
         "build", package.clone(), "--release", "--symbols", "--emit", "staticlib", "--rt-prefix", name.clone(), "-o", t.library(name)
-    ]).in_dir(dir)
-    if name == "kernel" { build = build.set("BLOOD_CPU", "native") }
-    run(build)?
+    ]).in_dir(dir))?
 }
 
 /// The program, from its two libraries and the host in C. On Linux it depends on nothing and its addresses are fixed, so that

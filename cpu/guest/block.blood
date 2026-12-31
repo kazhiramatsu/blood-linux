@@ -1155,10 +1155,20 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         put(mut c, mut b.o, 0xb7f80000 | LEFT)
         part(mut p, mut b, SPENT, first, 0, 0, 0)
         let how = ON
+        let merged = false
         while how == ON {
             b.at = b.o.at
             let w = read(m, page, mut p, b, b.pc)
+            let pc = b.pc
             how = step(m, page, mut c, mut p, mut b, w)
+            // Continue forward through an unconditional B or BL with no
+            // other entry. Keep the distance to the first word in a byte.
+            if how == FOLLOW && w >> 26 & 31 == 5 && b.pc > pc && b.done < MOST_IN_BLOCK &&
+                b.pc - first <= (256 - MOST_IN_BLOCK).to_u64() * 4 {
+                merged = true
+                how = ON
+                continue
+            }
             if how == ON {
                 if b.pc < b.run_last { b.run_moved += effect(w, b.host, b.run_base).by }
                 b.done += 1
@@ -1173,7 +1183,17 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         c[begin] = c[begin] | b.done << 10
         for i in b.first_part..b.parts {
             let at = PARTS_AT + i * PART_WORDS + PART_DONE
-            p[at] = p[at] << 8 | b.done - p[at]
+            let done = p[at]
+            let distance = done
+            if merged {
+                let why = p[at - PART_DONE + PART_WHY]
+                if why == MISS_READ || why == MISS_WRITE {
+                    // take_care locates the old entry by PC distance. A
+                    // fault refunds only instructions that did not run.
+                    distance = (p[at - PART_DONE + PART_LOW] - first.to_u32()) / 4
+                }
+            }
+            p[at] = distance << 8 | b.done - done
         }
         blocks += 1
         if how != FOLLOW { break }

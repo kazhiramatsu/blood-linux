@@ -1119,6 +1119,48 @@ static int indirect_targets(void) {
     return bad;
 }
 
+// Follow B and BL to a pair of loads. Retranslating this run needs
+// the original entry PC even though two forward branches skipped code.
+static int forward_loads(void) {
+    const u64 pc = GUEST + 0x57000, mem = CODE + 0x57000, va = GUEST + 0x5a000;
+    u32 *code = (u32 *)(m + mem);
+    code[0] = 0x14000040;   // b +256
+    code[64] = 0x94000080;  // bl +512
+    code[192] = 0xf9400020; // ldr x0,[x1]
+    code[193] = 0xf9400422; // ldr x2,[x1,#8]
+    code[194] = 0xd4000001;
+    map_page(pc, mem, 0x5b);
+    map_page(va, DATA, 0xd7);
+    map_page(va + 4096, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    *q(DATA + 4088) = 123;
+    *q(DATA + 8192) = 456;
+    int bad = 0;
+    for (int i = 0; i < 4; i++) {
+        regs_t r = {.pc = pc, .sp = STACK};
+        r.x[1] = va + 4088;
+        u32 event = guest_run(&r, 8);
+        if (i < 2) {
+            if (event != 2 || r.pc != pc + 193 * 4 || *q(CPU + 24) != 5 ||
+                *q(CPU + 48) != va + 4096 || r.x[0] != 123 || r.x[2] != 0) bad++;
+            if (i == 1) {
+                map_page(va + 4096, DATA + 8192, 0xd7);
+                wasm2blood_guest_flush(va + 4096, va + 8192);
+                event = guest_run(&r, 5);
+            }
+        }
+        if (r.x[30] != pc + 65 * 4) bad++;
+        if (i && (event != 1 || r.pc != pc + 194 * 4 || *q(CPU + 24) != 3 ||
+            r.x[0] != 123 || r.x[2] != 456)) bad++;
+    }
+    map_page(pc, 0, 0);
+    map_page(va, 0, 0);
+    map_page(va + 4096, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    printf("forward branches: %d errors in pc, link, loads or instruction counts\n", bad);
+    return bad;
+}
+
 // A 256-byte run with a negative low address, an updated base,
 // and a pair covering the last eight bytes of the run.
 static int displaced_run(void) {
@@ -1514,7 +1556,7 @@ int wasm2blood_test_all(void) {
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches() + pc_access();
     if (!only || *only == 'c') bad += high_calls() + full_jump_table();
-    if (!only || *only == 'c') bad += indirect_targets() + displaced_run();
+    if (!only || *only == 'c') bad += indirect_targets() + displaced_run() + forward_loads();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
     if (!only || *only == 's') bad += sequences(pages);
