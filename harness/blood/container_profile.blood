@@ -166,7 +166,7 @@ priv fn profile_direct(revs: [Revision], dir: str, suite: str) needs { Machine, 
     if suite == "imports" { return profile_imports(revs, dir, 51)? }
     if suite != "sessions" && suite != "builds" { profile_imports(revs, dir, 13)? }
     let trials: Vec<(str, u64)> = if suite == "sessions" { [("exec", 41u64)] }
-        else if suite == "builds" { [("build", 23u64)] }
+        else if suite == "builds" { [("build", 51u64)] }
         else { [("start", 21u64), ("exec", 5u64), ("build", 9u64)] }
     for (op, count) in trials {
         let samples = [ImageTimes {}, ImageTimes {}]
@@ -274,7 +274,7 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
         // In the longer series, exec must find one running machine among
         // the records left by more than a hundred auto-removed containers.
         let trials = if suite == "scale" { [("start", 101u64), ("exec", 81u64), ("build", 9u64)] }
-            else { [("exec", 51u64), ("start", 21u64), ("build", 9u64)] }
+            else { [("exec", 51u64), ("start", 21u64), ("build", 61u64)] }
         for (op, count) in trials {
             let samples = [ImageTimes {}, ImageTimes {}]
             let id = ""
