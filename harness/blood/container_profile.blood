@@ -580,39 +580,12 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool, memory
     }
     say("container: best of $required rounds per VM. Instructions include startup and every round.")
     for (name, body) in WORK {
-        for mode in ["regular", "small"] {
-            let path = "$dir/$name-$mode"
-            let machine = t.fresh_machine().set("LINUX_CODE", "$dir/after").set("LINUX_RESIDENCY", path)
-            if mode == "small" { machine = machine.set("LINUX_SMALL", "1") }
-            let u = measure(machine, "\n${workload_script(body, 3)}$POWER_OFF")?
-            let pages = read_bytes(path)?
-            if pages.len() != 65536 { fail bad("bad residency buffer") }
-            let full = 0u64
-            let total = 0u64
-            let line = ""
-            for area in 0..128 {
-                let count = 0u64
-                for i in 0..512 { count += (pages[area * 512 + i] & 1).to_u64() }
-                if count == 512 { full += 1 } else if count != 0 { line.push(" ${area * 2}MiB=$count") }
-                if mode == "small" && count != 0 && count < 512 {
-                    let histogram = ""
-                    for block in 0..32 {
-                        let here = 0u64
-                        for j in 0..16 { here += (pages[area * 512 + block * 16 + j] & 1).to_u64() }
-                        histogram.push(" $here")
-                    }
-                    say("container: $name ${area * 2} MiB $histogram")
-                }
-                total += count
-            }
-            say("container: $name $mode peak ${fixed(u.peak_mb, 3)} MB, $total resident, $full full groups, sparse$line")
-        }
         let samples = [ImageTimes {}, ImageTimes {}]
         let peaks: [Vec<f64>; 3] = [[], [], []]
         let expected = ""
         let script = "\nfor r in $runs; do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $(cksum < /tmp/out)\"; done\n$POWER_OFF"
         if memory { script = "\n${workload_script(body, required)}$POWER_OFF" }
-        let trials = if memory { 15u64 } else { 1 }
+        let trials = if memory { 15u64 } else { 7 }
         for i in 0..trials {
             for k in 0..machines.len() {
                 let j = (i + k) % machines.len()

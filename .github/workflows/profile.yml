@@ -111,10 +111,13 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: workloads
+          SUITE: boots jit
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          result=0
+          for SUITE in boots jit; do
+            echo "container: suite $SUITE"
+            result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-          exit "$result"
+            if [ "$result" -ne 0 ]; then exit "$result"; fi
+          done

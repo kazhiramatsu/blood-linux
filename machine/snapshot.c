@@ -480,18 +480,6 @@ void __real_free(void *p);
 void *__real__dl_early_allocate(size_t size);
 static void *memory;
 static int memory_is_next;
-// Collect residency bits after shutdown. No bytes from guest memory leave the process.
-static void residency(void) {
-    const char *path = getenv("LINUX_RESIDENCY");
-    if (!memory || !path || sysconf(_SC_PAGESIZE) != 4096) return;
-    unsigned char pages[65536];
-    if (mincore(memory, 256UL << 20, pages)) return;
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    ssize_t written = write(fd, pages, sizeof pages);
-    if (written != sizeof pages) unlink(path);
-    close(fd);
-}
 void *__wrap_calloc(size_t count, size_t size) {
     if (!memory_is_next || count * size < 64 << 20) return __real_calloc(count, size);
     memory_is_next = 0;
@@ -503,7 +491,15 @@ void *__wrap_calloc(size_t count, size_t size) {
     memory = (void *)(((uintptr_t)p + large - 1) & -(uintptr_t)large);
     // A machine that boots writes to thousands of pages. With large ones it takes a tenth more memory, and a sixth less time.
     const char *small = getenv("LINUX_SMALL");
-    if (!small || !*small) madvise(memory, count * size, MADV_HUGEPAGE);
+    if (!small || !*small) {
+        // Boot writes a small contiguous part of this region. Populate the
+        // first 384 KiB together and let later allocations fault as needed.
+        madvise(memory, 8 * large, MADV_HUGEPAGE);
+        madvise((uint8_t *)memory + 9 * large, count * size - 9 * large, MADV_HUGEPAGE);
+#if defined(MADV_POPULATE_WRITE)
+        madvise((uint8_t *)memory + 8 * large, 384u << 10, MADV_POPULATE_WRITE);
+#endif
+    }
     return memory;
 }
 void __wrap_free(void *p) {
@@ -600,7 +596,6 @@ void wasm2blood_restore(void) {
     const char *path = getenv("LINUX_SNAPSHOT");
 #if defined(__linux__)
     memory_is_next = !path;
-    if (!path && getenv("LINUX_RESIDENCY")) atexit(residency);
 #endif
     wasm2blood_disks(path || getenv("LINUX_SAVE"));
     if (!path) { take_code(); return; }
