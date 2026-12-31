@@ -249,17 +249,66 @@ pub fn BuildTree.copy_to(mut cache: BuildTree, dest: Image, spec: CopySpec, src:
 pub fn BuildTree.files(mut cache: BuildTree, image: Image) -> Tree fails { Error } {
     if cache.checked(image)? { return image.extend(cache.base.clone())? }
     let tree = image.files()?
+    if cache.retain(image, tree.bytes)? { cache.base = tree.clone() }
+    tree
+}
+
+priv fn BuildTree.retain(mut cache: BuildTree, image: Image, size: u64) -> bool fails { Error } {
     // Keep retained layer data bounded even for long multi-stage builds.
-    if !image.layers.is_empty() && tree.bytes <= CACHE_BYTES {
+    if !image.layers.is_empty() && size <= CACHE_BYTES {
         let ids: Vec<str> = []
         for layer in image.layers {
             layer.info.check(layer.bytes)?
             ids.push(layer.info.id.clone())
         }
-        cache.base = tree.clone()
         cache.blobs = move ids
-        cache.verified = if tree.bytes + image.size() <= CACHE_BYTES { image.layers.clone() } else { [] }
+        cache.verified = if size + image.size() <= CACHE_BYTES { image.layers.clone() } else { [] }
         cache.diffs = image.diffs.clone()
+        return true
     }
-    tree
+    false
+}
+
+/// The base and the working index refer to the same immutable layers.
+/// Keep only one copy until the command and the comparison finish.
+pub struct RunTree {
+    priv files: Tree
+    priv cache: BuildTree
+    priv shared: bool
+}
+
+pub fn RunTree.root(run: RunTree) -> view Tree { run.files }
+
+pub fn BuildTree.run(move cache: BuildTree, image: Image, dir: str) -> RunTree fails { Error } {
+    let shared = cache.checked(image)?
+    let files = if shared {
+        let blobs = std.mem.replace(mut cache.base.layers, [])
+        let tree = cache.base.clone()
+        tree.layers = move blobs
+        image.extend(move tree)?
+    } else {
+        let tree = image.files()?
+        shared = cache.retain(image, tree.bytes)?
+        if shared {
+            let blobs = std.mem.replace(mut tree.layers, [])
+            cache.base = tree.clone()
+            tree.layers = move blobs
+        }
+        tree
+    }
+    files.prepare(dir)?
+    RunTree { files: move files, cache: move cache, shared }
+}
+
+pub fn RunTree.finish(move run: RunTree, mut saved: BuildTree, move snapshot: Vec<u8>) -> Vec<u8> fails { Error } {
+    let RunTree { files, cache, shared } = move run
+    let changes = files.changes(move snapshot)?
+    if shared {
+        while files.layers.len() > cache.diffs.len() {
+            let _ = files.layers.pop() catch { _ => fail invalid("incomplete build tree") }
+        }
+        cache.base.layers = move files.layers
+    }
+    saved = move cache
+    changes
 }
