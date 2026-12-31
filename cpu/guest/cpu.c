@@ -32,7 +32,6 @@ enum { GUARDS_AT = 303104, STARTS_AT = 327680 }; // Of the tables, as in block.b
 void wasm2blood_cpu_slots(uint64_t *s, size_t sn, uint64_t count);
 void wasm2blood_cpu_empty(uint64_t *s, size_t sn);
 void wasm2blood_cpu_begin(uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn);
-uint32_t wasm2blood_cpu_plain(uint8_t *m, size_t mn, uint64_t *cache, size_t size, uint64_t cpu, uint64_t regs);
 uint32_t wasm2blood_cpu_run(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn, uint8_t *k, size_t kn, uint64_t cpu, uint64_t regs);
 uint32_t wasm2blood_kw_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs);
 
@@ -66,7 +65,7 @@ static void *map_at(uint64_t place, size_t by, size_t size, int prot) {
 // the last page starts and the copies of the pages. Each is one mapping. The file has to be
 // from this build, which whoever names it sees to: then the code that all blocks share is what this one would make.
 enum { PART = 16384, SLOT_COUNT = 4000 }; // SLOT_COUNT as in emit.blood.
-#define TRANSLATED "translated 21"
+#define TRANSLATED "translated 22"
 typedef struct {
     char magic[16];
     uint64_t host, next_word, next_page, round, next_slot, slots, common, walks, finds;
@@ -284,7 +283,7 @@ void wasm2blood_guest_begin(uint8_t *m) {
     }
     ready = -1;
 #if defined(__aarch64__) || defined(__x86_64__)
-    if (wanted && *wanted == '0') { ready = -2; return; }
+    if (wanted && *wanted == '0') return;
     if (!features()) return;
     void *at[4];
     uint64_t size[4];
@@ -421,11 +420,6 @@ static uint64_t digest(const uint8_t *r) {
 }
 
 static uint32_t run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
-    if (ready == -2) {
-        globals = g;
-        static uint64_t cache[8192];
-        return wasm2blood_cpu_plain(m, mn, cache, 8192, cpu, regs);
-    }
     if (ready < 0) return wasm2blood_kw_run(m, mn, g, cpu, regs);
     globals = g; memory = m; memory_size = mn;
     return wasm2blood_cpu_run(m, mn, state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS, copies, PAGES * 4096ul, cpu, regs);

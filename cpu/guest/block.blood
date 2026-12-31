@@ -77,6 +77,8 @@ struct Block {
     known: u64 = 0
     known_register: u32 = 0
     known_until: u64 = 0
+    /// End of the last store from rax and the guest register it updated.
+    kept_t0: u64 = 0
 }
 
 const ON: u32 = 0
