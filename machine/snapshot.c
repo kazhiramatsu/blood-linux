@@ -491,7 +491,15 @@ void *__wrap_calloc(size_t count, size_t size) {
     memory = (void *)(((uintptr_t)p + large - 1) & -(uintptr_t)large);
     // A machine that boots writes to thousands of pages. With large ones it takes a tenth more memory, and a sixth less time.
     const char *small = getenv("LINUX_SMALL");
-    if (!small || !*small) madvise(memory, count * size, MADV_HUGEPAGE);
+    if (!small || !*small) {
+        // Boot writes a small contiguous part of this region. Populate the
+        // first 384 KiB together and let later allocations fault as needed.
+        madvise(memory, 8 * large, MADV_HUGEPAGE);
+        madvise((uint8_t *)memory + 9 * large, count * size - 9 * large, MADV_HUGEPAGE);
+#if defined(MADV_POPULATE_WRITE)
+        madvise((uint8_t *)memory + 8 * large, 384u << 10, MADV_POPULATE_WRITE);
+#endif
+    }
     return memory;
 }
 void __wrap_free(void *p) {

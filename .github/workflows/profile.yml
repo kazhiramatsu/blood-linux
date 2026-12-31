@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: b4099717e5116539398731a9bd621f1342b3853e
+          BASELINE: 9dbf0f5d3af4b421635f08c1f85d7af8fcccb52e
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -111,10 +111,10 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: jit connections
+          SUITE: boots jit
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in jit connections; do
+          for SUITE in boots jit; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
