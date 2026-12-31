@@ -40,13 +40,18 @@ jobs:
           awk '
             /priv fn x88\(/ { inspect=1; start=NR }
             inspect && /return / { returns++ }
-            inspect && /\.shared\[/ { loads++ }
+            inspect && /ram_of\(/ { loads++ }
+            inspect && /\.wait[36]/ { waits++ }
+            inspect && /\.notify/ { notes++ }
+            inspect && /\.pages/ { pages++ }
+            inspect && /passive/ { pass++ }
+            inspect && /loop|while / { loops++ }
             inspect && /assert false/ { traps++ }
             inspect && /mut g,/ { calls++ }
             inspect && /_in\(/ { accesses++ }
             inspect && /if / { branches++ }
             inspect && /let m = own/ { owns++ }
-            inspect && /^}/ { printf "smp: inspect body, start=%d length=%d returns=%d shared=%d traps=%d calls=%d accesses=%d branches=%d views=%d\n",start,NR-start,returns,loads,traps,calls,accesses,branches,owns; exit }
+            inspect && /^}/ { printf "smp: inspect body, start=%d length=%d returns=%d shared=%d traps=%d calls=%d accesses=%d branches=%d views=%d waits=%d notify=%d pages=%d data=%d loops=%d\n",start,NR-start,returns,loads,traps,calls,accesses,branches,owns,waits,notes,pages,pass,loops; exit }
           ' target/smp/kernel/code_0.blood
           free -mh
           avail=$(df -BG "$RUNNER_TEMP" | awk 'NR==2{print $4+0}')
