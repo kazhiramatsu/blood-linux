@@ -67,9 +67,7 @@ const TLB_ENTRIES: u64 = 4096
 /// another page needs it. So two pages in use never drive each other out.
 const TLB_SECOND: u64 = 2048
 /// Pairs: an address of the guest, and the code of the host for it. Each address has two places, next to each other.
-/// ARM inserts the bucket offset into bits 3..15 of this 64 KiB boundary.
-/// The word just past the table stays unused for an unaligned last PC.
-const JUMPS: u32 = 196608
+const JUMPS: u32 = 163840
 const JUMP_BITS: u32 = 11
 const JUMP_ENTRIES: u64 = 1 << JUMP_BITS.to_u64()
 /// How often each slot was wrong. At the limit the access is translated so that it does without.
@@ -263,9 +261,9 @@ fn common(mut c: [u32]) -> Common {
     store(mut c, mut o, T0, LIVE)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
     made.walk_read = o.at
-    made.find_read = walk_tables(mut c, mut o, false)
+    made.find_read = walk_tables(mut c, mut o, false, made.leave)
     made.walk_write = o.at
-    made.find_write = walk_tables(mut c, mut o, true)
+    made.find_write = walk_tables(mut c, mut o, true, made.leave)
     made.end = o.at
     made
 }
@@ -349,7 +347,7 @@ priv fn find_code(mut c: [u32], mut o: Out) {
 /// T0 to T2 are lost. The flags stay as they are.
 /// Returns where to go instead if the access has a slot, whose offset in the state is in T1. The page may only be another
 /// one than the last time.
-fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
+fn walk_tables(mut c: [u32], mut o: Out, writes: bool, out: u64) -> u64 {
     let a: u32 = 9
     let b: u32 = 10
     let outs: [u64; 16] = [0; 16]
@@ -459,7 +457,10 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     load(mut c, mut o, T0, FAILED)
     load(mut c, mut o, T2, RESUME)
     put(mut c, mut o, 0xa9400000 | SPILLED / 8 << 15 | b << 10 | ST << 5 | a)
-    put(mut c, mut o, 0xd61f0000 | T0 << 5)
+    // T0 points to the two words after the branch to the walker.
+    // Restore the guest PC and reason without entering a per-site stub.
+    put(mut c, mut o, 0xa9400000 | T1 << 10 | T0 << 5 | T0)
+    jump(mut c, mut o, out)
     find_pair(mut c, mut o, writes, inside, failed)
 }
 

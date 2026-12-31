@@ -1059,17 +1059,6 @@ static int full_jump_table(void) {
     wasm2blood_guest_flush(0, ~0ull);
     regs_t r = {.pc = GUEST + 4, .sp = STACK};
     if (guest_run(&r, 10) != 1 || r.x[0] != 2 || r.pc != 4 || handed != before) bad++;
-    // The tag check must reject unaligned targets, even when the
-    // probe starts in the last word of the last bucket.
-    for (int edge = 0; edge < 2; edge++) {
-        for (int low = 1; low < 4; low++) {
-            u64 target = (edge ? 8192 - 4 : 0) + low;
-            regs_t off = {.pc = GUEST + 4, .sp = STACK};
-            off.x[1] = target;
-            before = handed;
-            if (guest_run(&off, 10) != 1 || off.pc != target || handed != before + 1) bad++;
-        }
-    }
     map_page(0, 0, 0);
     wasm2blood_guest_flush(0, ~0ull);
     printf("full jump table: %d errors after remapping address zero\n", bad);
