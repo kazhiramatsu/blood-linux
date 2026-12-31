@@ -5,7 +5,7 @@ namespace harness
 pub struct Failure { message: str }
 
 /// Host resources used to build and run the machine.
-pub layer Machine = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Threads.Live, Kernel }
+pub layer Machine = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Threads.Live, std.tasks.PoolTasks, Kernel }
 
 fn bad(message: str) -> Failure { Failure { message: message.clone() } }
 

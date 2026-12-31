@@ -34,7 +34,7 @@ priv fn Tools.link(t: Tools) needs { Machine } fails { Failure } {
         for file in ["crt1.o", "crti.o", "crtn.o"] { arguments.push(output(program("clang", ["-print-file-name=$file"]))?.trim().clone()) }
         t.write_order()?
         for a in [
-            "-ffunction-sections", "-fdata-sections", "-Wl,--no-warn-symbol-ordering", "-Wl,--build-id=sha1", "-Wl,--gc-sections"
+            "-ffunction-sections", "-fdata-sections", "-Wl,--no-warn-symbol-ordering", "-Wl,--build-id=sha1"
             "-Wl,--wrap=calloc,--wrap=free,--wrap=_dl_early_allocate,--wrap=_dl_get_origin,--wrap=_dl_init_paths"
             "-Wl,--symbol-ordering-file=${t.build("order.txt")}"
         ] { arguments.push(a.clone()) }
