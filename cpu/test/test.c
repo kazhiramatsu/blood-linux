@@ -1004,6 +1004,8 @@ static int fixed_branches(void) {
     map_page(page, 0, 0);
     const u64 cold = page + 16384;
     code[600] = 0x14000000 | (u32)((cold + 512 - GUEST) / 4 - 600);
+    code[601] = 0x34000001 | (u32)((cold + 512 - GUEST) / 4 - 601) << 5; // cbz w1,cold
+    code[602] = 0xd4000001;
     for (int i = 0; i < 5; i++) {
         u64 at = i & 1 ? original : other;
         u32 *body = (u32 *)(m + at + 512);
@@ -1013,13 +1015,18 @@ static int fixed_branches(void) {
         if (i == 0 || i == 3) wasm2blood_guest_flush(0, ~0ull);
         else wasm2blood_guest_flush(cold, cold + 4096);
         for (int k = 0; k < 10; k++) {
-            regs_t r = {.pc = GUEST + 600 * 4, .sp = STACK};
+            regs_t r = {.pc = GUEST + (600 + (k & 1)) * 4, .sp = STACK};
             if (guest_run(&r, 10) != 1 || r.x[0] != (u64)i + 10 || r.pc != cold + 516) bad++;
         }
         map_page(cold, 0, 0);
         wasm2blood_guest_flush(cold, cold + 4096);
         regs_t r = {.pc = GUEST + 600 * 4, .sp = STACK};
         if (guest_run(&r, 10) != 2 || r.pc != cold + 512) bad++;
+        regs_t taken = {.pc = GUEST + 601 * 4, .sp = STACK};
+        if (guest_run(&taken, 10) != 2 || taken.pc != cold + 512) bad++;
+        regs_t fallthrough = {.pc = GUEST + 601 * 4, .sp = STACK};
+        fallthrough.x[1] = 1;
+        if (guest_run(&fallthrough, 10) != 1 || fallthrough.pc != GUEST + 602 * 4) bad++;
     }
     wasm2blood_guest_flush(0, ~0ull);
     if (handed != count) bad++;
@@ -1106,7 +1113,7 @@ static int rewritten(void) {
 static int long_budget(void) {
     u32 *code = (u32 *)(m + CODE);
     for (int i = 0; i < 768; i++)
-        code[i] = 0xa9400000 | 1 << 15 | 17 << 10 | 16 << 5 | 16; // ldp x16,x17,[x16,#8]
+        code[i] = 0xa9400000 | 1 << 15 | 13 << 10 | 12 << 5 | 12; // ldp x12,x13,[x12,#8]
     code[768] = 0xd4000001;
     regs_t r = {.pc = GUEST, .sp = STACK};
     u64 before = handed;
@@ -1124,8 +1131,8 @@ static int long_budget(void) {
             return 1;
         }
     }
-    // A conditional branch at the start of a long translation needs
-    // both the exit and its jump table miss handler, even on a cold page.
+    // A conditional branch at the start of a long translation must
+    // reach a cold target both before and after the first lookup.
     const u64 next = GUEST + 4096;
     code[0] = 0x34000000 | 1024 << 5; // cbz w0,next
     code[1024] = 0xd4000001;
