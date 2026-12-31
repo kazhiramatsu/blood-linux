@@ -65,7 +65,7 @@ priv fn new_pipe() -> PipeEnds needs { Kernel } fails { Failure } {
 }
 
 /// Starts a program with pipes for its input and output, or on this terminal.
-fn launch(p: Program, on_terminal: bool) -> Child needs { std.sys.Env, Kernel } fails { Failure } {
+fn launch(p: Program, on_terminal: bool, combined: bool = false) -> Child needs { std.sys.Env, Kernel } fails { Failure } {
     provide { std.mem.Arena } {
         let arguments: Vec<str> = [p.path.clone()]
         for a in p.arguments { arguments.push(a.clone()) }
@@ -101,6 +101,7 @@ fn launch(p: Program, on_terminal: bool) -> Child needs { std.sys.Env, Kernel } 
             output = new_pipe()?
             let _ = Kernel.copy(mut actions, input.read, 0)
             let _ = Kernel.copy(mut actions, output.write, 1)
+            if combined { let _ = Kernel.copy(mut actions, output.write, 2) }
             for fd in [input.read, input.write, output.read, output.write] { let _ = Kernel.drop(mut actions, fd) }
         }
         let pid = 0i32
