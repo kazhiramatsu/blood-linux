@@ -2,7 +2,7 @@
 
 This repository holds only blood-linux's own code, which is under the GPL, version 2 or later ([LICENSE](LICENSE)). It contains no part of Linux, BusyBox or unkernel, neither as source nor translated or compiled.
 
-`./harness.sh setup` and `./harness.sh build` download and make the rest on your machine, in the directories `.tools` and `target`, which Git ignores.
+`blood-linux setup` and `blood-linux build` download and make the rest on your machine, in the directories `.tools` and `target`, which Git ignores.
 
 ## What the built machine contains
 

@@ -31,13 +31,14 @@ On macOS, run `xcode-select --install` if the Command Line Tools are missing.
 
 </details>
 
-Run these commands as a regular user in a host terminal. If you already have a checkout, start at `./harness.sh setup` in the repository root.
+Run these commands as a regular user in a host terminal. If you already have a checkout, start at the `export` line in the repository root.
 
 ```sh
 git clone https://github.com/kazhiramatsu/blood-linux.git
 cd blood-linux
-./harness.sh setup
-./harness.sh run --rm alpine:3.22 /bin/echo ready
+export PATH="$PWD/bin:$PATH"
+blood-linux setup
+blood-linux run --rm alpine:3.22 /bin/echo ready
 ```
 
 The last command builds the machine on first use, runs `/bin/echo` inside Alpine and returns to your host shell. Look for this line at the end of the output.
@@ -46,40 +47,44 @@ The last command builds the machine on first use, runs `/bin/echo` inside Alpine
 ready
 ```
 
-Setup downloads the pinned tools into `.tools/`. Subsequent runs reuse the build in `target/` and images in `.images/`. The first pull of each image needs internet access.
+The `export` line makes `blood-linux` available from any directory in this terminal. In a new terminal, repeat it from the checkout or use `./blood-linux` there. For a permanent shortcut, add the checkout's absolute `bin` path to your shell's `PATH`.
+
+`blood-linux setup` downloads the pinned tools into `.tools/`. Subsequent runs reuse the build in `target/` and images in `.images/`. The first pull of each image needs internet access.
 
 > This project is experimental. Use trusted images and build contexts. See [compatibility and limits](#compatibility-and-limits) before running your own workloads.
 
 ## Examples
 
-Run these examples from the same checkout after the quick start. The built-in commands work without Docker.
+Use `blood-linux --help` to list commands, `blood-linux run --help` for run options and `blood-linux version` to check the version. The following examples work without Docker.
 
 ### Run a Linux command
 
 ```sh
-./harness.sh exec /bin/uname -m
+blood-linux exec /bin/uname -m
 ```
 
-This prints `aarch64` even on an x86-64 host. Each `./harness.sh exec` starts a fresh machine with BusyBox.
+This prints `aarch64` even on an x86-64 host. Each `blood-linux exec` starts a fresh machine with BusyBox.
 
-- For an interactive Alpine shell, run `./harness.sh run --rm -it alpine:3.22 sh` and type `exit` to leave it.
-- For a second command in a running container, use `docker exec` through the optional [Docker CLI endpoint](CONTAINERS.md#use-the-docker-cli).
+- For an interactive Alpine shell, run `blood-linux run --rm -it alpine:3.22 sh` and type `exit` to leave it.
+- For a second command in a running container, use `docker exec` through the [optional endpoint](CONTAINERS.md#use-the-docker-cli) started by `blood-linux dockerd`.
 
 ### Build and run a Dockerfile
 
+From the repository root, build the [sample Dockerfile](examples/hello/Dockerfile) and run the resulting image.
+
 ```sh
-./harness.sh build -t blood-hello:local examples/hello
-./harness.sh run --rm blood-hello:local
+blood-linux build -t blood-hello:local examples/hello
+blood-linux run --rm blood-hello:local
 ```
 
-The [sample Dockerfile](examples/hello/Dockerfile) writes a file in one build stage and copies it into the next. The container prints `hello from Linux`. See [supported instructions and image formats](CONTAINERS.md#build-and-transfer-images).
+The first stage writes a file and the second stage copies it. The container prints `hello from Linux`. See [supported instructions and image archives](CONTAINERS.md#build-and-transfer-images) for `blood-linux save` and `blood-linux load`.
 
 ### Test PostgreSQL
 
 Install the PostgreSQL client tools `psql` and `pg_isready` on the host. You do not need a local PostgreSQL server. On Ubuntu, install `postgresql-client`. On macOS with Homebrew, run `brew install libpq` and then `export PATH="$(brew --prefix libpq)/bin:$PATH"`.
 
 ```sh
-./harness.sh postgres
+blood-linux postgres
 ```
 
 The [smoke test](CONTAINERS.md#postgresql-smoke-test) starts PostgreSQL 16 Alpine, connects over TCP, writes a row, reconnects and reads back `1|blood-linux`. It shuts down the temporary database when it finishes.
@@ -101,13 +106,13 @@ This example uses a temporary image store so you can run it repeatedly without t
   trap 'rm -rf -- "$demo"' EXIT
   export BLOOD_IMAGE_STORE="$demo"
 
-  ./harness.sh volume create seed
-  ./harness.sh run --rm -v seed:/db alpine:3.22 sh -c 'echo original > /db/value'
-  ./harness.sh volume clone --verbose seed trial
-  ./harness.sh run --rm -v trial:/db alpine:3.22 sh -c 'echo changed > /db/value'
+  blood-linux volume create seed
+  blood-linux run --rm -v seed:/db alpine:3.22 sh -c 'echo original > /db/value'
+  blood-linux volume clone --verbose seed trial
+  blood-linux run --rm -v trial:/db alpine:3.22 sh -c 'echo changed > /db/value'
 
-  ./harness.sh run --rm -v seed:/db:ro alpine:3.22 cat /db/value
-  ./harness.sh run --rm -v trial:/db:ro alpine:3.22 cat /db/value
+  blood-linux run --rm -v seed:/db:ro alpine:3.22 cat /db/value
+  blood-linux run --rm -v trial:/db:ro alpine:3.22 cat /db/value
 )
 ```
 
@@ -122,7 +127,7 @@ To try two migrations in parallel, initialize PostgreSQL once, load your test da
 For an automated check, install the **Docker CLI** alongside `e2fsprogs` and the PostgreSQL client tools. The harness starts its own private blood-linux endpoint. No Docker daemon is required.
 
 ```sh
-./harness.sh volume-tests --postgres
+blood-linux volume-tests --postgres
 ```
 
 ## Performance

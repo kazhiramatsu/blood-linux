@@ -4,13 +4,13 @@ Run a Linux arm64 image inside a fresh single-CPU Linux machine. The built-in co
 
 ## Run an image
 
-Follow the [quick start](README.md#quick-start) to build the machine. Run the examples below from the same checkout.
+Follow the [quick start](README.md#quick-start) to put `blood-linux` on your `PATH` and build the machine. You can also use `./blood-linux` from the repository root. Run `blood-linux run --help` to list options.
 
 ```sh
-./harness.sh pull alpine:3.22
-./harness.sh run --rm --pull never alpine:3.22 /bin/echo ready
-./harness.sh run -w /work -e WORD=hello alpine:3.22 sh -c 'echo "$PWD $WORD"'
-printf 'one\ntwo\n' | ./harness.sh run -i alpine:3.22 cat
+blood-linux pull alpine:3.22
+blood-linux run --rm --pull never alpine:3.22 /bin/echo ready
+blood-linux run -w /work -e WORD=hello alpine:3.22 sh -c 'echo "$PWD $WORD"'
+printf 'one\ntwo\n' | blood-linux run -i alpine:3.22 cat
 ```
 
 Each run gets a private root filesystem. The program runs with the image's entrypoint, arguments, environment, working directory and user. Supply arguments after the image to replace the default command. Use `--entrypoint PATH` to override its entrypoint. Exit status, stdout and stderr travel over AF_VSOCK. The guest can run several processes at a time on its one CPU.
@@ -28,22 +28,22 @@ Each run gets a private root filesystem. The program runs with the image's entry
 | `--timeout-ms N`, `--max-output BYTES` | Bound a command or its combined output. Zero means unlimited. |
 | `--rm` | Accepted for compatibility. Direct runs always discard their machine on exit. |
 
-`./harness.sh exec PROGRAM` starts a fresh machine with the small built-in userspace. For another command on a **running** container use `docker exec` with the socket below.
+`blood-linux exec PROGRAM` starts a fresh machine with the small built-in userspace. For another command on a **running** container use `docker exec` with the socket below.
 
 ## Named volumes
 
 A named volume is a sparse ext4 disk in `$BLOOD_IMAGE_STORE/volumes-v1`. The default store is `.images` under the checkout. Set the same absolute `BLOOD_IMAGE_STORE` for commands and the optional Engine to share volumes. Keep it private. Only the guest mounts the disk. The host needs no loop device, privileged mount or Docker service.
 
-Install `e2fsprogs` to create disks. On macOS, `brew install e2fsprogs` works with the standard Homebrew prefixes. If you have an older machine binary, rebuild with `./harness.sh build` so it can inherit volume descriptors. Pick unused names for the examples below.
+Install `e2fsprogs` to create disks. On macOS, `brew install e2fsprogs` works with the standard Homebrew prefixes. If you have an older machine binary, rebuild with `blood-linux build` so it can inherit volume descriptors. Pick unused names for the examples below.
 
 ```sh
-./harness.sh volume create --size 512m seed
-./harness.sh volume ls
-./harness.sh volume inspect seed
-./harness.sh run -v seed:/work alpine:3.22 sh -c 'echo saved > /work/value'
-./harness.sh volume clone seed branch
-./harness.sh run --mount type=volume,src=branch,dst=/db alpine:3.22 cat /db/value
-./harness.sh volume rm branch seed
+blood-linux volume create --size 512m seed
+blood-linux volume ls
+blood-linux volume inspect seed
+blood-linux run -v seed:/work alpine:3.22 sh -c 'echo saved > /work/value'
+blood-linux volume clone seed branch
+blood-linux run --mount type=volume,src=branch,dst=/db alpine:3.22 cat /db/value
+blood-linux volume rm branch seed
 ```
 
 - Names start with an ASCII letter or digit and can also contain `.`, `_` and `-`. The limit is 255 characters. Mounting a name that does not yet exist creates a 256 MiB disk. Creating an existing name leaves it intact. An explicit size must agree with the existing capacity. Use bytes, `m` for MiB or `g` for GiB, in whole MiB of at least 32 MiB. Allow space for ext4 metadata and the journal.
@@ -56,15 +56,17 @@ Install `e2fsprogs` to create disks. On macOS, `brew install e2fsprogs` works wi
 
 ## Build and transfer images
 
+Run this example from the repository root. Build contexts, Dockerfile paths and archive paths are relative to the directory where you invoke `blood-linux`.
+
 ```sh
-./harness.sh docker build --build-arg MESSAGE=welcome -t demo:v1 examples/hello
-./harness.sh run demo:v1
-./harness.sh tag demo:v1 demo:latest
-./harness.sh images
-./harness.sh inspect demo:v1
-./harness.sh save -o /tmp/demo.tar demo:v1
-./harness.sh load -i /tmp/demo.tar
-./harness.sh rmi demo:latest
+blood-linux build --build-arg MESSAGE=welcome -t demo:v1 examples/hello
+blood-linux run demo:v1
+blood-linux tag demo:v1 demo:latest
+blood-linux images
+blood-linux inspect demo:v1
+blood-linux save -o /tmp/demo.tar demo:v1
+blood-linux load -i /tmp/demo.tar
+blood-linux rmi demo:latest
 ```
 
 The [example](examples/hello/Dockerfile) runs a command in a build stage, then copies its output into a second stage. The command above prints `welcome from Linux`. Pass `--build-arg BASE=...` to select a different local Alpine reference. Each RUN executes inside a guest. The builder computes added, changed and deleted files before publishing the result. Stages within a build can share a verified base tree. A new build executes its RUN steps again.
@@ -92,10 +94,10 @@ Keep the build directory private. The translations are executable and belong to 
 Build the machine first. Keep the endpoint in a private directory and use a trusted client.
 
 ```sh
-./harness.sh dockerd -H "unix://$PWD/.images/docker.sock"
+blood-linux dockerd -H "unix://$PWD/.images/docker.sock"
 ```
 
-In another terminal in the same checkout, use a subshell to leave the normal Docker context unchanged.
+In another terminal in the same checkout, use a subshell to leave the normal Docker context unchanged. If you use `blood-linux` there too, add the checkout's `bin` directory to `PATH` in that terminal.
 
 ```sh
 (
@@ -112,13 +114,13 @@ In another terminal in the same checkout, use a subshell to leave the normal Doc
 )
 ```
 
-The endpoint supports basic image operations and container create, start, attach, list, inspect, rename, exec, logs, wait, stop, kill and removal. The Docker CLI can create, list, inspect and remove local volumes. Use `docker volume create -o size=512m NAME` to choose the size. Cloning is a built-in `./harness.sh volume clone` command. A running container keeps its files between commands. Container records and logs live only for the lifetime of this server. Create a new container after exit.
+The endpoint supports basic image operations and container create, start, attach, list, inspect, rename, exec, logs, wait, stop, kill and removal. The Docker CLI can create, list, inspect and remove local volumes. Use `docker volume create -o size=512m NAME` to choose the size. Cloning is a built-in `blood-linux volume clone` command. A running container keeps its files between commands. Container records and logs live only for the lifetime of this server. Create a new container after exit.
 
 This is an experimental subset. Use trusted images and contexts. The socket has owner-only permissions. There is no remote API, BuildKit service, remote volume driver, bind mount support, registry login, push, privileged mode, automatic restart or full Compose support. API options outside the tested subset may be rejected or ignored. The VM and image loader have not been audited as a security boundary.
 
 ## Clone a PostgreSQL database
 
-GitHub Actions runs `./harness.sh volume-tests --postgres` on all three hosts and adds `--repeat 5` on Linux. It uses the official PostgreSQL 16 Alpine image, inserts a row, removes the container and reattaches the same disk to a new container. It verifies the row and PostgreSQL system identifier, starts two clones on separate loopback ports, updates both concurrently running databases and checks the original through a daemonless run. The suite also checks the three filesystems offline with `e2fsck -fn`. The optional `--repeat N` adds [paired trials](CONTAINER-PERFORMANCE.md#initialized-postgresql-volumes) of empty and cloned disks after the correctness checks.
+GitHub Actions runs `blood-linux volume-tests --postgres` on all three hosts and adds `--repeat 5` on Linux. It uses the official PostgreSQL 16 Alpine image, inserts a row, removes the container and reattaches the same disk to a new container. It verifies the row and PostgreSQL system identifier, starts two clones on separate loopback ports, updates both concurrently running databases and checks the original through a daemonless run. The suite also checks the three filesystems offline with `e2fsck -fn`. The optional `--repeat N` adds [paired trials](CONTAINER-PERFORMANCE.md#initialized-postgresql-volumes) of empty and cloned disks after the correctness checks.
 
 To try it by hand, start the private [Engine](#use-the-docker-cli) in a separate terminal. In the same checkout, use new volume names and a temporary password. The following commands use the same store for both interfaces.
 
@@ -126,7 +128,7 @@ To try it by hand, start the private [Engine](#use-the-docker-cli) in a separate
 unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_API_VERSION
 export DOCKER_HOST="unix://$PWD/.images/docker.sock"
 export POSTGRES_PASSWORD="$(openssl rand -hex 20)"
-./harness.sh pull postgres:16-alpine
+blood-linux pull postgres:16-alpine
 docker volume create pg-base
 docker run -d --name seed --pull never -m 1g -e POSTGRES_PASSWORD \
   -v pg-base:/var/lib/postgresql/data postgres:16-alpine
@@ -140,8 +142,8 @@ docker exec seed psql -U postgres -c "CREATE TABLE sample AS SELECT 'base' AS va
 docker kill -s INT seed
 docker wait seed
 docker rm -v seed
-./harness.sh volume clone pg-base test-a
-./harness.sh volume clone pg-base test-b
+blood-linux volume clone pg-base test-a
+blood-linux volume clone pg-base test-b
 docker run -d --name a --pull never -m 1g -e POSTGRES_PASSWORD \
   -v test-a:/var/lib/postgresql/data postgres:16-alpine
 docker run -d --name b --pull never -m 1g -e POSTGRES_PASSWORD \
@@ -156,13 +158,13 @@ docker exec b psql -U postgres -Atc "SELECT value FROM sample"
 docker kill -s INT a b
 docker wait a b
 docker rm a b
-./harness.sh volume rm test-a test-b pg-base
+blood-linux volume rm test-a test-b pg-base
 unset POSTGRES_PASSWORD
 ```
 
 ## PostgreSQL smoke test
 
-The GitHub Actions harness runs `./harness.sh postgres` against the pinned arm64 variant of the official PostgreSQL 16 Alpine image. It uses the image's entrypoint, an empty data directory, a 1 GiB machine, a 64 MiB shared memory mount, 8 MiB of shared buffers and at most ten database connections. A temporary password exists only for the test.
+The GitHub Actions harness runs `blood-linux postgres` against the pinned arm64 variant of the official PostgreSQL 16 Alpine image. It uses the image's entrypoint, an empty data directory, a 1 GiB machine, a 64 MiB shared memory mount, 8 MiB of shared buffers and at most ten database connections. A temporary password exists only for the test.
 
 1. Wait for a TCP listener on a loopback port and query the actual database, user, version and guest port with host `psql`.
 2. Verify five more independent psql clients with fresh TCP connections and password authentication.

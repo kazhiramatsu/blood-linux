@@ -2,13 +2,13 @@
 
 [Quick start](README.md#quick-start) · [Containers](CONTAINERS.md) · [Development](DEVELOPMENT.md)
 
-The console, `./harness.sh exec` and each container start the same kind of machine. Each machine has its own Linux kernel, one guest CPU and private memory. The console boots into BusyBox. A container adds an arm64 image and runs its entrypoint.
+The console, `blood-linux exec` and each container start the same kind of machine. Each machine has its own Linux kernel, one guest CPU and private memory. The console boots into BusyBox. A container adds an arm64 image and runs its entrypoint.
 
 ## Open the console
 
-Run `./harness.sh setup` once. Then use `./harness.sh run` with no arguments to build the machine and open its console. At the **guest** prompt, try `uname -m`. To shut down the guest and return to the host, enter `poweroff -f` at that prompt. The guest also accepts `echo o > /proc/sysrq-trigger` for shutdown without starting another program.
+Follow the [quick start](README.md#quick-start) to put `blood-linux` on your `PATH` and run `blood-linux setup` once. Then use `blood-linux run` with no arguments to build the machine and open its console. At the **guest** prompt, try `uname -m`. To shut down the guest and return to the host, enter `poweroff -f` at that prompt. The guest also accepts `echo o > /proc/sysrq-trigger` for shutdown without starting another program.
 
-Use `./harness.sh build` with no arguments to build without opening a console. The executable is `target/machine/blood-linux`. The harness supplies the path to the boot archive and a cache for translated code. When calling the executable directly, supply the archive with `LINUX_INITRD`.
+Use `blood-linux build` with no arguments to build without opening a console. The CLI in `bin/` starts a separate executable, `target/machine/blood-linux`, and supplies the path to the boot archive and a cache for translated code. Keep `bin/` on your `PATH` so `blood-linux` accepts CLI commands. When calling the executable directly, supply the archive with `LINUX_INITRD`.
 
 ## Machine settings
 

@@ -2,25 +2,27 @@
 
 [Quick start](README.md#quick-start) · [Machine guide](MACHINE.md) · [Containers](CONTAINERS.md) · [Performance experiments](CONTAINER-PERFORMANCE.md)
 
-Run commands from the repository root. [harness.sh](harness.sh) downloads the pinned Blood compiler, builds the [harness](harness/blood/) and runs it. Use `./harness.sh setup` to fetch the pinned versions of wasm2blood and unkernel.
+Follow the [quick start](README.md#quick-start) to put `blood-linux` on your `PATH` and download the pinned tools. Run `blood-linux help harness` to list the development commands.
+
+The commands `blood-linux`, `./blood-linux` and the original `./harness.sh` use the same [launcher](harness.sh). It downloads the pinned Blood compiler, builds the [harness](harness/blood/) and runs it. CI and older scripts can keep using `./harness.sh`.
 
 ## Harness commands
 
-For a quick local check, build the guest translator with `./harness.sh translator` or run the [CPU tests](#cpu-tests). Use [GitHub Actions](.github/workflows/ci.yml) for kernel builds, repeated boots, integration tests and measurements. Keep generated kernels, BusyBox, initramfs files, snapshots and translated code out of commits, logs and CI artifacts. See [THIRD-PARTY.md](THIRD-PARTY.md).
+For a quick local check, build the guest translator with `blood-linux translator` or run the [CPU tests](#cpu-tests). Use [GitHub Actions](.github/workflows/ci.yml) for kernel builds, repeated boots, integration tests and measurements. Keep generated kernels, BusyBox, initramfs files, snapshots and translated code out of commits, logs and CI artifacts. See [THIRD-PARTY.md](THIRD-PARTY.md).
 
 ### Correctness
 
 | Command | What it checks |
 |---|---|
-| `./harness.sh check --notes DIR` | Types, lint, harness tests, the network and the guest CPU. An arm64 host writes the reference results to `DIR`. An x86-64 host reads them. |
-| `./harness.sh network` | The network stack with a simulated guest, including packet loss, malformed frames and socket behavior. |
-| `./harness.sh shared` | Two WebAssembly instances sharing memory. Requires `wat2wasm` from WABT. |
-| `./harness.sh smp` | The [two-CPU console](#two-cpu-console) on Linux. |
-| `./harness.sh boots` | Repeated boots, console input, disks, networking, snapshots, processes, images and Dockerfiles. |
-| `./harness.sh docker-tests` | [Ten upstream Docker CLI tests](CONTAINER-PERFORMANCE.md#inputs-and-correctness) on Linux, the example Dockerfile and a command in a running container. |
-| `./harness.sh postgres` | A [PostgreSQL 16 smoke test](CONTAINERS.md#postgresql-smoke-test) with the host's `psql` and `pg_isready`. |
-| `./harness.sh volume-tests` | Named volumes and independent clones without Docker. |
-| `./harness.sh volume-tests --postgres` | Persistence and parallel database clones through a private blood-linux socket. Requires the Docker CLI, PostgreSQL clients and `e2fsprogs`. |
+| `blood-linux check --notes DIR` | Types, lint, harness tests, the network and the guest CPU. An arm64 host writes the reference results to `DIR`. An x86-64 host reads them. |
+| `blood-linux network` | The network stack with a simulated guest, including packet loss, malformed frames and socket behavior. |
+| `blood-linux shared` | Two WebAssembly instances sharing memory. Requires `wat2wasm` from WABT. |
+| `blood-linux smp` | The [two-CPU console](#two-cpu-console) on Linux. |
+| `blood-linux boots` | Repeated boots, console input, disks, networking, snapshots, processes, images and Dockerfiles. |
+| `blood-linux docker-tests` | [Ten upstream Docker CLI tests](CONTAINER-PERFORMANCE.md#inputs-and-correctness) on Linux, the example Dockerfile and a command in a running container. |
+| `blood-linux postgres` | A [PostgreSQL 16 smoke test](CONTAINERS.md#postgresql-smoke-test) with the host's `psql` and `pg_isready`. |
+| `blood-linux volume-tests` | Named volumes and independent clones without Docker. |
+| `blood-linux volume-tests --postgres` | Persistence and parallel database clones through a private blood-linux socket. Requires the Docker CLI, PostgreSQL clients and `e2fsprogs`. |
 
 The [volume suite](.github/actions/volumes/action.yml) runs on all three hosts. It verifies that a committed row survives container removal and recreation, starts two clones concurrently, and checks that their writes stay independent. After shutdown, `e2fsck -fn` checks all three disks without changing them. The Linux jobs add `--repeat 5` to time [five paired starts](CONTAINER-PERFORMANCE.md#initialized-postgresql-volumes).
 
@@ -28,27 +30,27 @@ The [volume suite](.github/actions/volumes/action.yml) runs on all three hosts. 
 
 | Command | Purpose |
 |---|---|
-| `./harness.sh definitions` | Lists the performance indicators and how the harness calculates them. |
-| `./harness.sh measure --docker` | Full arm64 Linux suite, including native Docker. |
-| `./harness.sh measure --notes DIR` | Full x86-64 Linux suite with the arm64 reference results. |
-| `./harness.sh image-starts` | Alpine builds, startup, live exec and import against go-linux. |
-| `./harness.sh docker-times` | Both Engine sockets through the Docker CLI on arm64 Linux. |
-| `./harness.sh profile starts` | Where startup spends time, using Linux `perf`. |
-| `./harness.sh profile containers --baseline DIR --suite all` | Paired measurements of two prepared checkouts on one runner. |
+| `blood-linux definitions` | Lists the performance indicators and how the harness calculates them. |
+| `blood-linux measure --docker` | Full arm64 Linux suite, including native Docker. |
+| `blood-linux measure --notes DIR` | Full x86-64 Linux suite with the arm64 reference results. |
+| `blood-linux image-starts` | Alpine builds, startup, live exec and import against go-linux. |
+| `blood-linux docker-times` | Both Engine sockets through the Docker CLI on arm64 Linux. |
+| `blood-linux profile starts` | Where startup spends time, using Linux `perf`. |
+| `blood-linux profile containers --baseline DIR --suite all` | Paired measurements of two prepared checkouts on one runner. |
 
-To investigate a change, follow the [paired experiment guide](CONTAINER-PERFORMANCE.md#reproduce-a-change-on-github-actions). The [New Blood workflow](.github/workflows/blood.yml) checks daily for a newer compiler and tests and measures it when available. Run `./harness.sh blood` to check the version or `./harness.sh blood --update` to update the pin.
+To investigate a change, follow the [paired experiment guide](CONTAINER-PERFORMANCE.md#reproduce-a-change-on-github-actions). The [New Blood workflow](.github/workflows/blood.yml) checks daily for a newer compiler and tests and measures it when available. Run `blood-linux blood` to check the version or `blood-linux blood --update` to update the pin.
 
 ## CPU tests
 
 An error in translated code can surface much later as a guest crash. The [CPU suite](cpu/test/) compares individual instructions, memory faults, branches, sequences, functions and complete programs with hardware results. Add a regression test that exposes the failure before fixing the translator.
 
-On arm64, `./harness.sh check` can compare directly with the host processor. For x86-64, [CI](.github/workflows/ci.yml) passes the Linux arm64 job's `--notes` directory to the x86-64 jobs. For programs that use BusyBox, the notes contain only output checksums.
+On arm64, `blood-linux check` can compare directly with the host processor. For x86-64, [CI](.github/workflows/ci.yml) passes the Linux arm64 job's `--notes` directory to the x86-64 jobs. For programs that use BusyBox, the notes contain only output checksums.
 
 ## Shared memory
 
 Programs in the default single-CPU guest can share memory through `/dev/shm`. Two other checks exercise the implementation at different levels.
 
-The [WebAssembly test](cpu/shared/threadmem.wat) uses separate globals and one shared memory. It checks atomic updates, waiting, notification and a polling loop on two workers. On first use, `./harness.sh shared` builds its own pinned wasm2blood.
+The [WebAssembly test](cpu/shared/threadmem.wat) uses separate globals and one shared memory. It checks atomic updates, waiting, notification and a polling loop on two workers. On first use, `blood-linux shared` builds its own pinned wasm2blood.
 
 ### Two-CPU console
 
