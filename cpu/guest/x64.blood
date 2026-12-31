@@ -355,9 +355,9 @@ fn common(mut c: [u32]) -> guest.Common {
     jump_to(mut c, mut o, reg(T0))
     // Looks for the address in T0 in its second place in the table of jumps, and goes there. T1 says where that is, see `go_anywhere`.
     made.second = o.at
-    ins(mut c, mut o, CMP, true, T0, state_by(T1, 2, guest.JUMPS + guest.JUMP_SECOND))
+    ins(mut c, mut o, CMP, true, T0, state_by(T1, 3, guest.JUMPS + 16))
     let other = jump_if(mut c, mut o, NOT_ZERO, 0)
-    jump_to(mut c, mut o, state_by(T1, 2, guest.JUMPS + guest.JUMP_SECOND + 8))
+    jump_to(mut c, mut o, state_by(T1, 3, guest.JUMPS + 24))
     aim(mut c, other, o.at)
     find_code(mut c, mut o)
     number(mut c, mut o, T1, guest.LOOKUP.to_u64())
@@ -476,12 +476,12 @@ priv fn find_code(mut c: [u32], mut o: guest.Out) {
     ins(mut c, mut o, ADD, true, T2, state(guest.CODE_ADDRESS * 8))
     // Its first place, or the second one if another address is there. An empty one holds an address of another entry.
     jump_place(mut c, mut o)
-    ins(mut c, mut o, LEA, true, at, state_by(T1, 2, guest.JUMPS))
+    ins(mut c, mut o, LEA, true, at, state_by(T1, 3, guest.JUMPS))
     ins(mut c, mut o, MOV, false, old, near(at, 0))
     with_number(mut c, mut o, AND, false, reg(old), JUMP_MASK)
     ins(mut c, mut o, CMP, false, old, reg(T1))
     let free = jump_if(mut c, mut o, NOT_ZERO, 0)
-    with_number(mut c, mut o, ADD, true, reg(at), guest.JUMP_SECOND.to_i64())
+    with_number(mut c, mut o, ADD, true, reg(at), 16)
     aim(mut c, free, o.at)
     ins(mut c, mut o, MOV_TO, true, T0, near(at, 0))
     ins(mut c, mut o, MOV_TO, true, T2, near(at, 8))
@@ -501,7 +501,7 @@ priv fn find_code(mut c: [u32], mut o: guest.Out) {
     for r in [old, at, page] { pop(mut c, mut o, r) }
 }
 
-/// T1 = a quarter of the distance of the first place in the table of jumps for the address in T0: its bits 2 to 12.
+/// T1 = an eighth of the distance of the first place in the table of jumps for the address in T0: its bits 2 to 12.
 fn jump_place(mut c: [u32], mut o: guest.Out) {
     ins(mut c, mut o, MOV, false, T1, reg(T0))
     with_number(mut c, mut o, AND, false, reg(T1), JUMP_MASK)

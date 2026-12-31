@@ -64,7 +64,7 @@ priv fn tlb_entry(page: u64) -> u64 { (TLB / 8).to_u64() + tlb_number(page) * 4 
 @inline
 priv fn tlb_number(page: u64) -> u64 { (page ^ page >> 12) & (TLB_ENTRIES - 1) }
 @inline
-fn jump_entry(pc: u64) -> u64 { (JUMPS / 8).to_u64() + (pc >> 2 & (JUMP_ENTRIES - 1)) * 2 }
+fn jump_entry(pc: u64) -> u64 { (JUMPS / 8).to_u64() + (pc >> 2 & (JUMP_ENTRIES - 1)) * 4 }
 
 /// The page of an empty entry of the TLB. No address of a guest is that high, so nothing is there: a slot may lead any
 /// address to any entry. Should a program try, it gets a page that is nobody's, and does no harm.
@@ -107,12 +107,12 @@ priv fn empty_jumps(mut s: [u64]) {
         let start = jump_entry(0)
         std.slice.fill(mut s[start..start + 4 * JUMP_ENTRIES], 0u64)
         s[start] = 4
-        s[start + JUMP_SECOND.to_u64() / 8] = 4
+        s[start + 2] = 4
         return
     }
     for i in 0u64..used {
         let entry = s[JUMPS_LIST + i]
-        s[entry] = ((entry - (JUMPS / 8).to_u64()) / 2 ^ 1) << 2
+        s[entry] = ((entry - (JUMPS / 8).to_u64()) / 4 ^ 1) << 2
     }
 }
 
@@ -132,7 +132,7 @@ priv fn unit(s: [u64]) -> u64 { if s[HOST] & x64.HERE.to_u64() != 0 { 1 } else {
 @inline @overflow(wrap)
 priv fn note_jump(mut s: [u64], pc: u64, at: u64) {
     let entry = jump_entry(pc)
-    if jump_entry(s[entry]) == entry && s[entry] != pc { entry += JUMP_SECOND.to_u64() / 8 }
+    if jump_entry(s[entry]) == entry && s[entry] != pc { entry += 2 }
     s[entry] = pc
     s[entry + 1] = s[CODE_ADDRESS] + at * unit(s)
     let used = s[JUMPS_USED]
@@ -172,7 +172,7 @@ priv fn ready_slots(mut s: [u64], count: u64) {
         empty_pair(mut s, tlb_entry(page) + 2)
     }
     s[jump_entry(0)] = 4
-    s[jump_entry(0) + JUMP_SECOND.to_u64() / 8] = 4
+    s[jump_entry(0) + 2] = 4
 }
 
 /// Without code from a file.

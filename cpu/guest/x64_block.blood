@@ -248,10 +248,10 @@ fn condition(mut c: [u32], mut b: guest.Block, code: u32) -> u32 {
 /// Goes to the address of the guest in T0, which may be anywhere.
 fn go_anywhere(mut c: [u32], mut p: [u32], mut b: guest.Block) {
     jump_place(mut c, mut b.o)
-    ins(mut c, mut b.o, CMP, true, T0, state_by(T1, 2, guest.JUMPS))
+    ins(mut c, mut b.o, CMP, true, T0, state_by(T1, 3, guest.JUMPS))
     let _at = jump_if(mut c, mut b.o, NOT_ZERO, 0)
     part(mut p, mut b, guest.MISSING, 0, b.done, T0, 0, 0)
-    jump_to(mut c, mut b.o, state_by(T1, 2, guest.JUMPS + 8))
+    jump_to(mut c, mut b.o, state_by(T1, 3, guest.JUMPS + 8))
 }
 
 /// Ends the block by going to `to`.
