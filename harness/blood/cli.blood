@@ -124,9 +124,11 @@ test "help describes the public commands and leaves guest arguments alone" {
     assert help_topic([]) == .Some("") && help_topic(["--help"]) == .Some("")
     assert help_topic(["help", "run"]) == .Some("run") && help_topic(["run", "-h"]) == .Some("run")
     assert help_topic(["volume", "--help"]) == .Some("volume")
-    for args in [["run", "help"], ["run", "alpine", "--help"], ["exec", "help"], ["exec", "ls", "-h"], ["run", "-e", "V=--help", "image"]] {
-        assert help_topic(args).is_none()
-    }
+    assert help_topic(["run", "help"]).is_none()
+    assert help_topic(["run", "alpine", "--help"]).is_none()
+    assert help_topic(["run", "-e", "V=--help", "image"]).is_none()
+    assert help_topic(["exec", "help"]).is_none()
+    assert help_topic(["exec", "ls", "-h"]).is_none()
     for name in ["", "setup", "run", "build", "exec", "pull", "images", "inspect", "tag", "rmi", "save", "load", "volume", "docker", "dockerd", "postgres", "version", "harness"] {
         assert usage(name).starts_with("usage: blood-linux")
     }

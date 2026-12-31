@@ -118,13 +118,13 @@ This example uses a temporary image store so you can run it repeatedly without t
 
 The last two lines are `original` and `changed`. The two read-only mounts (`:ro`) show that writing to the clone left the original intact.
 
-`--verbose` reports the copy method. APFS and Linux filesystems with reflink support share unchanged blocks through copy-on-write. Elsewhere the harness makes a sparse copy.
+`--verbose` reports the copy method. APFS and Linux filesystems with reflink support share unchanged blocks through copy-on-write. On other filesystems, `blood-linux` makes a sparse copy.
 
 ### Clone a PostgreSQL database
 
 To try two migrations in parallel, initialize PostgreSQL once, load your test data and shut it down cleanly. Clone the data volume for each test. Each copy includes the original credentials. The [step-by-step example](CONTAINERS.md#clone-a-postgresql-database) creates the source, starts both servers and checks that their writes stay independent.
 
-For an automated check, install the **Docker CLI** alongside `e2fsprogs` and the PostgreSQL client tools. The harness starts its own private blood-linux endpoint. No Docker daemon is required.
+For an automated check, install the **Docker CLI** alongside `e2fsprogs` and the PostgreSQL client tools. The test starts a private blood-linux endpoint. No Docker daemon is required.
 
 ```sh
 blood-linux volume-tests --postgres
