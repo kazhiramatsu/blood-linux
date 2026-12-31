@@ -17,6 +17,26 @@ Our goal is to run the same kernel and programs faster while preserving six prop
 - **Independent kernels** — Each [container](CONTAINERS.md) boots its own Linux kernel with its own memory and process tree.
 - **Portable** — The same Linux arm64 programs run on Linux (arm64 or x86-64) and macOS (Apple silicon).
 
+## Persistent volumes and independent clones
+
+To test two migrations in parallel, initialize [PostgreSQL 16](CONTAINERS.md#clone-a-postgresql-database) once on a [named volume](#named-volumes) called `pg-base`. Load your test data and shut down PostgreSQL cleanly. The volume survives container removal. Once all readers and writers have detached, clone it for each test.
+
+```sh
+./harness.sh volume clone pg-base test-a
+./harness.sh volume clone pg-base test-b
+```
+
+Mount each clone at `/var/lib/postgresql/data` in a separate container. Each server gets its own Linux kernel and a writable copy of the original data, including credentials. Writes to `test-a` leave `test-b` and `pg-base` unchanged.
+
+Reusing the database skips `initdb`. At [`7d8aaaf`](https://github.com/kazhiramatsu/blood-linux/commit/7d8aaaf), we measured the time from `volume create` or `volume clone` through the first authenticated SQL response. Each row shows medians from [five paired trials](CONTAINER-PERFORMANCE.md#initialized-postgresql-volumes) on one runner, with the PostgreSQL 16 Alpine image already local, `pg-base` ready and the optional blood-linux Engine running.
+
+| Linux host | New database | Cloned database | Time saved |
+|---|---:|---:|---:|
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52914997642/job/163821254031) | 3,303.8 ms | 493.6 ms | 85.1% |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52914997642/job/163822001489) | 2,463.2 ms | 491.7 ms | 80.0% |
+
+Both jobs used sparse copies. The savings came before PostgreSQL accepted connections. The first login itself took longer on both clones. The separate comparisons with go-linux and native Docker still use empty databases.
+
 ## Performance
 
 <picture>
@@ -66,18 +86,27 @@ Run a command directly, or give it a Linux arm64 image. The first image run pull
 ./harness.sh run example
 ```
 
-[Named volumes](CONTAINERS.md#named-volumes) keep selected files when a machine exits. Clone a stopped database or other seed data for independent tests. Each copy can run in its own Linux kernel. Creating the disk requires `mke2fs` from `e2fsprogs`. Use fresh names for this example.
+### Named volumes
+
+Attach a [named volume](CONTAINERS.md#named-volumes) with `-v` or `--mount`. Only the guest mounts the ext4 disk, so you can run these commands as a regular host user without a Docker daemon. Creating a volume requires `mke2fs` from `e2fsprogs`.
+
+Use fresh names for this example. The two read-only mounts show that the original and the clone keep different values after the writers exit.
 
 ```sh
 ./harness.sh volume create seed
 ./harness.sh run --rm -v seed:/db alpine:3.22 sh -c 'echo original > /db/value'
-./harness.sh volume clone seed trial
+./harness.sh volume clone --verbose seed trial
 ./harness.sh run --rm -v trial:/db alpine:3.22 sh -c 'echo changed > /db/value'
 ./harness.sh run --rm -v seed:/db:ro alpine:3.22 cat /db/value  # original
+./harness.sh run --rm -v trial:/db:ro alpine:3.22 cat /db/value # changed
 ./harness.sh volume rm trial seed
 ```
 
+`--verbose` reports the copy method. On APFS and Linux filesystems that support reflinks, clones use copy-on-write and share unchanged disk blocks. Elsewhere the harness makes a sparse copy. In a [separate XFS test](https://github.com/kazhiramatsu/blood-linux/actions/runs/52911375005), cloning the PostgreSQL volume alone took a median of 1.80 ms on arm64 and 2.54 ms on x86-64.
+
 [Working with containers](CONTAINERS.md) covers Dockerfiles, archives, [PostgreSQL clones](CONTAINERS.md#clone-a-postgresql-database), the local Docker CLI endpoint and its limitations. The [performance guide](CONTAINER-PERFORMANCE.md) explains the comparisons and open targets.
+
+### Machine settings
 
 The machine is `target/machine/blood-linux`. `poweroff -f` ends it, and `echo o > /proc/sysrq-trigger` does so without starting a program. It takes its settings from the environment:
 
@@ -178,7 +207,8 @@ A machine restored from a snapshot should answer within 2.5 times the native Bus
 ./harness.sh network          # test the network without a kernel (seconds)
 ./harness.sh boots            # boot many times, try disks, network and snapshots, measure nothing
 ./harness.sh docker-tests     # upstream Docker CLI cases, the example build and live exec
-./harness.sh volume-tests     # run the named volume checks, add --postgres for the full Linux suite
+./harness.sh volume-tests     # check named volumes and independent clones without Docker
+./harness.sh volume-tests --postgres --repeat 5  # verify PostgreSQL persistence and time five pairs
 ./harness.sh postgres         # connect to a new PostgreSQL 16 database, write and read a row
 ./harness.sh image-starts     # time Alpine build, start, live exec and import vs go-linux
 ./harness.sh docker-times     # compare both Docker Engine sockets on an arm64 GitHub runner
@@ -191,7 +221,9 @@ A machine restored from a snapshot should answer within 2.5 times the native Bus
 
 The harness is written in Blood, like most of blood-linux. `harness.sh` downloads the pinned compiler, builds the harness with it, and runs it.
 
-GitHub Actions runs CI, including kernel builds, repeated boots, Docker tests, PostgreSQL and performance measurements. The PostgreSQL check needs `psql` and `pg_isready` on the runner. The volume suite uses `mke2fs`, `e2fsck` and the Docker client against a private blood-linux socket on all three hosts.
+GitHub Actions runs CI, including kernel builds, repeated boots, [ten upstream Docker CLI tests](CONTAINER-PERFORMANCE.md#inputs-and-correctness) on Linux, PostgreSQL and performance measurements. The PostgreSQL check needs `psql` and `pg_isready` on the runner.
+
+On all three hosts, the [volume suite](.github/actions/volumes/action.yml) uses `mke2fs` and the Docker client against a private blood-linux socket. It verifies that a committed row survives container removal and recreation, runs two clones concurrently and checks that writes stay independent. After shutdown, `e2fsck -fn` checks all three disks without modifying them.
 
 For the six workload memory comparisons, GitHub Actions runs nine fresh processes each for blood-linux and unkernel with translation. Each process runs the same three rounds. The memory ratio uses the median of each engine's peak RSS. Only the first process supplies time and instruction counts. Additional pairs alternate engine order and check every checksum. See `run.ENGINE.WORKLOAD.peak_mb.sample.0` through `.8` in [results.tsv](../kpi/results.tsv) for individual peaks. Earlier rows in the history used one process per workload.
 
