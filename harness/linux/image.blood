@@ -197,6 +197,26 @@ pub struct BuildTree {
     diffs: Vec<str> = []
 }
 
+/// A local FROM must authenticate its blobs even if it is followed
+/// only by configuration. Let the first expansion reuse that evidence
+/// while a private copy of the verified bytes fits the build budget.
+pub fn BuildTree.verify_input(mut cache: BuildTree, image: Image) fails { Error } {
+    for layer in image.layers { layer.info.check(layer.bytes)? }
+    if cache.diffs.is_empty() && image.size() <= CACHE_BYTES {
+        cache.verified = image.layers.clone()
+    }
+}
+
+priv fn BuildTree.same_input(cache: BuildTree, image: Image) -> bool {
+    if cache.verified.len() != image.layers.len() { return false }
+    for i in 0..image.layers.len() {
+        let blob = image.layers[i]
+        if cache.verified[i].info.id != blob.info.id || blob.info.size != blob.bytes.len() ||
+            std.bytes.cmp(cache.verified[i].bytes, blob.bytes) != .Equal { return false }
+    }
+    true
+}
+
 priv fn BuildTree.matches(cache: BuildTree, image: Image) -> bool {
     if cache.diffs.is_empty() || cache.diffs.len() > image.layers.len() { return false }
     for i in 0..cache.diffs.len() {
@@ -256,13 +276,15 @@ pub fn BuildTree.files(mut cache: BuildTree, image: Image) -> Tree fails { Error
 priv fn BuildTree.retain(mut cache: BuildTree, image: Image, size: u64) -> bool fails { Error } {
     // Keep retained layer data bounded even for long multi-stage builds.
     if !image.layers.is_empty() && size <= CACHE_BYTES {
+        let reuse = cache.same_input(image)
         let ids: Vec<str> = []
         for layer in image.layers {
-            layer.info.check(layer.bytes)?
+            if !reuse { layer.info.check(layer.bytes)? }
             ids.push(layer.info.id.clone())
         }
         cache.blobs = move ids
-        cache.verified = if size + image.size() <= CACHE_BYTES { image.layers.clone() } else { [] }
+        if size + image.size() > CACHE_BYTES { cache.verified = [] }
+        else if !reuse { cache.verified = image.layers.clone() }
         cache.diffs = image.diffs.clone()
         return true
     }
