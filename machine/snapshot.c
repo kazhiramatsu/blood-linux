@@ -41,6 +41,7 @@
 #include <elf.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <pthread.h>
 #endif
 #if defined(__APPLE__)
 #include <mach-o/ldsyms.h>
@@ -413,6 +414,13 @@ static void populate(const head *h, uint64_t from, uint64_t to) {
         for (int k = 0; k < n; k++) if (madvise(part[k].iov_base, part[k].iov_len, MADV_POPULATE_WRITE)) return;
     }
 }
+
+typedef struct { const head *h; uint64_t n; } hot_ram;
+static void *populate_ram(void *arg) {
+    const hot_ram *ram = arg;
+    populate(ram->h, 0, ram->n);
+    return NULL;
+}
 #endif
 
 // Whether the machine wants to know what its programs do.
@@ -632,6 +640,14 @@ void wasm2blood_restore(void) {
     int same = sysconf(_SC_PAGESIZE) == PAGE, valid = h->until[LAST] <= SPANS;
     for (int p = START; p < LAST; p++) valid = valid && h->until[p] <= h->until[p + 1];
     if (same && valid && h->until[LAST] && !(hot && *hot == '0')) known = h;
+    // Only the RAM spans use mappings already present here. Join the
+    // worker before running the guest. The sequential path is identical.
+    pthread_t worker;
+    hot_ram ram = {h, 0};
+    if (known) {
+        while (ram.n < h->until[START] && h->span[ram.n].page < AREA) ram.n++;
+        if (ram.n && pthread_create(&worker, NULL, populate_ram, &ram)) ram.n = 0;
+    }
     area[1].at = (uint8_t *)__executable_start;
     area[1].size = (uint64_t)(_end - __executable_start);
     if (translated) {
@@ -646,7 +662,8 @@ void wasm2blood_restore(void) {
     else close(f);
 #if defined(__linux__)
     wasm2blood_stamp("code");
-    if (known) populate(h, 0, h->until[START]);
+    if (known) populate(h, ram.n, h->until[START]);
+    if (ram.n && pthread_join(worker, NULL)) abort();
     wasm2blood_stamp("private");
     wasm2blood_watching = known || (same && wasm2blood_learning() == NOTE);
 #endif
