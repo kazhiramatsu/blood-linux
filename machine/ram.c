@@ -92,36 +92,21 @@ static __attribute__((noinline)) slot *admit(uint64_t at, uint64_t size) {
 
 // Most accesses are inside the same interpreter run. Keep their
 // bounds check and the test for another worker in the caller.
-static inline slot *enter(uint64_t at, uint64_t size) {
+static inline int admitted(uint64_t at, uint64_t size) {
     if (!size || size > 8 || at >= length || size > length - at) abort();
-    if (active && (at & 7) + size <= 8 && !atomic_load(&closed)) return active;
-    return admit(at, size);
+    return active && (at & 7) + size <= 8 && !atomic_load(&closed);
 }
 
 typedef uint64_t word __attribute__((may_alias));
 static inline word *lane(uint64_t at) { return (word *)(memory + (at & ~UINT64_C(7))); }
 static inline uint64_t mask(uint64_t size) { return UINT64_MAX >> ((8 - size) * 8); }
 
-static inline __attribute__((always_inline)) uint64_t read_ram(uint64_t at, uint64_t size) {
-    slot *s = enter(at, size);
-    if (!s) {
-        uint64_t v = 0;
-        memcpy(&v, memory + at, size);
-        release_all();
-        return v;
-    }
+static inline uint64_t read_word(uint64_t at, uint64_t size) {
     uint64_t v = __atomic_load_n(lane(at), __ATOMIC_SEQ_CST);
-    if (!active) atomic_store_explicit(&s->active, 0, memory_order_release);
     return (v >> (8 * (at & 7))) & mask(size);
 }
 
-static inline __attribute__((always_inline)) void write_ram(uint64_t at, uint64_t size, uint64_t value) {
-    slot *s = enter(at, size);
-    if (!s) {
-        memcpy(memory + at, &value, size);
-        release_all();
-        return;
-    }
+static inline void write_word(uint64_t at, uint64_t size, uint64_t value) {
     word *p = lane(at);
     if (size == 8) __atomic_store_n(p, value, __ATOMIC_SEQ_CST);
     else {
@@ -131,7 +116,41 @@ static inline __attribute__((always_inline)) void write_ram(uint64_t at, uint64_
         uint64_t part = (value << shift) & bits;
         while (!__atomic_compare_exchange_n(p, &old, (old & ~bits) | part, 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
     }
+}
+
+// Only a fresh admission may need to release a slot after one access.
+// Keep the existing guest slot on the common path.
+static __attribute__((noinline)) uint64_t first_read(uint64_t at, uint64_t size) {
+    slot *s = admit(at, size);
+    if (!s) {
+        uint64_t v = 0;
+        memcpy(&v, memory + at, size);
+        release_all();
+        return v;
+    }
+    uint64_t v = read_word(at, size);
     if (!active) atomic_store_explicit(&s->active, 0, memory_order_release);
+    return v;
+}
+
+static __attribute__((noinline)) void first_write(uint64_t at, uint64_t size, uint64_t value) {
+    slot *s = admit(at, size);
+    if (!s) {
+        memcpy(memory + at, &value, size);
+        release_all();
+        return;
+    }
+    write_word(at, size, value);
+    if (!active) atomic_store_explicit(&s->active, 0, memory_order_release);
+}
+
+static inline uint64_t read_ram(uint64_t at, uint64_t size) {
+    return admitted(at, size) ? read_word(at, size) : first_read(at, size);
+}
+
+static inline void write_ram(uint64_t at, uint64_t size, uint64_t value) {
+    if (admitted(at, size)) write_word(at, size, value);
+    else first_write(at, size, value);
 }
 
 // The translated machine knows the width at every scalar access.
@@ -151,7 +170,7 @@ uint64_t wasm2blood_read_ram(uint64_t at, uint64_t size) { return read_ram(at, s
 // The callback only changes these bytes and can run again on a failed
 // compare-exchange. Other bytes of the same word must survive the update.
 int64_t wasm2blood_update_ram(uint64_t at, uint64_t size, int64_t (*change)(uint8_t *, size_t)) {
-    slot *s = enter(at, size);
+    slot *s = admitted(at, size) ? active : admit(at, size);
     if (!s) {
         int64_t result = change(memory + at, size);
         release_all();
