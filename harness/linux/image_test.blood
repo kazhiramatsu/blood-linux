@@ -8,6 +8,33 @@ fn sample_image() -> Image fails { Error } {
     image
 }
 
+test "a prefetch reservation shares the cumulative layer limit" {
+    let data = sample_layer()?
+    let gzip = std.compress.gzip.compress(data)
+    assert expansion_hint(gzip) == data.len() && expansion_hint(data) == data.len()
+    assert expand_bounded(gzip, data.len())? == data
+    assert expansion_hint([0x28u8, 0xb5, 0x2f, 0xfd]) == 0
+    for invalid in [data.len() - 1, MAX_TAR + 1] {
+        let refused = try { let _ = expand_bounded(gzip, invalid)?; false } catch { _ => true }
+        assert refused
+    }
+    let tree = Tree.empty()
+    let remaining = MAX_TAR - data.len()
+    tree.apply_layer(gzip, digest(data), remaining)?
+    for reserved in [remaining + 1, remaining, remaining - data.len() + 1] {
+        let refused = try { let _ = tree.expand_layer(gzip, reserved)?; false } catch { _ => true }
+        assert refused
+    }
+    assert tree.expand_layer(gzip, remaining - data.len())? == data
+    let at = gzip.len() - 4
+    std.bytes.store_u32_le_slice(mut gzip, at, 0xffffffff)
+    assert expansion_hint(gzip) == 0
+    std.bytes.store_u32_le_slice(mut gzip, at, 1)
+    assert expansion_hint(gzip) == 1
+    let refused = try { let _ = expand_bounded(gzip, expansion_hint(gzip))?; false } catch { _ => true }
+    assert refused
+}
+
 test "generated raw layers keep their diff IDs after compression" {
     let image = sample_image()?
     let changes = Tar {}
