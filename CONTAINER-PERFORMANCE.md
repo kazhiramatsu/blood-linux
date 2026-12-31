@@ -121,7 +121,7 @@ gh run view RUN_ID --log | grep 'container:'
 |---|---|
 | `all` | Direct, Docker CLI and fresh PostgreSQL comparisons. Use this for the overall effect. |
 | `smp` | Run [multi-CPU correctness checks](DEVELOPMENT.md#multi-cpu-tests) on one revision. The baseline is unused. |
-| `smp-layout` | Compare [one guest or two](#one-guest-or-two) on one revision. Measure startup and two simultaneous jobs separately with and without JIT, then check a shared two-CPU guest. |
+| `smp-layout` | Compare [one guest or two](#one-guest-or-two) on one revision. Measure startup and two simultaneous jobs separately with and without JIT, then check a shared two-CPU guest. Compare pipe exchanges between tasks on the same CPU and across CPUs. |
 | `smp-postgres` | Start a fresh PostgreSQL 16 Alpine database on two CPUs through the private Docker endpoint. Require password rejection, SQL over TCP and a Unix socket, two concurrent updates, clean shutdown and persistence on three CPUs. The readiness probe has a two-second timeout and two seconds between attempts. |
 | `smp-containers` | [Compare Alpine launches and two shell computations](#multi-cpu-container-comparisons) with go-linux and, on arm64, native Docker. |
 | `smp-pairs` | Choose two revisions with `build --cpus 2` and `exec --cpus N`. Alternate seven pairs after a warmup on two and four CPUs. Compare a fresh BusyBox reply and two concurrent shell computations with checked results. The final step [samples each revision](#shared-memory-cpu-samples) outside the timed trials. |

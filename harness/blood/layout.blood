@@ -122,4 +122,49 @@ fn Tools.profile_layout(t: Tools) needs { Machine, std.os.Libc } fails { Failure
         samples[j].work.report("jobs.$j", "${cases[j].name} both clients", mut r)
         samples[j].total.report("total.$j", "${cases[j].name} launch through both results", mut r)
     }
+    for c in cases {
+        if !c.separate && !c.serial { c.pipes(t, mut r)? }
+    }
+}
+
+/// Keep IPC separate from independent work. All runs on a machine use the
+/// same binary and number of messages. Time from exec through both exits.
+/// The measured cost includes syscalls and process setup as well as scheduling.
+priv fn Layout.pipes(c: Layout, t: Tools, mut r: Results) needs { Machine, std.os.Libc } fails { Failure } {
+    let root = temporary()?
+    defer discard(root)
+    let archive = t.cpu_test_archive(root, c.cpus)?
+    let hw = std.perf.HwCounters.open_inherited()
+    defer hw.close()
+    let resources = Resources { cpus: c.cpus, interpret: c.interpret }
+    let p = t.start_with(root, archive, resources, -1, 0, [])?
+    defer p.close()
+    check_layout(p, c.cpus)?
+    let rounds = 512u64
+    let labels: Vec<str> = ["one task", "two tasks on CPU 0"]
+    if c.cpus == 2 { labels.push("two tasks on CPUs 0 and 1") }
+    let samples: Vec<ImageTimes> = []
+    for _ in labels { samples.push(ImageTimes {}) }
+    for i in 0..6 {
+        for k in 0..labels.len() {
+            let j = if i % 2 == 0 { k } else { labels.len() - k - 1 }
+            let cmd = linux.Command { args: ["/blood-enter", "p", "$j", "$rounds"], timeout_ms: 90000 }
+            let before = hw.read().instructions
+            let start = std.perf.now_ns()
+            let result = p.guest.exec(cmd) catch { e => fail runtime_error(e) }
+            let ms = elapsed_ms(start)
+            let count = delta(before, hw.read().instructions)
+            if result.status() != 0 || !result.stdout.is_empty() || !result.stderr.is_empty() {
+                fail bad("pipe exchange failed on ${c.name} with ${labels[j]} (exit ${result.status()})")
+            }
+            if i > 0 {
+                samples[j].ms.push(ms)
+                if count is .Some(n) { samples[j].instructions.push(n) }
+            }
+        }
+    }
+    for j in 0..labels.len() {
+        if samples[j].instructions.len() != samples[j].ms.len() { samples[j].instructions = [] }
+        samples[j].report("pipe.${c.cpus}.${c.interpret}.$j", "${c.name} $rounds pipe round trips, ${labels[j]}", mut r)
+    }
 }

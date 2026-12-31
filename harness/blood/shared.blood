@@ -100,20 +100,26 @@ fn Tools.build_shared(t: Tools, rebuild: bool = true) needs { Machine, std.os.Li
     rename("$output.new", output)?
 }
 
+fn Tools.cpu_test_archive(t: Tools, root: str, cpus: u64) -> str needs { Machine } fails { Failure } {
+    let helper = t.enter_program(root, true)?
+    let image = linux.initrd_prefix(read_bytes(t.initramfs(cpus))?, helper)
+    image.append_copy(linux.Tree.empty().image_archive())
+    let path = "$root/test-initrd"
+    write_bytes(path, image)?
+    path
+}
+
 fn Tools.smp(t: Tools, docker: bool) needs { Machine, std.os.Libc } fails { Failure } {
     t.build_shared()?
     let root = temporary()?
     defer discard(root)
-    let helper = t.enter_program(root, true)?
-    let image = linux.initrd_prefix(read_bytes(t.initramfs(2))?, helper)
-    image.append_copy(linux.Tree.empty().image_archive())
-    write_bytes("$root/test-initrd", image)?
-    t.smp_console(root)?
-    t.smp_session(root)?
+    let archive = t.cpu_test_archive(root, 2)?
+    t.smp_console(root, archive)?
+    t.smp_session(root, archive)?
     t.smp_images(root, docker)?
 }
 
-priv fn Tools.smp_console(t: Tools, root: str) needs { Machine } fails { Failure } {
+priv fn Tools.smp_console(t: Tools, root: str, archive: str) needs { Machine } fails { Failure } {
     say("smp: starting two processors")
     // Keep both background jobs and their waits in a single noninteractive
     // shell. A prompt may reap jobs before the next command is read.
@@ -157,7 +163,7 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
 "#
     let path = "$root/commands"
     write_text(path, "$lines$POWER_OFF_FAST")?
-    let vm = t.guest_program(2, "$root/test-initrd").set("LINUX_MEMORY_MIB", "256").reading(path)
+    let vm = t.guest_program(2, archive).set("LINUX_MEMORY_MIB", "256").reading(path)
     vm.isolated = true
     for i in 1..4 {
         let c = vm.command()
@@ -180,20 +186,21 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
     }
 }
 
-priv fn Tools.smp_session(t: Tools, root: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let vm = t.start_with(root, "$root/test-initrd", Resources { cpus: 4, network: "loopback" }, -1, 0, [])?
+priv fn Tools.smp_session(t: Tools, root: str, archive: str) needs { Machine, std.os.Libc } fails { Failure } {
+    let vm = t.start_with(root, archive, Resources { cpus: 4, network: "loopback" }, -1, 0, [])?
     defer vm.close()
     let script = r#"set -e
 test "$(cat /sys/devices/system/cpu/online)" = 0-3
 test "$(grep -c '^processor' /proc/cpuinfo)" = 4
 /blood-enter 4
+for mode in 0 1 2; do /blood-enter p "$mode" 8; done
 echo counted"#
     let cmd = linux.Command { args: ["/bin/sh", "-c", script], timeout_ms: 120000 }
     let result = vm.guest.exec(cmd) catch { e => fail runtime_error(e) }
     if result.status() != 0 || result.stdout != std.bytes.of_str("counted\n") {
-        fail bad("shared counter, topology or task migration failed (exit ${result.status()})")
+        fail bad("shared counter, topology, task migration or pipe exchange failed (exit ${result.status()})")
     }
-    say("smp: PASS four online CPUs, futex barrier, 4096 shared atomic increments and 16 task migrations")
+    say("smp: PASS four online CPUs, futex barrier, 4096 shared atomic increments, 16 task migrations and pipe exchanges")
     // Let the guest return to idle. Only a new device interrupt can
     // deliver the next command, including while the first CPU is asleep.
     pause_ms(100)

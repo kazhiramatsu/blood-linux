@@ -40,6 +40,45 @@ static void pin(unsigned cpu) {
     if (result < 0) end((int)-result);
 }
 
+// Keep one request in flight. The control executes exactly the same
+// four pipe operations in one task. With two tasks a reply is required
+// before the next write. Include the sequence in every checked reply.
+static void pipe_exchanges(unsigned mode, unsigned rounds) {
+    enum { CLOSE = 57, PIPE2 = 59, READ = 63, WRITE = 64, CLONE = 220, SIGCHLD = 17, WAIT4 = 260 };
+    enum { LOOPBACK, SAME_CPU, SEPARATE_CPUS };
+    if (mode > SEPARATE_CPUS || rounds == 0) end(126);
+    int request[2], response[2];
+    check(call(PIPE2, (long)request, 0, 0));
+    check(call(PIPE2, (long)response, 0, 0));
+    pin(0);
+    long child = 0;
+    if (mode != LOOPBACK) {
+        child = call5(CLONE, SIGCHLD, 0, 0, 0, 0);
+        check(child);
+        if (!child) pin(mode == SAME_CPU ? 0 : 1);
+        // An early exit must produce EOF at the other end.
+        check(call(CLOSE, child ? request[0] : request[1], 0, 0));
+        check(call(CLOSE, child ? response[1] : response[0], 0, 0));
+    }
+    int client = mode == LOOPBACK || child > 0;
+    int server = mode == LOOPBACK || child == 0;
+    for (unsigned i = 0; i < rounds; ++i) {
+        unsigned x = i;
+        if (client && call(WRITE, request[1], (long)&x, sizeof x) != sizeof x) end(111);
+        if (server) {
+            if (call(READ, request[0], (long)&x, sizeof x) != sizeof x || x != i) end(112);
+            x = ~x;
+            if (call(WRITE, response[1], (long)&x, sizeof x) != sizeof x) end(113);
+        }
+        if (client && (call(READ, response[0], (long)&x, sizeof x) != sizeof x || x != ~i)) end(114);
+    }
+    if (child > 0) {
+        int status;
+        if (call5(WAIT4, child, (long)&status, 0, 0, 0) != child || status != 0) end(115);
+    }
+    end(0);
+}
+
 // The first word is a futex barrier. The second must retain every
 // increment by all children, even when they run on different CPUs.
 static void shared_counter(unsigned cpus) {
@@ -86,6 +125,7 @@ static void shared_counter(unsigned cpus) {
 __attribute__((used)) static void run(word *stack) {
     word count = stack[0];
     char **a = (char **)(stack + 1);
+    if (count == 4 && a[1][0] == 'p' && !a[1][1]) pipe_exchanges(number(a[2]), number(a[3]));
     if (count < 2) end(126);
     unsigned cpu = number(a[1]);
     if (count == 2) {
