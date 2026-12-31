@@ -67,13 +67,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
+      - name: Check for hardware counters before rebuilding
+        run: |
+          if [ ! -r /sys/bus/event_source/devices/cpu/type ]; then
+            echo "This runner has no CPU counters. Retry on a fresh runner."
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 5eed35846366ca86ea43846073a27eebad068695
+          BASELINE: 792ef9bfc1b5de7447e787240c78493b7daae4da
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -111,13 +117,10 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: boots
+          SUITE: jit
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in boots; do
-            echo "container: suite $SUITE"
-            result=0
+          result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-            if [ "$result" -ne 0 ]; then exit "$result"; fi
-          done
+          exit "$result"
