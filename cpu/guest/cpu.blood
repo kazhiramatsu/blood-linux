@@ -337,11 +337,13 @@ priv fn unchanged(p: [u32], k: [u8], now: [u8], number: u32) -> bool {
     let lines = lines_of(p, number)
     let copy = number.to_u64() * 4096
     while lines != 0 {
-        let at = lines.trailing_zeros() * 64
-        lines = lines & (lines - 1)
-        let differs: u64 = 0
-        for i in 0u64..8u64 { differs = differs | (word(k, copy + at + i * 8) ^ word(now, at + i * 8)) }
-        if differs != 0 { return false }
+        // The first set bit starts a run. Adding that bit clears
+        // the whole run and carries into the next unused line.
+        let first = lines.trailing_zeros()
+        let start = first * 64
+        let end = start + (~(lines >> first)).trailing_zeros() * 64
+        if std.bytes.cmp(k[copy + start..copy + end], now[start..end]) != .Equal { return false }
+        lines = lines & (lines + (1u64 << first))
     }
     true
 }
