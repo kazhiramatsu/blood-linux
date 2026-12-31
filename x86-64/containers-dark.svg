@@ -11,58 +11,58 @@
 <line x1="220.0" y1="112.0" x2="220.0" y2="488.0" stroke="#333333" stroke-width="1"/>
 <line x1="425.0" y1="112.0" x2="425.0" y2="488.0" stroke="#9c9c9c" stroke-width="1.5" stroke-dasharray="6 4"/>
 <text x="16.0" y="130.0" font-size="12" fill="#efefef" text-anchor="start">Dockerfile build</text>
-<path d="M220.0 118.0h19.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-19.0z" fill="#338ced"><title>Dockerfile build 0.112</title></path>
-<text x="502.0" y="130.0" font-size="13" fill="#efefef" text-anchor="end">0.112</text>
-<text x="635.0" y="130.0" font-size="13" fill="#efefef" text-anchor="end">67.52</text>
-<text x="760.0" y="130.0" font-size="13" fill="#efefef" text-anchor="end">601.46</text>
+<path d="M220.0 118.0h16.3a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-16.3z" fill="#338ced"><title>Dockerfile build 0.099</title></path>
+<text x="502.0" y="130.0" font-size="13" fill="#efefef" text-anchor="end">0.099</text>
+<text x="635.0" y="130.0" font-size="13" fill="#efefef" text-anchor="end">82.61</text>
+<text x="760.0" y="130.0" font-size="13" fill="#efefef" text-anchor="end">834.37</text>
 <text x="16.0" y="164.0" font-size="12" fill="#efefef" text-anchor="start">Alpine to first output</text>
-<path d="M220.0 152.0h9.7a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-9.7z" fill="#338ced"><title>Alpine to first output 0.067</title></path>
-<text x="502.0" y="164.0" font-size="13" fill="#efefef" text-anchor="end">0.067</text>
-<text x="635.0" y="164.0" font-size="13" fill="#efefef" text-anchor="end">27.55</text>
-<text x="760.0" y="164.0" font-size="13" fill="#efefef" text-anchor="end">411.77</text>
+<path d="M220.0 152.0h6.4a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-6.4z" fill="#338ced"><title>Alpine to first output 0.051</title></path>
+<text x="502.0" y="164.0" font-size="13" fill="#efefef" text-anchor="end">0.051</text>
+<text x="635.0" y="164.0" font-size="13" fill="#efefef" text-anchor="end">29.46</text>
+<text x="760.0" y="164.0" font-size="13" fill="#efefef" text-anchor="end">582.38</text>
 <text x="16.0" y="198.0" font-size="12" fill="#efefef" text-anchor="start">Alpine through exit</text>
-<path d="M220.0 186.0h10.3a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-10.3z" fill="#338ced"><title>Alpine through exit 0.070</title></path>
-<text x="502.0" y="198.0" font-size="13" fill="#efefef" text-anchor="end">0.070</text>
-<text x="635.0" y="198.0" font-size="13" fill="#efefef" text-anchor="end">29.25</text>
-<text x="760.0" y="198.0" font-size="13" fill="#efefef" text-anchor="end">420.81</text>
+<path d="M220.0 186.0h6.8a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-6.8z" fill="#338ced"><title>Alpine through exit 0.053</title></path>
+<text x="502.0" y="198.0" font-size="13" fill="#efefef" text-anchor="end">0.053</text>
+<text x="635.0" y="198.0" font-size="13" fill="#efefef" text-anchor="end">31.34</text>
+<text x="760.0" y="198.0" font-size="13" fill="#efefef" text-anchor="end">592.62</text>
 <text x="16.0" y="232.0" font-size="12" fill="#efefef" text-anchor="start">Live exec</text>
-<path d="M220.0 220.0h19.6a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-19.6z" fill="#338ced"><title>Live exec 0.115</title></path>
-<text x="502.0" y="232.0" font-size="13" fill="#efefef" text-anchor="end">0.115</text>
-<text x="635.0" y="232.0" font-size="13" fill="#efefef" text-anchor="end">0.4519</text>
-<text x="760.0" y="232.0" font-size="13" fill="#efefef" text-anchor="end">3.9335</text>
+<path d="M220.0 220.0h18.7a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-18.7z" fill="#338ced"><title>Live exec 0.111</title></path>
+<text x="502.0" y="232.0" font-size="13" fill="#efefef" text-anchor="end">0.111</text>
+<text x="635.0" y="232.0" font-size="13" fill="#efefef" text-anchor="end">0.6017</text>
+<text x="760.0" y="232.0" font-size="13" fill="#efefef" text-anchor="end">5.4229</text>
 <text x="16.0" y="266.0" font-size="12" fill="#efefef" text-anchor="start">OCI import</text>
-<path d="M220.0 254.0h103.8a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-103.8z" fill="#338ced"><title>OCI import 0.526</title></path>
-<text x="502.0" y="266.0" font-size="13" fill="#efefef" text-anchor="end">0.526</text>
-<text x="635.0" y="266.0" font-size="13" fill="#efefef" text-anchor="end">24.75</text>
-<text x="760.0" y="266.0" font-size="13" fill="#efefef" text-anchor="end">47.08</text>
+<path d="M220.0 254.0h103.5a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-103.5z" fill="#338ced"><title>OCI import 0.524</title></path>
+<text x="502.0" y="266.0" font-size="13" fill="#efefef" text-anchor="end">0.524</text>
+<text x="635.0" y="266.0" font-size="13" fill="#efefef" text-anchor="end">29.72</text>
+<text x="760.0" y="266.0" font-size="13" fill="#efefef" text-anchor="end">56.68</text>
 <text x="16.0" y="300.0" font-size="12" fill="#efefef" text-anchor="start">First start after import</text>
-<path d="M220.0 288.0h8.5a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-8.5z" fill="#338ced"><title>First start after import 0.061</title></path>
-<text x="502.0" y="300.0" font-size="13" fill="#efefef" text-anchor="end">0.061</text>
-<text x="635.0" y="300.0" font-size="13" fill="#efefef" text-anchor="end">25.67</text>
-<text x="760.0" y="300.0" font-size="13" fill="#efefef" text-anchor="end">421.87</text>
+<path d="M220.0 288.0h6.6a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-6.6z" fill="#338ced"><title>First start after import 0.052</title></path>
+<text x="502.0" y="300.0" font-size="13" fill="#efefef" text-anchor="end">0.052</text>
+<text x="635.0" y="300.0" font-size="13" fill="#efefef" text-anchor="end">29.92</text>
+<text x="760.0" y="300.0" font-size="13" fill="#efefef" text-anchor="end">579.86</text>
 <text x="16.0" y="334.0" font-size="12" fill="#efefef" text-anchor="start">Import plus first start</text>
-<path d="M220.0 322.0h18.4a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-18.4z" fill="#338ced"><title>Import plus first start 0.109</title></path>
-<text x="502.0" y="334.0" font-size="13" fill="#efefef" text-anchor="end">0.109</text>
-<text x="635.0" y="334.0" font-size="13" fill="#efefef" text-anchor="end">51.14</text>
-<text x="760.0" y="334.0" font-size="13" fill="#efefef" text-anchor="end">468.95</text>
+<path d="M220.0 322.0h15.2a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-15.2z" fill="#338ced"><title>Import plus first start 0.094</title></path>
+<text x="502.0" y="334.0" font-size="13" fill="#efefef" text-anchor="end">0.094</text>
+<text x="635.0" y="334.0" font-size="13" fill="#efefef" text-anchor="end">59.63</text>
+<text x="760.0" y="334.0" font-size="13" fill="#efefef" text-anchor="end">635.81</text>
 <text x="16.0" y="368.0" font-size="12" fill="#efefef" text-anchor="start">PostgreSQL TCP ready</text>
-<path d="M220.0 356.0h69.9a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-69.9z" fill="#338ced"><title>PostgreSQL TCP ready 0.360</title></path>
-<text x="502.0" y="368.0" font-size="13" fill="#efefef" text-anchor="end">0.360</text>
-<text x="635.0" y="368.0" font-size="13" fill="#efefef" text-anchor="end">2075.91</text>
-<text x="760.0" y="368.0" font-size="13" fill="#efefef" text-anchor="end">5758.86</text>
+<path d="M220.0 356.0h64.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-64.0z" fill="#338ced"><title>PostgreSQL TCP ready 0.332</title></path>
+<text x="502.0" y="368.0" font-size="13" fill="#efefef" text-anchor="end">0.332</text>
+<text x="635.0" y="368.0" font-size="13" fill="#efefef" text-anchor="end">2629.87</text>
+<text x="760.0" y="368.0" font-size="13" fill="#efefef" text-anchor="end">7927.22</text>
 <text x="16.0" y="402.0" font-size="12" fill="#efefef" text-anchor="start">First SQL from launch</text>
-<path d="M220.0 390.0h69.9a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-69.9z" fill="#338ced"><title>First SQL from launch 0.361</title></path>
-<text x="502.0" y="402.0" font-size="13" fill="#efefef" text-anchor="end">0.361</text>
-<text x="635.0" y="402.0" font-size="13" fill="#efefef" text-anchor="end">2096.32</text>
-<text x="760.0" y="402.0" font-size="13" fill="#efefef" text-anchor="end">5813.19</text>
+<path d="M220.0 390.0h64.1a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-64.1z" fill="#338ced"><title>First SQL from launch 0.332</title></path>
+<text x="502.0" y="402.0" font-size="13" fill="#efefef" text-anchor="end">0.332</text>
+<text x="635.0" y="402.0" font-size="13" fill="#efefef" text-anchor="end">2656.19</text>
+<text x="760.0" y="402.0" font-size="13" fill="#efefef" text-anchor="end">7992.44</text>
 <text x="16.0" y="436.0" font-size="12" fill="#efefef" text-anchor="start">First psql and SELECT</text>
-<path d="M220.0 424.0h76.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-76.0z" fill="#338ced"><title>First psql and SELECT 0.390</title></path>
-<text x="502.0" y="436.0" font-size="13" fill="#efefef" text-anchor="end">0.390</text>
-<text x="635.0" y="436.0" font-size="13" fill="#efefef" text-anchor="end">20.51</text>
-<text x="760.0" y="436.0" font-size="13" fill="#efefef" text-anchor="end">52.59</text>
+<path d="M220.0 424.0h77.4a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-77.4z" fill="#338ced"><title>First psql and SELECT 0.397</title></path>
+<text x="502.0" y="436.0" font-size="13" fill="#efefef" text-anchor="end">0.397</text>
+<text x="635.0" y="436.0" font-size="13" fill="#efefef" text-anchor="end">26.68</text>
+<text x="760.0" y="436.0" font-size="13" fill="#efefef" text-anchor="end">67.18</text>
 <text x="16.0" y="470.0" font-size="12" fill="#efefef" text-anchor="start">psql reconnect and SELECT</text>
-<path d="M220.0 458.0h91.5a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-91.5z" fill="#338ced"><title>psql reconnect and SELECT 0.466</title></path>
-<text x="502.0" y="470.0" font-size="13" fill="#efefef" text-anchor="end">0.466</text>
-<text x="635.0" y="470.0" font-size="13" fill="#efefef" text-anchor="end">12.54</text>
-<text x="760.0" y="470.0" font-size="13" fill="#efefef" text-anchor="end">26.92</text>
+<path d="M220.0 458.0h87.2a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4h-87.2z" fill="#338ced"><title>psql reconnect and SELECT 0.445</title></path>
+<text x="502.0" y="470.0" font-size="13" fill="#efefef" text-anchor="end">0.445</text>
+<text x="635.0" y="470.0" font-size="13" fill="#efefef" text-anchor="end">14.35</text>
+<text x="760.0" y="470.0" font-size="13" fill="#efefef" text-anchor="end">32.26</text>
 </svg>
