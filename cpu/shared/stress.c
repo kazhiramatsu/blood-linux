@@ -9,7 +9,14 @@
 
 void wasm2blood_ram_init(int32_t);
 uint64_t wasm2blood_read_ram(uint64_t, uint64_t);
-void wasm2blood_write_ram(uint64_t, uint64_t, uint64_t);
+uint64_t wasm2blood_read_1(uint64_t);
+uint64_t wasm2blood_read_2(uint64_t);
+uint64_t wasm2blood_read_4(uint64_t);
+uint64_t wasm2blood_read_8(uint64_t);
+void wasm2blood_write_1(uint64_t, uint64_t);
+void wasm2blood_write_2(uint64_t, uint64_t);
+void wasm2blood_write_4(uint64_t, uint64_t);
+void wasm2blood_write_8(uint64_t, uint64_t);
 int64_t wasm2blood_exclusive(int64_t (*)(uint8_t *, size_t));
 
 int64_t wasm2blood_update_ram(uint64_t, uint64_t, int64_t (*)(uint8_t *, size_t));
@@ -50,16 +57,16 @@ static void *worker(void *arg) {
     wasm2blood_enter_guest();
     for (unsigned i = 0; i < COUNT; i++) {
         uint64_t v = (i + id) & 1 ? A : B;
-        wasm2blood_write_ram(80, 8, v);
-        uint64_t read = wasm2blood_read_ram(80, 8);
+        wasm2blood_write_8(80, v);
+        uint64_t read = wasm2blood_read_8(80);
         assert(read == A || read == B);
-        wasm2blood_write_ram(16 + id, 1, i + id);
-        assert(wasm2blood_read_ram(16 + id, 1) == (uint8_t)(i + id));
+        wasm2blood_write_1(16 + id, i + id);
+        assert(wasm2blood_read_1(16 + id) == (uint8_t)(i + id));
         assert(wasm2blood_update_ram(128 + id * 2, 2, add_one) == i);
         assert(wasm2blood_update_ram(160, 4, add_one) < THREADS * COUNT);
         if (i % 13 == 0) {
-            wasm2blood_write_ram(61, 8, v);
-            read = wasm2blood_read_ram(61, 8);
+            wasm2blood_write_8(61, v);
+            read = wasm2blood_read_8(61);
             assert(read == A || read == B);
         }
         if (i % 103 == 0) {
@@ -70,7 +77,7 @@ static void *worker(void *arg) {
     }
     wasm2blood_leave_guest();
     // The worker can block here. No permit must survive a return to the host.
-    assert(wasm2blood_read_ram(16 + id, 1) == (uint8_t)(COUNT - 1 + id));
+    assert(wasm2blood_read_1(16 + id) == (uint8_t)(COUNT - 1 + id));
     atomic_fetch_add(&done, 1);
     while (atomic_load(&done) != THREADS) sched_yield();
     if (id == 0) assert(wasm2blood_exclusive(sample) == 42);
@@ -78,22 +85,30 @@ static void *worker(void *arg) {
 }
 int main(void) {
     wasm2blood_ram_init(1);
+    // Keep the dynamic wait queue load and each scalar width in sync.
+    for (unsigned i = 48; i < 56; ++i) {
+        wasm2blood_write_8(i, A);
+        wasm2blood_write_4(i + 1, 0x12345678);
+        wasm2blood_write_2(i + 2, 0xabcd);
+        assert(wasm2blood_read_4(i + 1) == 0x12abcd78);
+        assert(wasm2blood_read_ram(i + 1, 4) == 0x12abcd78);
+    }
     for (unsigned i = 0; i < 7; ++i) {
         atomic_store(&ready, 0);
         atomic_store(&done, 0);
-        wasm2blood_write_ram(0, 8, 0);
-        wasm2blood_write_ram(61, 8, A);
-        wasm2blood_write_ram(80, 8, A);
-        for (unsigned j = 128; j < 168; j += 8) wasm2blood_write_ram(j, 8, 0);
+        wasm2blood_write_8(0, 0);
+        wasm2blood_write_8(61, A);
+        wasm2blood_write_8(80, A);
+        for (unsigned j = 128; j < 168; j += 8) wasm2blood_write_8(j, 0);
         pthread_t threads[THREADS];
         for (uintptr_t id = 0; id < THREADS; id++)
             assert(!pthread_create(&threads[id], NULL, worker, (void *)id));
         for (unsigned id = 0; id < THREADS; id++) assert(!pthread_join(threads[id], NULL));
-        for (unsigned id = 0; id < THREADS; ++id) assert(wasm2blood_read_ram(128 + id * 2, 2) == COUNT);
-        assert(wasm2blood_read_ram(160, 8) == THREADS * COUNT);
-        assert(wasm2blood_read_ram(0, 8) == THREADS * (COUNT / 16) + 1);
+        for (unsigned id = 0; id < THREADS; ++id) assert(wasm2blood_read_2(128 + id * 2) == COUNT);
+        assert(wasm2blood_read_8(160) == THREADS * COUNT);
+        assert(wasm2blood_read_8(0) == THREADS * (COUNT / 16) + 1);
         for (unsigned id = 0; id < THREADS; id++)
-            assert(wasm2blood_read_ram(16 + id, 1) == (uint8_t)(COUNT - 1 + id));
+            assert(wasm2blood_read_1(16 + id) == (uint8_t)(COUNT - 1 + id));
     }
     return 0;
 }

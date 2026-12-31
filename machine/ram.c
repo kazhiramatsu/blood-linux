@@ -102,7 +102,7 @@ typedef uint64_t word __attribute__((may_alias));
 static inline word *lane(uint64_t at) { return (word *)(memory + (at & ~UINT64_C(7))); }
 static inline uint64_t mask(uint64_t size) { return UINT64_MAX >> ((8 - size) * 8); }
 
-uint64_t wasm2blood_read_ram(uint64_t at, uint64_t size) {
+static inline __attribute__((always_inline)) uint64_t read_ram(uint64_t at, uint64_t size) {
     slot *s = enter(at, size);
     if (!s) {
         uint64_t v = 0;
@@ -115,7 +115,7 @@ uint64_t wasm2blood_read_ram(uint64_t at, uint64_t size) {
     return (v >> (8 * (at & 7))) & mask(size);
 }
 
-void wasm2blood_write_ram(uint64_t at, uint64_t size, uint64_t value) {
+static inline __attribute__((always_inline)) void write_ram(uint64_t at, uint64_t size, uint64_t value) {
     slot *s = enter(at, size);
     if (!s) {
         memcpy(memory + at, &value, size);
@@ -133,6 +133,19 @@ void wasm2blood_write_ram(uint64_t at, uint64_t size, uint64_t value) {
     }
     if (!active) atomic_store_explicit(&s->active, 0, memory_order_release);
 }
+
+// The translated machine knows the width at every scalar access.
+// The wait queue and standalone checks can also supply a width at run time.
+#define WIDTH(N) \
+    uint64_t wasm2blood_read_##N(uint64_t at) { return read_ram(at, N); } \
+    void wasm2blood_write_##N(uint64_t at, uint64_t value) { write_ram(at, N, value); }
+WIDTH(1)
+WIDTH(2)
+WIDTH(4)
+WIDTH(8)
+#undef WIDTH
+
+uint64_t wasm2blood_read_ram(uint64_t at, uint64_t size) { return read_ram(at, size); }
 
 // Run one bounded Wasm update on a private copy of the addressed bytes.
 // The callback only changes these bytes and can run again on a failed

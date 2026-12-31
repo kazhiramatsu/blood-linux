@@ -693,7 +693,7 @@ priv fn ram_scalar(name: str, sig: str, old: str) -> Option<str> fails { Failure
     }
     if !old.contains("within(address, offset, ${size}u64, pages)") { fail bad("unexpected checked scalar operation $name") }
     let at = "within(address, offset, ${size}u64, handle.extent).to_u32().to_u64()"
-    let load = "Host.read_ram($at, $size)"
+    let load = "Host.read_$size($at)"
     let body = match name {
         "ld64" => "$load.to_i64()"
         "ld32" => "$load.to_i32()"
@@ -709,9 +709,9 @@ priv fn ram_scalar(name: str, sig: str, old: str) -> Option<str> fails { Failure
         "ld16u64" => "$load.to_u16().to_i64()"
         "ldf32" => "std.f32.from_bits($load.to_u32())"
         "ldf64" => "std.f64.from_bits($load)"
-        "stf32" => "Host.write_ram($at, $size, value.to_bits().to_u64())"
-        "stf64" => "Host.write_ram($at, $size, value.to_bits())"
-        _ => "Host.write_ram($at, $size, value.to_u64())"
+        "stf32" => "Host.write_$size($at, value.to_bits().to_u64())"
+        "stf64" => "Host.write_$size($at, value.to_bits())"
+        _ => "Host.write_$size($at, value.to_u64())"
     }
     .Some("$sig needs { Host } { $body }")
 }
@@ -828,7 +828,7 @@ test "shared imports yield their access slot before a switch, a wait or an exclu
 test "the host access adapter checks widths before replacing a scalar helper" {
     let src = "within(address, offset, 4u64, pages)"
     let .Some(load) = ram_scalar("ld32s64", "fn read()", src)? else { assert false; return }
-    assert load.contains("Host.read_ram(within(address, offset, 4u64, handle.extent)")
+    assert load.contains("Host.read_4(within(address, offset, 4u64, handle.extent)")
     assert load.contains(".to_i32().to_i64()")
     assert ram_scalar("copy", "fn copy()", src)?.is_none()
     for name in ["ld64", "st16", "st8w"] {
