@@ -42,17 +42,47 @@ fn Tools.boot_shared(t: Tools) needs { Machine } fails { Failure } {
     let lines = r#"
 if [ "$(cat /sys/devices/system/cpu/online)" = "0-1" ]; then echo 'online:'two; fi
 if [ "$(grep -c '^processor' /proc/cpuinfo)" = 2 ]; then echo 'processors:'two; fi
+if busybox taskset -p $$ >/dev/null 2>&1; then echo 'taskset:'available; fi
+cat >/tmp/worker <<'END_WORK'
+expected=$1
+i=0
+n=0
+while [ "$i" -lt 100 ]; do
+    n=$((n + i))
+    i=$((i + 1))
+done
+[ "$n" -eq 4950 ] || exit 2
+read -r stat </proc/self/stat || exit 3
+set -- $stat
+shift 38 || exit 4
+[ "$1" = "$expected" ] || exit 5
+echo "$n" > /tmp/cpu"$expected"
+END_WORK
+busybox taskset 1 sh /tmp/worker 0 &
+a=$!
+busybox taskset 2 sh /tmp/worker 1 &
+b=$!
+wait "$a" && echo 'cpu0:'done
+wait "$b" && echo 'cpu1:'done
+if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'shared:'visible; fi
 "#.clone()
     let path = "$root/commands"
     write_text(path, "$lines$POWER_OFF_FAST")?
     let vm = program(machine, []).set("LINUX_INITRD", "$root/initrd").set("BLOOD_THREADS", "2")
         .set("LINUX_CMDLINE", "console=hvc0 rdinit=/init norandmaps maxcpus=2").reading(path)
-    let c = vm.command()
-    c.timeout_ns = 180000000000
-    let done = finished(std.sys.Process.run_status(c) catch { e => fail problem(e) })
-    let online = done.out.contains("online:two")
-    let processors = done.out.contains("processors:two")
-    let panic = done.out.contains("Kernel panic") || done.err.contains("Kernel panic")
-    say("smp: two CPUs online $online, two processors $processors, shutdown ${done.ok}, timeout ${done.late}, panic $panic")
-    if !online || !processors || !done.ok || panic { fail bad("shared guest failed the two-CPU boot check") }
+    for i in 1..4 {
+        let c = vm.command()
+        c.timeout_ns = 180000000000
+        let done = finished(std.sys.Process.run_status(c) catch { e => fail problem(e) })
+        let online = done.out.contains("online:two")
+        let processors = done.out.contains("processors:two")
+        let affinity = done.out.contains("taskset:available")
+        let first = done.out.contains("cpu0:done")
+        let second = done.out.contains("cpu1:done")
+        let shared = done.out.contains("shared:visible")
+        let panic = done.out.contains("Kernel panic") || done.err.contains("Kernel panic")
+        say("smp: boot $i online $online, processors $processors, affinity $affinity, CPU0 $first, CPU1 $second, files $shared, shutdown ${done.ok}, timeout ${done.late}, panic $panic")
+        if !online || !processors || !done.ok || done.late || panic { fail bad("shared guest failed the two-CPU boot check") }
+        if !first || !second || !shared { fail bad("shared guest failed the CPU affinity check") }
+    }
 }
