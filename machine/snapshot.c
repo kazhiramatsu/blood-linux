@@ -102,7 +102,7 @@ int wasm2blood_net_again(const uint64_t known[2]);
 // waited for.
 int wasm2blood_timing(void) { static int on = -1; if (on < 0) on = getenv("LINUX_TIME") != NULL; return on; }
 static struct { const char *what; uint64_t at; } stamps[16];
-static struct { const char *what; uint64_t at, took, wanted; char text[41]; } events[4000];
+static struct { const char *what; uint64_t at, took, wanted; char text[41]; } events[16384];
 static int stamped, happened;
 static uint64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
 void wasm2blood_stamp(const char *what) {
@@ -113,7 +113,7 @@ void wasm2blood_stamp(const char *what) {
 int wasm2blood_restoring(void);
 uint64_t wasm2blood_now(void) { return now(); }
 void wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const uint8_t *text, size_t size) {
-    if (happened == 4000) return;
+    if ((size_t)happened == sizeof events / sizeof *events) return;
     events[happened].what = what; events[happened].at = since; events[happened].took = now() - since; events[happened].wanted = wanted;
     for (size_t i = 0; i < size && i < 40; i++) events[happened].text[i] = text[i] < 32 || text[i] > 126 ? '.' : (char)text[i];
     happened++;
@@ -121,7 +121,7 @@ void wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const u
 void wasm2blood_stamps(void) {
     if (!wasm2blood_timing()) return;
     for (int i = 0; i < happened; i++) {
-        fprintf(stderr, "%9.3f ms %-5s %8.3f ms", (double)(events[i].at - stamps[0].at) / 1e6, events[i].what, (double)events[i].took / 1e6);
+        fprintf(stderr, "%12.6f ms %-5s %11.6f ms", (double)(events[i].at - stamps[0].at) / 1e6, events[i].what, (double)events[i].took / 1e6);
         if (events[i].wanted) fprintf(stderr, " of %.3f", events[i].wanted == UINT64_MAX ? -1 : (double)events[i].wanted / 1e6);
         fprintf(stderr, " %s\n", events[i].text);
     }
@@ -492,6 +492,7 @@ void *__wrap_calloc(size_t count, size_t size) {
     // A machine that boots writes to thousands of pages. With large ones it takes a tenth more memory, and a sixth less time.
     const char *small = getenv("LINUX_SMALL");
     if (!small || !*small) madvise(memory, count * size, MADV_HUGEPAGE);
+    wasm2blood_stamp("ram");
     return memory;
 }
 void __wrap_free(void *p) {
@@ -590,7 +591,7 @@ void wasm2blood_restore(void) {
     memory_is_next = !path;
 #endif
     wasm2blood_disks(path || getenv("LINUX_SAVE"));
-    if (!path) { take_code(); return; }
+    if (!path) { take_code(); wasm2blood_stamp("code"); return; }
     int f = open(path, O_RDONLY | O_CLOEXEC);
     struct stat s;
     if (f < 0 || fstat(f, &s)) fail(path);
