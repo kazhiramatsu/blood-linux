@@ -249,15 +249,6 @@ priv fn flush(mut s: [u64], mut p: [u32], from: u64, to: u64) {
     }
 }
 
-/// A single-page update cannot change a different stack mapping.
-@inline
-priv fn drop_stack(mut s: [u64], page: u64) {
-    let tag = if unit(s) == 4 { page } else { page << 12 }
-    let start = STACK_PAIR.to_u64() / 8
-    if s[start] == tag { empty_pair(mut s, start) }
-    if s[start + 2] == tag { empty_pair(mut s, start + 2) }
-}
-
 /// Does that for all changes since the last time.
 priv fn see_changes(mut s: [u64], mut p: [u32]) {
     let count = s[CHANGED]
@@ -269,12 +260,9 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
         let start = (SLOTS / 8).to_u64()
         std.slice.fill(mut s[start..LINKS.to_u64()], 0u64)
     }
-    if count == 1 && s[CHANGES + 1] > s[CHANGES] && (s[CHANGES + 1] - 1) >> 12 == s[CHANGES] >> 12 {
-        drop_stack(mut s, s[CHANGES] >> 12)
-    } else {
-        empty_pair(mut s, STACK_PAIR.to_u64() / 8)
-        empty_pair(mut s, STACK_PAIR.to_u64() / 8 + 2)
-    }
+    // A remap or permission change can affect either stack mapping.
+    empty_pair(mut s, STACK_PAIR.to_u64() / 8)
+    empty_pair(mut s, STACK_PAIR.to_u64() / 8 + 2)
     if count > CHANGES_MOST {
         flush(mut s, mut p, 0, ~0u64)
         return

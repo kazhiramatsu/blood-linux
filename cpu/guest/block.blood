@@ -466,13 +466,22 @@ priv fn pending_branch(mut c: [u32], mut b: Block, pc: u64) {
     jump(mut c, mut b.o, b.common.leave)
 }
 
+/// Take the checked branch itself when the destination fits its
+/// signed displacement. Otherwise leave a TBZ to the fallback.
+priv fn reach_link(mut c: [u32], mut o: Out, index: u32, there: u64) -> bool {
+    load(mut c, mut o, T1, (LINKS + index / 64) * 8)
+    put(mut c, mut o, 0x37000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
+    if aim(mut c, o.at - 1, there) { return true }
+    c[o.at - 1] ^= 1 << 24
+    false
+}
+
 /// Once patched, a miss uses the shared lookup without writing back
 /// to a page of saved code. Only a validated mapping can take the jump.
 fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there: u64, second: u64) -> u64 {
     let o = Out { at: site }
-    if p[RETIRED_AT + index] == 0 {
-        load(mut c, mut o, T1, (LINKS + index / 64) * 8)
-        put(mut c, mut o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | 2 << 5 | T1)
+    if p[RETIRED_AT + index] == 0 && !reach_link(mut c, mut o, index, there) {
+        c[o.at - 1] |= 2 << 5
         jump(mut c, mut o, there)
     }
     number(mut c, mut o, T0, pc)
@@ -484,10 +493,13 @@ fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there:
 fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
         if linked(p, to) is .Some((index, there)) {
-            load(mut c, mut b.o, T1, (LINKS + index / 64) * 8)
-            put(mut c, mut b.o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
-            part(mut p, mut b, UNLINKED, to, b.done, 0, 0)
-            jump(mut c, mut b.o, there.to_u64())
+            if reach_link(mut c, mut b.o, index, there.to_u64()) {
+                number(mut c, mut b.o, T0, to)
+                jump(mut c, mut b.o, b.common.second)
+            } else {
+                part(mut p, mut b, UNLINKED, to, b.done, 0, 0)
+                jump(mut c, mut b.o, there.to_u64())
+            }
             return ENDED
         }
         pending_branch(mut c, mut b, to)

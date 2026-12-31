@@ -975,6 +975,10 @@ static int fixed_branches(void) {
     u32 *code = (u32 *)(m + CODE);
     for (int i = 0; i < 600; i++) code[i] = 0xd4000001; // SVC
     for (int i = 0; i < 2; i++) code[i] = 0x14000000 | (u32)((target - GUEST) / 4 - i);
+    // Fill the space between two translated callers so that only the
+    // first can reach its destination with a short bit test.
+    for (int i = 2; i < 598; i += 2) code[i] = 0x39400020; // ldrb w0,[x1]
+    code[598] = 0x14000000 | (u32)((target - GUEST) / 4 - 598);
     u64 count = handed;
     int bad = 0;
     for (int i = 0; i < 6; i++) {
@@ -989,15 +993,21 @@ static int fixed_branches(void) {
             regs_t r = {.pc = k < 0 ? target : GUEST + (k & 1) * 4, .sp = STACK};
             if (guest_run(&r, 10) != 1 || r.x[0] != (u64)i + 5 || r.pc != target + 4) bad++;
         }
-        if (i == 2) for (int k = 2; k < 600; k++) {
+        if (i == 0) for (int k = 2; k < 598; k++) {
             regs_t r = {.pc = GUEST + k * 4, .sp = STACK};
+            r.x[1] = GUEST;
             if (guest_run(&r, 10) != 1) bad++;
         }
+        regs_t far = {.pc = GUEST + 598 * 4, .sp = STACK, .nzcv = 0xb0000000u};
+        if (guest_run(&far, 10) != 1 || far.x[0] != (u64)i + 5 || far.pc != target + 4 || far.nzcv != 0xb0000000u) bad++;
         if (i == 2 || i == 4) {
             map_page(page, 0, 0);
             wasm2blood_guest_flush(page, page + 4096);
             regs_t r = {.pc = GUEST + 4, .sp = STACK};
             if (guest_run(&r, 10) != 2 || r.x[0] || r.pc != target) bad++;
+            far.pc = GUEST + 598 * 4;
+            far.x[0] = 0;
+            if (guest_run(&far, 10) != 2 || far.x[0] || far.pc != target) bad++;
         }
     }
     // Exercise a destination that has no translation at the first call.
