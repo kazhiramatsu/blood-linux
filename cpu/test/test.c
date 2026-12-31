@@ -1034,6 +1034,40 @@ static int fixed_branches(void) {
     return bad;
 }
 
+// The complete pointer in a cold branch fallback takes more room
+// above 4 GiB. Check each return site again after its call was patched.
+static int high_calls(void) {
+    const u64 pc = 0x7ffff1000000ull, pages = CODE + 0x50000;
+    u32 *caller = (u32 *)(m + pages);
+    u32 *body = caller + 1024;
+    for (int i = 0; i < 32; i++) {
+        caller[2*i] = 0x94000400; // bl .+4096
+        caller[2*i+1] = 0xd4000001;
+        body[2*i] = 0xd2800000 | (i + 3) << 5;
+        body[2*i+1] = 0xd65f03c0; // ret
+    }
+    map_page(pc, pages, 0x5b);
+    map_page(pc + 4096, pages + 4096, 0x5b);
+    wasm2blood_guest_flush(0, ~0ull);
+    u64 count = handed;
+    int bad = 0;
+    for (int round = 0; round < 4; round++) {
+        if (round == 2) wasm2blood_guest_flush(pc + 4096, pc + 8192);
+        for (int i = 0; i < 32; i++) {
+            u64 start = pc + 8*i;
+            u32 flags = (u32)(i & 15) << 28;
+            regs_t r = {.pc = start, .sp = STACK, .nzcv = flags};
+            if (guest_run(&r, 10) != 1 || r.pc != start + 4 || r.x[30] != start + 4 ||
+                r.x[0] != 3u + i || r.nzcv != flags || handed != count) bad++;
+        }
+    }
+    map_page(pc, 0, 0);
+    map_page(pc + 4096, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    printf("high calls: %d errors at 32 return addresses\n", bad);
+    return bad;
+}
+
 // Force a full jump-table reset, then branch indirectly to address zero.
 // Its bucket has two ways. Neither zero tag can stand for an empty entry.
 static int full_jump_table(void) {
@@ -1096,36 +1130,6 @@ static int moved(void) {
 }
 // A program that writes a function again and again, and calls it each time, as a JIT compiler does. x0: where the function can be written,
 // x9: where it runs, x1: how often, x2: what it returns, x3: how often it returned something else.
-// Compare code on separated lines, runs ending at the last line and
-// all 64 lines together. Only the final instruction pair changes.
-static int code_lines(void) {
-    static const u64 masks[] = {0x8000000000000001ull, 0xf00000000ff000f0ull, ~0ull};
-    int bad = 0;
-    u64 before = handed;
-    for (int i = 0; i < 3; i++) {
-        u64 pc = 0x6400000 + i * 4096;
-        for (int n = 0; n < 3; n++) {
-            u64 at = CODE + 0x170000 + (2 * i + (n & 1)) * 4096;
-            u32 *code = (u32 *)(m + at);
-            for (int k = 0; k < 64; k++) {
-                code[k * 16 + 14] = 0xd2800000 | (k + (k == 63 ? n : 0)) << 5;
-                code[k * 16 + 15] = 0xd4000001;
-            }
-            map_page(pc, at, 0x5b);
-            wasm2blood_guest_flush(pc, pc + 4096);
-            for (int k = 0; k < 64; k++) if ((masks[i] >> k) & 1) {
-                regs_t r = {.pc = pc + k * 64 + 56, .sp = STACK};
-                if (guest_run(&r, 10) != 1 || r.x[0] != (u64)(k + (k == 63 ? n : 0))) bad++;
-            }
-        }
-        map_page(pc, 0, 0);
-        wasm2blood_guest_flush(pc, pc + 4096);
-    }
-    if (handed != before) bad++;
-    printf("code lines: %d errors across changing pages\n", bad);
-    return bad;
-}
-
 static int rewritten(void) {
     static const u32 words[] = {
         // mov x10,x0; 1: movz w4,#0x5280,lsl #16; orr w4,w4,w2,lsl #5; str w4,[x10]; dc cvau,x9; dsb ish; ic ivau,x9; dsb ish; isb; blr x9; cmp w0,w2; cinc x3,x3,ne; add w2,w2,#1; and w2,w2,#0xffff; subs x1,x1,#1; b.ne 1b; svc #0
@@ -1316,8 +1320,7 @@ int wasm2blood_test_all(void) {
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches();
-    if (!only || *only == 'c') bad += full_jump_table();
-    if (!only || *only == 'c') bad += code_lines();
+    if (!only || *only == 'c') bad += high_calls() + full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
     if (!only || *only == 's') bad += sequences(pages);

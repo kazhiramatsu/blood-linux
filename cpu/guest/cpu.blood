@@ -62,7 +62,7 @@ const FAULT_EVENT: u32 = 2
 priv fn tlb_entry(page: u64) -> u64 { (TLB / 8).to_u64() + tlb_number(page) * 4 }
 /// The same as `number_of` in translated code.
 @inline
-priv fn tlb_number(page: u64) -> u64 { (page ^ page >> 12) & (TLB_ENTRIES - 1) }
+priv fn tlb_number(page: u64) -> u64 { page & (TLB_ENTRIES - 1) }
 @inline
 fn jump_entry(pc: u64) -> u64 { (JUMPS / 8).to_u64() + (pc >> 2 & (JUMP_ENTRIES - 1)) * 4 }
 
@@ -100,24 +100,26 @@ priv fn empty_tlb(mut s: [u64]) {
 
 /// Only this process has checked these pages. The bits never enter
 /// a saved translation, even when it includes a direct branch.
+@inline
+priv fn links(s: [u64]) -> u32 { if unit(s) == 4 { LINKS } else { X86_LINKS } }
+
 priv fn unlink_pages(mut s: [u64]) {
-    if unit(s) == 4 {
-        std.slice.fill(mut s[LINKS..LINKS + LINK_WORDS], 0u64)
-    }
+    let at = links(s)
+    std.slice.fill(mut s[at..at + LINK_WORDS], 0u64)
 }
 
 @inline
 priv fn link_page(mut s: [u64], p: [u32], index: u32) {
-    if unit(s) == 4 && p[RETIRED_AT + index] == 0 {
-        s[LINKS + index / 64] |= 1u64 << (index & 63).to_u64()
+    if p[RETIRED_AT + index] == 0 {
+        let start = links(s)
+        s[start + index / 64] |= 1u64 << (index & 63).to_u64()
     }
 }
 
 @inline
 priv fn unlink_page(mut s: [u64], index: u32) {
-    if unit(s) == 4 {
-        s[LINKS + index / 64] &= ~(1u64 << (index & 63).to_u64())
-    }
+    let start = links(s)
+    s[start + index / 64] &= ~(1u64 << (index & 63).to_u64())
 }
 
 priv fn empty_jumps(mut s: [u64]) {
@@ -337,13 +339,11 @@ priv fn unchanged(p: [u32], k: [u8], now: [u8], number: u32) -> bool {
     let lines = lines_of(p, number)
     let copy = number.to_u64() * 4096
     while lines != 0 {
-        // The first set bit starts a run. Adding that bit clears
-        // the whole run and carries into the next unused line.
-        let first = lines.trailing_zeros()
-        let start = first * 64
-        let end = start + (~(lines >> first)).trailing_zeros() * 64
-        if std.bytes.cmp(k[copy + start..copy + end], now[start..end]) != .Equal { return false }
-        lines = lines & (lines + (1u64 << first))
+        let at = lines.trailing_zeros() * 64
+        lines = lines & (lines - 1)
+        let differs: u64 = 0
+        for i in 0u64..8u64 { differs = differs | (word(k, copy + at + i * 8) ^ word(now, at + i * 8)) }
+        if differs != 0 { return false }
     }
     true
 }
@@ -401,7 +401,7 @@ priv fn code_page(m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc
         p[PLACES_AT + number] = (at >> 12).to_u32()
         p[RETIRED_AT + number] = 0
         link_page(mut s, p, number)
-    } else if unit(s) == 4 {
+    } else {
         // Branches compiled before the rewrite still point to the old
         // code. Keep this record on the checked path until a full reset.
         p[RETIRED_AT + number] = 1
@@ -574,7 +574,9 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                 if link & LINK_PENDING != 0 {
                     let site = link & ~LINK_PENDING
                     Machine.open()
-                    let end = resolve_branch(mut c, p, site, pc, page - 1, at, made.second)
+                    let end = if unit(s) == 1 {
+                        x64.resolve_branch(mut c, p, site, pc, page - 1, at, made.second)
+                    } else { resolve_branch(mut c, p, site, pc, page - 1, at, made.second) }
                     Machine.close(c, site, end)
                 } else if link != 0 {
                     Machine.open()
