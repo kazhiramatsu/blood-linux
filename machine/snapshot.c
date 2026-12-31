@@ -121,7 +121,7 @@ void wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const u
 void wasm2blood_stamps(void) {
     if (!wasm2blood_timing()) return;
     for (int i = 0; i < happened; i++) {
-        fprintf(stderr, "%9.3f ms %-5s %8.3f ms", (double)(events[i].at - stamps[0].at) / 1e6, events[i].what, (double)events[i].took / 1e6);
+        fprintf(stderr, "%12.6f ms %-5s %11.6f ms", (double)(events[i].at - stamps[0].at) / 1e6, events[i].what, (double)events[i].took / 1e6);
         if (events[i].wanted) fprintf(stderr, " of %.3f", events[i].wanted == UINT64_MAX ? -1 : (double)events[i].wanted / 1e6);
         fprintf(stderr, " %s\n", events[i].text);
     }

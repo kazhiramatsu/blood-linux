@@ -133,6 +133,7 @@ void wasm2blood_data(uint8_t *m, size_t len) {
         from += size;
     }
     drop(wasm2blood_pieces, from);
+    wasm2blood_stamp("data");
 }
 
 int32_t wasm2blood_args_sizes_get(uint8_t *m, size_t len, uint32_t count, uint32_t size) {
