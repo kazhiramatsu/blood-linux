@@ -1068,6 +1068,69 @@ static int high_calls(void) {
     return bad;
 }
 
+// A PC-relative load or store must still see remaps and permissions.
+// Entering at the load itself can give it an unaligned base.
+static int pc_access(void) {
+    const u64 va = GUEST + 16384;
+    // Pages 0x404 and 0x485 hash to the same entry.
+    const u64 alias = va + 129 * 4096;
+    u32 *code = (u32 *)(m + CODE);
+    code[0] = code[4] = 0x90000021; // adrp x1, .+16384
+    code[1] = 0xf9400020 | 511 << 10; // ldr x0, [x1, #4088]
+    code[5] = 0xf9000020 | 511 << 10; // str x0, [x1, #4088]
+    code[8] = 0x58000000 | (16384 + 4088 - 32) / 4 << 5; // ldr x0, literal
+    code[2] = code[6] = code[9] = 0xd4000001;
+    code[12] = 0xb0000421; // adrp x1, .+133 pages
+    code[13] = code[1];
+    code[14] = code[2];
+    code[16] = 0x9c000002 | (16384 + 4000 - 64) / 4 << 5; // ldr q2, literal
+    code[20] = 0x98000010 | (16384 + 4004 - 80) / 4 << 5; // ldrsw x16, literal
+    code[24] = 0xf0000010; // adrp x16, .+12288
+    code[25] = 0xf9400211 | 1023 << 10; // ldr x17, [x16, #8184]
+    code[28] = 0x58000000 | (16384 + 4092 - 112) / 4 << 5; // crosses a page
+    code[17] = code[21] = code[26] = code[29] = code[2];
+    map_page(alias, DATA + 8192, 0xd7);
+    *q(DATA + 8192 + 4088) = 1234;
+    map_page(va + 4096, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    int bad = 0;
+    for (int i = 0; i < 4; i++) {
+        u64 where = DATA + (i & 1) * 4096;
+        *q(where + 4088) = 40 + i;
+        *q(where + 4000) = 0xfffffffe0000abcdull;
+        *q(where + 4008) = 500 + i;
+        map_page(va, where, i < 2 ? 0xd7 : 0x53);
+        wasm2blood_guest_flush(va, va + 4096);
+        for (int k = 0; k < 4; k++) {
+            regs_t r = {.pc = GUEST + ((k & 1) ? 32 : 0), .sp = STACK};
+            if (guest_run(&r, 10) != 1 || r.x[0] != 40u + i) bad++;
+            regs_t colliding = {.pc = GUEST + 48, .sp = STACK};
+            if (guest_run(&colliding, 10) != 1 || colliding.x[0] != 1234) bad++;
+        }
+        regs_t vector = {.pc = GUEST + 64, .sp = STACK};
+        if (guest_run(&vector, 10) != 1 || vector.v[2][0] != *q(where + 4000) || vector.v[2][1] != 500u + i) bad++;
+        regs_t sign = {.pc = GUEST + 80, .sp = STACK};
+        if (guest_run(&sign, 10) != 1 || sign.x[16] != ~1ull) bad++;
+        regs_t far = {.pc = GUEST + 96, .sp = STACK};
+        if (guest_run(&far, 10) != 1 || far.x[16] != va - 4096 || far.x[17] != 40u + i) bad++;
+        regs_t split = {.pc = GUEST + 112, .sp = STACK};
+        guest_run(&split, 10);
+        if (split.pc != GUEST + 112 || split.x[0]) bad++;
+        regs_t store = {.pc = GUEST + 16, .sp = STACK};
+        store.x[0] = 900;
+        if (guest_run(&store, 10) != (i < 2 ? 1u : 2u) || *q(where + 4088) != (i < 2 ? 900u : 40u + i)) bad++;
+        regs_t edge = {.pc = GUEST + 4, .sp = STACK};
+        edge.x[1] = va + 1;
+        guest_run(&edge, 10);
+        if (edge.pc != GUEST + 4 || edge.x[0]) bad++;
+    }
+    map_page(alias, 0, 0);
+    map_page(va, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    printf("PC-relative memory: %d errors after remapping a page\n", bad);
+    return bad;
+}
+
 // Force a full jump-table reset, then branch indirectly to address zero.
 // Its bucket has two ways. Neither zero tag can stand for an empty entry.
 static int full_jump_table(void) {
@@ -1217,6 +1280,31 @@ static int kept_data(int restored) {
     if (guest_run(&r, 10) != 1 || *q(DATA) != 0x12cd) { puts("saved byte store wrote the wrong data"); return 1; }
     return 0;
 }
+// Use a saved literal load after compiling a new load that hashes to
+// the same slot. Only the virtual page assignment can survive a save.
+static int kept_literal(int restored) {
+    const u64 pc = GUEST + 0xd000, va = GUEST + 16384;
+    const u64 alias = va + 129 * 4096;
+    u32 *code = (u32 *)(m + CODE + 0xd000);
+    code[0] = 0x58000000 | (((u32)(va - pc) / 4 & 0x7ffff) << 5);
+    code[1] = code[3] = 0xd4000001;
+    code[2] = 0x58000000 | (u32)((alias - pc - 8) / 4) << 5;
+    map_page(pc, CODE + 0xd000, 0x5b);
+    map_page(alias, DATA + 8192, 0xd7);
+    u64 place = DATA + (restored ? 16384 : 12288);
+    map_page(va, place, 0xd7);
+    *q(place) = restored ? 71 : 42;
+    *q(DATA + 8192) = 24;
+    for (int k = 0; k < 6; k++) {
+        int other = restored && !(k & 1);
+        regs_t r = {.pc = pc + other * 8, .sp = STACK};
+        if (guest_run(&r, 10) != 1 || r.x[0] != (other ? 24 : *q(place))) {
+            puts("saved literal load reused a different page");
+            return 1;
+        }
+    }
+    return 0;
+}
 // A saved branch must validate the destination in this process, even
 // when the caller is unchanged and the target has the same address.
 static int kept_branch(int restored) {
@@ -1282,7 +1370,7 @@ static int kept_guard(const char *save, const char *load) {
             return 1;
         }
     }
-    if (kept_data(load != NULL) || kept_branch(load != NULL)) return 1;
+    if (kept_data(load != NULL) || kept_branch(load != NULL) || kept_literal(load != NULL)) return 1;
     if (save) {
         int f = open(save, O_RDWR | O_CREAT | O_TRUNC, 0600);
         if (f < 0 || !wasm2blood_guest_save(f, 0) || close(f)) { perror("KEEP"); return 1; }
@@ -1319,7 +1407,7 @@ int wasm2blood_test_all(void) {
     if (!only || *only == 'r') bad += registers(pages, host);
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
-    if (!only || *only == 'c') bad += fixed_branches();
+    if (!only || *only == 'c') bad += fixed_branches() + pc_access();
     if (!only || *only == 'c') bad += high_calls() + full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
