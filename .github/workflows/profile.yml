@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: c84e84e988e206ff07c4e7c0c95207d6171d685e
+          BASELINE: 057d3ecfbf36fad2547cca5e6fb806046ac04a32
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -117,10 +117,10 @@ jobs:
           exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: boots jit
+          SUITE: boots jit snapshots
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in boots jit; do
+          for SUITE in boots jit snapshots; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?

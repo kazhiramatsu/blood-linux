@@ -1000,7 +1000,27 @@ static int fixed_branches(void) {
             if (guest_run(&r, 10) != 2 || r.x[0] || r.pc != target) bad++;
         }
     }
+    // Exercise a destination that has no translation at the first call.
     map_page(page, 0, 0);
+    const u64 cold = page + 16384;
+    code[600] = 0x14000000 | (u32)((cold + 512 - GUEST) / 4 - 600);
+    for (int i = 0; i < 5; i++) {
+        u64 at = i & 1 ? original : other;
+        u32 *body = (u32 *)(m + at + 512);
+        body[0] = 0xd2800000 | (i + 10) << 5;
+        body[1] = 0xd4000001;
+        map_page(cold, at, 0x5b);
+        if (i == 0 || i == 3) wasm2blood_guest_flush(0, ~0ull);
+        else wasm2blood_guest_flush(cold, cold + 4096);
+        for (int k = 0; k < 10; k++) {
+            regs_t r = {.pc = GUEST + 600 * 4, .sp = STACK};
+            if (guest_run(&r, 10) != 1 || r.x[0] != (u64)i + 10 || r.pc != cold + 516) bad++;
+        }
+        map_page(cold, 0, 0);
+        wasm2blood_guest_flush(cold, cold + 4096);
+        regs_t r = {.pc = GUEST + 600 * 4, .sp = STACK};
+        if (guest_run(&r, 10) != 2 || r.pc != cold + 512) bad++;
+    }
     wasm2blood_guest_flush(0, ~0ull);
     if (handed != count) bad++;
     printf("fixed branches: %d errors after remapping a direct target\n", bad);
@@ -1101,6 +1121,21 @@ static int long_budget(void) {
         r.pc = GUEST;
         if (guest_run(&r, 2) != 1 || r.pc != GUEST + 768 * 4 || handed != before + 1) {
             puts("budget: long bit branch missed its destination");
+            return 1;
+        }
+    }
+    // A conditional branch at the start of a long translation needs
+    // both the exit and its jump table miss handler, even on a cold page.
+    const u64 next = GUEST + 4096;
+    code[0] = 0x34000000 | 1024 << 5; // cbz w0,next
+    code[1024] = 0xd4000001;
+    map_page(next, CODE + 4096, 0x5b);
+    wasm2blood_guest_flush(0, ~0ull);
+    for (int i = 0; i < 2; i++) {
+        r.pc = GUEST;
+        r.x[0] = 0;
+        if (guest_run(&r, 2) != 1 || r.pc != next || handed != before + 1) {
+            puts("budget: long conditional branch missed the next page");
             return 1;
         }
     }

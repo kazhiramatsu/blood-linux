@@ -450,32 +450,31 @@ priv fn known_block(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> bool {
     false
 }
 
-/// A cross-page branch can lead to code that we have not translated
-/// yet. Save the site in the high half of the normal lookup request.
+/// Resolve a fixed destination on its first jump. The site index fits
+/// in 24 bits. Bit 31 of the index distinguishes a cross-page link.
 const LINK_PENDING: u64 = 0x80000000
 
 priv fn pending_branch(mut c: [u32], mut b: Block, pc: u64) {
     let site = b.o.at
-    put(mut c, mut b.o, 0x14000003)
-    put(mut c, mut b.o, 0)
-    put(mut c, mut b.o, 0)
-    leave(mut c, mut b, pc, LOOKUP.to_u64() | (site | LINK_PENDING) << 32)
+    // The request in T1 takes at most three words. Reserve exactly
+    // three so a successful lookup can replace it with a guarded jump.
+    number(mut c, mut b.o, T1, LOOKUP.to_u64() | (site | LINK_PENDING) << 32)
+    if b.o.at < site + 3 { put(mut c, mut b.o, 0xd503201f) }
+    number(mut c, mut b.o, T0, pc)
+    jump(mut c, mut b.o, b.common.leave)
 }
 
-/// The cold lookup stays after the new three-word branch. Use it
-/// again if a later mapping refers to a different physical page.
+/// Once patched, a miss uses the shared lookup without writing back
+/// to a page of saved code. Only a validated mapping can take the jump.
 fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there: u64, second: u64) -> u64 {
     let o = Out { at: site }
-    if p[RETIRED_AT + index] != 0 {
-        // A rewritten page always uses an address lookup. The original
-        // site plus its cold exit has room for the full address.
-        number(mut c, mut o, T0, pc)
-        jump(mut c, mut o, second)
-    } else {
+    if p[RETIRED_AT + index] == 0 {
         load(mut c, mut o, T1, (LINKS + index / 64) * 8)
         put(mut c, mut o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | 2 << 5 | T1)
         jump(mut c, mut o, there)
     }
+    number(mut c, mut o, T0, pc)
+    jump(mut c, mut o, second)
     o.at
 }
 
@@ -1144,9 +1143,13 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
     // reached by bit tests first, before the memory miss handlers.
     if b.o.at - start + b.parts.to_u64() * 32 >= 8192 {
         for short in [true, false] {
-            for i in 0u32..b.parts {
+            // A cross-page exit can add a jump table miss handler.
+            // Include it even when the exit is in the second pass.
+            let i: u32 = 0
+            while i < b.parts {
                 let from = p[PARTS_AT + i * PART_WORDS + PART_FROM]
                 if (c[from] >> 25 & 63 == 27) == short { finish(mut c, mut p, mut b, i) }
+                i += 1
             }
         }
         return start

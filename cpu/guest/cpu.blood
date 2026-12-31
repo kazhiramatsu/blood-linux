@@ -574,7 +574,6 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     Machine.open()
                     let end = resolve_branch(mut c, p, site, pc, page - 1, at, made.second)
                     Machine.close(c, site, end)
-                    note_jump(mut s, pc, at)
                 } else if link != 0 {
                     Machine.open()
                     let site = link - 1
