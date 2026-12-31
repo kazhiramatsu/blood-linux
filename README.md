@@ -133,6 +133,8 @@ It runs in a thread of its own, which exists only with `LINUX_NET`. TCP ends the
 
 ## Development
 
+The [shared-memory check](cpu/shared/threadmem.wat) runs two instances with separate globals and one shared memory. It covers atomic updates, waiting, notification and a polling loop. `./harness.sh shared` builds its own pinned wasm2blood on first use. This check runs independently of the single-processor Linux guest. Guest applications can already share files and memory through `/dev/shm`.
+
 These conditions must hold in each of the six workload comparisons. CI fails if any is missed.
 
 - blood-linux **is faster than go-linux**, with its JIT.
@@ -146,6 +148,7 @@ A machine restored from a snapshot should answer within 2.5 times the native Bus
 ```sh
 ./harness.sh check            # types, lints, and the guest's processor against the host's; x86-64 needs --notes
 ./harness.sh translator       # build only the translator of the guest's code (seconds)
+./harness.sh shared           # check Wasm shared memory on two workers, with wat2wasm from WABT
 ./harness.sh network          # test the network without a kernel (seconds)
 ./harness.sh boots            # boot many times, try disks, network and snapshots, measure nothing
 ./harness.sh docker-tests     # upstream Docker CLI cases, the example build and live exec
@@ -162,6 +165,8 @@ A machine restored from a snapshot should answer within 2.5 times the native Bus
 The harness is written in Blood, like most of blood-linux. `harness.sh` downloads the pinned compiler, builds the harness with it, and runs it.
 
 GitHub Actions runs CI, including kernel builds, repeated boots, Docker tests, PostgreSQL and performance measurements. The PostgreSQL check needs `psql` and `pg_isready` on the runner.
+
+For the six workload memory comparisons, GitHub Actions runs nine fresh processes each for blood-linux and unkernel with translation. Each process runs the same three rounds. The memory ratio uses the median of each engine's peak RSS. Only the first process supplies time and instruction counts. Additional pairs alternate engine order and check every checksum. See `run.ENGINE.WORKLOAD.peak_mb.sample.0` through `.8` in [results.tsv](../kpi/results.tsv) for individual peaks. Earlier rows in the history used one process per workload.
 
 A machine from a snapshot answers in about a millisecond, so how the time is taken matters. The harness starts a machine and a native BusyBox `sh` by turns, 200 times each, and compares the medians. The time ends when the answer arrives. A small C program ([start.c](harness/programs/start.c)) does this, because a larger one takes longer to start others. While it waits, it keeps asking for output instead of sleeping, because otherwise the time that Linux takes to wake it up would count as well, on both sides.
 

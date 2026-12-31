@@ -488,10 +488,19 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
             add_number(mut c, mut b.o, T1, T1, (size - 1).to_i64())
         }
         put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
+    } else if size == 1 {
+        // A byte cannot cross a page. Cache its translation without
+        // a dependent TLB lookup. A zeroed pair cannot match the
+        // inverted page number, even for address zero.
+        let key = ((b.pc >> 2 ^ b.pc >> 12) & (DIRECT_WORDS / 4 - 1).to_u64()).to_u32()
+        slot = SLOTS / 8 + key * 4 + half * 2
+        load(mut c, mut b.o, T1, slot * 8)
+        load(mut c, mut b.o, T2, slot * 8 + 8)
+        put(mut c, mut b.o, 0xca600000 | va << 16 | 12 << 10 | T1 << 5 | T1)
     } else {
         // Those of the two halves of the TLB are never mixed: what may be read may not always be written.
         let n = b.slot + ((b.slot ^ half) & 1)
-        if n >= SLOT_COUNT { n = half }
+        if n < DIRECT_WORDS || n >= SLOT_COUNT { n = DIRECT_WORDS + half }
         b.slot = n + 1
         slot = SLOTS / 8 + n
         load(mut c, mut b.o, T1, slot * 8)
@@ -962,7 +971,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
         leave(mut c, mut b, b.pc, SYSCALL.to_u64())
         return ENDED
     }
-    // Hints do nothing. With a single processor, neither do barriers, but for the monitor.
+    // Hints do nothing. With a single processor, neither do barriers.
     if w & 0xfffff01f == 0xd503201f { return ON }
     if w & 0xfffff01f == 0xd503301f {
         let code = bits(w, 5, 3)
@@ -972,15 +981,6 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
             return ON
         }
         if code < 4 || code > 6 { return NOT_DONE }
-        if b.host & SEVERAL != 0 {
-            put(mut c, mut b.o, w)
-            if code == 6 {
-                // ISB: from here on, the code that another processor has written has to be seen.
-                b.done += 1
-                leave(mut c, mut b, next, LOOKUP.to_u64())
-                return ENDED
-            }
-        }
         if code != 5 {
             // DSB, which has to follow IC IVAU, and ISB, which has to follow that.
             put(mut c, mut b.o, 0x91400000 | COUNTERS_AT / 4096 << 10 | ST << 5 | T0)
@@ -1142,7 +1142,8 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         MISS_READ | MISS_WRITE => {
             let va = p[at + PART_REGISTER]
             let slot = p[at + PART_SIZE] >> 16
-            if slot == STACK_PAIR / 8 || slot == STACK_PAIR / 8 + 1 {
+            let direct = slot >= SLOTS / 8 && slot < SLOTS / 8 + DIRECT_WORDS
+            if direct || slot == STACK_PAIR / 8 || slot == STACK_PAIR / 8 + 1 {
                 // Populate the fast pair only after checking the primary
                 // TLB entry with the requested access permission.
                 let half: u32 = if why == MISS_WRITE { 1 } else { 0 }
@@ -1159,8 +1160,14 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                 put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
                 let miss = b.o.at
                 put(mut c, mut b.o, 0xb5000000 | T1)
-                put(mut c, mut b.o, 0xd34cfc00 | va << 5 | T1)
-                put(mut c, mut b.o, 0xa9000000 | (STACK_PAIR / 8 + half * 2) << 15 | T2 << 10 | ST << 5 | T1)
+                if direct {
+                    put(mut c, mut b.o, 0xaa6003e0 | va << 16 | 12 << 10 | T1)
+                    store(mut c, mut b.o, T1, slot * 8)
+                    store(mut c, mut b.o, T2, slot * 8 + 8)
+                } else {
+                    put(mut c, mut b.o, 0xd34cfc00 | va << 5 | T1)
+                    put(mut c, mut b.o, 0xa9000000 | (STACK_PAIR / 8 + half * 2) << 15 | T2 << 10 | ST << 5 | T1)
+                }
                 jump(mut c, mut b.o, from + 1)
                 let _other = aim(mut c, miss, b.o.at)
                 slot = 0

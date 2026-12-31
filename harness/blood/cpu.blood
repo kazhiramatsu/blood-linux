@@ -46,9 +46,6 @@ fn Tools.processor(t: Tools, notes: str) -> Vec<str> needs { Machine } fails { F
             failed.push(parts[i].0.clone())
         }
     }
-    // Alone, as its threads wait for each other without sleeping. It compares with nothing but arithmetic, on every host.
-    say("== several processors")
-    if !watch(program(t.cpu_test(), []).set("ONLY", "a").set("PAGES", "100"))? { failed.push("several processors") }
     failed
 }
 

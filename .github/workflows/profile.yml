@@ -1,90 +1,36 @@
-name: Shared memory validation
+name: Check SMP console
 on:
   push:
     branches: ['profile/docker']
 permissions:
   contents: read
 jobs:
-  check:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 65
+  smp:
+    name: Two-CPU Linux console
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/tools
-      - name: Prepare the multi-processor module with the pinned SDK
+      - name: Build the shared machine and check both CPUs
+        env:
+          BLOOD_THREADS: '2'
+          BLOOD_JOBS: '1'
         run: |
-          node --input-type=module > "$RUNNER_TEMP/prepare.log" 2>&1 <<'JS'
-          import { readFileSync, writeFileSync } from "node:fs"
-          import { loadKernelModule, bundledKernelUrl } from "./.tools/unkernel/package/dist/node.mjs"
-          const compile = WebAssembly.compile
-          WebAssembly.compile = async data => {
-            const module = await compile(data)
-            if (WebAssembly.Module.exports(module).some(e => e.name === "kw_secondary_entry"))
-              writeFileSync(process.env.RUNNER_TEMP + "/multi.wasm", data)
-            return module
-          }
-          await loadKernelModule(readFileSync(bundledKernelUrl), { smp: true })
-          JS
-          test -s "$RUNNER_TEMP/multi.wasm"
-      - name: Connect both processor entries
-        run: |
-          free -mh
-          df -h "$RUNNER_TEMP"
           result=0
-          /usr/bin/time -f "resources: %e seconds, %M KiB" ./harness.sh smp-translate "$RUNNER_TEMP/multi.wasm" > "$RUNNER_TEMP/shared.log" 2>&1 || result=$?
-          grep -aE '^(resources:|smp:|error:|failed:|\[(contract|access|check|type|resolve|parse|emit)\])' "$RUNNER_TEMP/shared.log" | cut -c1-162 | head -14 || :
-          exit "$result"
-      - name: Build and boot the two-processor console
-        timeout-minutes: 59
-        run: |
-          awk '
-            /priv fn x88\(/ { inspect=1; start=NR }
-            inspect && /return / { returns++ }
-            inspect && /g\.shared/ { loads++ }
-            inspect && /\.wait[36]/ { waits++ }
-            inspect && /\.notify/ { notes++ }
-            inspect && /\.pages/ { pages++ }
-            inspect && /passive/ { pass++ }
-            inspect && /loop|while / { loops++ }
-            inspect && /assert false/ { traps++ }
-            inspect && /mut g,/ { calls++ }
-            inspect && /_in\(/ { accesses++ }
-            inspect && /if / { branches++ }
-            inspect && /let m = own/ { owns++ }
-            inspect && /^}/ { printf "smp: inspect body, start=%d length=%d returns=%d shared=%d traps=%d calls=%d accesses=%d branches=%d views=%d waits=%d notify=%d pages=%d data=%d loops=%d\n",start,NR-start,returns,loads,traps,calls,accesses,branches,owns,waits,notes,pages,pass,loops; exit }
-          ' target/smp/kernel/code_0.blood
-          free -mh
-          avail=$(df -BG "$RUNNER_TEMP" | awk 'NR==2{print $4+0}')
-          if test "$avail" -gt 45 && test "$(awk '$1=="SwapTotal:" {print $2}' /proc/meminfo)" -lt 8388608; then
-            sudo install -m 600 /dev/null "$RUNNER_TEMP/extra.swap"
-            sudo fallocate -l 32G "$RUNNER_TEMP/extra.swap"
-            sudo mkswap "$RUNNER_TEMP/extra.swap" > /dev/null
-            sudo swapon "$RUNNER_TEMP/extra.swap" || :
-          fi
-          export BLOOD_THREADS=2 BLOOD_JOBS=1
-          free -mh
-          (while sleep 30; do awk '/^(MemAvailable:|SwapFree:)/{printf "%s %d MiB ",$1,$2/1024} END {print ""}' /proc/meminfo; done) &
-          observer=$!
-          trap 'kill "$observer" || :' EXIT
-          result=0
-          /usr/bin/time -f "resources: %e seconds, %M KiB" ./harness.sh smp-boot > "$RUNNER_TEMP/boot.log" 2>&1 || result=$?
-          grep -aE '^(smp:|resources:|error:|failed:|clang:|ld.lld:|\[[a-z_]+\] (rejected|unsupported|unknown|expected|refused))' "$RUNNER_TEMP/boot.log" | cut -c1-175 |head -12 || :
+          /usr/bin/time -f 'resources: %e seconds, %M KiB' ./harness.sh smp > "$RUNNER_TEMP/smp.log" 2>&1 || result=$?
+          grep -aE '^(smp: |resources: |error: (the pinned SDK|missing shared|unrecognized shared|unsupported shared|a shared module|expected one|shared guest)|clang: |ld.lld: |.*enter.c:[0-9]+:[0-9]+: error:)' "$RUNNER_TEMP/smp.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
           if [ "$result" -ne 0 ]; then
-            awk '
-              /^\[[[:alnum:]_-]+\]/ {
-                print "smp: compiler stage", $1, ($2 ~ /^[[:alpha:]_:-]+$/ ? $2 : "diagnostic"), ($3 ~ /^[[:alpha:]_:-]+$/ ? $3 : "")
-              }
-              /^\[lower\] (malformed|unsupported)/ {
-                line=substr($0,1,240)
-                gsub(/[^[:alnum:]_ .:,\[\]()-]/, " ", line)
-                print "smp: lower diagnostic",line
-              }
-              /LinearAtExit/ { print "smp: unconsumed linear value" }
-              /use after|use_after/ { print "smp: reference to consumed resource" }
-              /LLVM ERROR/ { print "smp: LLVM error" }
-              /failed to|[eE]rror/ { if ($1 ~ /^[a-zA-Z_.-]+:?$/) print "smp: diagnostic", $1 }
-            ' "$RUNNER_TEMP/boot.log" | head -12 || :
-            grep -aEo '([a-z_]+ error:|rejected [a-z_]+|unsupported [a-z_]+|definition.s. refused| at kernel/[a-z_0-9]+.blood:[0-9]+:[0-9]+|BIR [a-z_]+ rule [A-Za-z]+|LLVM [[:alpha:] ]{1,48}|^[[][^] ]+[]] [a-zA-Z_ -]{1,72})' "$RUNNER_TEMP/boot.log" | cut -c1-100 | head -12 || :
+            echo '::error::Two-CPU build or guest check failed. See the last reported stage.'
           fi
-          free -mh
+          exit "$result"
+
+      - name: Check the regular machine and synthetic sources
+        if: always()
+        run: |
+          result=0
+          ./harness.sh check > "$RUNNER_TEMP/check.log" 2>&1 || result=$?
+          grep -aE '^(error: |failed: |.*shared memory import|.*shared access conversion|.*static arm64 Linux executable|.*tests passed)' "$RUNNER_TEMP/check.log" |cut -c1-160 | tail -14 || true
           exit "$result"

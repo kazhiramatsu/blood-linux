@@ -108,7 +108,7 @@ priv fn prepare(module: Vec<u8>, pages: u64, shared: bool = false) -> Parts fail
                     let flags = b.byte()?
                     let first = b.number()?
                     let most = if flags & 1 != 0 { b.number()? } else { 65536 }
-                    if memory || (shared && (flags != 3 || pages < first || pages > most)) || (!shared && flags & 2 != 0) {
+                    if memory || (shared && (flags != 3 || pages < first || pages > most || most > 65536)) || (!shared && flags & 2 != 0) {
                         fail bad("unexpected memory import for this machine")
                     }
                     memory = true
@@ -124,7 +124,7 @@ priv fn prepare(module: Vec<u8>, pages: u64, shared: bool = false) -> Parts fail
             section(mut parts.wasm, id, body)
         }
     }
-    if !placed || !shared && parts.functions.len() != KNOWN.len() {
+    if !placed || (!shared && parts.functions.len() != KNOWN.len()) {
         fail Failure { message: "this is not the kernel that blood-linux knows: no imported memory, or not all functions" }
     }
     parts
@@ -531,7 +531,7 @@ fn Tools.translate_shared(t: Tools, file: str) needs { Machine } fails { Failure
     }
     if !initrd { fail bad("a shared module needs an initramfs") }
     say("smp: prepared a fixed shared memory")
-    run(program(t.wasm2blood()?, ["$root/kernel.wasm", "--shared", "-o", package.clone(), "--name", "kernel"]))?
+    run(program(t.converter(SHARED_COMMIT)?, ["$root/kernel.wasm", "--shared", "-o", package.clone(), "--name", "kernel"]))?
     let lib = read_text("$package/lib.blood")?
     if !lib.contains("pub fn kw_secondary_entry(") || !lib.contains("pub fn new_in(") { fail bad("missing shared kernel entry") }
     say("smp: translated both processor entries")
@@ -642,4 +642,28 @@ priv fn connect_shared(package: str, machine: str) needs { std.sys.Fs } fails { 
     if !released || parked.is_empty() { fail bad("unrecognized shared instance layout") }
     write_text("$package/shared_host.blood", host.replace("EMPTY_CPU", parked))?
     write_text("$package/package.blood", "Package { name: \"kernel\", version: \"0.1.0\", caps: [.Scheduler], ffi: Ffi { symbols: [\"wasm2blood_*\"] } }\n")?
+}
+
+test "a shared memory import becomes fixed and keeps its shared flag" {
+    // One imported memory, two to eight pages, followed by an empty export section.
+    let wasm: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0, 2, 7, 1, 0, 0, 2, 3, 2, 8, 7, 1, 0]
+    let parts = prepare(wasm, 4, true)?
+    assert parts.wasm == [0u8, 97, 115, 109, 1, 0, 0, 0, 2, 1, 0, 5, 4, 1, 3, 4, 4, 7, 1, 0]
+    for pages in [1u64, 9] {
+        let outside = try { let _ = prepare(wasm, pages, true)?; false } catch { _ => true }
+        assert outside
+    }
+    wasm[14] = 1
+    let unshared = try { let _ = prepare(wasm, 4, true)?; false } catch { _ => true }
+    assert unshared
+}
+
+test "shared access conversion refuses open, nested and unknown locked operations" {
+    let open = "g.shared.state.with_mutex { mut lock => lock.access { mut ram, pages =>"
+    let converted = lock_individually("$open\n  store_held(mut ram, a, v, pages)\n  read_held(ram, a, pages)\n} }\n")?
+    assert converted.trim() == "store_in(g.shared, a, v)\n  read_in(g.shared, a)"
+    for src in ["$open\n", "$open\n$open\n} }\n", "$open\nother_held(mut ram)\n} }\n"] {
+        let rejected = try { let _ = lock_individually(src)?; false } catch { _ => true }
+        assert rejected
+    }
 }

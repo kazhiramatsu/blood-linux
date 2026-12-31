@@ -6,7 +6,7 @@ fn Tools.shared(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
     defer discard(dir)
     let module = "$dir/threadmem.wasm"
     run(program("wat2wasm", ["--enable-threads", t.at("cpu/shared/threadmem.wat"), "-o", module.clone()]))?
-    run(program(t.wasm2blood()?, [module, "--shared", "-o", "$dir/threadmem"]))?
+    run(program(t.converter(SHARED_COMMIT)?, [module, "--shared", "-o", "$dir/threadmem"]))?
     make_dir("$dir/probe")?
     write_text("$dir/workspace.blood", "Workspace { members: [\"threadmem\", \"probe\"] }\n")?
     write_text("$dir/probe/package.blood", r#"Package {
@@ -24,12 +24,51 @@ fn Tools.shared(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
     say("shared: two instances, 32768 atomic increments, a polling loop and wait/notify passed")
 }
 
+/// Ask the pinned SDK for its shared module. The SDK returns a compiled
+/// Module, so capture the byte input of the matching compile in this one
+/// helper process. The kernel and initramfs stay in the runner's work tree.
+fn Tools.smp(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    if !std.os.linux() { fail bad("the two-CPU console requires Linux") }
+    t.require()?
+    let dir = temporary()?
+    defer discard(dir)
+    let file = "$dir/shared.wasm"
+    let sdk = r#"
+import { readFileSync, writeFileSync } from 'node:fs'
+import { loadKernelModule, bundledKernelUrl } from './.tools/unkernel/package/dist/node.mjs'
+const compile = WebAssembly.compile
+let shared
+const modules = new WeakMap()
+try {
+  WebAssembly.compile = async data => {
+    const module = await compile(data)
+    modules.set(module, data)
+    return module
+  }
+  shared = await loadKernelModule(readFileSync(bundledKernelUrl), { smp: true })
+} finally {
+  WebAssembly.compile = compile
+}
+if (!modules.has(shared) || !WebAssembly.Module.exports(shared).some(e => e.name === 'kw_secondary_entry'))
+  throw new Error('the SDK returned no shared kernel')
+writeFileSync(process.argv[1], modules.get(shared), { flag: 'wx', mode: 0o600 })
+"#
+    let loaded = finish(program("node", ["--input-type=module", "-e", sdk, file.clone()]).in_dir(t.root))?
+    if !loaded.ok { fail bad("the pinned SDK could not load the shared kernel") }
+    t.translate_shared(file)?
+    t.boot_shared()?
+}
+
 /// Link an independent console machine. Keep all generated files, the
 /// library and its RAM out of the default build and its caches.
-fn Tools.boot_shared(t: Tools) needs { Machine } fails { Failure } {
+priv fn Tools.boot_shared(t: Tools) needs { Machine } fails { Failure } {
     let root = t.at("target/smp")
     let lib = "$root/libkernel.a"
     let machine = "$root/linux"
+    let helper = t.enter_program(root, true)?
+    let image = linux.initrd_prefix(read_bytes("$root/initrd")?, helper)
+    image.append_copy(linux.Tree.empty().image_archive())
+    write_bytes("$root/test-initrd", image)?
     say("smp: building the shared console machine")
     run(t.blood(["build", "kernel", "--release", "--opt", "1", "--emit", "staticlib", "--rt-prefix", "kernel", "-o", lib.clone()]).in_dir("$root/kernel"))?
     let host = t.at("machine")
@@ -42,7 +81,7 @@ fn Tools.boot_shared(t: Tools) needs { Machine } fails { Failure } {
     let lines = r#"
 if [ "$(cat /sys/devices/system/cpu/online)" = "0-1" ]; then echo 'online:'two; fi
 if [ "$(grep -c '^processor' /proc/cpuinfo)" = 2 ]; then echo 'processors:'two; fi
-if busybox taskset -p $$ >/dev/null 2>&1; then echo 'taskset:'available; fi
+if [ -x /blood-enter ]; then echo 'pin:'available; fi
 cat >/tmp/worker <<'END_WORK'
 expected=$1
 i=0
@@ -58,17 +97,17 @@ shift 38 || exit 4
 [ "$1" = "$expected" ] || exit 5
 echo "$n" > /tmp/cpu"$expected"
 END_WORK
-busybox taskset 1 sh /tmp/worker 0 &
+/blood-enter 0 /bin/sh /tmp/worker 0 &
 a=$!
-busybox taskset 2 sh /tmp/worker 1 &
+/blood-enter 1 /bin/sh /tmp/worker 1 &
 b=$!
-wait "$a" && echo 'cpu0:'done
-wait "$b" && echo 'cpu1:'done
+wait "$a" && echo 'cpu0:'done || echo "exit0:$?"
+wait "$b" && echo 'cpu1:'done || echo "exit1:$?"
 if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'shared:'visible; fi
-"#.clone()
+"#
     let path = "$root/commands"
     write_text(path, "$lines$POWER_OFF_FAST")?
-    let vm = program(machine, []).set("LINUX_INITRD", "$root/initrd").set("BLOOD_THREADS", "2")
+    let vm = program(machine, []).set("LINUX_INITRD", "$root/test-initrd").set("BLOOD_THREADS", "2")
         .set("LINUX_CMDLINE", "console=hvc0 rdinit=/init norandmaps maxcpus=2").reading(path)
     for i in 1..4 {
         let c = vm.command()
@@ -76,13 +115,17 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
         let done = finished(std.sys.Process.run_status(c) catch { e => fail problem(e) })
         let online = done.out.contains("online:two")
         let processors = done.out.contains("processors:two")
-        let affinity = done.out.contains("taskset:available")
+        let helper = done.out.contains("pin:available")
+        let status = "ok"
+        for n in [2u64, 3, 4, 5, 22, 38, 126, 127] {
+            if done.out.contains("exit0:$n") || done.out.contains("exit1:$n") { status = "$n" }
+        }
         let first = done.out.contains("cpu0:done")
         let second = done.out.contains("cpu1:done")
         let shared = done.out.contains("shared:visible")
         let panic = done.out.contains("Kernel panic") || done.err.contains("Kernel panic")
-        say("smp: boot $i online $online, processors $processors, affinity $affinity, CPU0 $first, CPU1 $second, files $shared, shutdown ${done.ok}, timeout ${done.late}, panic $panic")
+        say("smp: boot $i online $online, processors $processors, helper $helper, status $status, CPU0 $first, CPU1 $second, files $shared, shutdown ${done.ok}, timeout ${done.late}, panic $panic")
         if !online || !processors || !done.ok || done.late || panic { fail bad("shared guest failed the two-CPU boot check") }
-        if !first || !second || !shared { fail bad("shared guest failed the CPU affinity check") }
+        if !helper || !first || !second || !shared { fail bad("shared guest failed the CPU affinity check") }
     }
 }

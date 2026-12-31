@@ -12,7 +12,7 @@ A measured reference for the 11 operations is [`98237c4`](https://github.com/kaz
 | arm64 against Docker 28.0.4 | Seven wins. The four losses below give both `native.worst` and `container.worst` a ratio of 2.753. | Start with `initdb`, then verify both sockets with the normal KPI job. |
 | [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52851378411/job/163610618156) against go-linux | All 11 operations won. Import was closest at 0.563. No native Docker series or user instruction counters. | Select `ubuntu-24.04`. Repeat a pair if the host does not expose counters. |
 | Both hosts against unkernel and go-linux | All six machine workloads won against both on both hosts. The interpreter mean against unkernel missed on arm64 (0.63) and x86-64 (0.82). | Use `interpreter` for the translated kernel and `workloads` for the guest JIT. File and SHA-256 had the largest x86-64 JIT ratios against unkernel at 0.54 and 0.41. |
-| Startup | The arm64 snapshot ratio missed at 2.60. Boot time missed on x86-64 at 24.14 ms. | Use `snapshots` for the restored shell. Check ordinary boot separately in each KPI report. |
+| Startup | The arm64 snapshot ratio missed at 2.60. Boot time missed on x86-64 at 24.14 ms. | Use `snapshots` for the restored shell. Use `boots` to check the first and repeated boot separately. |
 
 | arm64 operation | blood-linux ms | Native Docker ms | Ratio |
 |---|---:|---:|---:|
@@ -85,11 +85,14 @@ gh run view RUN_ID --log | grep 'container:'
 | `large` | Start `/bin/echo` in the PostgreSQL image. Check the unprepared launch separately, then compare 15 fresh VMs to isolate image work from database initialization. |
 | `preparation` | For each of 11 pairs, remove the prepared archive from both private stores, keep the OCI blobs and run `/bin/echo` in the PostgreSQL image. Check that the launch recreates the archive. Follow with `large` as a control on the same host. Neither runs a database. |
 | `postgres` | Five fresh databases per revision. Inspect detached start, TCP readiness, first SQL, first login, 25 fresh reconnects and cleanup separately. |
+| `database` | Sample user CPU time during bootstrap, post-bootstrap and 303 authenticated logins on one revision. This is a separate Actions job. The paired baseline is unused. |
 | `initdb` | Use the same instrumented harness with both machines. Alternate eleven fresh databases each. Check mount, bootstrap, post-bootstrap, TCP, SQL and full cleanup including instruction counts. |
 | `connections` | Alternate 51 fresh authenticated clients per revision after two independent servers have started. No pooling. |
 | `workloads` | Compare the six standard machine workloads on seven independent machines per revision. Verify all three rounds in each VM and compare the fastest round. Instruction counts cover the full machine lifetime. |
+| `memory` | Rotate both revisions and unkernel through 15 fresh VMs each per workload. Use all three KPI rounds, check every output and report median, minimum and maximum peak RSS and the median of each ratio. This diagnostic leaves the normal KPI unchanged. |
 | `jit` | Run `workloads` and `initdb` together. This covers six machine workloads, then 11 cold databases and 55 fresh reconnects per revision. |
 | `interpreter` | Run the same six workloads with the guest JIT disabled. Check one round per VM, seven VMs per workload. |
+| `boots` | Pair 31 first boots and 61 boots with saved translations. Each revision primes its own file. Time to the same first shell reply as the KPI, count instructions through shutdown. |
 | `snapshots` | Compare four sets of 200 shell restores with native sh. Collect instruction counts separately from 60 more restores per revision. |
 
 A socket profile opens counters **before** spawning both daemons. Counts include the client, the two process trees and the idle peer. The native Docker KPI intentionally omits client-only instruction counts. A measured improvement should have a paired run, revision IDs, trial count, time and instructions in the commit. If counters are unavailable, repeat on a fresh runner. Confirm the full test workflow before merging. Keep regressions and cold costs visible.
@@ -169,6 +172,7 @@ Each row compares one change against its own baseline on an arm64 Actions runner
 | `74a953c` Reuse a verified base layer within a multi-stage build | [23 two-stage builds](https://github.com/kazhiramatsu/blood-linux/actions/runs/52849781800/job/163604218710) | 82.52 → 80.44 | 328.14 → 324.06 |
 | `33b6a6d` Check both ends of a longer ARM stack access | [11 databases through cleanup](https://github.com/kazhiramatsu/blood-linux/actions/runs/52850583032/job/163606920592) | 3514.30 → 3451.84 | 16595.78 → 16350.31 |
 | `374adb5` Expand the largest layer while verifying a second mapping of the same file | [11 unprepared echo launches](https://github.com/kazhiramatsu/blood-linux/actions/runs/52853015958/job/163615165348) | 947.61 → 899.83 | 5087.73 → 5087.59 |
+| `0dc1f3e` Keep a page number and displacement for ARM byte accesses | [11 databases through cleanup](https://github.com/kazhiramatsu/blood-linux/actions/runs/52859800712/job/163638116991) | 3455.20 → 3296.98 | 16318.86 → 15881.81 |
 
 With `cfdbb32` TCP readiness improved in all 11 pairs, with medians of 3601.37 → 3527.88 ms. Reconnect stayed close at 17.82 → 17.87 ms. The private archive check uses the same open file throughout. OCI digests still cover the original bytes.
 
@@ -230,6 +234,25 @@ There are costs to check on the next change. In the import experiment, import it
 - [Four parallel archive checks](https://github.com/kazhiramatsu/blood-linux/actions/runs/52851995071/job/163611689893) won all 11 unprepared launches (1025.96 → 1008.45 ms, 5087.94 M instructions for both) but lost all 15 prepared launches (197.12 → 219.97 ms, 1227.00 → 1226.92 M). The original blobs also need a CPU during a prepared launch.
 - [Sharing the ARM stack cache with x29](https://github.com/kazhiramatsu/blood-linux/actions/runs/52851886828/job/163611316023) lost all loop and clock pairs. Cleanup took 3345.17 → 3374.37 ms and 16327.18 → 16331.14 M. [Computing the TLB base before the hash](https://github.com/kazhiramatsu/blood-linux/actions/runs/52852862426/job/163614634251) lost six of seven loop pairs, with no gain at readiness. Cleanup took 3461.65 → 3478.40 ms and 16335.20 → 16329.06 M.
 - [Building the kernel for the native ARM CPU](https://github.com/kazhiramatsu/blood-linux/actions/runs/52852364101/job/163612933772) lost all seven interpreter pairs for loop and sort. Loop took 5814.10 → 5857.80 ms and 69319.80 → 70148.18 M instructions. File and SHA-256 won all seven. A native build would also prevent sharing a library across CPU models.
+- Computing the ARM jump-table base independently looked useful [the first time](https://github.com/kazhiramatsu/blood-linux/actions/runs/52852912568/job/163614807749). Through cleanup took 3363.57 → 3262.37 ms, 16345.48 → 16303.45 M instructions. Reconnect rose by 1.43%. A [repeat](https://github.com/kazhiramatsu/blood-linux/actions/runs/52853662870/job/163617346037) took 3459.91 → 3461.02 ms, 16331.00 → 16320.63 M. Loop lost all seven pairs at 592.75 → 595.60 ms and spawn lost five at 36.85 → 37.60 ms.
+- [Moving ARM cache fills into the shared miss handler](https://github.com/kazhiramatsu/blood-linux/actions/runs/52855365643/job/163623128834) sent frequent page changes through a longer path. Loop took 584.71 → 677.69 ms, 18915.74 → 21032.96 M. Clock, sort and spawn also lost. TCP readiness lost ten of eleven at 3044.43 → 3084.79 ms. Keep the primary page lookup close to the instruction.
+
+## ARM memory checks
+
+The [load and store translator](cpu/guest/block.blood) can remember a checked guest page and its displacement directly. The first experiment used the low bits of the instruction address mixed with its page number. Read and write entries were separate. Each experiment below used the `jit` suite, with 11 servers and seven pairs for each other workload. Check remapping, permission changes, zero addresses, crossings and reuse of saved code before adopting a layout.
+
+| Trial | Through cleanup (ms) | Million user instructions | Other effects |
+|---|---:|---:|---|
+| [8 KiB](https://github.com/kazhiramatsu/blood-linux/actions/runs/52853580977/job/163617066475) | 3258.18 → 3219.43 | 16304.22 → 15982.17 | Loop, clock, sort and SHA-256 won every pair. Spawn lost every pair at 35.66 → 36.85 ms and 791.72 → 807.09 M. File and reconnect also slowed. |
+| [2 KiB](https://github.com/kazhiramatsu/blood-linux/actions/runs/52854291560/job/163619456789) | 3367.12 → 3304.27 | 16332.05 → 15949.05 | TCP readiness won ten at 3117.06 → 3041.87 ms. Sort and SHA-256 won every pair. Clock lost every pair and spawn and file also slowed. |
+| [4 KiB](https://github.com/kazhiramatsu/blood-linux/actions/runs/52856032426/job/163625396414) | 2071.33 → 2049.76 | 16100.35 → 15721.29 | TCP readiness won ten at 1895.65 → 1871.72 ms. Clock and spawn lost every pair. First connection and reconnect medians rose by less than one percent. |
+| [Cyclic assignment](https://github.com/kazhiramatsu/blood-linux/actions/runs/52856824242/job/163628111080) | 3543.75 → 3519.06 | 16351.11 → 16018.73 | Loop, clock and spawn lost all seven pairs. Loop went from 589.04 to 604.17 ms. |
+| [8 KiB with separate tags](https://github.com/kazhiramatsu/blood-linux/actions/runs/52856853518/job/163628212363) | 3367.53 → 3416.33 | 16334.85 → 15977.22 | TCP readiness lost eight pairs and spawn rose 2.72%. |
+| [2 KiB for longer ranges alone](https://github.com/kazhiramatsu/blood-linux/actions/runs/52857580491/job/163630675142) | 3350.63 → 3360.86 | 16329.19 → 16352.21 | Five workloads slowed. First psql rose 3.90% and reconnect rose 2.67%. |
+| [2 KiB for bytes outside runs](https://github.com/kazhiramatsu/blood-linux/actions/runs/52858358546/job/163633282231) | 3493.37 → 3378.23 | 16334.61 → 15949.53 | First SQL went from 3270.37 to 3154.08 ms. Reconnect won 41 of 55. Mount and SHA-256 slowed. |
+| [2 KiB for all eligible bytes](https://github.com/kazhiramatsu/blood-linux/actions/runs/52859800712/job/163638116991) | 3455.20 → 3296.98 | 16318.86 → 15881.81 | Adopted in `0dc1f3e`. First SQL won nine at 3238.82 → 3081.79 ms. Loop and sort won all seven. Clock, spawn and SHA-256 rose by at most 0.39%. First psql rose 32.65 → 32.95 ms. |
+
+A single byte cannot cross a page. The current implementation checks an inverted page number while reading the host displacement. A zeroed entry cannot match a guest address. The direct entries are private copies of translations, so every change of mapping clears them. In [the ARM test](https://github.com/kazhiramatsu/blood-linux/actions/runs/52860604359/job/163640855567), all 4,317 access checks and 1,290 program comparisons passed. Keep the remap, last-byte and saved-page-zero tests when changing this path.
 
 ## x86-64 translated code
 
@@ -242,10 +265,24 @@ There are costs to check on the next change. In the import experiment, import it
 | `0ad4426` Use the guest address and host offset as x86 memory operands | [7 file runs](https://github.com/kazhiramatsu/blood-linux/actions/runs/52850156309/job/163605497706) | 140.81 → 123.62 | 4670.36 → 4664.62 |
 | `d6aff12` Cache aligned stack pages by permission | [11 databases through cleanup](https://github.com/kazhiramatsu/blood-linux/actions/runs/52850178239/job/163605573260) | 3237.72 → 2966.66 | 20842.79 → 20113.69 |
 | `579a201` Check wider stack intervals while retaining the aligned case | [11 databases through cleanup](https://github.com/kazhiramatsu/blood-linux/actions/runs/52852748991/job/163614231934) | 2912.46 → 2843.01 | 20116.23 → 20001.93 |
+| `0779268` Use the original base across safe pairs and vector transfers | [11 databases through cleanup](https://github.com/kazhiramatsu/blood-linux/actions/runs/52853669221/job/163618234963) | 2902.39 → 2887.07 | 19994.10 → 19857.82 |
 
 The [combined offset and aligned stack run](https://github.com/kazhiramatsu/blood-linux/actions/runs/52851488669/job/163613499897) compared the x86 code at `98237c4` with the first two changes. File improved from 140.67 to 123.86 ms, loop from 517.05 to 496.07 and clock from 179.04 to 166.78, seven wins each. Sort won six pairs. Spawn lost five at 19.77 → 19.95 ms and SHA-256 won just three at 99.78 → 99.72 ms. TCP readiness took 3013.47 → 2729.42 ms and first SQL took 3039.38 → 2753.37 ms. Both improved in all eleven pairs. Through cleanup took 3226.46 → 2932.65 ms and 20607.53 → 20121.89 M instructions.
 
 For `579a201`, sort and spawn won all seven pairs. Loop and SHA-256 medians each rose by 0.46%. TCP readiness won nine of eleven and reconnect won 44 of 55. [Checking both ends even on small aligned accesses](https://github.com/kazhiramatsu/blood-linux/actions/runs/52851692530/job/163610661964) improved cleanup in all 11 pairs (2992.62 → 2923.71 ms, 20104.64 → 19991.81 M), but loop and clock each lost six of seven.
+
+For `0779268`, TCP readiness won seven of eleven, reconnect won 35 of 55 and sort won all seven. File, spawn and SHA-256 also improved. Loop took 499.10 → 499.11 ms and clock took 166.40 → 166.63 ms. An [earlier trial](https://github.com/kazhiramatsu/blood-linux/actions/runs/52851207769/job/163612045084) also improved TCP readiness in seven of eleven and reduced the instruction count through cleanup from 20853.94 to 20756.67 M.
+
+- [A shared miss handler for direct entries](https://github.com/kazhiramatsu/blood-linux/actions/runs/52855881398/job/163627451700) reduced SHA-256 time. File went from 124.10 to 180.70 ms and 4665.53 to 5784.93 M instructions. All eleven databases slowed through cleanup, from 2862.90 to 3036.06 ms and 19877.46 to 20539.50 M.
+- [Folding the indexed TLB address into the operand](https://github.com/kazhiramatsu/blood-linux/actions/runs/52857704527/job/163636243498) helped sort in all seven pairs. TCP readiness lost eight of eleven. Through cleanup took 2816.06 → 2818.69 ms even with 19863.08 → 19664.94 M instructions.
+
+## Boot and restore experiments
+
+For a boot experiment use `boots` and check the shell answer in both modes. For snapshot changes include all four batches from `snapshots`. The latter also measures the native shell on that runner. Avoid drawing conclusions about boot time from a restore.
+
+- [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52859582700/job/163637383830) and [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52859896869/job/163638438631) each reported 174 page faults for a shell restore. With callees included, `madvise` accounted for 17.49% and 12.05% of samples respectively. [Omitting single-page spans](https://github.com/kazhiramatsu/blood-linux/actions/runs/52860111142/job/163639183319) lost 619 of 800 arm64 pairs, from 0.5316 to 0.5853 ms with 1.94 M user instructions for both.
+- Discarding ordinary pages when clearing guest memory lost 43 of 61 [arm64 boots with saved code](https://github.com/kazhiramatsu/blood-linux/actions/runs/52858613976/job/163634133159). The answer took 18.43 → 18.59 ms with 79.28 → 79.71 M instructions. [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52858618890/job/163637660072) gave 16.36 → 16.33 ms and 88.37 → 88.52 M with just 29 wins. First boots also took longer in the two sets of 31.
+- [An ordinary kernel build with the shared-memory converter](https://github.com/kazhiramatsu/blood-linux/actions/runs/52857042308/job/163628855122) gave mixed results. Clock went from 203.35 to 201.96 ms, file from 112.49 to 114.32 ms, and PostgreSQL through cleanup from 3382.02 to 3410.76 ms and 16318.75 to 16329.44 M instructions. Keep the two pins separate when reproducing these measurements.
 
 ## Saved translations and correctness
 
@@ -255,6 +292,16 @@ Keep the [two-process test](cpu/test/programs.sh) when changing code reuse. It c
 - `66eb8cb` keeps ARM TBZ and TBNZ destinations within the signed displacement range. A one-instruction budget for 768 synthetic loads [timed out](https://github.com/kazhiramatsu/blood-linux/actions/runs/52847518002/job/163596554869). The [fixed test](https://github.com/kazhiramatsu/blood-linux/actions/runs/52848251504/job/163599088324) also takes a guest bit branch twice. All six machine medians rose slightly in [the cost check](https://github.com/kazhiramatsu/blood-linux/actions/runs/52848466346/job/163599840797). Sort moved the most at 361.49 → 367.14 ms and 14065.72 → 14167.21 M. Database cleanup took 3837.16 → 3833.52 ms and 17502.79 → 17505.17 M. Keep the bounded exits in further experiments.
 
 ## Where the database spends time
+
+Run the CPU profile on a single revision. The workflow invokes `./harness.sh profile database` and reports aggregate counts. Use `jit`, `initdb` or `connections` for the paired test of a change.
+
+```sh
+gh workflow run profile.yml --ref main -f suite=database -f runner=ubuntu-24.04-arm
+```
+
+The [sampler](harness/blood/profile.blood) uses the monotonic clock for both `perf` and guest output frames. It checks three windows on each of three fresh servers. Each reconnect window follows the normal login checks, including rejection of a wrong password. It contains 101 new psql processes. The table write and read checks still run. Each percentage is a share of user CPU samples across all processes active in that phase. Concurrent work can overlap. Time spent asleep or in the host kernel falls outside these counts.
+
+An [arm64 sampling run](https://github.com/kazhiramatsu/blood-linux/actions/runs/52865722883/job/163658313502) put 510 of 608 bootstrap samples (83.88%) and 2,824 of 3,425 post-bootstrap samples (82.45%) in translated guest programs. Of 3,300 reconnect samples, 50.06% were in psql, 33.58% in translated programs, 11.00% in the guest kernel and 0.21% in networking. Start with guest memory checks and branch dispatch for post-bootstrap.
 
 [Five fresh databases](https://github.com/kazhiramatsu/blood-linux/actions/runs/52829024812/job/163533689794) took a median 3729.2 ms to reach TCP readiness, with 321.4 ms to mount the image, 379.1 ms for bootstrap and 2410.8 ms for post-bootstrap. Medians of stages need not add up to the median total. The first unprepared image took 1310.7 ms to mount. Use the [initdb suite](harness/blood/container_profile.blood) to repeat this breakdown. It timestamps guest output frames and measures the gaps between the `running bootstrap`, `post-bootstrap` and `syncing data` messages. These intervals include output delivery. If PostgreSQL changes these messages, update the parser and the split-frame tests together.
 

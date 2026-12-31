@@ -1,17 +1,16 @@
 // The guest's processor: memory for translated code, and the ways into it and back.
-#define _GNU_SOURCE // For the names of registers in a signal.
 #include <errno.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <libkern/OSCacheControl.h>
+#include <pthread.h>
 #elif defined(__aarch64__)
 #include <sys/auxv.h>
 #endif
@@ -42,13 +41,6 @@ static uint32_t *code, *tables;
 static uint8_t *copies;
 static void *globals;
 static int ready; // 1: translated code runs, -1: it does not
-
-// A machine may have several processors, each a thread. The first one has what is above. Every other one has all of that for itself, so
-// none ever waits for another, and nobody changes code that somebody else runs.
-typedef struct { uint64_t *state; uint32_t *code, *tables; uint8_t *copies; void *globals; } processor;
-static int several;
-static _Thread_local processor other;
-static uint64_t written; // How often one of them has said that it wrote code.
 
 static void *map(size_t size, int prot, int flags) {
     void *p = mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
@@ -94,7 +86,7 @@ static void pieces(piece p[PIECES]) {
 
 /// Writes the translated code to the file `f` at `at`. Returns how many bytes that takes, or 0 if there is nothing to keep.
 uint64_t wasm2blood_guest_save(int f, uint64_t at) {
-    if (ready <= 0 || several) return 0;
+    if (ready <= 0) return 0;
     memset(&head, 0, sizeof head);
     head = (kept){TRANSLATED, state[HOST], state[NEXT_WORD], state[NEXT_PAGE], state[ROUND], state[NEXT_SLOT], state[SLOTS_READY], state[CODE], state[WALKS], state[FINDS]};
     piece p[PIECES];
@@ -136,7 +128,7 @@ static int take(int f, uint64_t from, piece p, int runs) {
 void wasm2blood_guest_load(int f, uint64_t at) {
     const char *wanted = getenv("LINUX_JIT");
     struct stat file;
-    if (ready || several || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || fstat(f, &file) || file.st_size < PART
+    if (ready || (wanted && *wanted == '0') || sysconf(_SC_PAGESIZE) > PART || fstat(f, &file) || file.st_size < PART
         || at > (uint64_t)file.st_size - PART || pread(f, &head, sizeof head, (off_t)at) != sizeof head
         || memcmp(head.magic, TRANSLATED, sizeof TRANSLATED) || head.host != features()
         || !head.next_word || head.next_word >= CODE_WORDS * 4ul / UNIT || head.next_page > PAGES
@@ -211,7 +203,7 @@ static void counts(void) {
 // The last things that happened: why translated code came back, or what the kernel's emulator said, and where.
 static struct { uint64_t kind, pc, at; } last[64];
 static unsigned long long lasts;
-static void note(uint64_t kind, uint64_t pc, uint64_t at) { if (several) return; last[lasts % 64].kind = kind; last[lasts % 64].pc = pc; last[lasts++ % 64].at = at; }
+static void note(uint64_t kind, uint64_t pc, uint64_t at) { last[lasts % 64].kind = kind; last[lasts % 64].pc = pc; last[lasts++ % 64].at = at; }
 
 static void on_end(int signal) {
     counts();
@@ -280,81 +272,6 @@ static uint64_t features(void) {
 static uint64_t features(void) { return 0; }
 #endif
 
-// What a processor's state says before it runs: all else is 0.
-static void set_state(uint64_t *state, uint8_t *m, uint32_t *code, uint32_t *tables) {
-    state[HOST] = features() | (several ? 1024 : 0); // As in a64.blood.
-    state[MEMORY] = (uint64_t)m;
-    state[CODE_ADDRESS] = (uint64_t)code;
-    state[ITSELF] = (uint64_t)state;
-    state[TABLES] = (uint64_t)tables;
-    static uint8_t nobodys[4096] __attribute__((aligned(4096)));
-    state[NOBODYS] = (uint64_t)nobodys - EMPTY; // As the other pages of the TLB have it.
-    wasm2blood_cpu_empty(state, STATE_WORDS);
-}
-
-// A processor in translated code looks at nothing but the number of instructions it may still run, so to stop it, that is made
-// negative, in the register that holds it. A signal can do that, and it costs those nothing that nobody stops. It may also come before
-// the number is in the register, or after it has left it. Then the state says that this processor is to stop, which it looks at before
-// it runs translated code, and after that.
-enum { KICKED = COUNTS + 14, STOPS = COUNTS + 15, BUDGET_AT = 34 }; // As in emit.blood and cpu.blood.
-static uint64_t *own_state(void) { return other.state ? other.state : state; }
-static void on_kick(int signal, siginfo_t *info, void *context) {
-    const uint64_t far = 1ull << 62; // As in cpu.blood.
-    uint64_t *s = own_state();
-    if (!s || s[KICKED]) return;
-    __atomic_store_n(&s[KICKED], 1, __ATOMIC_RELAXED);
-    ucontext_t *u = context;
-#if defined(__APPLE__) && defined(__aarch64__)
-    uint64_t pc = __darwin_arm_thread_state64_get_pc(u->uc_mcontext->__ss); __uint64_t *left = &u->uc_mcontext->__ss.__x[26];
-#elif defined(__APPLE__)
-    uint64_t pc = u->uc_mcontext->__ss.__rip; __uint64_t *left = &u->uc_mcontext->__ss.__r15;
-#elif defined(__aarch64__)
-    uint64_t pc = u->uc_mcontext.pc; unsigned long long *left = &u->uc_mcontext.regs[26];
-#elif defined(__x86_64__)
-    uint64_t pc = (uint64_t)u->uc_mcontext.gregs[REG_RIP]; long long *left = &u->uc_mcontext.gregs[REG_R15];
-#else
-    uint64_t pc = 0, *left = &pc;
-#endif
-    uint64_t at = (pc - s[CODE_ADDRESS]) / UNIT, looks = s[STOPS] & 0xffff, loads = s[STOPS] >> 16 & 0xffff, stores = s[STOPS] >> 32 & 0xffff, out = s[STOPS] >> 48;
-    if (pc < s[CODE_ADDRESS] || at >= CODE_WORDS * 4ul / UNIT || at <= looks || (at > stores && at < out)) return;
-    if (at <= loads) s[BUDGET_AT] -= far; else *left -= far;
-}
-int wasm2blood_cpu_kicked(void) { return (int)__atomic_load_n(&own_state()[KICKED], __ATOMIC_RELAXED); }
-int wasm2blood_cpu_interrupted(uint8_t *m, size_t mn, uint64_t at) {
-    __atomic_store_n(&own_state()[KICKED], 0, __ATOMIC_SEQ_CST);
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    return at && __atomic_load_n((uint32_t *)(m + at), __ATOMIC_ACQUIRE);
-}
-
-/// The processor whose thread is `t` looks for interrupts at once, even if a program runs there.
-void wasm2blood_guest_kick(pthread_t t) { pthread_kill(t, SIGURG); }
-
-static void listen_for_kicks(void) {
-    // The guest's stack pointer is the host's while its code runs.
-    stack_t stack = {.ss_sp = map(65536, PROT_READ | PROT_WRITE, 0), .ss_size = 65536};
-    struct sigaction ours = {.sa_sigaction = on_kick, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART};
-    if (sigaltstack(&stack, NULL) || sigaction(SIGURG, &ours, NULL)) { perror("a signal for processors"); abort(); }
-}
-
-/// The machine will have several processors. Before anything else.
-void wasm2blood_guest_several(void) { several = 1; }
-
-/// The thread that calls this is one more processor, in the memory `m`. After `begin`.
-void wasm2blood_guest_processor(uint8_t *m) {
-    if (ready <= 0) return;
-    other.state = map(STATE_WORDS * 8, PROT_READ | PROT_WRITE, 0);
-    other.tables = map(TABLE_WORDS * 4ul, PROT_READ | PROT_WRITE, 0);
-    other.copies = map(PAGES * 4096ul, PROT_READ | PROT_WRITE, 0);
-#if defined(__APPLE__)
-    other.code = map(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_JIT);
-#else
-    other.code = map(CODE_WORDS * 4ul, PROT_READ | PROT_WRITE | PROT_EXEC, 0);
-#endif
-    set_state(other.state, m, other.code, other.tables);
-    wasm2blood_cpu_begin(other.state, STATE_WORDS, other.code, CODE_WORDS, other.tables, TABLE_WORDS);
-    listen_for_kicks();
-}
-
 /// Before the first program runs, in the memory `m`.
 void wasm2blood_guest_begin(uint8_t *m) {
     if (ready) return;
@@ -371,11 +288,17 @@ void wasm2blood_guest_begin(uint8_t *m) {
     void *at[4];
     uint64_t size[4];
     wasm2blood_guest_memory(at, size);
-    set_state(state, m, code, tables);
+    state[HOST] = features();
+    state[MEMORY] = (uint64_t)m;
+    state[CODE_ADDRESS] = (uint64_t)code;
+    state[ITSELF] = (uint64_t)state;
+    state[TABLES] = (uint64_t)tables;
+    static uint8_t nobodys[4096] __attribute__((aligned(4096)));
+    state[NOBODYS] = (uint64_t)nobodys - EMPTY; // As the other pages of the TLB have it.
+    wasm2blood_cpu_empty(state, STATE_WORDS);
     if (loaded) take_loaded(); else wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);
     large_code();
     ready = 1;
-    if (several) listen_for_kicks();
     if (getenv("LINUX_COUNTS")) { counting = 1; atexit(counts); signal(SIGTERM, on_end); }
 #endif
 }
@@ -424,7 +347,6 @@ static void say_handed(void) {
 uint32_t wasm2blood_cpu_interpret(uint8_t *m, size_t mn, uint64_t cpu, uint64_t regs) {
     uint64_t pc = *(uint64_t *)(m + regs + 256);
     uint64_t budget = *(uint64_t *)(m + cpu + 24);
-    if (several && other.state) return wasm2blood_kw_run(m, mn, other.globals, cpu, regs);
     uint32_t event = wasm2blood_kw_run(m, mn, globals, cpu, regs);
     if (counting) count_handed((uint32_t)state[COUNTS + 10], budget, event);
     note(1ull << 63 | event, pc, *(uint64_t *)(m + regs + 256));
@@ -454,7 +376,6 @@ static void on_write(int signal, siginfo_t *info, void *context) {
 
 static int guarding(void) {
     static int on = -1;
-    if (several) return 0; // One could write to a page while another one is about to guard it. Every page is compared instead.
     if (on >= 0) return on;
     const char *wanted = getenv("LINUX_GUARD");
     page_size = (uint64_t)sysconf(_SC_PAGESIZE);
@@ -492,10 +413,6 @@ uint32_t wasm2blood_cpu_guard(uint64_t at) {
     return part_of(guards[page].number = last_guard, at);
 }
 
-uint64_t wasm2blood_cpu_written(void) { return __atomic_load_n(&written, __ATOMIC_ACQUIRE); }
-void wasm2blood_cpu_wrote(void) { __atomic_add_fetch(&written, 1, __ATOMIC_SEQ_CST); }
-void wasm2blood_cpu_settle(uint8_t *m, size_t mn) { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
-
 static uint64_t digest(const uint8_t *r) {
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < 100; i++) { uint64_t v; memcpy(&v, r + i * 8, 8); if (i == 34) v &= 0xffffffff00000000; h = (h ^ v) * 1099511628211ull; h ^= h >> 29; }
@@ -504,10 +421,6 @@ static uint64_t digest(const uint8_t *r) {
 
 static uint32_t run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
     if (ready < 0) return wasm2blood_kw_run(m, mn, g, cpu, regs);
-    if (several && other.state) {
-        other.globals = g;
-        return wasm2blood_cpu_run(m, mn, other.state, STATE_WORDS, other.code, CODE_WORDS, other.tables, TABLE_WORDS, other.copies, PAGES * 4096ul, cpu, regs);
-    }
     globals = g; memory = m; memory_size = mn;
     return wasm2blood_cpu_run(m, mn, state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS, copies, PAGES * 4096ul, cpu, regs);
 }
@@ -553,16 +466,15 @@ uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint
 }
 
 /// The kernel changed what is mapped from `from` to `to`. It often says so for hundreds of pages between two runs of the guest,
-/// and all that matters is that the translator knows before the next one. Returns 0 if it does not run at all. Each of several
-/// processors says it for itself, in its own thread.
+/// and all that matters is that the translator knows before the next one. Returns 0 if it does not run at all.
 int wasm2blood_guest_flush(uint64_t from, uint64_t to) {
     enum { CHANGED = COUNTS + 12, CHANGES = 54288, MOST = 64 }; // As in cpu.blood.
     if (ready <= 0) return 0;
-    uint64_t *mine = several ? own_state() : state, n = mine[CHANGED], *change = mine + CHANGES + 2 * n;
+    uint64_t n = state[CHANGED], *change = state + CHANGES + 2 * n;
     if (n > MOST) return 1;
-    if (to >> 48) mine[CHANGED] = MOST + 1;
+    if (to >> 48) state[CHANGED] = MOST + 1;
     else if (n && change[-1] == from) change[-1] = to;
-    else if (n == MOST) mine[CHANGED] = MOST + 1;
-    else { change[0] = from; change[1] = to; mine[CHANGED] = n + 1; }
+    else if (n == MOST) state[CHANGED] = MOST + 1;
+    else { change[0] = from; change[1] = to; state[CHANGED] = n + 1; }
     return 1;
 }
