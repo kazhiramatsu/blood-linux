@@ -574,7 +574,9 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                 if link & LINK_PENDING != 0 {
                     let site = link & ~LINK_PENDING
                     Machine.open()
-                    let end = resolve_branch(mut c, p, site, pc, page - 1, at, made.second)
+                    let end = if unit(s) == 1 {
+                        x64.resolve_branch(mut c, p, site, pc, page - 1, at, made.second)
+                    } else { resolve_branch(mut c, p, site, pc, page - 1, at, made.second) }
                     Machine.close(c, site, end)
                 } else if link != 0 {
                     Machine.open()

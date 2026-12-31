@@ -254,21 +254,49 @@ fn go_anywhere(mut c: [u32], mut p: [u32], mut b: guest.Block) {
     jump_to(mut c, mut b.o, state_by(T1, 3, guest.JUMPS + 8))
 }
 
+/// Reserve space to resolve one cross-page jump in place. The
+/// final guard takes 13 bytes, the fallback at most another 20.
+/// bytes() writes through the word containing its eighth byte.
+priv const LINK_SPACE: u64 = 40
+
+priv fn pending_branch(mut c: [u32], mut b: guest.Block, pc: u64) {
+    let site = b.o.at
+    leave(mut c, mut b, pc, guest.LOOKUP.to_u64() | (site | guest.LINK_PENDING) << 32)
+    b.o.at = site + LINK_SPACE
+}
+
+priv fn test_page(mut c: [u32], mut o: guest.Out, index: u32) {
+    long(mut c, mut o, 0xf6, false, 0, state(guest.X86_LINKS * 8 + index / 8), 1)
+    bytes(mut c, mut o, 1u64 << (index & 7).to_u64(), 1)
+}
+
+/// On a miss the second probe needs both the PC in T0 and its jump
+/// table offset in T1. Neither is needed on the fast path.
+fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there: u64, second: u64) -> u64 {
+    let o = guest.Out { at: site }
+    if p[guest.RETIRED_AT + index] == 0 {
+        test_page(mut c, mut o, index)
+        let _direct = jump_if(mut c, mut o, NOT_ZERO, there)
+    }
+    number(mut c, mut o, T0, pc)
+    number(mut c, mut o, T1, pc & JUMP_MASK.to_u64())
+    let _at = jump(mut c, mut o, second)
+    o.at
+}
+
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
         if guest.linked(p, to) is .Some((index, there)) {
             // The guest flags are already saved. TEST checks one bit
             // in memory without consuming a temporary register.
-            long(mut c, mut b.o, 0xf6, false, 0, state(guest.X86_LINKS * 8 + index / 8), 1)
-            bytes(mut c, mut b.o, 1u64 << (index & 7).to_u64(), 1)
+            test_page(mut c, mut b.o, index)
             let _miss = jump_if(mut c, mut b.o, ZERO, 0)
-            part(mut p, mut b, guest.GO, to, b.done, 0, 0, 0)
+            part(mut p, mut b, guest.UNLINKED, to, b.done, 0, 0, 0)
             let _direct = jump(mut c, mut b.o, there.to_u64())
             return guest.ENDED
         }
-        number(mut c, mut b.o, T0, to)
-        go_anywhere(mut c, mut p, mut b)
+        pending_branch(mut c, mut b, to)
         return guest.ENDED
     }
     let there = guest.start_of(p, b, to)
@@ -894,10 +922,12 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
     aim(mut c, from, b.o.at)
     match why {
         guest.GO => {
-            if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, guest.LOOKUP.to_u64() | (from + 1) << 32) } else {
-                number(mut c, mut b.o, T0, pc)
-                go_anywhere(mut c, mut p, mut b)
-            }
+            if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, guest.LOOKUP.to_u64() | (from + 1) << 32) }
+            else { pending_branch(mut c, mut b, pc) }
+        }
+        guest.UNLINKED => {
+            number(mut c, mut b.o, T0, pc)
+            go_anywhere(mut c, mut p, mut b)
         }
         guest.MISSING => { let _at = jump(mut c, mut b.o, b.common.second) }
         guest.VECTORS_NEEDED => {

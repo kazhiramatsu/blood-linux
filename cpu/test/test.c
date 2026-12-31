@@ -1034,6 +1034,40 @@ static int fixed_branches(void) {
     return bad;
 }
 
+// The complete pointer in a cold branch fallback takes more room
+// above 4 GiB. Check each return site again after its call was patched.
+static int high_calls(void) {
+    const u64 pc = 0x7ffff1000000ull, pages = CODE + 0x50000;
+    u32 *caller = (u32 *)(m + pages);
+    u32 *body = caller + 1024;
+    for (int i = 0; i < 32; i++) {
+        caller[2*i] = 0x94000400; // bl .+4096
+        caller[2*i+1] = 0xd4000001;
+        body[2*i] = 0xd2800000 | (i + 3) << 5;
+        body[2*i+1] = 0xd65f03c0; // ret
+    }
+    map_page(pc, pages, 0x5b);
+    map_page(pc + 4096, pages + 4096, 0x5b);
+    wasm2blood_guest_flush(0, ~0ull);
+    u64 count = handed;
+    int bad = 0;
+    for (int round = 0; round < 4; round++) {
+        if (round == 2) wasm2blood_guest_flush(pc + 4096, pc + 8192);
+        for (int i = 0; i < 32; i++) {
+            u64 start = pc + 8*i;
+            u32 flags = (u32)(i & 15) << 28;
+            regs_t r = {.pc = start, .sp = STACK, .nzcv = flags};
+            if (guest_run(&r, 10) != 1 || r.pc != start + 4 || r.x[30] != start + 4 ||
+                r.x[0] != 3u + i || r.nzcv != flags || handed != count) bad++;
+        }
+    }
+    map_page(pc, 0, 0);
+    map_page(pc + 4096, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    printf("high calls: %d errors at 32 return addresses\n", bad);
+    return bad;
+}
+
 // Force a full jump-table reset, then branch indirectly to address zero.
 // Its bucket has two ways. Neither zero tag can stand for an empty entry.
 static int full_jump_table(void) {
@@ -1286,7 +1320,7 @@ int wasm2blood_test_all(void) {
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches();
-    if (!only || *only == 'c') bad += full_jump_table();
+    if (!only || *only == 'c') bad += high_calls() + full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
     if (!only || *only == 's') bad += sequences(pages);
