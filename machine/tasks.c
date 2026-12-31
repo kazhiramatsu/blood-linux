@@ -19,7 +19,14 @@
 #define STACKS 0x2000000000u
 #define PLACE (STACK + GUARD)
 
+#if defined(BLOOD_SHARED)
+#define PER_CPU _Thread_local
+static PER_CPU volatile uint64_t handoff;
+void wasm2blood_begin_shared(uint64_t saved, int64_t prev, int64_t next);
+#else
+#define PER_CPU
 void wasm2blood_begin(uint8_t *m, size_t len, void *g, int64_t prev, int64_t next);
+#endif
 
 // `bare`: its stack has no guard yet. `next`: the number of the next one in the same list, or 0.
 typedef struct { int64_t task; void *sp; char *stack; uint32_t bare, next; } parked;
@@ -27,12 +34,12 @@ typedef struct { int64_t task; void *sp; char *stack; uint32_t bare, next; } par
 // The tasks that do not run, those with a number in the first `used` places. `lists`: where the search for a task begins. `left`: the
 // list of places that were left. All that a machine with few tasks needs of this is on one page.
 enum { LISTS = 256 };
-static struct { uint16_t lists[LISTS]; uint32_t used, left; parked at[TASKS]; } waiting __attribute__((aligned(4096)));
-static void *spare[TASKS];
-static int spares, places; // How many places there are for stacks, and how many of them are free.
-static void *current_stack; // NULL: the stack that the program started on
-static int64_t from;
-static struct { uint8_t *m; size_t len; void *g; int64_t prev, next; } fresh;
+static PER_CPU struct { uint16_t lists[LISTS]; uint32_t used, left; parked at[TASKS]; } waiting __attribute__((aligned(4096)));
+static PER_CPU void *spare[TASKS];
+static PER_CPU int spares, places; // How many places there are for stacks, and how many of them are free.
+static PER_CPU void *current_stack; // NULL: the stack that the program started on
+static PER_CPU int64_t from;
+static PER_CPU struct { uint8_t *m; size_t len; void *g; int64_t prev, next; } fresh;
 
 // Saves the registers that a call preserves on the current stack, stores its address in *save and
 // goes on with the stack at `to`.
@@ -71,7 +78,11 @@ __asm__(
 #endif
 
 void wasm2blood_first(void) {
+#if defined(BLOOD_SHARED)
+    wasm2blood_begin_shared(handoff, fresh.prev, fresh.next);
+#else
     wasm2blood_begin(fresh.m, fresh.len, fresh.g, fresh.prev, fresh.next);
+#endif
     fprintf(stderr, "a task returned from its first function\n");
     abort();
 }
@@ -119,7 +130,7 @@ static void leave(parked *p) {
 // Makes the pages at the end of a stack fail. To do this without splitting the mapping is much faster, where the system can.
 static void guard(char *p) {
 #if defined(__linux__)
-    static int cannot;
+    static PER_CPU int cannot;
     if (!cannot && !madvise(p, GUARD, MADV_GUARD_INSTALL)) return;
     cannot = 1;
 #endif
@@ -129,8 +140,8 @@ static void guard(char *p) {
 static void *new_stack(void) {
     if (spares) return spare[--spares];
     // A machine that goes on from a snapshot may need a new stack for each of its tasks at once.
-    static char *piece;
-    static size_t left;
+    static PER_CPU char *piece;
+    static PER_CPU size_t left;
     if (!left) {
         left = 32;
         piece = mmap((char *)STACKS + (size_t)places * PLACE, left * PLACE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
@@ -167,7 +178,7 @@ int64_t wasm2blood_switch_to(uint8_t *m, size_t len, void *g, int64_t prev, int6
         int size = snprintf(text, sizeof text, "%llx to %llx%s", (unsigned long long)prev, (unsigned long long)next, is_new ? ", new" : "");
         wasm2blood_event("task", wasm2blood_now(), 0, (uint8_t *)text, (size_t)size);
     }
-    static void *nowhere;
+    static PER_CPU void *nowhere;
     void **save = &nowhere, *mine = current_stack, *to;
     if (is_new) { // A task that starts again leaves its old stack behind.
         parked *old = find(next);
@@ -194,9 +205,25 @@ int64_t wasm2blood_switch_to(uint8_t *m, size_t len, void *g, int64_t prev, int6
     return from;
 }
 
+#if defined(BLOOD_SHARED)
+// Each host thread has its own parked stacks. The handle always stays
+// on the same host thread, including when a task changes its guest CPU.
+int64_t wasm2blood_switch_shared(uint64_t saved, int64_t prev, int64_t next, int32_t is_new, int32_t dead, uint64_t *incoming) {
+    handoff = saved;
+    int64_t came = wasm2blood_switch_to(NULL, 0, NULL, prev, next, is_new, dead);
+    *incoming = handoff;
+    return came;
+}
+
+void wasm2blood_stack_drop(int64_t task) {
+    parked *p = find(task);
+    if (p) { give_back(p->stack); leave(p); }
+}
+#endif
+
 // For a snapshot that holds the stacks as well (snapshot.c).
 
-static void *running; // The stack pointer of the task that asked for one.
+static PER_CPU void *running; // The stack pointer of the task that asked for one.
 
 // Runs `then`, which does not return, on another stack, and leaves this one as those are of tasks that do not run. It returns
 // in the machines that go on from the snapshot.
@@ -204,7 +231,7 @@ void wasm2blood_aside(void (*then)(void)) { wasm2blood_swap(&running, begin_with
 
 // On a stack of its own, not the one that the program started on, which is at another place in every machine.
 void wasm2blood_run(void (*first)(void)) {
-    static void *nowhere;
+    static PER_CPU void *nowhere;
     current_stack = new_stack();
     wasm2blood_swap(&nowhere, begin_with(current_stack, first));
 }
@@ -230,7 +257,7 @@ uint64_t wasm2blood_stack_end(int64_t stack) { return (uint64_t)stack + PLACE; }
 
 // Goes on with the first of these tasks. The stacks are in their places.
 _Noreturn void wasm2blood_stacks_go(int64_t (*at)[3], int n, uint64_t size) {
-    static void *nowhere;
+    static PER_CPU void *nowhere;
     for (int i = 1; i < n; i++) { parked *p = place(at[i][0]); p->sp = (void *)at[i][1]; p->stack = (char *)at[i][2]; p->bare = 1; }
     places = (int)(size / PLACE); // New stacks come behind these.
     current_stack = (void *)at[0][2];

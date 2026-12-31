@@ -23,8 +23,16 @@ enum { OK = 0, AGAIN = 6, BADF = 8, INVAL = 28, NOENT = 44, NOTDIR = 54, ROFS = 
 enum { PREOPEN = 3, INITRD = 4 };
 
 static const uint8_t *initrd, *image;
+#if defined(BLOOD_SHARED)
+// A processor may poll a private copy of the subscriptions while a
+// second one reads the console or changes the initramfs descriptor.
+static size_t initrd_size, prefix_size;
+static _Atomic size_t initrd_at;
+static _Atomic int initrd_open, input_ended;
+#else
 static size_t initrd_size, initrd_at, prefix_size;
 static int initrd_open, input_ended;
+#endif
 // The initramfs of unkernel turns random addresses off, so that programs find the code again that was translated for earlier ones.
 // `norandmaps` does that for the program that turns them off, too. `kw.aslr=1` in place of it turns them on.
 static const char *args[2] = {"vmlinux", "console=hvc0 rdinit=/init norandmaps"};
@@ -171,6 +179,11 @@ static void put_out(int fd, const uint8_t *p, size_t left) {
 
 // The kernel echoes its input byte by byte, and every write wakes who reads it, which takes longer than all that the kernel does for
 // the line. So output waits here until its line is complete, a program goes on, or the kernel has nothing to do.
+#if defined(BLOOD_SHARED)
+// Polling and shutdown can run outside the shared memory lock. Leave no
+// process-wide buffer for another processor to flush concurrently.
+void wasm2blood_flush_output(void) {}
+#else
 static uint8_t line[256];
 static uint32_t held;
 void wasm2blood_flush_output(void) {
@@ -178,6 +191,7 @@ void wasm2blood_flush_output(void) {
     put_out(1, line, held);
     held = 0;
 }
+#endif
 
 int32_t wasm2blood_fd_write(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, uint32_t n, uint32_t written) {
     if (fd != 1 && fd != 2) return BADF;
@@ -189,6 +203,9 @@ int32_t wasm2blood_fd_write(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, u
         if (!size) continue;
         total += size;
         uint64_t since = wasm2blood_timing() ? wasm2blood_now() : 0;
+#if defined(BLOOD_SHARED)
+        put_out(fd, p, size);
+#else
         if (fd != 1 || size > sizeof line - held) wasm2blood_flush_output();
         if (fd != 1 || size > sizeof line) put_out(fd, p, size);
         else {
@@ -196,6 +213,7 @@ int32_t wasm2blood_fd_write(uint8_t *m, size_t len, int32_t fd, uint32_t iovs, u
             held += size;
             if (p[size - 1] == '\n') wasm2blood_flush_output();
         }
+#endif
         if (since) wasm2blood_event("write", since, 0, p, size);
     }
     put32(m + written, total);

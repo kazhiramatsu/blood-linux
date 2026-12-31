@@ -1116,9 +1116,13 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
     // reached by bit tests first, before the memory miss handlers.
     if b.o.at - start + b.parts.to_u64() * 32 >= 8192 {
         for short in [true, false] {
-            for i in 0u32..b.parts {
+            // A cross-page exit can add a jump table miss handler.
+            // Include it even when the exit is in the second pass.
+            let i: u32 = 0
+            while i < b.parts {
                 let from = p[PARTS_AT + i * PART_WORDS + PART_FROM]
                 if (c[from] >> 25 & 63 == 27) == short { finish(mut c, mut p, mut b, i) }
+                i += 1
             }
         }
         return start
