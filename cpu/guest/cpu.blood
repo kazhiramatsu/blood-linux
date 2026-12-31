@@ -258,16 +258,7 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
     // cannot invalidate the copy when a guest changes permissions.
     if unit(s) == 4 {
         let start = (SLOTS / 8).to_u64()
-        if count == 1 && s[CHANGES + 1] > s[CHANGES] && (s[CHANGES + 1] - 1) >> 12 == s[CHANGES] >> 12 {
-            // A fixed page can appear at only one index. Invalidate both
-            // permissions there, including a possible hash collision.
-            std.slice.fill(mut s[start..FIXED.to_u64()], 0u64)
-            let at = FIXED + fixed_index(s[CHANGES] >> 12) * 2
-            s[at] = 0
-            s[at + 1] = 0
-        } else {
-            std.slice.fill(mut s[start..LINKS.to_u64()], 0u64)
-        }
+        std.slice.fill(mut s[start..LINKS.to_u64()], 0u64)
     }
     // A remap or permission change can affect either stack mapping.
     empty_pair(mut s, STACK_PAIR.to_u64() / 8)
@@ -588,7 +579,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                         let line = fresh.trailing_zeros() * 64
                         fresh = fresh & (fresh - 1)
                         let copy = (page - 1).to_u64() * 4096 + line
-                        for i in 0u64..8u64 { std.bytes.store_u64_le_slice(mut k, copy + i * 8, word(m, from + line + i * 8)) }
+                        let _ = std.slice.copy_from(mut k[copy..copy + 64], m[from + line..from + line + 64])
                     }
                     s[NEXT_WORD] = b.o.at
                     let last = b.slot.to_u64()
