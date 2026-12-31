@@ -340,11 +340,69 @@ priv fn profile_sockets(revs: [Revision], dir: str, suite: str) needs { Machine,
     report_database(pg)?
 }
 
+/// A slow server can affect all of its fresh clients. Keep the full
+/// reconnect series and also compare one median per database.
+priv fn by_database(pg: PgTimes) -> ImageTimes fails { Failure } {
+    let result = ImageTimes {}
+    if pg.ready.is_empty() || pg.reconnect.len() != pg.ready.len() * RECONNECTS {
+        fail bad("incomplete reconnect batch")
+    }
+    for i in 0..pg.ready.len() {
+        let batch: Vec<f64> = []
+        for j in 0..RECONNECTS { batch.push(pg.reconnect[i * RECONNECTS + j]) }
+        result.ms.push(median(batch))
+    }
+    result
+}
+
+/// The baseline starts first at even indices. Split by which revision
+/// started first, keeping the after/before direction in both groups.
+priv fn database_order(a: [f64], b: [f64]) -> (f64, f64) fails { Failure } {
+    if a.len() < 2 || a.len() != b.len() { fail bad("incomplete database order") }
+    let groups: [Vec<f64>; 2] = [[], []]
+    for i in 0..a.len() {
+        if !(a[i] > 0.0) { fail bad("invalid database order baseline") }
+        let ratio = b[i] / a[i]
+        if !(ratio > 0.0 && std.f64.is_finite(ratio)) { fail bad("invalid database order ratio") }
+        groups[i % 2].push(ratio)
+    }
+    (median(groups[0]), median(groups[1]))
+}
+
+test "reconnect comparisons group clients by database and separate launch orders" {
+    let pg = PgTimes { ready: [3.0, 4.0, 5.0, 6.0], reconnect: [
+        5.0, 2.0, 1.0, 3.0, 4.0, 40.0, 50.0, 2.0, 60.0, 1.0,
+        3.0, 6.0, 4.0, 5.0, 7.0, 6.0, 80.0, 70.0, 50.0, 60.0
+    ] }
+    let samples = by_database(pg)?
+    assert samples.ms == [3.0, 40.0, 5.0, 60.0]
+    let (even, odd) = database_order(pg.ready, samples.ms)?
+    assert even == 1.0 && odd == 10.0
+    pg.reconnect.push(1.0)
+    let extra = try { let _ = by_database(pg)?; false } catch { _ => true }
+    let short = try { let _ = database_order(pg.ready, [1.0])?; false } catch { _ => true }
+    let missing = try { let _ = by_database(PgTimes { ready: [1.0] })?; false } catch { _ => true }
+    let invalid = try { let _ = database_order([1.0, 1.0], [2.0, std.f64.NAN])?; false } catch { _ => true }
+    assert extra && short && missing && invalid
+}
+
+priv fn report_order(name: str, a: [f64], b: [f64]) needs { std.sys.Stdio } fails { Failure } {
+    let (even, odd) = database_order(a, b)?
+    say("container: $name paired after/before by launch order, baseline first ${fixed(even, 4)}, candidate first ${fixed(odd, 4)}")
+}
+
 priv fn report_database(pg: [PgTimes]) needs { std.sys.Stdio } fails { Failure } {
     paired_report("TCP ready", ImageTimes { ms: pg[0].ready.clone() }, ImageTimes { ms: pg[1].ready.clone() })?
     paired_report("first query", ImageTimes { ms: pg[0].sql.clone() }, ImageTimes { ms: pg[1].sql.clone() })?
     paired_report("first connection", ImageTimes { ms: pg[0].connect.clone() }, ImageTimes { ms: pg[1].connect.clone() })?
     paired_report("reconnect", ImageTimes { ms: pg[0].reconnect.clone() }, ImageTimes { ms: pg[1].reconnect.clone() })?
+    let before = by_database(pg[0])?
+    let after = by_database(pg[1])?
+    paired_report("reconnect by database", before, after)?
+    report_order("TCP ready", pg[0].ready, pg[1].ready)?
+    report_order("first query", pg[0].sql, pg[1].sql)?
+    report_order("first connection", pg[0].connect, pg[1].connect)?
+    report_order("reconnect by database", before.ms, after.ms)?
 }
 
 /// Isolate image verification, mounting and guest startup from PostgreSQL
@@ -439,13 +497,13 @@ test "time initdb progress across arbitrary boundaries and reject missing or mal
 
 /// Isolate changes in the two machines with one instrumented harness.
 /// Time the stock entrypoint on a new database and retain the full checks.
-priv fn profile_initdb(t: Tools, base: str, revs: [Revision]) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn profile_initdb(t: Tools, base: str, revs: [Revision], count: u64) needs { Machine, std.os.Libc } fails { Failure } {
     let before = Tools { root: host_path(base), width: t.width }
     let hw = std.perf.HwCounters.open_inherited()
     defer hw.close()
     let pg = [PgTimes {}, PgTimes {}]
     let whole = [ImageTimes {}, ImageTimes {}]
-    for i in 0..11 {
+    for i in 0..count {
         for k in 0..2 {
             let j = (i + k) % 2
             let machine = if j == 0 { before } else { t }
@@ -467,7 +525,7 @@ priv fn profile_initdb(t: Tools, base: str, revs: [Revision]) needs { Machine, s
 /// instructions separately so the counters do not perturb the launch.
 /// An empty path disables both translation files, including inherited
 /// LINUX_BOOT_CODE. Keep the console pipes that carry the shell prompt.
-priv fn Tools.boot_trial(t: Tools, file: str) -> Program {
+fn Tools.boot_trial(t: Tools, file: str) -> Program {
     t.fresh_machine().set("LINUX_CODE", file)
 }
 
@@ -511,6 +569,7 @@ priv fn profile_boots(t: Tools, base: str, dir: str) needs { Machine } fails { F
         }
         paired_report(label, samples[0], samples[1])?
     }
+    t.boot_profile(dir, input)?
 }
 
 priv fn profile_snapshots(t: Tools, base: str) needs { Machine } fails { Failure } {
@@ -622,7 +681,7 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool, memory
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "boots", "imports", "builds", "builders", "copy", "initdb", "jit"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "boots", "imports", "builds", "builders", "copy", "initdb", "initdb-long", "jit"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
@@ -634,7 +693,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     if suite == "memory" { return profile_workloads(t, base, dir, false, true)? }
     if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
-    let initdb = suite == "initdb" || suite == "jit"
+    let initdb = suite == "initdb" || suite == "initdb-long" || suite == "jit"
     let database_only = initdb || suite == "postgres" || suite == "connections" || suite == "large" || suite == "preparation"
     if !database_only {
         let image = alpine(revs[0].store)?
@@ -656,7 +715,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         pg.tags = ["profile-postgres:latest"]
         for rev in revs { rev.store.put(pg)? }
     }
-    if initdb { return profile_initdb(t, base, revs)? }
+    if initdb { return profile_initdb(t, base, revs, if suite == "initdb-long" { 25 } else { 11 })? }
     if suite == "preparation" { profile_large(revs, true)? }
     if suite == "large" || suite == "preparation" { return profile_large(revs, false)? }
     profile_sockets(revs, dir, suite)?
