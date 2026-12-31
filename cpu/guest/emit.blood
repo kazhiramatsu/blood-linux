@@ -56,8 +56,7 @@ const SLOTS: u32 = 512
 const SLOT_COUNT: u32 = 4000
 /// On ARM, reserve the first 64 sets of four words for byte accesses.
 /// Each set holds a read pair and a write pair. Other accesses use pointers.
-const BYTE_WORDS: u32 = 256
-const DIRECT_WORDS: u32 = BYTE_WORDS + 128
+const DIRECT_WORDS: u32 = 256
 /// Two checked mappings for aligned stack accesses, one for each direction.
 /// Each holds a guest page number and its host displacement.
 const STACK_PAIR: u32 = 368
