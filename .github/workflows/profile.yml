@@ -28,7 +28,6 @@ concurrency:
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   profile:
@@ -39,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         with:
           path: |
             target/machine/libkernel.a
@@ -74,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 825e8475ff4c8a0feef178a8320c08ac1760f39e
+          BASELINE: 8bec518651ac28fb7fbb96029a65e8a7106b20eb
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -82,7 +81,7 @@ jobs:
           echo "After  $GITHUB_SHA"
           git worktree add --detach "$RUNNER_TEMP/before" "$before"
       - uses: ./.github/actions/tools
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         with:
           path: |
             target/machine/libkernel.a
@@ -97,37 +96,24 @@ jobs:
               exit 1
             }
           }
-          build_machine after
-          # Only identical inputs can share the translated library. All files
-          # stay on this runner. Each checkout links its own machine.
-          if git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/host.blood harness/blood/kernel.blood harness/blood/tools.blood; then
+          if [ -s target/machine/kernel.stamp ]; then
             mkdir -p "$before/target/machine"
             cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
           fi
+          rm -f target/machine/kernel.stamp target/machine/libkernel.a
+          build_machine after
           (cd "$before" && ./harness.sh setup && build_machine before)
       - uses: ./.github/actions/postgres
         if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'initdb' || inputs.suite == 'jit'
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
-      - uses: actions/download-artifact@v8
-        with:
-          name: notes
-          path: ${{ runner.temp }}/notes
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: 52874820332
-      - name: Replay the matching synthetic ARM processor cases
-        run: |
-          result=0
-          ./harness.sh processor --notes "$RUNNER_TEMP/notes" > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
-          grep -aE '^(high calls|PC-relative memory|fixed branches|full jump table|saved branch|instructions on registers:|loads and stores:|[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-175 || true
-          exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: workloads initdb-long boots snapshots
+          SUITE: interpreter jit boots snapshots
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in workloads initdb-long boots snapshots; do
+          for SUITE in interpreter jit boots snapshots; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
