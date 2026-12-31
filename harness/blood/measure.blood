@@ -496,6 +496,114 @@ fn workload_script(body: str, rounds: u64) -> str {
     "for r in $$(seq $rounds); do echo \"@BEGIN\"; ($body) > /tmp/out; echo \"@END $$(cksum < /tmp/out)\"; done\n"
 }
 
+/// Each observation is the peak of one fresh VM over the original
+/// three rounds. Keep the first VM for timing and instruction counts.
+const PEAK_SAMPLES: u64 = 9
+priv const PEAK_ENGINES: [str; 2] = ["blood", "unkernel"]
+
+fn Usage.work_rounds(u: Usage, label: str, rounds: u64) -> Vec<(f64, str)> fails { Failure } {
+    let begin: Option<f64> = .None
+    let samples: Vec<(f64, str)> = []
+    for l in u.lines {
+        if l.text == "@BEGIN" {
+            if begin.is_some() { fail bad("$label started a round twice") }
+            begin = .Some(l.at)
+        } else if checksum(l.text) is .Some(sum) {
+            let .Some(b) = begin else { fail bad("$label ended a missing round") }
+            samples.push((l.at - b, sum))
+            begin = .None
+        }
+    }
+    if begin.is_some() || samples.len() != rounds { fail bad("$label finished ${samples.len()} of $rounds rounds") }
+    samples
+}
+
+fn peak_stats(samples: [f64]) -> (f64, f64, f64) fails { Failure } {
+    if samples.is_empty() { fail bad("missing peak RSS") }
+    let low = samples[0]
+    let high = low
+    let values: Vec<f64> = []
+    for v in samples {
+        if !(v > 0.0 && std.f64.is_finite(v)) { fail bad("invalid peak RSS") }
+        low = std.f64.min(low, v)
+        high = std.f64.max(high, v)
+        values.push(v)
+    }
+    (median(values), low, high)
+}
+
+priv fn Results.record_peaks(mut r: Results, key: str, samples: [f64]) fails { Failure } {
+    if samples.len() != PEAK_SAMPLES { fail bad("incomplete peak RSS series for $key") }
+    let (middle, low, high) = peak_stats(samples)?
+    for i in 0..samples.len() { r.set("$key.sample.$i", samples[i]) }
+    r.set("$key.min", low)
+    r.set("$key.max", high)
+    r.set(key, middle)
+}
+
+/// Alternate the first engine in each additional pair. Both sides have
+/// the same sample count on all workloads, independent of measured values.
+priv fn Tools.repeat_peaks(t: Tools, mut r: Results, sums: Map<str, str>) -> u64 needs { Machine } fails { Failure } {
+    let mismatches = 0u64
+    for (name, body) in WORK {
+        let .Some(expected) = sums.lookup(name) else { fail bad("missing $name checksum") }
+        let peaks: [Vec<f64>; 2] = [[], []]
+        for j in 0..2u64 {
+            let key = "run.${PEAK_ENGINES[j]}.$name.peak_mb"
+            let .Some(first) = r.number(key) else { fail bad("missing $key") }
+            peaks[j].push(first)
+        }
+        for i in 1..PEAK_SAMPLES {
+            for k in 0..2u64 {
+                let j = (i + k) % 2
+                let engine = PEAK_ENGINES[j]
+                let u = t.session(engine, workload_script(body, 3))?
+                for (_, sum) in u.work_rounds("$engine $name sample $i", 3)? {
+                    if expected != sum {
+                        warn("$engine $name sample $i returned another result")
+                        mismatches += 1
+                    }
+                }
+                peaks[j].push(u.peak_mb)
+            }
+        }
+        for j in 0..2u64 { r.record_peaks("run.${PEAK_ENGINES[j]}.$name.peak_mb", peaks[j])? }
+    }
+    mismatches
+}
+
+test "every memory sample must finish all the marked rounds" {
+    let u = Usage { out: "", lines: [], ms: 12.0, peak_mb: 10.0, minstr: .None }
+    for i in 0..3u64 {
+        u.lines.push(Heard { at: 1.0, text: "@BEGIN" })
+        u.lines.push(Heard { at: 3.0, text: "@END $i 42" })
+    }
+    let rounds = u.work_rounds("test", 3)?
+    assert rounds[0].0 == 2.0 && rounds[2].1 == "2 42"
+    let short = try { let _ = u.work_rounds("test", 4)?; false } catch { _ => true }
+    assert short
+    u.lines.push(Heard { at: 10.0, text: "@BEGIN" })
+    let incomplete = try { let _ = u.work_rounds("test", 3)?; false } catch { _ => true }
+    assert incomplete
+    u.lines.push(Heard { at: 11.0, text: "@BEGIN" })
+    u.lines.push(Heard { at: 12.0, text: "@END 3 42" })
+    let repeated = try { let _ = u.work_rounds("test", 4)?; false } catch { _ => true }
+    assert repeated
+}
+
+test "one atypical process stays in the raw RSS series and cannot set the median" {
+    let r = Results.new()
+    let samples: Vec<f64> = [244.0]
+    for i in 1..PEAK_SAMPLES { samples.push(200.0 + i.to_f64()) }
+    let key = "run.unkernel.file.peak_mb"
+    r.record_peaks(key, samples)?
+    assert r.number(key) == .Some(201.0 + (PEAK_SAMPLES / 2).to_f64())
+    assert r.number("$key.sample.0") == .Some(244.0)
+    assert r.number("$key.min") == .Some(201.0) && r.number("$key.max") == .Some(244.0)
+    let missing = try { r.record_peaks(key, [244.0])?; false } catch { _ => true }
+    assert missing
+}
+
 /// Every workload in a machine of its own, for its memory and instructions; the time is taken between two marks in the output.
 priv fn Tools.work(t: Tools, engines: Vec<str>, mut r: Results) needs { Machine } fails { Failure } {
     let mismatches = 0u64
@@ -506,30 +614,25 @@ priv fn Tools.work(t: Tools, engines: Vec<str>, mut r: Results) needs { Machine 
         let empty = t.session(engine, "true\n")?.minstr
         for (name, body) in WORK {
             let u = t.session(engine, workload_script(body, rounds))?
-            let begin: Option<f64> = .None
-            let times: Vec<f64> = []
-            for l in u.lines {
-                if l.text == "@BEGIN" {
-                    begin = .Some(l.at)
-                } else if checksum(l.text) is .Some(sum) {
-                    if begin is .Some(b) { times.push(l.at - b) }
-                    begin = .None
-                    let known = sums.lookup(name) ?? sum.clone()
-                    if known != sum {
-                        warn("$engine $name: another result, $sum")
-                        mismatches += 1
-                    }
-                    sums.insert(name.clone(), known)
+            let times = u.work_rounds("$engine $name", rounds)?
+            let best = times[0].0
+            for (time, sum) in times {
+                best = std.f64.min(best, time)
+                let known = sums.lookup(name) ?? sum.clone()
+                if known != sum {
+                    warn("$engine $name returned another result")
+                    mismatches += 1
                 }
+                sums.insert(name.clone(), known)
             }
-            if times.len() != rounds { fail Failure { message: "$engine $name: ${times.len()} of $rounds rounds\n${u.out}" } }
-            let best = times[0]
-            for v in times { best = std.f64.min(best, v) }
             say("$engine $name: ${fixed(best, 1)} ms, ${fixed(u.peak_mb, 1)} MB")
             r.set("run.$engine.$name.ms", best)
             r.set("run.$engine.$name.peak_mb", u.peak_mb)
             if u.minstr is .Some(all) && empty is .Some(none) { r.set("run.$engine.$name.minstr", (all - none) / rounds.to_f64()) }
         }
+    }
+    if engines.contains("blood") && engines.contains("unkernel") {
+        mismatches += t.repeat_peaks(mut r, sums)?
     }
     // Machines from a snapshot, with the translated code that is kept in it, have to come to the same results.
     for (name, body) in WORK {

@@ -212,7 +212,7 @@ fn kpis() -> Vec<Kpi> {
         }
         Kpi {
             id: "memory.worst", title: "Peak memory vs unkernel (worst)", kind: .Must, limit: .Below(1.0), noise: MEMORY
-            how: "Worst ratio of the maximum RSS of the process that holds the machine"
+            how: "Worst workload ratio of median peak RSS over $PEAK_SAMPLES fresh VMs per engine"
             value: .Worst { tool: "blood", base: "unkernel", what: "peak_mb" }
         }
         Kpi {
@@ -469,6 +469,9 @@ fn details(r: Results) -> str {
     }
     out.push("\n")
     for (what, title) in [("ms", "Run time, ms"), ("peak_mb", "Peak memory of the process, MB"), ("minstr", "Million instructions, boot not included")] {
+        if what == "peak_mb" && r.number("run.blood.file.peak_mb.sample.0").is_some() {
+            out.push("For blood-linux and unkernel with translation, peak memory is the median of $PEAK_SAMPLES fresh processes per workload. Each runs three rounds. The first supplies time and instruction counts. See `results.tsv` for all peaks. Other engines use one process per workload.\n\n")
+        }
         out.push("**$title**\n\n${workloads("Engine")}")
         for (engine, name) in ENGINES {
             out.push("| $name |")
