@@ -139,7 +139,7 @@ pub fn expansion_hint(bytes: [u8]) -> u64 {
     if size > MAX_TAR { 0 } else { size }
 }
 
-pub fn preview_layer(bytes: [u8], limit: u64) -> Vec<u8> fails { Error } {
+pub fn expand_bounded(bytes: [u8], limit: u64) -> Vec<u8> fails { Error } {
     if limit > MAX_TAR { fail invalid("invalid layer limit") }
     expand(bytes, limit)?
 }

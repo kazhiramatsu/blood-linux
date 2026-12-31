@@ -301,7 +301,7 @@ priv fn Store.expand_source(s: Store, source: ImageSource, dir: str) -> Prepared
                 // The prefix and the worker have disjoint byte budgets.
                 // Join both workers even if an earlier layer is invalid.
                 raw = scope(max_concurrency = 2) {
-                    let ready = fork { linux.preview_layer(input, cap) catch { _ => [] } }
+                    let ready = fork { linux.expand_bounded(input, cap) catch { _ => [] } }
                     s.apply_range(mut tree, source, 0, big, cap) catch { e => prior = .Some(e) }
                     std.tasks.Task.join_ok(move ready)
                 }
