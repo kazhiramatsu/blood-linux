@@ -1000,7 +1000,27 @@ static int fixed_branches(void) {
             if (guest_run(&r, 10) != 2 || r.x[0] || r.pc != target) bad++;
         }
     }
+    // Exercise a destination that has no translation at the first call.
     map_page(page, 0, 0);
+    const u64 cold = page + 16384;
+    code[600] = 0x14000000 | (u32)((cold + 512 - GUEST) / 4 - 600);
+    for (int i = 0; i < 5; i++) {
+        u64 at = i & 1 ? original : other;
+        u32 *body = (u32 *)(m + at + 512);
+        body[0] = 0xd2800000 | (i + 10) << 5;
+        body[1] = 0xd4000001;
+        map_page(cold, at, 0x5b);
+        if (i == 0 || i == 3) wasm2blood_guest_flush(0, ~0ull);
+        else wasm2blood_guest_flush(cold, cold + 4096);
+        for (int k = 0; k < 10; k++) {
+            regs_t r = {.pc = GUEST + 600 * 4, .sp = STACK};
+            if (guest_run(&r, 10) != 1 || r.x[0] != (u64)i + 10 || r.pc != cold + 516) bad++;
+        }
+        map_page(cold, 0, 0);
+        wasm2blood_guest_flush(cold, cold + 4096);
+        regs_t r = {.pc = GUEST + 600 * 4, .sp = STACK};
+        if (guest_run(&r, 10) != 2 || r.pc != cold + 512) bad++;
+    }
     wasm2blood_guest_flush(0, ~0ull);
     if (handed != count) bad++;
     printf("fixed branches: %d errors after remapping a direct target\n", bad);
@@ -1164,15 +1184,20 @@ static int kept_branch(int restored) {
     u32 *body = caller + 1024;
     u32 want = restored ? 63 : 22;
     caller[0] = 0x14000400; // b .+4096
+    caller[1] = 0x14000401; // b .+4100, translated before its target
     body[0] = 0xd2800000 | want << 5;
     body[1] = 0xd4000001;
+    body[2] = 0xd2800000 | (want + 1) << 5;
+    body[3] = 0xd4000001;
     map_page(pc, CODE + 0xb000, 0x5b);
     if (restored) {
         map_page(target, 0, 0);
-        regs_t fault = {.pc = pc, .sp = STACK};
-        if (guest_run(&fault, 10) != 2 || fault.x[0] || fault.pc != target) {
-            puts("saved branch entered an absent page");
-            return 1;
+        for (int k = 0; k < 2; k++) {
+            regs_t fault = {.pc = pc + k * 4, .sp = STACK};
+            if (guest_run(&fault, 10) != 2 || fault.x[0] || fault.pc != target + k * 8) {
+                puts("saved branch entered an absent page");
+                return 1;
+            }
         }
     }
     map_page(target, CODE + 0xc000, 0x5b);
@@ -1181,6 +1206,11 @@ static int kept_branch(int restored) {
         regs_t r = {.pc = i || restored ? pc : target, .sp = STACK};
         if (guest_run(&r, 10) != 1 || r.x[0] != want || r.pc != target + 4) {
             puts("saved branch used the previous target");
+            return 1;
+        }
+        regs_t cold = {.pc = pc + 4, .sp = STACK};
+        if (guest_run(&cold, 10) != 1 || cold.x[0] != want + 1 || cold.pc != target + 12) {
+            puts("saved branch kept a target linked at run time");
             return 1;
         }
     }

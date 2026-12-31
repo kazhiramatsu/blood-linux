@@ -272,3 +272,24 @@ test "reuse only byte-identical large layers and replace damaged copies" {
         assert read_bytes(path)? == image.layers[0].bytes
     }
 }
+
+test "the first FROM rejects a changed file before any stage uses it" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let s = Store { root: dir.clone() }
+        let tar = linux.Tar {}
+        tar.file("x", [1u8], 420)?
+        let base = linux.Image.single(linux.Config {}, tar.finish())
+        base.tags = ["sample:latest"]
+        s.put(base)?
+        let cache = linux.BuildTree {}
+        let good = s.source("sample", "never")?.first_stage(s, mut cache)?
+        let path = "$dir/${base.layers[0].info.path()}"
+        let tampered = base.layers[0].bytes.clone()
+        tampered[0] ^= 1
+        atomic(path, tampered)?
+        let failed = try { let _ = s.source("sample", "never")?.first_stage(s, mut cache)?; false } catch { _ => true }
+        assert failed && cache.files(good)?.has("x")
+    }
+}
