@@ -13,7 +13,7 @@ const LEFT: u32 = 26
 /// Holds the guest's stack pointer.
 const HOST_SP: u32 = 15
 // x18 is reserved by the platform. Keep x25 in the host register across calls.
-const TRANSLATIONS: u32 = 13
+const TRANSLATIONS: u32 = 12
 priv const AWAY: u32 = (1 << TRANSLATIONS) | (1 << RUN) | (1 << HOST_SP) | (1 << T0) | (1 << T1) | (1 << 18) | (1 << LEFT) | (1 << T2) | (1 << ST)
 
 // The state: an array of 64-bit words, here as byte offsets. The registers x0 to x30 and sp come first.
@@ -209,7 +209,7 @@ fn common(mut c: [u32]) -> Common {
     load(mut c, mut o, LEFT, BUDGET)
     for r in PAIRS { put(mut c, mut o, 0xa9400000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
     load(mut c, mut o, SINGLE, SINGLE * 8)
-    load(mut c, mut o, 12, 12 * 8)
+    load(mut c, mut o, 13, 13 * 8)
     put(mut c, mut o, 0x91400000 | TLB / 4096 << 10 | ST << 5 | TRANSLATIONS)
     load(mut c, mut o, RUN, RUN_KEPT)
     load(mut c, mut o, HOST_SP, 31 * 8)
@@ -235,7 +235,7 @@ fn common(mut c: [u32]) -> Common {
     store(mut c, mut o, T1, FLAGS)
     for r in PAIRS { put(mut c, mut o, 0xa9000000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
     store(mut c, mut o, SINGLE, SINGLE * 8)
-    store(mut c, mut o, 12, 12 * 8)
+    store(mut c, mut o, 13, 13 * 8)
     store(mut c, mut o, RUN, RUN_KEPT)
     store(mut c, mut o, HOST_SP, 31 * 8)
     load(mut c, mut o, T1, LIVE)
