@@ -1068,6 +1068,47 @@ static int high_calls(void) {
     return bad;
 }
 
+// A 256-byte run with a negative low address, an updated base,
+// and a final pair at the largest encodable positive displacement.
+static int displaced_run(void) {
+    const u64 pc = GUEST + 0x51000, mem = CODE + 0x51000, va = GUEST + 0x56000;
+    u32 *code = (u32 *)(m + mem);
+    code[0] = 0xf85f0c20; // ldr x0, [x1, #-16]!
+    code[1] = 0x29400000 | 62 << 15 | 3 << 10 | 1 << 5 | 2; // ldp w2, w3, [x1, #248]
+    code[2] = 0xf9000420; // str x0, [x1, #8]
+    code[3] = 0xd4000001;
+    map_page(pc, mem, 0x5b);
+    map_page(va, DATA, 0xd7);
+    map_page(va + 4096, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    int bad = 0;
+    for (int i = 0; i < 2; i++) {
+        u64 start = 3840 + i*8;
+        *q(DATA + start) = 0x987654321ull;
+        *q(DATA + start + 8) = 0;
+        *q(DATA + 4088) = 0x2200000011ull;
+        regs_t r = {.sp = STACK, .pc = pc};
+        r.x[1] = va + start + 16;
+        u32 event = guest_run(&r, 10);
+        if (i) {
+            if (event != 2 || r.pc != pc + 4 || *q(CPU + 48) != va + 4096 ||
+                r.x[0] != 0x987654321ull || r.x[1] != va + start || *q(DATA + start + 8)) bad++;
+            map_page(va + 4096, DATA + 8192, 0xd7);
+            wasm2blood_guest_flush(va + 4096, va + 8192);
+            *q(DATA + 8192) = 0x2200000011ull;
+            event = guest_run(&r, 10);
+        }
+        if (event != 1 || r.pc != pc + 12 || r.x[0] != 0x987654321ull ||
+            r.x[1] != va + start || r.x[2] != 17 || r.x[3] != 34 || *q(DATA + start + 8) != r.x[0]) bad++;
+    }
+    map_page(pc, 0, 0);
+    map_page(va, 0, 0);
+    map_page(va + 4096, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    printf("displaced run: %d errors after writeback and a fault\n", bad);
+    return bad;
+}
+
 // A PC-relative load or store must still see remaps and permissions.
 // Entering at the load itself can give it an unaligned base.
 static int pc_access(void) {
@@ -1408,7 +1449,7 @@ int wasm2blood_test_all(void) {
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches() + pc_access();
-    if (!only || *only == 'c') bad += high_calls() + full_jump_table();
+    if (!only || *only == 'c') bad += high_calls() + displaced_run() + full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
     if (!only || *only == 's') bad += sequences(pages);
