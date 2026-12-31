@@ -272,10 +272,12 @@ priv fn BuildTree.retain(mut cache: BuildTree, image: Image, size: u64) -> bool 
 /// The base and the working index refer to the same immutable layers.
 /// Keep only one copy until the command and the comparison finish.
 pub struct RunTree {
-    files: Tree
-    cache: BuildTree
-    shared: bool
+    priv files: Tree
+    priv cache: BuildTree
+    priv shared: bool
 }
+
+pub fn RunTree.root(run: RunTree) -> view Tree { run.files }
 
 pub fn BuildTree.run(move cache: BuildTree, image: Image, dir: str) -> RunTree fails { Error } {
     let shared = cache.checked(image)?
@@ -298,7 +300,7 @@ pub fn BuildTree.run(move cache: BuildTree, image: Image, dir: str) -> RunTree f
     RunTree { files: move files, cache: move cache, shared }
 }
 
-pub fn RunTree.finish(move run: RunTree, move snapshot: Vec<u8>) -> (BuildTree, Vec<u8>) fails { Error } {
+pub fn RunTree.finish(move run: RunTree, mut saved: BuildTree, move snapshot: Vec<u8>) -> Vec<u8> fails { Error } {
     let RunTree { files, cache, shared } = move run
     let changes = files.changes(move snapshot)?
     if shared {
@@ -307,5 +309,6 @@ pub fn RunTree.finish(move run: RunTree, move snapshot: Vec<u8>) -> (BuildTree, 
         }
         cache.base.layers = move files.layers
     }
-    (move cache, move changes)
+    saved = move cache
+    changes
 }
