@@ -74,12 +74,8 @@ int64_t wasm2blood_exclusive(int64_t (*use)(uint8_t *, size_t)) {
 // Publishing the slot before observing 'closed' uses the same total order
 // as closing before observing the slots. One side must see the other.
 // The exclusive mutex lets a blocked worker sleep during long host calls.
-static inline slot *enter(uint64_t at, uint64_t size) {
-    if (!size || size > 8 || at >= length || size > length - at) abort();
-    if (active) {
-        if ((at & 7) + size <= 8 && !atomic_load(&closed)) return active;
-        wasm2blood_quiesce();
-    }
+static __attribute__((noinline)) slot *admit(uint64_t at, uint64_t size) {
+    wasm2blood_quiesce();
     if (!own) own = atomic_fetch_add(&assigned, 1) + 1;
     if (own > SLOTS || (at & 7) + size > 8) { take_all(); return NULL; }
     slot *s = &slots[own - 1];
@@ -92,6 +88,14 @@ static inline slot *enter(uint64_t at, uint64_t size) {
         atomic_store(&s->active, 0);
         if (pthread_mutex_lock(&exclusive) || pthread_mutex_unlock(&exclusive)) abort();
     }
+}
+
+// Most accesses are inside the same interpreter run. Keep their
+// bounds check and the test for another worker in the caller.
+static inline slot *enter(uint64_t at, uint64_t size) {
+    if (!size || size > 8 || at >= length || size > length - at) abort();
+    if (active && (at & 7) + size <= 8 && !atomic_load(&closed)) return active;
+    return admit(at, size);
 }
 
 typedef uint64_t word __attribute__((may_alias));
