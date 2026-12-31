@@ -90,13 +90,16 @@ gh run view RUN_ID --log | grep 'container:'
 | `postgres` | Five fresh databases per revision. Inspect detached start, TCP readiness, first SQL, first login, 25 fresh reconnects and cleanup separately. |
 | `database` | Sample user CPU time during bootstrap, post-bootstrap and 303 authenticated logins on one revision. This is a separate Actions job. The paired baseline is unused. |
 | `initdb` | Use the same instrumented harness with both machines. Alternate eleven fresh databases each. Check mount, bootstrap, post-bootstrap, TCP, SQL and full cleanup including instruction counts. |
+| `initdb-long` | Repeat `initdb` with 25 new databases and 125 reconnects per revision. Use this to check a small change or a split result. |
 | `connections` | Alternate 51 fresh authenticated clients per revision after two independent servers have started. No pooling. |
 | `workloads` | Compare the six standard machine workloads on seven independent machines per revision. Verify all three rounds in each VM and compare the fastest round. Instruction counts cover the full machine lifetime. |
 | `memory` | Rotate both revisions and unkernel through 15 fresh VMs each per workload. Use all three KPI rounds, check every output and report median, minimum and maximum peak RSS and the median of each ratio. This diagnostic leaves the normal KPI unchanged. |
 | `jit` | Run `workloads` and `initdb` together. This covers six machine workloads, then 11 cold databases and 55 fresh reconnects per revision. |
 | `interpreter` | Run the same six workloads with the guest JIT disabled. Check one round per VM, seven VMs per workload. |
-| `boots` | Pair 31 first boots and 61 boots with saved translations. Each revision primes its own file. Time to the same first shell reply as the KPI, count instructions through shutdown. |
+| `boots` | Pair 31 first boots and 61 boots with saved translations. Each revision primes its own file. Time to the same first shell reply as the KPI, count instructions through shutdown. On Linux, follow with 21 separate instrumented boots of each kind on the candidate. |
 | `snapshots` | Compare four sets of 200 shell restores with native sh. Collect instruction counts separately from 60 more restores per revision. On Linux, break down 51 extra restores on the current revision. |
+
+The database pairs retain the first cold launch and alternate which side goes first. Check both launch orders separately. Both ratios are candidate divided by baseline. Also compare the median of the five new clients on each database, pairing one server with one server. In an [arm64 control with identical machines](https://github.com/kazhiramatsu/blood-linux/actions/runs/52895962869/job/163759082988) the 25 TCP pairs gave a median ratio of 1.0015, with 12 wins. The medians for the two launch orders were 1.0074 and 0.9994. Reconnects grouped by server gave 1.0104 with seven wins. Repeat small differences before crediting a change.
 
 A socket profile opens counters **before** spawning both daemons. Counts include the client, the two process trees and the idle peer. The native Docker KPI intentionally omits client-only instruction counts. A measured improvement should have a paired run, revision IDs, trial count, time and instructions in the commit. If counters are unavailable, repeat on a fresh runner. Confirm the full test workflow before merging. Keep regressions and cold costs visible.
 
@@ -353,6 +356,11 @@ For `0779268`, TCP readiness won seven of eleven, reconnect won 35 of 55 and sor
 - [Adding the base to the host displacement for indexed loads](https://github.com/kazhiramatsu/blood-linux/actions/runs/52879727663/job/163705343293) improved file on x86-64 from 123.42 to 114.43 ms despite a rise from 4667.74 to 4763.85 M instructions. Clock, sort and SHA-256 were slower. Keep the full address for permission checks. Isolate unscaled reads before trying a different arrangement of the two additions.
 
 ## Boot and restore experiments
+
+The `boots` diagnostic timestamps machine setup, RAM, the archive, the first guest call and the first complete shell reply. It totals time in the guest processor calls and counts exits back to the kernel, listing reasons that account for at least 1% of exits. It reports only aggregates. The trace adds clock reads. Use the preceding uninstrumented pairs for speed and subtract timestamps within a boot before taking medians. The medians need not add up.
+
+- On [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52897335170/job/163763516601) with saved translations the median from closing the archive to entering the guest was 3206 µs. Translator entry to the shell reply took 6464.9 µs with 4088.2 µs inside guest calls and 2362.4 µs outside. Faults (event 2) accounted for 35,853 of 71,261 exits in 21 boots.
+- On [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52897377951/job/163763652154) those medians were 5213, 11974.0, 7353.8 and 4620.2 µs. Faults accounted for 36,500 of 72,640 exits. Count and duration answer different questions. Measure the intervals following each kind of exit before changing the fault path. Keep the same shell startup and guest page permissions.
 
 [Preparing writable guest RAM on a second thread](https://github.com/kazhiramatsu/blood-linux/actions/runs/52892380068/job/163747269303) lost 674 of 800 arm64 restores. The median rose from 0.4869 to 0.5481 ms with 1.94 M user instructions on each side. Starting a thread for those 70 pages is too costly here.
 
