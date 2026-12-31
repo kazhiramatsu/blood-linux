@@ -1,41 +1,6 @@
 /// One command for everything: builds the machine, decides whether a change is good, keeps the history and draws the charts.
 namespace harness
 
-const USAGE: str = "usage: ./harness.sh COMMAND
-
-  setup                            download the pinned wasm2blood and unkernel into .tools
-  build                            translate the kernel and build the machine into target/machine
-  translator                       build only the translator of the guest's code
-  shared                           check shared Wasm memory on two workers (requires wat2wasm)
-  smp                              build and check a separate two-CPU console machine on Linux
-  network                          test the network, without a kernel
-  boots                            boot the machine many times, and try its disks, its network and its snapshots
-  docker COMMAND                   load, save, inspect and run Linux images (docker help for options)
-  volume COMMAND                   create, list, inspect, clone or remove a named volume
-  dockerd [-H unix:///PATH]        serve the local subset of the Docker Engine API
-  volume-tests [--docker|--postgres [--repeat N]]  verify persistence and independent clones
-  docker-tests                     run selected official Docker CLI tests in a private store
-  docker-times                     compare both Engine sockets on an arm64 GitHub runner
-  postgres [--repeat N]            verify PostgreSQL 16 Alpine with psql, add --with-go-linux to compare
-  image-starts                     compare Alpine load, build, startup and live exec with go-linux
-  run [OPTIONS] IMAGE [ARG...]     run an image in a fresh machine
-  run                              boot to a shell on this terminal
-  exec [OPTIONS] PROGRAM [ARG...]  run a command in a fresh machine (-i, -t, -u USER, -w DIR, -e KEY=VALUE)
-  check [--notes DIR]              types, lints, and the guest's processor against the host's. On ARM, DIR gets what the
-                                   processor did, and on another host it has to hold that
-  measure [--out DIR] [--docker]   measure the KPIs, judge them, add this commit to the history, draw the charts. Takes
-                                   --notes as well
-  record --results FILE --out DIR  add measured results to the history in DIR, draw the charts
-  render --out DIR                 draw the charts again from the data in DIR
-  definitions                      print what each KPI means
-  blood [--update]                 is there a newer release of Blood? --update pins it
-  profile containers --baseline DIR  pair two prepared worktrees in one Actions job
-  profile database                sample initdb and fresh psql connections with perf
-  profile starts|order|WORKLOAD    where the time goes (Linux with `perf`)
-
-`build` takes several minutes and 11 GB of memory. The heavy commands are meant for GitHub Actions (.github/workflows/ci.yml).
-"
-
 pub fn main() -> u8 {
     provide { Machine, std.os.Libc, std.sys.Signals.Live } {
         try { dispatch(std.os.args())? } catch {
@@ -56,6 +21,7 @@ priv fn verdict(failed: Vec<str>) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Signals } fails { Failure } {
+    if help_topic(words) is .Some(topic) { return print_help(topic) }
     let t = Tools { root: std.sys.Env.var("HARNESS_ROOT") ?? ".", width: std.num.min(std.os.cpu_count(), 8) }
     let command = if words.is_empty() { "" } else { words[0].clone() }
     let given = option(words, "--notes") ?? ""
@@ -63,6 +29,10 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
     let out = option(words, "--out") ?? t.at("target/kpi")
     if command == "setup" || command == "build" && words.len() == 1 || command == "check" || command == "measure" || command == "boots" || command == "translator" || command == "profile" && !words.contains("containers") { t.trim()? }
     match command {
+        "version" | "--version" => {
+            if words.len() != 1 { fail bad("expected blood-linux version") }
+            say("blood-linux $BLOOD_LINUX_VERSION")
+        }
         "setup" => t.setup()?
         "build" => {
             if words.len() > 1 { return t.docker(words)? }
@@ -156,7 +126,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
             return verdict(failed)
         }
         _ => {
-            say(USAGE)
+            warn("unknown command: $command\nRun 'blood-linux --help' for usage.")
             return 2
         }
     }

@@ -90,11 +90,11 @@ fn Engine.respond(s: Engine, t: Tools, q: Request) needs { Machine, std.os.Libc 
         return reply_bytes(200, "text/plain", std.bytes.of_str(data))?
     }
     if q.path == "/version" {
-        return reply(200, "{\"Version\":\"0.1.0\",\"ApiVersion\":\"$API\",\"MinAPIVersion\":\"1.41\",\"Os\":\"linux\",\"Arch\":\"arm64\",\"Platform\":{\"Name\":\"blood-linux\"},\"Components\":[{\"Name\":\"Engine\",\"Version\":\"0.1.0\"}]}")?
+        return reply(200, "{\"Version\":\"$BLOOD_LINUX_VERSION\",\"ApiVersion\":\"$API\",\"MinAPIVersion\":\"1.41\",\"Os\":\"linux\",\"Arch\":\"arm64\",\"Platform\":{\"Name\":\"blood-linux\"},\"Components\":[{\"Name\":\"Engine\",\"Version\":\"$BLOOD_LINUX_VERSION\"}]}")?
     }
     if q.path == "/info" {
         let count = names("${s.store.root}/manifests").len()
-        return reply(200, "{\"Name\":\"blood-linux\",\"OperatingSystem\":\"blood-linux\",\"OSType\":\"linux\",\"Architecture\":\"aarch64\",\"Images\":$count,\"NCPU\":1,\"ServerVersion\":\"0.1.0\",\"Driver\":\"initramfs\",\"DockerRootDir\":${std.json.encode(s.store.root)},\"SecurityOptions\":[],\"Warnings\":[]}")?
+        return reply(200, "{\"Name\":\"blood-linux\",\"OperatingSystem\":\"blood-linux\",\"OSType\":\"linux\",\"Architecture\":\"aarch64\",\"Images\":$count,\"NCPU\":1,\"ServerVersion\":\"$BLOOD_LINUX_VERSION\",\"Driver\":\"initramfs\",\"DockerRootDir\":${std.json.encode(s.store.root)},\"SecurityOptions\":[],\"Warnings\":[]}")?
     }
     if q.path == "/build" && q.method == "POST" { return s.build_request(t, q)? }
     if q.path == "/volumes" || q.path.starts_with("/volumes/") { return s.volume_endpoint(q)? }

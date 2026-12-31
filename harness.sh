@@ -1,10 +1,20 @@
 #!/bin/sh
-# Runs the harness, which is written in Blood: ./harness.sh COMMAND
+# Run the Blood CLI, also available as ./blood-linux and bin/blood-linux.
 # Before that, it downloads the version of Blood that harness/blood.txt names, and builds the harness, each only if needed.
 set -eu
 HARNESS_CWD=$(pwd)
 export HARNESS_CWD
-cd "$(dirname "$0")"
+# Resolve links without changing the caller's directory for image and build paths.
+unset CDPATH
+script=$0
+while [ -L "$script" ]; do
+  link=$(readlink "$script")
+  case "$link" in
+    /*) script=$link ;;
+    *) script=$(dirname "$script")/$link ;;
+  esac
+done
+cd -P "$(dirname "$script")"
 HARNESS_ROOT=$(pwd)
 export HARNESS_ROOT
 

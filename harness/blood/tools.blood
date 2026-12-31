@@ -49,7 +49,7 @@ fn Tools.go(t: Tools, arguments: Vec<str>) -> Program {
 
 fn Tools.require(t: Tools) needs { std.sys.Fs } fails { Failure } {
     for path in [t.wasm2blood()?, t.unkernel("dist/unkernel.wasm")] {
-        if !exists(path) { fail Failure { message: "$path is missing. Run `./harness.sh setup` first." } }
+        if !exists(path) { fail Failure { message: "$path is missing. Run `blood-linux setup` first." } }
     }
 }
 
@@ -139,7 +139,7 @@ fn Tools.releases(t: Tools, update: bool) needs { Machine } fails { Failure } {
             if !found { fail Failure { message: "Blood $latest has no archive for $platform" } }
         }
         write_text(file, pin)?
-        say("harness/blood.txt now names it. The next run of `./harness.sh` downloads it.")
+        say("harness/blood.txt now names it. The next run of `blood-linux` downloads it.")
     }
 }
 

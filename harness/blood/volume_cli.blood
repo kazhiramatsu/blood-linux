@@ -1,6 +1,6 @@
 namespace harness
 
-const VOLUME_USAGE: str = "usage: ./harness.sh volume COMMAND
+const VOLUME_USAGE: str = "usage: blood-linux volume COMMAND
   create [--size 256m] NAME    create a private ext4 disk with mke2fs
   ls [-q]                     list volumes in this store
   inspect NAME                show the name and capacity

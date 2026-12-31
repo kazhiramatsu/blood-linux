@@ -1,0 +1,135 @@
+namespace harness
+
+// The public CLI and the optional Engine endpoint report the same version.
+const BLOOD_LINUX_VERSION: str = "0.1.0"
+
+const IMAGE_COMMANDS: str = "  run [OPTIONS] IMAGE [ARG...]     start an image in a fresh Linux machine
+  build [-t NAME] [-f FILE] DIR    build an image from a Dockerfile
+  pull IMAGE[:TAG|@DIGEST]         fetch a Linux arm64 image
+  images                           list local images
+  inspect IMAGE                    show the image configuration
+  tag IMAGE NEW_NAME               add or replace a tag
+  rmi IMAGE                        remove a tag or image
+  save [-o FILE] IMAGE             export an image to a tar archive
+  load [-i FILE]                   import a Docker or OCI tar archive
+  volume COMMAND                   create, inspect, clone or remove named volumes"
+
+const USAGE: str = "usage: blood-linux COMMAND [OPTIONS]
+
+Run arm64 Linux programs and containers in a regular process.
+
+  setup                            download the pinned tools
+$IMAGE_COMMANDS
+  exec [OPTIONS] PROGRAM [ARG...]  run a program in a fresh BusyBox machine
+  dockerd [-H unix:///PATH]        serve the local Docker Engine API
+  postgres                         test a temporary PostgreSQL 16 database
+  version                          print the blood-linux version
+  help [COMMAND]                   show command help
+
+  blood-linux run --rm alpine:3.22 /bin/echo ready
+  blood-linux run -it alpine:3.22 sh
+
+Use 'blood-linux run' for the console, 'blood-linux build' to build the machine,
+and 'blood-linux help harness' for development and performance checks."
+
+const RUN_USAGE: str = "usage: blood-linux run [OPTIONS] IMAGE [ARG...]
+       blood-linux run
+
+Without an image, boot the built-in console. Image runs discard their machine on exit.
+
+  -i, -t                         forward stdin, request a terminal
+  -e KEY[=VALUE]                 set a guest environment variable
+  -w DIR, -u USER[:GROUP]        choose a guest directory and user
+  --entrypoint PATH              override the image entrypoint
+  -p [127.0.0.1:]HOST:GUEST      publish a TCP port on host loopback
+  -v NAME:/directory[:ro]        attach a named volume
+  --mount SPEC                   attach a volume using type=volume,src=NAME,dst=/directory
+  -m MEMORY                      set the guest memory limit
+  --platform linux/arm64         select the guest architecture
+  --pull always|missing|never    choose when to fetch the image
+  --rm                           accepted for Docker compatibility
+  --timeout-ms N                 limit the run time
+  --max-output BYTES             limit the combined output"
+
+const HARNESS_USAGE: str = "usage: blood-linux COMMAND
+
+  translator                       build only the translator of the guest's code
+  shared                           check shared Wasm memory on two workers (requires wat2wasm)
+  smp                              build and check a separate two-CPU console machine on Linux
+  network                          test the network, without a kernel
+  boots                            boot the machine many times, and try its disks, its network and its snapshots
+  volume-tests [--docker|--postgres [--repeat N]]  verify persistence and independent clones
+  docker-tests                     run selected official Docker CLI tests in a private store
+  docker-times                     compare both Engine sockets on an arm64 GitHub runner
+  image-starts                     compare Alpine load, build, startup and live exec with go-linux
+  check [--notes DIR]              types, lints, and the guest's processor against the host's. On ARM, DIR gets what the
+                                   processor did, and on another host it has to hold that
+  measure [--out DIR] [--docker]   measure the KPIs, judge them, add this commit to the history, draw the charts. Takes
+                                   --notes as well
+  record --results FILE --out DIR  add measured results to the history in DIR, draw the charts
+  render --out DIR                 draw the charts again from the data in DIR
+  definitions                      print what each KPI means
+  blood [--update]                 is there a newer release of Blood? --update pins it
+  profile containers --baseline DIR  pair two prepared worktrees in one Actions job
+  profile database                sample initdb and fresh psql connections with perf
+  profile starts|order|WORKLOAD    where the time goes (Linux with `perf`)
+
+Use GitHub Actions for builds, repeated boots and measurements. See DEVELOPMENT.md."
+
+priv fn help_flag(word: str) -> bool { word == "-h" || word == "--help" }
+
+/// Only the command and its first option belong to the help dispatcher. A guest
+/// can receive its own --help, and an image or a program may be named help.
+fn help_topic(words: Vec<str>) -> Option<str> {
+    if words.is_empty() { return .Some("") }
+    if words[0] == "help" || help_flag(words[0]) {
+        return .Some(if words.len() > 1 { words[1].clone() } else { "" })
+    }
+    if words.len() == 2 && help_flag(words[1]) { return .Some(words[0].clone()) }
+    .None
+}
+
+priv fn usage(topic: str) -> str {
+    match topic {
+        "" | "help" => USAGE
+        "harness" => HARNESS_USAGE
+        "run" => RUN_USAGE
+        "volume" => VOLUME_USAGE
+        "docker" => "usage: blood-linux docker COMMAND\n$IMAGE_COMMANDS\n\n$RUN_USAGE"
+        "setup" => "usage: blood-linux setup\nDownload the pinned tools before the first build."
+        "build" => "usage: blood-linux build [-t NAME] [-f FILE] [--build-arg KEY=VALUE] [--target STAGE] DIR\n       blood-linux build\nWithout a build context, build the Linux machine."
+        "exec" => "usage: blood-linux exec [-it] [-e KEY=VALUE] [-w DIR] [-u USER] PROGRAM [ARG...]\nRun a program in a fresh machine with BusyBox."
+        "dockerd" => "usage: blood-linux dockerd [-H unix:///absolute/socket/path]"
+        "postgres" => "usage: blood-linux postgres [--repeat N] [--with-go-linux]\nRequires psql and pg_isready on the host."
+        "version" => "usage: blood-linux version"
+        "pull" => "usage: blood-linux pull [--platform linux/arm64] IMAGE[:TAG|@DIGEST]"
+        "save" => "usage: blood-linux save [-o FILE] IMAGE"
+        "load" => "usage: blood-linux load [-i FILE]"
+        "images" => "usage: blood-linux images"
+        "inspect" => "usage: blood-linux inspect IMAGE"
+        "tag" => "usage: blood-linux tag IMAGE NEW_NAME"
+        "rmi" => "usage: blood-linux rmi IMAGE"
+        _ => ""
+    }
+}
+
+fn print_help(topic: str) -> u8 needs { std.sys.Stdio } {
+    let text = usage(topic)
+    if text.is_empty() { warn("unknown help topic: $topic\nRun 'blood-linux --help' for usage."); return 2 }
+    say(text)
+    0
+}
+
+test "help describes the public commands and leaves guest arguments alone" {
+    assert help_topic([]) == .Some("") && help_topic(["--help"]) == .Some("")
+    assert help_topic(["help", "run"]) == .Some("run") && help_topic(["run", "-h"]) == .Some("run")
+    assert help_topic(["volume", "--help"]) == .Some("volume")
+    for args in [["run", "help"], ["run", "alpine", "--help"], ["exec", "help"], ["exec", "ls", "-h"], ["run", "-e", "V=--help", "image"]] {
+        assert help_topic(args).is_none()
+    }
+    for name in ["", "setup", "run", "build", "exec", "pull", "images", "inspect", "tag", "rmi", "save", "load", "volume", "docker", "dockerd", "postgres", "version", "harness"] {
+        assert usage(name).starts_with("usage: blood-linux")
+    }
+    assert usage("run").contains("--mount") && usage("volume").contains("clone")
+    assert usage("missing").is_empty()
+}

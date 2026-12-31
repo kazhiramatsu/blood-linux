@@ -1,22 +1,5 @@
 namespace harness
 
-const DOCKER_USAGE: str = "usage: ./harness.sh docker COMMAND
-  build [-t NAME] [-f FILE] DIR    build a Dockerfile (supports --build-arg and --target)
-  pull IMAGE[:TAG|@DIGEST]         fetch a Linux ARM64 image from an HTTPS registry
-  load [-i FILE]                   import a docker save or OCI tar archive
-  save [-o FILE] IMAGE             export an image to a tar archive
-  images                           list local images
-  inspect IMAGE                    show the image configuration
-  tag IMAGE NEW_NAME               add or replace a tag
-  rmi IMAGE                        remove a tag or image
-  volume COMMAND                   manage named volumes (volume help for options)
-  run [OPTIONS] IMAGE [ARG...]     run an image in a fresh Linux guest
-
-Run options include -e KEY[=VALUE], -w DIR, -u USER[:GROUP], -i, -t, --entrypoint PATH,
--m MEMORY, -p [127.0.0.1:]HOST_PORT:GUEST_PORT, --pull always|missing|never,
--v NAME:/directory[:ro], --mount type=volume,src=NAME,dst=/directory,
---platform linux/arm64, --timeout-ms N and --max-output BYTES."
-
 fn check_platform(value: str) fails { Failure } {
     if value != "linux/arm64" && value != "linux/arm64/v8" { fail Failure { message: "only linux/arm64 is supported" } }
 }
@@ -100,7 +83,7 @@ fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.
 }
 
 fn Tools.docker(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Signals } fails { Failure } {
-    if words.is_empty() || words[0] == "help" || words[0] == "--help" { say(DOCKER_USAGE); return 0 }
+    if help_topic(words) is .Some(topic) { return print_help(if topic.is_empty() { "docker" } else { topic }) }
     let store = t.store()
     match words[0] {
         "pull" => {

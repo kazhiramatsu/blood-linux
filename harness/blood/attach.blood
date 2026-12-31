@@ -86,7 +86,7 @@ fn Record.start(c: Record, t: Tools, store: Store, state: str) needs { Machine, 
     let source = store.header(c.image)?
     let cmd = container_command(source.image.spec, c.request)?
     cmd.relay = dir.clone()
-    if !exists(t.machine()) { fail bad("build the machine with ./harness.sh build before starting a container") }
+    if !exists(t.machine()) { fail bad("build the machine with blood-linux build before starting a container") }
     resources.boot_code = "$state/boot-code"
     let current = t.image_with(dir, store, move source, cmd, resources)?
     defer current.close()
