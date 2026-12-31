@@ -1,11 +1,9 @@
 namespace guest
 
-// Reserve the host's x30 for call and return prediction. The guest's
-// link register lives in x27. The other resident registers keep their numbers.
-const LINK: u32 = 27
+// Registers of the host. The guest's others keep their numbers; those whose place is taken live in the state.
 const T0: u32 = 16
 const T1: u32 = 17
-const T2: u32 = 30
+const T2: u32 = 27
 /// While a run of accesses lasts: the address of the host for the base register as it was at the start of the run.
 const RUN: u32 = 14
 /// Points at the state.
@@ -15,7 +13,7 @@ const LEFT: u32 = 26
 /// Holds the guest's stack pointer.
 const HOST_SP: u32 = 15
 // x18 is reserved by the platform. Keep x25 in the host register across calls.
-priv const AWAY: u32 = (1 << RUN) | (1 << HOST_SP) | (1 << T0) | (1 << T1) | (1 << 18) | (1 << LEFT) | (1 << LINK) | (1 << ST)
+priv const AWAY: u32 = (1 << RUN) | (1 << HOST_SP) | (1 << T0) | (1 << T1) | (1 << 18) | (1 << LEFT) | (1 << T2) | (1 << ST)
 
 // The state: an array of 64-bit words, here as byte offsets. The registers x0 to x30 and sp come first.
 const PC: u32 = 256
@@ -173,7 +171,6 @@ fn jump(mut c: [u32], mut o: Out, to: u64) {
 
 /// The host's register with the value of the guest's general register `r`, which may take `spare` for it.
 fn value(mut c: [u32], mut o: Out, r: u32, spare: u32) -> u32 {
-    if r == 30 { return LINK }
     if r == 31 || held(r) { return r }
     load(mut c, mut o, spare, r * 8)
     spare
@@ -183,7 +180,7 @@ fn value(mut c: [u32], mut o: Out, r: u32, spare: u32) -> u32 {
 fn base(mut c: [u32], mut o: Out, r: u32, spare: u32) -> u32 { if r == 31 { HOST_SP } else { value(mut c, mut o, r, spare) } }
 
 /// Where an instruction may leave the guest's register `r`; `keep` has to follow.
-fn target(r: u32, spare: u32) -> u32 { if r == 30 { LINK } else if r == 31 || held(r) { r } else { spare } }
+fn target(r: u32, spare: u32) -> u32 { if r == 31 || held(r) { r } else { spare } }
 
 fn keep(mut c: [u32], mut o: Out, r: u32, spare: u32) { if r != 31 && !held(r) { store(mut c, mut o, spare, r * 8) } }
 
@@ -209,7 +206,7 @@ fn common(mut c: [u32]) -> Common {
     load(mut c, mut o, T1, FLAGS)
     put(mut c, mut o, 0xd51b4200 | T1)
     load(mut c, mut o, LEFT, BUDGET)
-    for r in PAIRS { put(mut c, mut o, 0xa9400000 | r << 15 | target(r + 1, 0) << 10 | ST << 5 | r) }
+    for r in PAIRS { put(mut c, mut o, 0xa9400000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
     load(mut c, mut o, SINGLE, SINGLE * 8)
     load(mut c, mut o, RUN, RUN_KEPT)
     load(mut c, mut o, HOST_SP, 31 * 8)
@@ -233,7 +230,7 @@ fn common(mut c: [u32]) -> Common {
     store(mut c, mut o, LEFT, BUDGET)
     put(mut c, mut o, 0xd53b4200 | T1)
     store(mut c, mut o, T1, FLAGS)
-    for r in PAIRS { put(mut c, mut o, 0xa9000000 | r << 15 | target(r + 1, 0) << 10 | ST << 5 | r) }
+    for r in PAIRS { put(mut c, mut o, 0xa9000000 | r << 15 | (r + 1) << 10 | ST << 5 | r) }
     store(mut c, mut o, SINGLE, SINGLE * 8)
     store(mut c, mut o, RUN, RUN_KEPT)
     store(mut c, mut o, HOST_SP, 31 * 8)

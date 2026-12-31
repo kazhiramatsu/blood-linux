@@ -166,6 +166,8 @@ The harness is written in Blood, like most of blood-linux. `harness.sh` download
 
 GitHub Actions runs CI, including kernel builds, repeated boots, Docker tests, PostgreSQL and performance measurements. The PostgreSQL check needs `psql` and `pg_isready` on the runner.
 
+For the six workload memory comparisons, GitHub Actions runs nine fresh processes each for blood-linux and unkernel with translation. Each process runs the same three rounds. The memory ratio uses the median of each engine's peak RSS. Only the first process supplies time and instruction counts. Additional pairs alternate engine order and check every checksum. See `run.ENGINE.WORKLOAD.peak_mb.sample.0` through `.8` in [results.tsv](../kpi/results.tsv) for individual peaks. Earlier rows in the history used one process per workload.
+
 A machine from a snapshot answers in about a millisecond, so how the time is taken matters. The harness starts a machine and a native BusyBox `sh` by turns, 200 times each, and compares the medians. The time ends when the answer arrives. A small C program ([start.c](harness/programs/start.c)) does this, because a larger one takes longer to start others. While it waits, it keeps asking for output instead of sleeping, because otherwise the time that Linux takes to wake it up would count as well, on both sides.
 
 Blood is released almost daily. If there is a newer version than the pinned one, a daily run on GitHub Actions tests and measures blood-linux with it.

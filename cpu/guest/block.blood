@@ -388,37 +388,36 @@ fn in_run(mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> u32 {
 }
 
 /// Goes to the address of the guest in the register `to`, which may be anywhere.
-fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32, transfer: u32) {
+fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
     put(mut c, mut b.o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | to << 5 | T1)
     add(mut c, mut b.o, T1, ST, T1, 5)
     put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
-    jump_at(mut c, mut p, mut b, to, JUMPS % 4096 / 8, transfer)
+    jump_at(mut c, mut p, mut b, to, JUMPS % 4096 / 8)
 }
 
 /// A direct branch across pages needs the same address check, but its
 /// jump table index is known before the branch runs. T0 holds the target.
-fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64, transfer: u32 = 0xd61f0000) {
+fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64) {
     let at = jump_entry(pc).to_u32()
     let low = at % 512
     if low < 64 || low >= 448 {
         // The signed offset of LDP can fold the low part of the address.
         let high = (at + 64) / 512
         put(mut c, mut b.o, 0x91400000 | high << 10 | ST << 5 | T1)
-        jump_at(mut c, mut p, mut b, T0, low & 127, transfer)
+        jump_at(mut c, mut p, mut b, T0, low & 127)
     } else {
         put(mut c, mut b.o, 0xd2800000 | at << 5 | T1)
         add(mut c, mut b.o, T1, ST, T1, 3)
-        jump_at(mut c, mut p, mut b, T0, 0, transfer)
+        jump_at(mut c, mut p, mut b, T0, 0)
     }
 }
 
-fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32, transfer: u32) {
+fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
     put(mut c, mut b.o, 0xa9400000 | offset << 15 | T2 << 10 | T1 << 5 | T1)
     sub(mut c, mut b.o, T1, T1, to)
     put(mut c, mut b.o, 0xb5000000 | T1)
     part(mut p, mut b, MISSING, 0, b.done, to, 0)
-    // Even a return uses the destination from the checked slot.
-    put(mut c, mut b.o, transfer | T2 << 5)
+    put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
 }
 
 /// Ends the block by going to `to`.
@@ -844,7 +843,7 @@ fn exclusive(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     put(mut c, mut b.o, 0x92800000 | T2)
     store(mut c, mut b.o, T2, MONITOR)
     if rs != 31 {
-        if held(rs) { copy_to(mut c, mut b.o, target(rs, T0), T1) } else { store(mut c, mut b.o, T1, rs * 8) }
+        if held(rs) { copy_to(mut c, mut b.o, rs, T1) } else { store(mut c, mut b.o, T1, rs * 8) }
     }
     ON
 }
@@ -890,20 +889,8 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let next = b.pc + 4
     if top & 0x7c == 0x14 {
         let to = (b.pc.to_i64() + signed(w, 0, 26) * 4).to_u64()
-        if top >= 0x80 { constant(mut c, mut p, mut b, LINK, next) }
+        if top >= 0x80 { constant(mut c, mut p, mut b, 30, next) }
         b.done += 1
-        // Put the guest continuation immediately after a host call so
-        // the return predictor can start fetching it before the tag check.
-        if top >= 0x80 {
-            if to >> 12 != b.pc >> 12 {
-                constant(mut c, mut p, mut b, T0, to)
-                go_known(mut c, mut p, mut b, to, 0xd63f0000)
-            } else {
-                put(mut c, mut b.o, 0x94000000)
-                taken(mut c, mut p, mut b, to)
-            }
-            return go(mut c, mut p, mut b, next)
-        }
         return go(mut c, mut p, mut b, to)
     }
     let near = (b.pc.to_i64() + signed(w, 5, 19) * 4).to_u64()
@@ -932,18 +919,13 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
         let from = value(mut c, mut b.o, bits(w, 5, 5), T0)
         let calls = bits(w, 21, 2) == 1
         // xzr is no address to compare with, and x30 changes before the jump.
-        if from == 31 || from == LINK && calls {
+        if from == 31 || from == 30 && calls {
             copy_to(mut c, mut b.o, T0, from)
             from = T0
         }
-        if calls { constant(mut c, mut p, mut b, LINK, next) }
+        if calls { constant(mut c, mut p, mut b, 30, next) }
         b.done += 1
-        if calls {
-            go_anywhere(mut c, mut p, mut b, from, 0xd63f0000)
-            return go(mut c, mut p, mut b, next)
-        }
-        let transfer: u32 = if bits(w, 21, 2) == 2 { 0xd65f0000 } else { 0xd61f0000 }
-        go_anywhere(mut c, mut p, mut b, from, transfer)
+        go_anywhere(mut c, mut p, mut b, from)
         return ENDED
     }
     let rt = bits(w, 0, 5)
