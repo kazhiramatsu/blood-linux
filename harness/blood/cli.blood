@@ -28,12 +28,13 @@ $IMAGE_COMMANDS
 
   blood-linux run --rm alpine:3.22 /bin/echo ready
   blood-linux run -it alpine:3.22 sh
+  blood-linux exec --cpus 2 cat /sys/devices/system/cpu/online
 
 Use 'blood-linux run' for the console, 'blood-linux build' to build the machine,
 and 'blood-linux help harness' for development and performance checks."
 
 const RUN_USAGE: str = "usage: blood-linux run [OPTIONS] IMAGE [ARG...]
-       blood-linux run
+       blood-linux run [--cpus N]
 
 Without an image, boot the built-in console. Image runs discard their machine on exit.
 
@@ -45,6 +46,7 @@ Without an image, boot the built-in console. Image runs discard their machine on
   -v NAME:/directory[:ro]        attach a named volume
   --mount SPEC                   attach a volume using type=volume,src=NAME,dst=/directory
   -m MEMORY                      set the guest memory limit
+  --cpus N                       give Linux 1 to $MAX_CPUS CPUs (default 1, SMP uses the interpreter)
   --platform linux/arm64         select the guest architecture
   --pull always|missing|never    choose when to fetch the image
   --rm                           accepted for Docker compatibility
@@ -55,7 +57,7 @@ const HARNESS_USAGE: str = "usage: blood-linux COMMAND
 
   translator                       build only the translator of the guest's code
   shared                           check shared Wasm memory on two workers (requires wat2wasm)
-  smp                              build and check a separate two-CPU console machine on Linux
+  smp [--docker]                   check multi-CPU boots, parallel processes, devices and images
   network                          test the network, without a kernel
   boots                            boot the machine many times, and try its disks, its network and its snapshots
   volume-tests [--docker|--postgres [--repeat N]]  verify persistence and independent clones
@@ -97,9 +99,10 @@ priv fn usage(topic: str) -> str {
         "volume" => VOLUME_USAGE
         "docker" => "usage: blood-linux docker COMMAND\n$IMAGE_COMMANDS\n\n$RUN_USAGE"
         "setup" => "usage: blood-linux setup\nDownload the pinned tools before the first build."
-        "build" => "usage: blood-linux build [-t NAME] [-f FILE] [--build-arg KEY=VALUE] [--target STAGE] DIR\n       blood-linux build\nWithout a build context, build the Linux machine."
-        "exec" => "usage: blood-linux exec [-it] [-e KEY=VALUE] [-w DIR] [-u USER] PROGRAM [ARG...]\nRun a program in a fresh machine with BusyBox."
-        "dockerd" => "usage: blood-linux dockerd [-H unix:///absolute/socket/path]"
+        "build" => "usage: blood-linux build [--cpus N] [-t NAME] [-f FILE] [--build-arg KEY=VALUE] [--target STAGE] DIR\n       blood-linux build [--cpus N]\nGive each RUN 1 to $MAX_CPUS CPUs. Omit DIR to build the machine itself."
+        "exec" => "usage: blood-linux exec [-it] [-e KEY=VALUE] [-w DIR] [-u USER] [--cpus N] PROGRAM [ARG...]\nStart BusyBox with 1 to $MAX_CPUS CPUs (default 1). SMP uses the interpreter."
+        "dockerd" => "usage: blood-linux dockerd [-H unix:///absolute/socket/path]\nUse 'blood-linux build --cpus 2' before serving multi-CPU containers."
+        "smp" => "usage: blood-linux smp [--docker]\nCheck shared Linux machines. Add --docker to test the Docker CLI and ext4."
         "postgres" => "usage: blood-linux postgres [--repeat N] [--with-go-linux]\nRequires psql and pg_isready on the host."
         "version" => "usage: blood-linux version"
         "pull" => "usage: blood-linux pull [--platform linux/arm64] IMAGE[:TAG|@DIGEST]"
@@ -133,5 +136,6 @@ test "help describes the public commands and leaves guest arguments alone" {
         assert usage(name).starts_with("usage: blood-linux")
     }
     assert usage("run").contains("--mount") && usage("volume").contains("clone")
+    for topic in ["run", "build", "exec"] { assert usage(topic).contains("--cpus N") }
     assert usage("missing").is_empty()
 }

@@ -6,17 +6,55 @@ namespace kernel
 shareable extern service Host {
     fn switch_cpu(saved: u64, prev: i64, next: i64, fresh: i32, dead: i32, mut incoming: u64) -> i64 = "wasm2blood_switch_shared"
     fn stack_drop(task: i64) = "wasm2blood_stack_drop"
-    fn data(mut m: [u8]) = "wasm2blood_data"
+    fn prepare(limit: i32) -> i32 = "wasm2blood_prepare_shared"
+    fn network() -> i32 = "wasm2blood_net"
+    fn next_irq() -> i32 = "wasm2blood_next_irq"
+    fn wake_idle() = "wasm2blood_wake_idle"
     HOST_CALLS
 }
 
-priv struct Wake { ready: std.sync.Latch, idle: std.sync.Atomic<i64>, address: std.sync.Atomic<u64> }
+// Slot zero publishes the device interrupt address. Every other slot
+// passes a new processor its idle task once, after memory initialization.
+priv struct Wake { ready: std.sync.Latch, value: std.sync.Atomic<i64> }
+
+priv fn Wake.send(w: Wake, value: i64) -> bool {
+    let (_, stored) = w.value.compare_exchange(0, value, .Release, .Relaxed)
+    if stored { w.ready.count_down() }
+    stored
+}
+
+priv fn Wake.receive(w: Wake) -> i64 { w.ready.wait(); w.value.load(.Acquire) }
 
 priv fn start_cpu(g: G, cpu: i32, idle: i64) -> i32 {
-    if cpu != 1 || idle == 0 { return -22 }
-    g.wake[0].with { w =>
-        let (_, stored) = w.idle.compare_exchange(0, idle, .Release, .Relaxed)
-        if stored { w.ready.count_down(); 0i32 } else { -16i32 }
+    if cpu < 1 || cpu.to_u64() >= g.wake.len() || idle == 0 || g.index != 0 { return -22 }
+    // A second initialization would overwrite live kernel data.
+    let at = g.marker
+    assert at != 0 && at % 4 == 0
+    g.shared.state.with_mutex { mut lock => lock.access { mut bytes, _ =>
+        assert std.bytes.load_u32_le(bytes, at) == 2
+    } }
+    if g.wake[cpu.to_u64()].with({ w => w.send(idle) }) { 0 } else { -16 }
+}
+
+/// The boot CPU can be in a host poll instead of a Wasm atomic wait.
+/// Keep both wakeups outside the memory lock.
+priv fn notify_cpu(g: G, address: i32, offset: u64, count: i32) -> i32 needs { Host } {
+    let n = g.shared.notify(address, offset, count)
+    if address.to_u32().to_u64() + offset == g.irq && count != 0 { Host.wake_idle() }
+    n
+}
+
+priv fn deliver(shared: SharedMemory, irq: i32) needs { Host } {
+    let at = irq.to_u32().to_u64()
+    assert at != 0 && at % 4 == 0
+    while true {
+        let bits = Host.next_irq().to_u32()
+        shared.state.with_mutex { mut lock => lock.access { mut bytes, _ =>
+            let old = std.bytes.load_u32_le(bytes, at)
+            std.bytes.store_u32_le_slice(mut bytes, at, old | bits)
+        } }
+        let _ = shared.notify(irq, 0, -1)
+        Host.wake_idle()
     }
 }
 
@@ -78,33 +116,37 @@ priv fn poll(g: G, input: i32, output: i32, n: i32, count: i32) -> i32 needs { H
 
 @export("wasm2blood_main") pub fn run() {
     provide { Host, std.tasks.PoolTasks } {
-        assert std.tasks.Tasks.width() >= 2
+        let cpus = Host.prepare(CPU_LIMIT).to_u64()
+        let workers = if Host.network() == 0 { cpus } else { cpus + 1 }
+        assert std.tasks.Tasks.width() >= workers
         let pages = Host.initial_pages()
         let shared = shared_memory(pages, pages)
-        let wake = std.sync.Shared.new(Wake { ready: std.sync.Latch.new(1), idle: std.sync.Atomic.new(0i64), address: std.sync.Atomic.new(0u64) })
-        let _ = std.tasks.run_workers(2) { index =>
-            let idle = 0i64
-            if index == 1 {
-                idle = wake.with { w => w.ready.wait(); w.idle.load(.Acquire) }
-                // A second initialization would overwrite live kernel data.
-                let at = wake.with { w => w.address.load(.Acquire) }
-                assert at != 0 && at % 4 == 0
-                shared.state.with_mutex { mut lock => lock.access { mut bytes, _ =>
-                    assert std.bytes.load_u32_le(bytes, at) == 2
-                } }
+        let wake = std.Vec.new_linear<std.sync.Shared<Wake>>()
+        for _ in 0..cpus {
+            wake.push_linear(std.sync.Shared.new(Wake { ready: std.sync.Latch.new(1), value: std.sync.Atomic.new(0i64) }))
+        }
+        let _ = std.tasks.run_workers(workers) { index =>
+            if index == cpus {
+                deliver(shared, wake[0].with({ w => w.receive() }).to_i32())
+            } else {
+                let idle = if index == 0 { 0i64 } else { wake[index].with({ w => w.receive() }) }
+                let cpu = new_in(shared)
+                for n in 0..cpus { cpu.g.wake.push_linear(wake[n].share()) }
+                cpu.g.index = index
+                cpu.g.marker = __wasm_init_memory_flag(cpu).to_u32().to_u64()
+                cpu.g.irq = wasm_host_irqs(cpu).to_u32().to_u64()
+                if index == 0 {
+                    let at = cpu.g.irq
+                    assert wake[0].with({ w => w.send(at.to_i64()) })
+                    _start(mut cpu)
+                } else { kw_secondary_entry(mut cpu, idle) }
+                close_instance(move cpu)
             }
-            let cpu = new_in(shared)
-            cpu.g.wake.push(wake.share())
-            cpu.g.marker = __wasm_init_memory_flag(cpu).to_u32().to_u64()
-            if index == 0 {
-                let at = cpu.g.marker
-                wake.with { w => w.address.store(at, .Release) }
-                _start(mut cpu)
-            } else { kw_secondary_entry(mut cpu, idle) }
-            close_instance(move cpu)
+            // Shutdown exits the process. Returning would strand the others.
+            Host.proc_exit(101)
             0i32
         }
-        std.sync.Shared.release(move wake)
+        std.Vec.drain_with(move wake) { move slot => std.sync.Shared.release(move slot) }
         shared.release()
     }
 }

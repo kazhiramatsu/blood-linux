@@ -68,6 +68,15 @@ This prints `aarch64` even on an x86-64 host. Each `blood-linux exec` starts a f
 - For an interactive Alpine shell, run `blood-linux run --rm -it alpine:3.22 sh` and type `exit` to leave it.
 - For a second command in a running container, use `docker exec` through the [optional endpoint](CONTAINERS.md#use-the-docker-cli) started by `blood-linux dockerd`.
 
+### Give Linux more than one CPU
+
+```sh
+blood-linux exec --cpus 2 cat /sys/devices/system/cpu/online
+blood-linux run --rm --cpus 4 alpine:3.22 nproc
+```
+
+The first command prints `0-1` and the second prints `4`. The first multi-CPU run needs Node.js and builds a separate kernel. Use [multiple CPUs](MACHINE.md#multiple-cpus) to test parallel guest processes. The default single CPU has a JIT. Multi-CPU guests currently interpret programs, so adding CPUs can make a workload slower.
+
 ### Build and run a Dockerfile
 
 From the repository root, build the [sample Dockerfile](examples/hello/Dockerfile) and run the resulting image.
@@ -145,7 +154,7 @@ Both jobs used sparse copies. Cloning saved time during initialization. Once Pos
 
 ### Latest benchmarks
 
-GitHub Actions measures both Linux hosts on every push to `main`. The [container benchmarks](CONTAINER-PERFORMANCE.md) compare the built-in commands with go-linux on both hosts and the Docker CLI with native Docker on arm64. Those comparisons start with empty databases.
+GitHub Actions measures single-CPU guests on both Linux hosts on every push to `main`. The [container benchmarks](CONTAINER-PERFORMANCE.md) compare the built-in commands with go-linux on both hosts and the Docker CLI with native Docker on arm64. Those comparisons start with empty databases.
 
 | Host | Latest measurements | History | Charts |
 |---|---|---|---|
@@ -197,7 +206,7 @@ GitHub Actions measures both Linux hosts on every push to `main`. The [container
 | Area | Current support |
 |---|---|
 | Hosts | Linux arm64, Linux x86-64 and macOS on Apple silicon. Older x86-64 processors can fall back to the [interpreter](MACHINE.md#the-guests-processor). |
-| Guests | Linux arm64 programs only, including on x86-64 hosts. Each container has one virtual CPU and supports shared memory through `/dev/shm`. The default RAM is 256 MiB and increases for larger images. |
+| Guests | Linux arm64 programs only, including on x86-64 hosts. Each container has 1–16 virtual CPUs (default 1) and shared memory through `/dev/shm`. The default RAM is 256 MiB and increases for larger images. |
 | Storage | Named volumes support one writer or several readers. Host bind mounts and anonymous volumes are unsupported. |
 | Docker | The optional [Docker CLI endpoint](CONTAINERS.md#use-the-docker-cli) supports a subset of the Engine API. BuildKit and full Compose support are unavailable. |
 | Network | IPv4, loopback port forwarding and [AF_VSOCK](MACHINE.md#the-network-and-af_vsock). No IPv6. |
@@ -206,7 +215,7 @@ GitHub Actions measures both Linux hosts on every push to `main`. The [container
 
 ## How it works
 
-[unkernel](https://github.com/pithings/unkernel) compiles Linux to WebAssembly. [wasm2blood](https://github.com/kazhiramatsu/wasm2blood) translates the kernel to [Blood](https://blood-lang.org). At runtime, the [guest CPU](MACHINE.md#the-guests-processor) translates arm64 programs to host instructions and interprets the instructions it cannot translate.
+[unkernel](https://github.com/pithings/unkernel) compiles Linux to WebAssembly. [wasm2blood](https://github.com/kazhiramatsu/wasm2blood) translates the kernel to [Blood](https://blood-lang.org). By default, the [guest CPU](MACHINE.md#the-guests-processor) translates arm64 programs to host instructions and interprets the instructions it cannot translate.
 
 ### Design principles
 
@@ -228,7 +237,7 @@ See the machine guide to [open the console](MACHINE.md#open-the-console), [confi
 
 ## Development
 
-The [development guide](DEVELOPMENT.md) covers the harness, CPU tests, the [two-CPU experiment](DEVELOPMENT.md#two-cpu-console), GitHub Actions and performance goals. See the [container performance guide](CONTAINER-PERFORMANCE.md) for paired measurements and open targets.
+The [development guide](DEVELOPMENT.md) covers the harness, CPU tests, the [multi-CPU tests](DEVELOPMENT.md#multi-cpu-tests), GitHub Actions and performance goals. See the [container performance guide](CONTAINER-PERFORMANCE.md) for paired measurements and open targets.
 
 ## Licence
 

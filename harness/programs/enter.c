@@ -6,7 +6,12 @@ enum { MKDIRAT = 34, UMOUNT2 = 39, MOUNT = 40, CHDIR = 49, CHROOT = 51, EXIT = 9
 static long call5(long number, long a, long b, long c, long d, long e) {
     register long x8 __asm__("x8") = number, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c;
     register long x3 __asm__("x3") = d, x4 __asm__("x4") = e;
+#ifdef BLOOD_PIN_CPU
+    // The anonymous test mapping needs a sixth argument, offset zero.
+    __asm__ volatile("mov x5, xzr\nsvc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "x5", "memory");
+#else
     __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
+#endif
     return x0;
 }
 
@@ -26,18 +31,55 @@ static unsigned number(const char *s) {
 }
 
 #ifdef BLOOD_PIN_CPU
-// Only for the two-CPU console test. Its BusyBox has no taskset.
-// Run an absolute path on the requested processor and inherit the environment.
-__attribute__((used)) static void run(word *stack) {
+// Only in the SMP test image. Its BusyBox has no taskset.
+static void pin(unsigned cpu) {
     enum { SCHED_SETAFFINITY = 122 };
-    word count = stack[0];
-    char **a = (char **)(stack + 1);
-    if (count < 3) end(126);
-    unsigned cpu = number(a[1]);
-    if (cpu > 1) end(126);
+    if (cpu >= sizeof(word) * 8) end(126);
     word mask = 1ul << cpu;
     long result = call(SCHED_SETAFFINITY, 0, sizeof mask, (long)&mask);
     if (result < 0) end((int)-result);
+}
+
+// The first word is a futex barrier. The second must retain every
+// increment by all children, even when they run on different CPUs.
+static void shared_counter(unsigned cpus) {
+    enum { FUTEX = 98, WAIT = 0, WAKE = 1, CLONE = 220, SIGCHLD = 17, MMAP = 222, WAIT4 = 260 };
+    long addr = call5(MMAP, 0, 4096, 3, 0x21, -1); // read/write, shared and anonymous
+    check(addr);
+    unsigned *words = (unsigned *)addr;
+    for (unsigned i = 0; i < cpus; ++i) {
+        long pid = call5(CLONE, SIGCHLD, 0, 0, 0, 0);
+        check(pid);
+        if (pid) continue;
+        pin(i);
+        if (__atomic_add_fetch(words, 1, __ATOMIC_ACQ_REL) == cpus) check(call(FUTEX, addr, WAKE, cpus));
+        for (;;) {
+            unsigned seen = __atomic_load_n(words, __ATOMIC_ACQUIRE);
+            if (seen == cpus) break;
+            long result = call5(FUTEX, addr, WAIT, seen, 0, 0);
+            if (result < 0 && result != -11 && result != -4) end(120);
+        }
+        for (unsigned j = 0; j < 1024; ++j) __atomic_fetch_add(words + 1, 1, __ATOMIC_RELAXED);
+        end(0);
+    }
+    for (unsigned i = 0; i < cpus; ++i) {
+        int status;
+        check(call5(WAIT4, -1, (long)&status, 0, 0, 0));
+        if (status != 0) end(121);
+    }
+    end(__atomic_load_n(words + 1, __ATOMIC_ACQUIRE) == cpus * 1024 ? 0 : 122);
+}
+
+__attribute__((used)) static void run(word *stack) {
+    word count = stack[0];
+    char **a = (char **)(stack + 1);
+    if (count < 2) end(126);
+    unsigned cpu = number(a[1]);
+    if (count == 2) {
+        if (cpu < 2 || cpu > sizeof(word) * 8) end(126);
+        shared_counter(cpu);
+    }
+    pin(cpu);
     call(EXECVE, (long)a[2], (long)(a + 2), (long)(a + count + 1));
     end(127);
 }

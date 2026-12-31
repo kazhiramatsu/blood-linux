@@ -79,7 +79,7 @@ priv fn sha256(bytes: Vec<u8>) -> str {
 }
 
 /// Changes when any file in `dir` does.
-priv fn fingerprint(dir: str) -> str needs { std.sys.Fs } fails { Failure } {
+fn fingerprint(dir: str) -> str needs { std.sys.Fs } fails { Failure } {
     let all = ""
     for name in names(dir) { all.push("$name ${sha256(read_bytes("$dir/$name")?)}\n") }
     let bytes: Vec<u8> = []

@@ -52,6 +52,23 @@ jobs:
           path: ${{ runner.temp }}/notes
           retention-days: 7
 
+  # The shared kernel has a different memory model. Keep it out of
+  # the single-CPU jobs, their caches and all published measurements.
+  smp:
+    name: Multi-CPU Linux (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/tools
+      - uses: ./.github/actions/smp
+
   x86-64:
     name: Tests (ubuntu-24.04)
     needs: check

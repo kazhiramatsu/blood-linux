@@ -1,5 +1,8 @@
 namespace harness
 
+/// NR_CPUS in the pinned SMP kernel.
+const MAX_CPUS: u64 = 16
+
 /// Check the converter interface separately from the translator of guest instructions.
 fn Tools.shared(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
     let dir = temporary()?
@@ -27,9 +30,8 @@ fn Tools.shared(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
 /// Ask the pinned SDK for its shared module. The SDK returns a compiled
 /// Module, so capture the byte input of the matching compile in this one
 /// helper process. The kernel and initramfs stay in the runner's work tree.
-fn Tools.smp(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
-    if !std.os.linux() { fail bad("the two-CPU console requires Linux") }
-    t.require()?
+priv fn Tools.shared_kernel(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    if !exists(t.unkernel("dist/node.mjs")) { fail bad("the shared kernel needs the pinned SDK. Run `blood-linux setup` first.") }
     let dir = temporary()?
     defer discard(dir)
     let file = "$dir/shared.wasm"
@@ -53,29 +55,64 @@ if (!modules.has(shared) || !WebAssembly.Module.exports(shared).some(e => e.name
   throw new Error('the SDK returned no shared kernel')
 writeFileSync(process.argv[1], modules.get(shared), { flag: 'wx', mode: 0o600 })
 "#
-    let loaded = finish(program("node", ["--input-type=module", "-e", sdk, file.clone()]).in_dir(t.root))?
-    if !loaded.ok { fail bad("the pinned SDK could not load the shared kernel") }
+    let loaded = finish(program("node", ["--input-type=module", "-e", sdk, file.clone()]).in_dir(t.root)) catch {
+        _ => fail bad("cannot start Node.js to load the shared kernel. Install Node.js before the first multi-CPU build.")
+    }
+    if !loaded.ok { fail bad("Node.js could not load the pinned SDK shared kernel. CI uses Node.js 26.") }
     t.translate_shared(file)?
-    t.boot_shared()?
 }
 
-/// Link an independent console machine. Keep all generated files, the
-/// library and its RAM out of the default build and its caches.
-priv fn Tools.boot_shared(t: Tools) needs { Machine } fails { Failure } {
+/// One separate build serves all SMP sizes. Never link shared host code
+/// into the single-CPU machine or use its cached kernel here.
+fn Tools.build_shared(t: Tools, rebuild: bool = true) needs { Machine, std.os.Libc } fails { Failure } {
+    t.require()?
     let root = t.at("target/smp")
+    make_dir(root)?
+    let lock = std.os.lock_file_blocking("$root/build.lock") catch { e => fail os_problem(e) }
+    defer std.os.close_quiet(move lock)
+    if !rebuild && t.shared_ready() { return }
+    t.shared_kernel()?
     let lib = "$root/libkernel.a"
-    let machine = "$root/linux"
+    let stamp = "$root/kernel.stamp"
+    let now = "${t.version()?} ${fingerprint("$root/kernel")?}"
+    if !exists(lib) || !exists(stamp) || read_text(stamp)? != now {
+        warn("smp: building the shared kernel")
+        run(t.blood(["build", "kernel", "--release", "--opt", "1", "--emit", "staticlib", "--rt-prefix", "kernel", "-o", "$lib.new"])
+            .set("BLOOD_THREADS", "2").set("BLOOD_JOBS", "1").in_dir("$root/kernel"))?
+        rename("$lib.new", lib)?
+        write_text(stamp, now)?
+    }
+    let net = "$root/libnet.a"
+    run(t.blood(["build", "net", "--release", "--emit", "staticlib", "--rt-prefix", "net", "-o", net.clone()]).in_dir(t.at("net/stack")))?
+    let host = t.at("machine")
+    let output = t.machine(2)
+    let link = program("clang", [
+        "-DBLOOD_SHARED", "-O2", "-Wall", "-fno-stack-protector", "-ffunction-sections", "-fdata-sections"
+        "$host/main.c", "$host/tasks.c", "$host/host.c", "$host/shared.c", "$host/disk.c", "$host/net.c", lib, net, "-pthread", "-lm", "-o", "$output.new"
+    ]).in_dir(root)
+    warn("smp: linking the machine")
+    run(if std.os.linux() { link.with(["-Wl,--gc-sections", "-fuse-ld=lld"]) } else { link })?
+    let helper = t.enter_program(root)?
+    // An explicit rebuild can overlap a running VM's mmap of the old archive.
+    atomic(t.image_prefix(2), linux.initrd_prefix(read_bytes("$root/initrd.new")?, helper))?
+    rename("$root/initrd.new", t.initramfs(2))?
+    rename("$output.new", output)?
+}
+
+fn Tools.smp(t: Tools, docker: bool) needs { Machine, std.os.Libc } fails { Failure } {
+    t.build_shared()?
+    let root = temporary()?
+    defer discard(root)
     let helper = t.enter_program(root, true)?
-    let image = linux.initrd_prefix(read_bytes("$root/initrd")?, helper)
+    let image = linux.initrd_prefix(read_bytes(t.initramfs(2))?, helper)
     image.append_copy(linux.Tree.empty().image_archive())
     write_bytes("$root/test-initrd", image)?
-    say("smp: building the shared console machine")
-    run(t.blood(["build", "kernel", "--release", "--opt", "1", "--emit", "staticlib", "--rt-prefix", "kernel", "-o", lib.clone()]).in_dir("$root/kernel"))?
-    let host = t.at("machine")
-    run(program("clang", [
-        "-DBLOOD_SHARED", "-O2", "-Wall", "-fno-stack-protector", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"
-        "$host/main.c", "$host/tasks.c", "$host/host.c", "$host/shared.c", lib.clone(), "-fuse-ld=lld", "-pthread", "-lm", "-o", machine.clone()
-    ]).in_dir(root))?
+    t.smp_console(root)?
+    t.smp_session(root)?
+    t.smp_images(root, docker)?
+}
+
+priv fn Tools.smp_console(t: Tools, root: str) needs { Machine } fails { Failure } {
     say("smp: starting two processors")
     // Keep both background jobs and their waits in a single noninteractive
     // shell. A prompt may reap jobs before the next command is read.
@@ -119,8 +156,8 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
 "#
     let path = "$root/commands"
     write_text(path, "$lines$POWER_OFF_FAST")?
-    let vm = program(machine, []).set("LINUX_INITRD", "$root/test-initrd").set("BLOOD_THREADS", "2")
-        .set("LINUX_MEMORY_MIB", "256").set("LINUX_CMDLINE", "console=hvc0 rdinit=/init norandmaps maxcpus=2").reading(path)
+    let vm = t.guest_program(2, "$root/test-initrd").set("LINUX_MEMORY_MIB", "256").reading(path)
+    vm.isolated = true
     for i in 1..4 {
         let c = vm.command()
         c.timeout_ns = 180000000000
@@ -140,4 +177,107 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
         if !online || !processors || !done.ok || done.late || panic { fail bad("shared guest failed the two-CPU boot check") }
         if !helper || !first || !second || !shared { fail bad("shared guest failed the CPU affinity check") }
     }
+}
+
+priv fn Tools.smp_session(t: Tools, root: str) needs { Machine, std.os.Libc } fails { Failure } {
+    let vm = t.start_with(root, "$root/test-initrd", Resources { cpus: 4, network: "loopback" }, -1, 0, [])?
+    defer vm.close()
+    let script = r#"set -e
+test "$(cat /sys/devices/system/cpu/online)" = 0-3
+test "$(grep -c '^processor' /proc/cpuinfo)" = 4
+/blood-enter 4
+echo counted"#
+    let cmd = linux.Command { args: ["/bin/sh", "-c", script], timeout_ms: 120000 }
+    let result = vm.guest.exec(cmd) catch { e => fail runtime_error(e) }
+    if result.status() != 0 || result.stdout != std.bytes.of_str("counted\n") {
+        fail bad("shared counter or topology failed (exit ${result.status()})")
+    }
+    say("smp: PASS four online CPUs, futex barrier and 4096 shared atomic increments")
+    // Let the guest return to idle. Only a new device interrupt can
+    // deliver the next command, including while the first CPU is asleep.
+    pause_ms(100)
+    let data = Vec.zeroed_u8(65539)
+    for i in 0..data.len() { data[i] = (i % 256).to_u8() }
+    let echo = vm.guest.exec(linux.Command { args: ["cat"], input: data.clone(), timeout_ms: 30000 }) catch { e => fail runtime_error(e) }
+    if echo.status() != 0 || echo.stdout != data || !echo.stderr.is_empty() { fail bad("shared guest session lost bytes") }
+    // The session socket can be available before the default IP route.
+    let route = r#"i=0
+until ip route | grep -q default; do
+    i=$((i+1))
+    [ "$i" -lt 200 ] || exit 1
+    usleep 20000
+done
+exec ping -c 1 -W 10 10.0.2.2"#
+    let ping = vm.guest.exec(linux.Command { args: ["sh", "-c", route], timeout_ms: 30000 }) catch { e => fail runtime_error(e) }
+    if ping.status() != 0 { fail bad("shared guest could not reach its gateway") }
+    say("smp: PASS idle wakeup, binary vsock round trip and IP gateway")
+}
+
+/// Match host diagnostics and known output only. The kernel console,
+/// the disposable test image and the boot archive stay on this runner.
+priv fn smp_expect(p: Program, step: str, wanted: str, code: u8 = 0) needs { Machine } fails { Failure } {
+    let cmd = p.command()
+    cmd.timeout_ns = 240000000000
+    let done = finished(std.sys.Process.run_status(cmd) catch { e => fail problem(e) })
+    if done.late || done.code != .Some(code) || done.out.trim() != wanted {
+        fail bad("smp $step failed (exit ${done.code ?? 125}, timeout ${done.late})")
+    }
+}
+
+priv fn Tools.smp_images(t: Tools, root: str, docker: bool) needs { Machine, std.os.Libc } fails { Failure } {
+    let store = Store { root: "$root/images" }
+    store.put(t.test_image(2)?)?
+    let cli = t.other([])?.set("BLOOD_IMAGE_STORE", store.root)
+    smp_expect(cli.clone().with(["exec", "--cpus=3", "cat", "/sys/devices/system/cpu/online"]), "exec", "0-2")?
+    smp_expect(cli.clone().with(["exec", "--cpus", "$MAX_CPUS", "cat", "/sys/devices/system/cpu/online"]), "maximum CPUs", "0-${MAX_CPUS - 1}")?
+    let denied = finish(cli.clone().with(["run", "--cpus", "16", "-m", "128m", "--pull", "never", "blood-test"]))?
+    if denied.ok || !denied.err.contains("cannot hold") { fail bad("oversubscribed CPU memory was not rejected") }
+    let command = r#"test "$1" = "--cpus=1" || exit 44
+test "$(cat /sys/devices/system/cpu/online)" = "0-1" || exit 45
+test -d /dev/shm || exit 46
+read -r key total unit </proc/meminfo || exit 47
+test "$key" = MemTotal: && test "$total" -lt 196608 || exit 48
+echo present >/dev/shm/marker
+cat /dev/shm/marker
+exit 37"#
+    smp_expect(cli.clone().with(["run", "--cpus", "2", "-m", "192m", "--pull", "never", "blood-test", command, "sh", "--cpus=1"]), "run", "present", 37)?
+    say("smp: PASS exec through $MAX_CPUS CPUs, image CPU count, memory options, arguments, tmpfs and exit status")
+    let context = "$root/build"
+    make_dir(context)?
+    write_text("$context/Dockerfile", "FROM blood-test\nUSER 0\nRUN cat /sys/devices/system/cpu/online >/built-on\n")?
+    let build = finish(cli.clone().with(["build", "--cpus", "3", "-q", "-t", "multi:test", context]))?
+    if !build.ok || !linux.valid_digest(build.out.trim()) { fail bad("smp Dockerfile RUN failed") }
+    smp_expect(cli.clone().with(["run", "--cpus=2", "--pull", "never", "multi:test", "cat /built-on /sys/devices/system/cpu/online"]), "build CPU selection", "0-2\n0-1")?
+    say("smp: PASS Dockerfile RUN and independent CPU selection at launch")
+    if !docker { return }
+    let socket = "$root/docker.sock"
+    let client = docker_client(root, socket, "0")
+    make_dir("$root/config")?
+    let daemon = t.start_daemon(socket, store)?
+    defer stop_daemon(daemon)
+    // Accepting a quota as a smaller integer would silently change the request.
+    let fraction = client.clone().with(["create", "--cpus=1.5", "--pull", "never", "--name", "fraction", "blood-test"])
+    if finish(fraction)?.ok || finish(client.clone().with(["inspect", "fraction"]))?.ok {
+        fail bad("Docker accepted or saved a fractional CPU request")
+    }
+    smp_expect(client.clone().with(["volume", "create", "-o", "size=64m", "disk"]), "create disk", "disk")?
+    let start = client.clone().with(["run", "-d", "--cpus=2", "--name", "two", "--pull", "never", "-v", "disk:/data", "-u", "0", "blood-test",
+        "cat /sys/devices/system/cpu/online > /data/online && exec sleep 180"])
+    if !finish(start)?.ok { fail bad("smp docker run failed") }
+    smp_expect(client.clone().with(["inspect", "-f", "{{.HostConfig.NanoCpus}}", "two"]), "inspect", "2000000000")?
+    // Start returns before the image's entrypoint has necessarily written the file.
+    let verify = r#"i=0
+while [ ! -s /data/online ]; do
+    i=$((i+1))
+    [ "$i" -lt 30 ] || exit 1
+    sleep 1
+done
+cat /data/online /sys/devices/system/cpu/online"#
+    smp_expect(client.clone().with(["exec", "two", "sh", "-c", verify]), "live exec", "0-1\n0-1")?
+    smp_expect(client.clone().with(["kill", "two"]), "kill", "two")?
+    smp_expect(client.clone().with(["wait", "two"]), "wait", "137")?
+    smp_expect(client.clone().with(["rm", "two"]), "remove", "two")?
+    store.check_ext4("disk")?
+    smp_expect(cli.with(["run", "--cpus=3", "--pull", "never", "-v", "disk:/data:ro", "blood-test", "cat /data/online /sys/devices/system/cpu/online"]), "reopen disk", "0-1\n0-2")?
+    say("smp: PASS Docker CPU setting, live exec, exit, clean ext4 and read-only reopen on three CPUs")
 }

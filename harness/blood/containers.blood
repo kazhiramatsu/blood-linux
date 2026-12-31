@@ -98,6 +98,30 @@ fn check_name(name: str) fails { Failure } {
     }
 }
 
+/// Docker sends --cpus in billionths of a processor. One worker runs
+/// each vCPU. Fractional scheduling quotas would need a time controller.
+priv fn docker_cpus(host: std.json.Value) -> u64 fails { Failure } {
+    for key in ["CpuPeriod", "CpuQuota", "CpuShares", "CpuPercent", "CpuRealtimePeriod", "CpuRealtimeRuntime"] {
+        let value = linux.field_of(host, key)
+        if !value.is_null() && value.as_u64() != .Some(0) { fail bad("unsupported CPU control: $key") }
+    }
+    for key in ["CpusetCpus", "CpusetMems"] {
+        let value = linux.field_of(host, key)
+        if !value.is_null() && value.as_str() != .Some("") { fail bad("unsupported CPU control: $key") }
+    }
+    let cpus = 0u64
+    for (key, scale) in [("NanoCpus", 1000000000u64), ("CpuCount", 1)] {
+        let field = linux.field_of(host, key)
+        if field.is_null() { continue }
+        let value = field.as_u64() ?? { fail bad("invalid $key") }
+        if value == 0 { continue }
+        if value % scale != 0 || value / scale > MAX_CPUS { fail bad("--cpus expects an integer from 1 to $MAX_CPUS") }
+        if cpus != 0 && cpus != value / scale { fail bad("conflicting CPU counts") }
+        cpus = value / scale
+    }
+    if cpus == 0 { 1 } else { cpus }
+}
+
 fn resources_for(host: std.json.Value) -> Resources fails { Failure } {
     if boolean(host, "Privileged") || boolean(host, "ReadonlyRootfs") { fail bad("privileged and read-only modes are unsupported") }
     for key in ["Devices", "CapAdd", "DeviceRequests", "VolumesFrom", "ExtraHosts", "SecurityOpt"] {
@@ -105,10 +129,11 @@ fn resources_for(host: std.json.Value) -> Resources fails { Failure } {
     }
     let network = linux.text_of(host, "NetworkMode")
     if !network.is_empty() && network != "default" && network != "bridge" && network != "none" { fail bad("unsupported network mode") }
-    let r = Resources {}
+    let r = Resources { cpus: docker_cpus(host)? }
     r.docker_mounts(host)?
     let memory = linux.field_of(host, "Memory").as_u64() ?? 0
     if memory > 0 { r.memory_mib = memory_size("$memory")? }
+    check_cpu_memory(r.cpus, r.memory_mib)?
     let bindings = linux.field_of(host, "PortBindings")
     for key in names_of(bindings) {
         let list = linux.field_of(bindings, key)
@@ -221,5 +246,24 @@ test "record indexes honor rename, removal, wait and ambiguous short IDs" {
         assert done.exit_code() == 17
         let .Some(unique) = s.find_container("abcd", false)? else { fail bad("missing prefix") }
         assert unique.id == other
+    }
+}
+
+test "Docker processor counts select workers and reject unsupported limits" {
+    for (value, want) in [(0u64, 1u64), (1, 1), (2, 2), (16, 16)] {
+        let host = linux.json(std.bytes.of_str("{\"NanoCpus\":${value * 1000000000},\"CpuShares\":0,\"CpusetCpus\":\"\"}"))?
+        assert resources_for(host)?.cpus == want
+    }
+    assert resources_for(.Null)?.cpus == 1
+    assert resources_for(linux.json(std.bytes.of_str("{\"CpuCount\":3}"))?)?.cpus == 3
+    for bad_limit in [
+        "{\"NanoCpus\":1}", "{\"NanoCpus\":-1}", "{\"NanoCpus\":1500000000}", "{\"NanoCpus\":17000000000}",
+        "{\"NanoCpus\":\"2\"}", "{\"CpuCount\":2,\"NanoCpus\":3000000000}", "{\"CpuCount\":17}",
+        "{\"NanoCpus\":16000000000,\"Memory\":134217728}",
+        "{\"CpuPeriod\":100}", "{\"CpuQuota\":200000}", "{\"CpusetCpus\":\"1-2\"}"
+    ] {
+        let host = linux.json(std.bytes.of_str(bad_limit))?
+        let rejected = try { let _ = resources_for(host)?; false } catch { _ => true }
+        assert rejected
     }
 }

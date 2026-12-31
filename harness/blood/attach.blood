@@ -71,6 +71,9 @@ fn Record.start(c: Record, t: Tools, store: Store, state: str) needs { Machine, 
     if c.done() { return api_error(501, "create a new container after exit")? }
     let dir = c.dir.clone()
     let resources = resources_for(c.host())?
+    if resources.cpus > 1 && !t.shared_ready() {
+        fail bad("build the shared machine first with blood-linux build --cpus ${resources.cpus}")
+    }
     if resources.mounts.is_empty() {
         std.os.mkdir("$dir/started", 448) catch { _ => return reply(304, "")? }
     } else {
@@ -86,8 +89,8 @@ fn Record.start(c: Record, t: Tools, store: Store, state: str) needs { Machine, 
     let source = store.header(c.image)?
     let cmd = container_command(source.image.spec, c.request)?
     cmd.relay = dir.clone()
-    if !exists(t.machine()) { fail bad("build the machine with blood-linux build before starting a container") }
-    resources.boot_code = "$state/boot-code"
+    if resources.cpus == 1 && !exists(t.machine()) { fail bad("build the machine with blood-linux build before starting a container") }
+    if resources.cpus == 1 { resources.boot_code = "$state/boot-code" }
     let current = t.image_with(dir, store, move source, cmd, resources)?
     defer current.close()
     defer { if !current.vm.unmount_volumes(resources.mounts) { code = 125 } }

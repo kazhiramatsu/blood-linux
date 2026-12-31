@@ -3,12 +3,13 @@ namespace harness
 // Tests that need no kernel: the translator of the guest's code against the processor itself.
 
 /// The BusyBox of the initramfs. It is a static program for Linux on ARM.
-fn Tools.busybox(t: Tools) -> str needs { Machine } fails { Failure } {
-    let path = t.build("initramfs/bin/busybox")
+fn Tools.busybox(t: Tools, cpus: u64 = 1) -> str needs { Machine } fails { Failure } {
+    let dir = t.guest_file(cpus, "initramfs")
+    let path = "$dir/bin/busybox"
     if !exists(path) {
-        make_dir(t.build("initramfs"))?
+        make_dir(dir)?
         // cpio also complains about the device files, which only root can make.
-        let _ = finish(program("cpio", ["-id", "--quiet", "bin/busybox"]).in_dir(t.build("initramfs")).reading(t.initramfs()))?
+        let _ = finish(program("cpio", ["-id", "--quiet", "bin/busybox"]).in_dir(dir).reading(t.initramfs(cpus)))?
         if !exists(path) { fail Failure { message: "the initramfs holds no bin/busybox" } }
     }
     path

@@ -9,11 +9,43 @@ fn temporary() -> str needs { std.os.Libc } fails { Failure } {
 
 fn discard(dir: str) needs { std.os.Libc } { std.os.remove_all(dir) catch { _ => () } }
 
-struct Resources { memory_mib: u64 = 0, network: str = "", boot_code: str = "", mounts: Vec<VolumeMount> = [] }
+struct Resources { cpus: u64 = 1, memory_mib: u64 = 0, network: str = "", boot_code: str = "", mounts: Vec<VolumeMount> = [] }
+
+fn cpu_count(value: str) -> u64 fails { Failure } {
+    let n = whole(value) ?? 0
+    if n < 1 || n > MAX_CPUS || value != "$n" { fail bad("--cpus expects an integer from 1 to $MAX_CPUS") }
+    n
+}
+
+fn cpu_flag(flag: str, words: Vec<str>, mut i: u64) -> Option<u64> fails { Failure } {
+    if flag == "--cpus" { return .Some(cpu_count(next_word(words, mut i)?)?) }
+    if flag.starts_with("--cpus=") { return .Some(cpu_count(flag[7..flag.len()])?) }
+    .None
+}
+
+/// The pinned module needs 185 pages of 64 KiB (including CPU 0).
+/// Linux reserves another 9 MiB of emulator state for each secondary
+/// before it can accept a session. Reject impossible sizes before boot.
+fn check_cpu_memory(cpus: u64, mib: u64) fails { Failure } {
+    if cpus <= 1 || mib == 0 { return }
+    if mib < 12 + (cpus - 1) * 9 {
+        fail bad("$mib MiB cannot hold the kernel and $cpus guest CPUs. Try 256 MiB or fewer CPUs.")
+    }
+}
+
+const DEFAULT_CMDLINE: str = "console=hvc0 rdinit=/init norandmaps"
+
+fn Tools.guest_program(t: Tools, cpus: u64, initrd: str, line: str = DEFAULT_CMDLINE) -> Program {
+    let p = program(t.machine(cpus), []).set("LINUX_INITRD", initrd)
+    if cpus == 1 { return p }
+    // With a network, one additional worker delivers device interrupts.
+    p.set("LINUX_CPUS", "$cpus").set("BLOOD_THREADS", "${cpus + 1}")
+        .set("LINUX_CMDLINE", "maxcpus=$cpus kw.smp=boot $line")
+}
 
 fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image_fd: i32, size: u64, disks: Vec<i32>) -> Running needs { Machine } fails { Failure } {
     let socket = "$dir/vm"
-    let p = program(t.machine(), []).set("LINUX_INITRD", initrd).set("LINUX_VSOCK", socket)
+    let p = t.guest_program(resources.cpus, initrd).set("LINUX_VSOCK", socket)
     if resources.memory_mib > 0 { p = p.set("LINUX_MEMORY_MIB", "${resources.memory_mib}") }
     if !resources.network.is_empty() { p = p.set("LINUX_NET", resources.network) }
     if image_fd >= 0 {
@@ -28,9 +60,9 @@ fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image
         for i in 0..disks.len() { numbers.push("${first + i.to_i32()}") }
         p = p.set("LINUX_DISK_FDS", std.text.join(numbers, ":"))
     }
-    if !resources.boot_code.is_empty() { p = p.set("LINUX_BOOT_CODE", resources.boot_code) }
+    if resources.cpus == 1 && !resources.boot_code.is_empty() { p = p.set("LINUX_BOOT_CODE", resources.boot_code) }
     p.isolated = true
-    Running { child: launch(p, false)?, guest: linux.Machine { socket } }
+    Running { child: launch(p, false)?, guest: linux.Machine { socket, connect_ms: if resources.cpus == 1 { 10000 } else { 120000 } } }
 }
 
 fn Tools.start(t: Tools, dir: str, initrd: str) -> Running needs { Machine } fails { Failure } {
@@ -41,8 +73,14 @@ fn Running.close(vm: Running) needs { Machine } {
     reap_process(vm.child)
 }
 
-fn Tools.ready(t: Tools) needs { Machine } fails { Failure } {
-    if !exists(t.machine()) || !exists(t.initramfs()) {
+fn Tools.shared_ready(t: Tools) -> bool needs { std.sys.Fs } {
+    exists(t.machine(2)) && exists(t.initramfs(2)) && exists(t.image_prefix(2))
+}
+
+fn Tools.ready(t: Tools, cpus: u64 = 1) needs { Machine, std.os.Libc } fails { Failure } {
+    if cpus > 1 {
+        if !t.shared_ready() { t.build_shared(false)? }
+    } else if !exists(t.machine()) || !exists(t.initramfs()) {
         t.require()?
         t.build_machine()?
     }
@@ -80,18 +118,20 @@ fn process_status(vm: linux.Machine, cmd: linux.Command) -> u8 needs { std.os.Li
 
 fn Tools.execute(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
     let cmd = linux.Command { args: [], stream: true }
+    let resources = Resources {}
     let i = 1u64
     while i < words.len() && words[i].starts_with("-") {
         let flag = next_word(words, mut i)?
         if flag == "--" { break }
+        if cpu_flag(flag, words, mut i)? is .Some(n) { resources.cpus = n; continue }
         if !process_flag(mut cmd, flag, words, mut i)? { fail Failure { message: "unknown exec option: $flag" } }
     }
     for j in i..words.len() { cmd.args.push(words[j].clone()) }
     if cmd.args.is_empty() { fail Failure { message: "exec needs a command" } }
-    t.ready()?
+    t.ready(resources.cpus)?
     let dir = temporary()?
     defer discard(dir)
-    let vm = t.start(dir, t.initramfs())?
+    let vm = t.start_with(dir, t.initramfs(resources.cpus), resources, -1, 0, [])?
     defer vm.close()
     process_status(vm.guest, cmd)
 }
@@ -159,4 +199,44 @@ test "memory is page sized and a published port only listens on localhost" {
         let refused = try { r.publish(wrong)?; false } catch { _ => true }
         assert refused
     }
+}
+
+test "CPU counts are explicit integers in the range of the SMP kernel" {
+    assert Resources {}.cpus == 1
+    for n in 1u64..MAX_CPUS + 1 { assert cpu_count("$n")? == n }
+    for invalid in ["", "-1", "0", "17", "1.5", "01", " 2", "2 ", "2,3", "0x2", "18446744073709551616"] {
+        let rejected = try { let _ = cpu_count(invalid)?; false } catch { _ => true }
+        assert rejected
+    }
+    let args: Vec<str> = ["--cpus", "3", "--cpus=4", "ignored"]
+    let i = 1u64
+    assert cpu_flag(args[0], args, mut i)? == .Some(3)
+    assert i == 2
+    assert cpu_flag(args[2], args, mut i)? == .Some(4)
+    assert i == 2
+    assert cpu_flag(args[3], args, mut i)?.is_none()
+}
+
+test "shared machines use separate files and one extra worker for network interrupts" {
+    let t = Tools { root: "/example", width: 1 }
+    let one = t.guest_program(1, t.initramfs())
+    assert one.path == t.machine() && one.environment == ["LINUX_INITRD=${t.initramfs()}"]
+    for n in [2u64, 3, 4, 16] {
+        let p = t.guest_program(n, t.initramfs(n))
+        assert p.path == t.machine(2) && p.path != t.machine()
+        assert p.environment.contains("LINUX_INITRD=${t.initramfs(2)}")
+        assert p.environment.contains("LINUX_CPUS=$n")
+        assert p.environment.contains("BLOOD_THREADS=${n + 1}")
+        assert p.environment.contains("LINUX_CMDLINE=maxcpus=$n kw.smp=boot $DEFAULT_CMDLINE")
+        assert t.initramfs(n) != t.initramfs() && t.image_prefix(n) != t.image_prefix()
+    }
+}
+
+test "guest RAM must hold the state for every CPU" {
+    check_cpu_memory(16, 0)?
+    check_cpu_memory(16, 192)?
+    check_cpu_memory(8, 128)?
+    check_cpu_memory(1, 128)?
+    let refused = try { check_cpu_memory(16, 128)?; false } catch { _ => true }
+    assert refused
 }

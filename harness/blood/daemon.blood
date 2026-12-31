@@ -94,7 +94,8 @@ fn Engine.respond(s: Engine, t: Tools, q: Request) needs { Machine, std.os.Libc 
     }
     if q.path == "/info" {
         let count = names("${s.store.root}/manifests").len()
-        return reply(200, "{\"Name\":\"blood-linux\",\"OperatingSystem\":\"blood-linux\",\"OSType\":\"linux\",\"Architecture\":\"aarch64\",\"Images\":$count,\"NCPU\":1,\"ServerVersion\":\"$BLOOD_LINUX_VERSION\",\"Driver\":\"initramfs\",\"DockerRootDir\":${std.json.encode(s.store.root)},\"SecurityOptions\":[],\"Warnings\":[]}")?
+        let cpus = if t.shared_ready() { std.num.min(std.os.cpu_count(), MAX_CPUS) } else { 1u64 }
+        return reply(200, "{\"Name\":\"blood-linux\",\"OperatingSystem\":\"blood-linux\",\"OSType\":\"linux\",\"Architecture\":\"aarch64\",\"Images\":$count,\"NCPU\":$cpus,\"ServerVersion\":\"$BLOOD_LINUX_VERSION\",\"Driver\":\"initramfs\",\"DockerRootDir\":${std.json.encode(s.store.root)},\"SecurityOptions\":[],\"Warnings\":[]}")?
     }
     if q.path == "/build" && q.method == "POST" { return s.build_request(t, q)? }
     if q.path == "/volumes" || q.path.starts_with("/volumes/") { return s.volume_endpoint(q)? }

@@ -12,9 +12,9 @@ on:
         required: true
         default: HEAD^
       suite:
-        description: Select a paired suite, sample the database, or check a two-CPU guest
+        description: Select a paired suite, sample the database, or check a multi-CPU guest
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, builders, copy, initdb, initdb-long, jit, database, smp]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, builders, copy, initdb, initdb-long, jit, database, smp, smp-pairs]
         default: all
       runner:
         description: Linux host
@@ -63,7 +63,7 @@ jobs:
 
   smp:
     if: inputs.suite == 'smp'
-    name: Two-CPU Linux console
+    name: Multi-CPU Linux
     runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
     steps:
@@ -71,18 +71,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/tools
-      - name: Build the shared machine and check both CPUs
-        env:
-          BLOOD_THREADS: '2'
-          BLOOD_JOBS: '1'
-        run: |
-          result=0
-          ./harness.sh smp > "$RUNNER_TEMP/smp.log" 2>&1 || result=$?
-          grep -aE '^smp: ' "$RUNNER_TEMP/smp.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          if [ "$result" -ne 0 ]; then
-            echo '::error::Two-CPU build or guest check failed. See the last reported stage.'
-          fi
-          exit "$result"
+      - uses: ./.github/actions/smp
 
   database:
     if: inputs.suite == 'database'
@@ -118,7 +107,7 @@ jobs:
     if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database' && inputs.suite != 'smp') || (github.event_name == 'push' && startsWith(github.ref_name, 'profile/containers/'))
     name: Paired container measurements
     runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.suite == 'smp-pairs' && 90 || 45 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -135,16 +124,21 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/before" "$before"
       - uses: ./.github/actions/tools
       - uses: actions/cache@v6
+        if: inputs.suite != 'smp-pairs'
         with:
           path: |
             target/machine/libkernel.a
             target/machine/kernel.stamp
           key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
       - name: Build both machines on this runner
+        env:
+          SUITE: ${{ inputs.suite || 'all' }}
         run: |
           before="$RUNNER_TEMP/before"
+          options=()
+          if [[ "$SUITE" == smp-pairs ]]; then options+=(--cpus 2); fi
           build_machine() {
-            ./harness.sh build > "$RUNNER_TEMP/build-$1.log" 2>&1 || {
+            ./harness.sh build "${options[@]}" > "$RUNNER_TEMP/build-$1.log" 2>&1 || {
               grep -aE '^(error|failed):' "$RUNNER_TEMP/build-$1.log" | cut -c1-160 | head
               exit 1
             }
@@ -152,7 +146,7 @@ jobs:
           build_machine after
           # Only identical inputs can share the translated library. All files
           # stay on this runner. Each checkout links its own machine.
-          if git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/host.blood harness/blood/kernel.blood harness/blood/tools.blood; then
+          if [[ "$SUITE" != smp-pairs ]] && git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/host.blood harness/blood/kernel.blood harness/blood/tools.blood; then
             mkdir -p "$before/target/machine"
             cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
           fi

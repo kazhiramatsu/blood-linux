@@ -1,6 +1,6 @@
 # Containers in blood-linux
 
-Run a Linux arm64 image inside a fresh single-CPU Linux machine. The built-in commands need no Docker installation. An optional Unix socket accepts a subset of the Docker Engine API.
+Run a Linux arm64 image inside a fresh Linux machine. The built-in commands need no Docker installation. An optional Unix socket accepts a subset of the Docker Engine API.
 
 ## Run an image
 
@@ -13,7 +13,7 @@ blood-linux run -w /work -e WORD=hello alpine:3.22 sh -c 'echo "$PWD $WORD"'
 printf 'one\ntwo\n' | blood-linux run -i alpine:3.22 cat
 ```
 
-Each run gets a private root filesystem. The program runs with the image's entrypoint, arguments, environment, working directory and user. Supply arguments after the image to replace the default command. Use `--entrypoint PATH` to override its entrypoint. Exit status, stdout and stderr travel over AF_VSOCK. The guest can run several processes at a time on its one CPU.
+Each run gets a private root filesystem. The program runs with the image's entrypoint, arguments, environment, working directory and user. Supply arguments after the image to replace the default command. Use `--entrypoint PATH` to override its entrypoint. Exit status, stdout and stderr travel over AF_VSOCK. Each guest starts with one CPU unless you request more.
 
 | Option | Effect |
 |---|---|
@@ -23,7 +23,8 @@ Each run gets a private root filesystem. The program runs with the image's entry
 | `-u USER[:GROUP]`, `-w DIR` | Use numeric IDs or names from the image, and an absolute working directory. |
 | `-e KEY=VALUE`, `-e KEY` | Supply a value or explicitly pass an existing host variable. |
 | `-v NAME:/dir[:ro]`, `--mount type=volume,src=NAME,dst=/dir` | Attach a [named volume](#named-volumes) inside this guest. |
-| `-m 1g` | Set guest RAM. The default is 256 MiB and increases for larger images. Supported sizes are 128 through 4095 MiB. |
+| `--cpus 2` | Give Linux 1 to 16 CPUs. [Multi-CPU guests](MACHINE.md#multiple-cpus) use the interpreter and require a separate first build. |
+| `-m 1g` | Set guest RAM. The default is 256 MiB and increases for larger images. Supported sizes are 128 through 4095 MiB. Leave room for [every guest CPU](MACHINE.md#multiple-cpus). |
 | `-p 127.0.0.1:25432:5432` | Publish a TCP port on the host loopback interface. The shorter form `-p 25432:5432` also binds only to loopback. |
 | `--timeout-ms N`, `--max-output BYTES` | Bound a command or its combined output. Zero means unlimited. |
 | `--rm` | Accepted for compatibility. Direct runs always discard their machine on exit. |
@@ -69,7 +70,7 @@ blood-linux load -i /tmp/demo.tar
 blood-linux rmi demo:latest
 ```
 
-The [example](examples/hello/Dockerfile) runs a command in a build stage, then copies its output into a second stage. The command above prints `welcome from Linux`. Pass `--build-arg BASE=...` to select a different local Alpine reference. Each RUN executes inside a guest. The builder computes added, changed and deleted files before publishing the result. Stages within a build can share a verified base tree. A new build executes its RUN steps again.
+The [example](examples/hello/Dockerfile) runs a command in a build stage, then copies its output into a second stage. The command above prints `welcome from Linux`. Pass `--build-arg BASE=...` to select a different local Alpine reference. Each RUN executes inside a guest. Add `--cpus 2` to `blood-linux build` to run each step with two CPUs. The image itself carries no CPU count. Choose it again at launch. The builder computes added, changed and deleted files before publishing the result. Stages within a build can share a verified base tree. A new build executes its RUN steps again.
 
 - Supply a directory with a Dockerfile and optional `.dockerignore`, or `-` for a Dockerfile or tar context on stdin. Use `-f FILE`, `--target STAGE`, `--build-arg KEY=VALUE`, `--pull` and `-t NAME` as needed.
 - The subset includes FROM, named stages, scratch, ARG, ENV, WORKDIR, USER, SHELL, RUN, COPY, local ADD, ENTRYPOINT and CMD. COPY supports `--from`, `--chown` and numeric `--chmod`. LABEL, EXPOSE, VOLUME and STOPSIGNAL are image metadata. Use an explicit named mount at run time to persist data under a VOLUME path.
@@ -85,7 +86,7 @@ A single-image import prepares the image files while the verified layer tree is 
 
 Each launch verifies the configuration and layer digests, checks the prepared data and passes the checked file descriptor to a fresh machine. A damaged cache is rebuilt from verified layers. A different working directory bypasses the cache. Deleting the last image reference removes its prepared files. This detects accidental corruption. Only the trusted owner of the store should have write access.
 
-Each guest boots independently with fresh files, memory, credentials and processes. The machine can reuse native code translated during boot through the mount helper's first reply, before the image command runs. The Docker daemon keeps this file in a private temporary directory. Direct runs and Dockerfile RUN steps use `target/machine/image-boot-code` beside the executable.
+Each guest boots independently with fresh files, memory, credentials and processes. The single-CPU machine can reuse native code translated during boot through the mount helper's first reply, before the image command runs. The Docker daemon keeps this file in a private temporary directory. Direct runs and Dockerfile RUN steps use `target/machine/image-boot-code` beside the executable.
 
 Keep the build directory private. The translations are executable and belong to this machine build. Never import them from images or share them as artifacts. The file is optional. Removing it costs one cold start. The machine ignores symlinks, files owned by other users and files with group or other permissions. It checks the build ID and saved format, starts with fresh page mappings and verifies guest code before reuse.
 
@@ -113,6 +114,8 @@ In another terminal in the same checkout, use a subshell to leave the normal Doc
   docker rm check
 )
 ```
+
+For multi-CPU containers, run `blood-linux build --cpus 2` once before using `docker run --cpus 2` on this endpoint. The same build serves every count through 16. The endpoint maps whole `NanoCpus` values to guest processors. It rejects fractional quotas and CPU affinity controls. The setting determines how many processors the guest sees. It does not reserve host cores. A later `docker exec` uses the running guest's CPUs.
 
 The endpoint supports basic image operations and container create, start, attach, list, inspect, rename, exec, logs, wait, stop, kill and removal. The Docker CLI can create, list, inspect and remove local volumes. Use `docker volume create -o size=512m NAME` to choose the size. Cloning is a built-in `blood-linux volume clone` command. A running container keeps its files between commands. Container records and logs live only for the lifetime of this server. Create a new container after exit.
 
@@ -172,6 +175,6 @@ The GitHub Actions harness runs `blood-linux postgres` against the pinned arm64 
 4. Read the committed row again with the guest's own `psql` over a Unix socket.
 5. Request a fast PostgreSQL shutdown and require exit status zero.
 
-The guest has a writable tmpfs at `/dev/shm` for interprocess shared memory. Each container uses a single guest CPU. The [two-CPU Linux experiment](DEVELOPMENT.md#two-cpu-console) runs a separate console machine with shared WebAssembly memory and atomic operations.
+The guest has a writable tmpfs at `/dev/shm` for interprocess shared memory. This works with one CPU or [multiple CPUs](MACHINE.md#multiple-cpus).
 
 Use `--repeat N` for fresh databases and `--with-go-linux` for an interleaved comparison. The [performance guide](CONTAINER-PERFORMANCE.md) describes the measurements, the upstream CLI cases, and how to reproduce a change on GitHub Actions.

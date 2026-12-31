@@ -2,13 +2,34 @@
 
 [Quick start](README.md#quick-start) · [Containers](CONTAINERS.md) · [Development](DEVELOPMENT.md)
 
-The console, `blood-linux exec` and each container start the same kind of machine. Each machine has its own Linux kernel, one guest CPU and private memory. The console boots into BusyBox. A container adds an arm64 image and runs its entrypoint.
+The console, `blood-linux exec` and each container start the same kind of machine. Each machine has its own Linux kernel, one or more guest CPUs and private memory. The console boots into BusyBox. A container adds an arm64 image and runs its entrypoint.
 
 ## Open the console
 
 Follow the [quick start](README.md#quick-start) to put `blood-linux` on your `PATH` and run `blood-linux setup` once. Then use `blood-linux run` with no arguments to build the machine and open its console. At the **guest** prompt, try `uname -m`. To shut down the guest and return to the host, enter `poweroff -f` at that prompt. The guest also accepts `echo o > /proc/sysrq-trigger` for shutdown without starting another program.
 
 Use `blood-linux build` with no arguments to build without opening a console. The CLI in `bin/` starts a separate executable, `target/machine/blood-linux`, and supplies the path to the boot archive and a cache for translated code. Keep `bin/` on your `PATH` so `blood-linux` accepts CLI commands. When calling the executable directly, supply the archive with `LINUX_INITRD`.
+
+## Multiple CPUs
+
+Select a whole number of guest CPUs with `--cpus N`. The default is 1. Counts from 2 through 16 select the shared-memory kernel and can all use the same build. You need Node.js for this first build (CI uses Node.js 26). The pinned unkernel SDK supplies the shared module. Node.js exits before the guest starts.
+
+```sh
+blood-linux build --cpus 2
+blood-linux exec --cpus 4 cat /sys/devices/system/cpu/online
+blood-linux run --cpus 2
+```
+
+The build is optional. The next command starts four CPUs and prints `0-3`. The last command starts the two-CPU console. Run `grep -c '^processor' /proc/cpuinfo` at its prompt to see the number of processors. Shut down with `poweroff -f`.
+
+Each processor has its own host worker, registers and kernel stacks. The workers share one Linux kernel, RAM and files. A separate worker delivers network and AF_VSOCK interrupts to CPU 0 when those devices are enabled. The kernel schedules guest tasks and can move them between CPUs.
+
+- Use this mode to test guest concurrency, affinity and shared memory. The host can have fewer physical cores than the guest sees.
+- The multi-CPU build uses the kernel's interpreter. Memory operations synchronize through the shared WebAssembly memory lock. Expect extra overhead, especially for workloads that share data.
+- Guest RAM covers all processors. The [pinned kernel](https://github.com/pithings/unkernel/blob/8c60aa6/.agents/kernel/smp.md) reserves about 9 MiB per processor for emulation. Allow room for programs and the image as well. For example, 128 MiB cannot hold 16 CPUs. The 256 MiB default works for a 16-CPU BusyBox guest.
+- The single-CPU build supports the JIT, saved translations and snapshots. Leave `LINUX_SAVE`, `LINUX_SNAPSHOT` and `LINUX_CODE` unset for a multi-CPU console. Use [named volumes](CONTAINERS.md#named-volumes) for persistent container data.
+
+The launcher selects `target/smp/blood-linux` and its own boot archive for multi-CPU runs. It sets the worker count and passes `maxcpus=N kw.smp=boot` to bring every CPU online during boot. Leave CPU selection out of a custom `LINUX_CMDLINE`.
 
 ## Machine settings
 
@@ -32,7 +53,7 @@ Attach only files you intend the guest to access. A writable disk belongs to one
 
 ## Starting from a snapshot
 
-A snapshot saves a booted machine, including the guest's processes and memory. Use it when several runs should begin at the same point in a program. The snapshot is specific to the build that created it. Keep snapshots and translated code in private directories and out of Git. See [third-party software](THIRD-PARTY.md).
+A snapshot saves a booted single-CPU machine, including the guest's processes and memory. Use it when several runs should begin at the same point in a program. The snapshot is specific to the build that created it. Keep snapshots and translated code in private directories and out of Git. See [third-party software](THIRD-PARTY.md).
 
 After the [quick start](README.md#quick-start), run this from the repository root. The first invocation starts a guest shell and saves it while it waits for a name. The next two invocations resume from that point with different input.
 
@@ -67,7 +88,7 @@ Set `LINUX_TRY` to representative input for the guest program. The [implementati
 
 ## The guest's processor
 
-The [kernel builder](harness/blood/kernel.blood) extracts the initramfs and translates unkernel's WebAssembly kernel to Blood. The [host](machine/) supplies the console, disks, clocks, randomness, task stacks and snapshots. The [guest CPU](cpu/guest/) translates arm64 Linux programs while they run. Instructions outside the translator's supported set go to unkernel's emulator one at a time.
+The [kernel builder](harness/blood/kernel.blood) extracts the initramfs and translates unkernel's WebAssembly kernel to Blood. The [host](machine/) supplies the console, disks, clocks, randomness, task stacks and snapshots. On a single CPU the [guest CPU](cpu/guest/) translates arm64 Linux programs while they run. Instructions outside the translator's supported set go to unkernel's emulator one at a time.
 
 ### On arm64
 

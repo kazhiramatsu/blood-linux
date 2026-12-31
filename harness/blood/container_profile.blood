@@ -5,9 +5,10 @@ namespace harness
 
 priv struct Revision { runner: Program, store: Store, socket: str }
 
-priv fn revision(root: str, dir: str) -> Revision needs { Machine } fails { Failure } {
+priv fn revision(root: str, dir: str, cpus: u64 = 1) -> Revision needs { Machine } fails { Failure } {
     let store = Store { root: "$dir/images" }
-    if !exists("$root/target/harness.exe") || !exists("$root/target/machine/blood-linux") {
+    let tools = Tools { root: root.clone(), width: 1 }
+    if !exists("$root/target/harness.exe") || !exists(tools.machine(cpus)) || cpus > 1 && !tools.shared_ready() {
         fail bad("build both revisions before comparing them")
     }
     let runner = program("$root/target/harness.exe", []).in_dir(root)
@@ -680,13 +681,57 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool, memory
     }
 }
 
+/// Measure the complete exec command through its reply and exit. Each pair
+/// gets fresh machines of the same size. The shell workers do equal work.
+priv fn profile_smp(revs: [Revision]) needs { Machine } fails { Failure } {
+    let work = r#"set -eu
+test "$(grep -c '^processor' /proc/cpuinfo)" = "$1"
+worker() {
+  i=0
+  n=0
+  while [ "$i" -lt 400 ]; do
+    n=$((i+n))
+    i=$((i+1))
+  done
+  test "$n" -eq 79800
+}
+worker &
+job=$!
+worker
+wait "$job"
+echo ready"#
+    for n in [2u64, 4] {
+        for name in ["boot", "workers"] {
+            let cmd: Vec<str> = ["exec", "--cpus", "$n", "--timeout-ms", "90000"]
+            let args: Vec<str> = if name == "boot" { ["/bin/echo", "ready"] } else { ["sh", "-ec", work.clone(), "sh", "$n"] }
+            for arg in args { cmd.push(arg.clone()) }
+            let samples = [ImageTimes {}, ImageTimes {}]
+            // Warm the host's file cache once per revision.
+            for i in 0..8 {
+                for k in 0..2 {
+                    let j = (i + k) % 2
+                    let p = revs[j].command().with(cmd)
+                    if i == 0 {
+                        let warmup = ImageTimes {}
+                        warmup.start(p)?
+                    } else { samples[j].start(p)? }
+                }
+            }
+            paired_report("smp $n CPUs $name", samples[0], samples[1])?
+        }
+    }
+}
+
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "boots", "imports", "builds", "builders", "copy", "initdb", "initdb-long", "jit"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "boots", "imports", "builds", "builders", "copy", "initdb", "initdb-long", "jit", "smp-pairs"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
     let dir = temporary()?
     defer discard(dir)
+    if suite == "smp-pairs" {
+        return profile_smp([revision(host_path(base), "$dir/a", 2)?, revision(t.root, "$dir/b", 2)?])?
+    }
     if suite == "jit" { profile_workloads(t, base, dir, false)? }
     if suite == "boots" { return profile_boots(t, base, dir)? }
     if suite == "snapshots" { return profile_snapshots(t, base)? }

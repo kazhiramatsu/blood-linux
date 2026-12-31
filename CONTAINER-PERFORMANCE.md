@@ -2,6 +2,8 @@
 
 The goal is to beat both comparison engines on every measured operation. Start with the latest [arm64 report](https://github.com/kazhiramatsu/blood-linux/blob/kpi/KPI.md) and [x86-64 report](https://github.com/kazhiramatsu/blood-linux/blob/kpi/x86-64/KPI.md). The [container guide](CONTAINERS.md) describes the supported runtime and Dockerfile features.
 
+All published comparisons use the default single-CPU machine. The [multi-CPU tests](DEVELOPMENT.md#multi-cpu-tests) exercise concurrency and device correctness separately. The single-CPU performance ratios do not predict how a multi-CPU workload will scale.
+
 ## Open goals and next experiments
 
 A measured reference for the 11 operations is [`9981065`](https://github.com/kazhiramatsu/blood-linux/commit/9981065) on main. All six [Actions jobs](https://github.com/kazhiramatsu/blood-linux/actions/runs/52894123078) passed, including the seven upstream CLI cases and example build. The [published results](https://github.com/kazhiramatsu/blood-linux/tree/84a601d) include both sets of raw measurements. Read the linked reports for the latest revision and keep separate records for each host.
@@ -76,6 +78,8 @@ gh run view RUN_ID --log | grep 'container:'
 | Suite | What to inspect |
 |---|---|
 | `all` | Direct, Docker CLI and fresh PostgreSQL comparisons. Use this for the overall effect. |
+| `smp` | Run [multi-CPU correctness checks](DEVELOPMENT.md#multi-cpu-tests) on one revision. The baseline is unused. |
+| `smp-pairs` | Choose two revisions with `build --cpus 2` and `exec --cpus N`. Alternate seven pairs after a warmup on two and four CPUs. Compare a fresh BusyBox reply and two concurrent shell computations with checked results. |
 | `direct` | 13 imports with first starts, 21 repeated starts, five exec batches and nine builds. |
 | `cli` | 51 execs, 21 starts and nine builds using the same Docker CLI against two blood-linux daemons. |
 | `daemon` | 13 first requests on independent fresh daemons. Server setup is outside the timer. |

@@ -17,7 +17,7 @@ For a quick local check, build the guest translator with `blood-linux translator
 | `blood-linux check --notes DIR` | Types, lint, harness tests, the network and the guest CPU. An arm64 host writes the reference results to `DIR`. An x86-64 host reads them. |
 | `blood-linux network` | The network stack with a simulated guest, including packet loss, malformed frames and socket behavior. |
 | `blood-linux shared` | Two WebAssembly instances sharing memory. Requires `wat2wasm` from WABT. |
-| `blood-linux smp` | The [two-CPU console](#two-cpu-console) on Linux. |
+| `blood-linux smp [--docker]` | [Multi-CPU tests](#multi-cpu-tests) for the console, processes, devices and containers. |
 | `blood-linux boots` | Repeated boots, console input, disks, networking, snapshots, processes, images and Dockerfiles. |
 | `blood-linux docker-tests` | [Ten upstream Docker CLI tests](CONTAINER-PERFORMANCE.md#inputs-and-correctness) on Linux, the example Dockerfile and a command in a running container. |
 | `blood-linux postgres` | A [PostgreSQL 16 smoke test](CONTAINERS.md#postgresql-smoke-test) with the host's `psql` and `pg_isready`. |
@@ -48,17 +48,22 @@ On arm64, `blood-linux check` can compare directly with the host processor. For 
 
 ## Shared memory
 
-Programs in the default single-CPU guest can share memory through `/dev/shm`. Two other checks exercise the implementation at different levels.
+Processes can share memory through `/dev/shm` with any CPU count. Two other checks exercise the implementation at different levels.
 
 The [WebAssembly test](cpu/shared/threadmem.wat) uses separate globals and one shared memory. It checks atomic updates, waiting, notification and a polling loop on two workers. On first use, `blood-linux shared` builds its own pinned wasm2blood.
 
-### Two-CPU console
+<a id="two-cpu-console"></a>
 
-Select `smp` in the [Profile workflow](.github/workflows/profile.yml). The [harness](harness/blood/shared.blood) loads the shared module from the pinned SDK, builds a separate Linux console under `target/smp` and boots it three times with 256 MiB of shared memory.
+### Multi-CPU tests
 
-On every boot, two shell processes pin themselves to different guest CPUs, wait for each other, compute a sum, verify their CPU in `/proc/self/stat` and exchange results through files. Both must exit successfully before shutdown.
+[CI](.github/workflows/ci.yml) runs `blood-linux smp --docker` on Linux arm64 and x86-64. To rerun just this check, select `smp` and the Linux host in the [Profile workflow](.github/workflows/profile.yml). The [harness](harness/blood/shared.blood) uses Node.js to load the shared module from the pinned SDK and builds a [separate machine](MACHINE.md#multiple-cpus) in `target/smp`. The job retains only the test results.
 
-This experiment interprets guest programs. It has no disks, network, containers, saved code or snapshots. The regular speed comparisons exclude it.
+1. Boot a two-CPU console three times. Two shell processes pin themselves to different CPUs, wait for each other, compute a sum and verify their CPU in `/proc/self/stat`. Both must share their results through files and exit before shutdown.
+2. Pin four processes to four CPUs. Release them from a futex barrier and require exactly 4,096 atomic increments in one shared mapping. Let the machine go idle, send 65,539 bytes over AF_VSOCK and check the echo and the IP gateway.
+3. Exercise the maximum CPU count, then run images with two and three CPUs, including a Dockerfile RUN step. Check that each launch gets the requested CPUs, that command arguments survive parsing and that a nonzero exit code reaches the caller.
+4. With `--docker`, start an image on two CPUs through a private Docker endpoint. Check inspect, live exec and shutdown, verify the ext4 disk and read its data on three CPUs. This part needs the Docker CLI and e2fsprogs.
+
+The [regular performance comparisons](CONTAINER-PERFORMANCE.md) use one CPU. For multi-CPU changes, select `smp-pairs` in Profile and choose a baseline revision that supports `--cpus`. Both builds and all timings stay on one runner. The harness checks the guest CPU count and both workers' sums before reporting results.
 
 ## Reading the results
 

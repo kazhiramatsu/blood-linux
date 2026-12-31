@@ -321,7 +321,8 @@ int wasm2blood_net_again(const uint64_t known[2]) { atomic_store(&largest, (uint
 int wasm2blood_net(void) {
     static int on = -1;
     if (on >= 0) return on;
-    if (!wanted()) return on = 0;
+    on = wanted();
+    if (!on) return 0;
     sleeps(&network);
     sleeps(&kernel);
     sleeps(&end);
@@ -330,8 +331,47 @@ int wasm2blood_net(void) {
     packets = frames + 1;
     pthread_t thread;
     if (pthread_create(&thread, NULL, work, NULL)) fail("thread", strerror(errno));
-    return on = wanted();
+    return on;
 }
+
+#if defined(BLOOD_SHARED)
+// The network never retains a pointer into shared Wasm memory. A Blood
+// worker takes the pending bits and posts them under the RAM lock.
+int32_t wasm2blood_next_irq(void) {
+    struct pollfd p = {kernel.read, POLLIN, 0};
+    for (;;) {
+        atomic_store(&kernel.asleep, 1);
+        if (!atomic_load(&raised)) poll(&p, 1, -1);
+        awake(&kernel);
+        uint32_t bits = atomic_exchange(&raised, 0);
+        if (bits) return (int32_t)bits;
+    }
+}
+
+// CPU 0 also waits for interrupts from other CPUs, even without a network.
+// Remember a notification arriving between its guest check and pselect.
+static sleeper idle;
+static _Atomic int signalled;
+
+void wasm2blood_idle_init(void) { sleeps(&idle); }
+
+void wasm2blood_wake_idle(void) {
+    atomic_store(&signalled, 1);
+    wake(&idle);
+}
+
+void wasm2blood_idle_wait(uint64_t ns, int input) {
+    const struct timespec t = {(time_t)(ns / SECOND), (long)(ns % SECOND)};
+    fd_set in;
+    FD_ZERO(&in);
+    FD_SET(idle.read, &in);
+    if (input) FD_SET(0, &in);
+    atomic_store(&idle.asleep, 1);
+    if (!atomic_exchange(&signalled, 0))
+        pselect(idle.read + 1, &in, NULL, NULL, ns / SECOND < 1000000 ? &t : NULL, NULL);
+    awake(&idle);
+}
+#endif
 
 /// Puts the interrupts into `word`, where the kernel looks for them. This is for the kernel's thread, before the first program of the
 /// guest, whenever one stops, and when the kernel sleeps: it is made for one processor and takes them with a load and a store of 0.

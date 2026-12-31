@@ -6,7 +6,7 @@ namespace linux
 pub struct Error { message: str, status: u8 = 125 }
 
 /// Address of the Unix socket given to the machine as LINUX_VSOCK.
-pub struct Machine { socket: str }
+pub struct Machine { socket: str, connect_ms: u64 = 10000 }
 
 /// Arguments and environment go over separate fields. Nothing is interpreted by a shell.
 pub struct Command {
@@ -330,7 +330,7 @@ priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>, signal_fd: 
 /// Start a fresh process on a running machine. The service closes the pipes on disconnect.
 pub fn Machine.exec(m: Machine, cmd: Command) -> Output needs { std.os.Libc } fails { Error } {
     let opening = cmd.open()?
-    let fd = m.connect(10000)?
+    let fd = m.connect(m.connect_ms)?
     defer std.os.close_quiet(move fd)
     transfer(fd, cmd, move opening, -1, { => .None })?
 }
@@ -339,7 +339,7 @@ pub fn Machine.exec(m: Machine, cmd: Command) -> Output needs { std.os.Libc } fa
 /// to the session. The caller owns the pollable signal watcher.
 pub fn Machine.exec_signals(m: Machine, cmd: Command, signal_fd: i32, next_signal: () -> Option<str> fails E) -> Output needs { std.os.Libc } fails { Error, E } {
     let opening = cmd.open()?
-    let fd = m.connect(10000)?
+    let fd = m.connect(m.connect_ms)?
     defer std.os.close_quiet(move fd)
     transfer(fd, cmd, move opening, signal_fd, next_signal)?
 }

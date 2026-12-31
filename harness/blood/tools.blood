@@ -6,7 +6,7 @@ namespace harness
 /// The translator from WebAssembly to Blood.
 const WASM2BLOOD: str = "https://github.com/kazhiramatsu/wasm2blood.git"
 const WASM2BLOOD_COMMIT: str = "c92048405e90a06b94f808b0bf4b3ab2a0cbfd10"
-/// The standalone shared-memory check needs the newer converter API.
+/// Shared machines and the standalone memory test use the newer API.
 const SHARED_COMMIT: str = "2554f9871f58c58b2e711224e8d623fcd858cd64"
 /// The kernel, and the JavaScript host that it is compared with.
 const UNKERNEL: str = "https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261211-8c60aa6.tgz"
@@ -20,14 +20,18 @@ fn Tools.at(t: Tools, path: str) -> str { "${t.root}/$path" }
 /// Everything that is made from the kernel. It is under the kernel's licence, so it stays out of the repository.
 fn Tools.build(t: Tools, path: str) -> str { t.at("target/machine/$path") }
 
-fn Tools.machine(t: Tools) -> str { t.build("blood-linux") }
+fn Tools.guest_file(t: Tools, cpus: u64, path: str) -> str {
+    if cpus == 1 { t.build(path) } else { t.at("target/smp/$path") }
+}
+
+fn Tools.machine(t: Tools, cpus: u64 = 1) -> str { t.guest_file(cpus, "blood-linux") }
 
 /// The two libraries that the machine is linked from: "kernel" and "guest".
 fn Tools.library(t: Tools, name: str) -> str { t.build("lib$name.a") }
 
 fn Tools.cpu_test(t: Tools) -> str { t.build("cputest") }
 
-fn Tools.initramfs(t: Tools) -> str { t.build("initrd") }
+fn Tools.initramfs(t: Tools, cpus: u64 = 1) -> str { t.guest_file(cpus, "initrd") }
 
 fn Tools.unkernel(t: Tools, path: str) -> str { t.at(".tools/unkernel/package/$path") }
 
@@ -55,7 +59,7 @@ fn Tools.require(t: Tools) needs { std.sys.Fs } fails { Failure } {
 
 fn Tools.setup(t: Tools) needs { Machine } fails { Failure } {
     say(output(t.blood(["--version"]))?.trim())
-    if !exists(t.unkernel("")) {
+    if !exists(t.unkernel("dist/node.mjs")) || !exists(t.unkernel("dist/unkernel.wasm")) {
         let archive = t.download(UNKERNEL, UNKERNEL_SHA)?
         make_dir(t.at(".tools/unkernel"))?
         run(program("tar", ["xzf", archive.clone(), "-C", t.at(".tools/unkernel")]))?
@@ -68,7 +72,7 @@ fn Tools.setup(t: Tools) needs { Machine } fails { Failure } {
 fn Tools.converter(t: Tools, commit: str) -> str needs { Machine } fails { Failure } {
     let built = t.wasm2blood(commit)?
     if !exists(built) {
-        say("building wasm2blood ${commit[0..7]}")
+        warn("building wasm2blood ${commit[0..7]}")
         let source = t.at(".tools/wasm2blood-$commit")
         make_dir(source)?
         run(program("git", ["init", "-q"]).in_dir(source))?

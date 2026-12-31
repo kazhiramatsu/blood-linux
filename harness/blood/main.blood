@@ -20,6 +20,25 @@ priv fn verdict(failed: Vec<str>) -> u8 needs { std.sys.Stdio } {
     if failed.is_empty() { 0 } else { 1 }
 }
 
+/// A run or build with only --cpus selects a bare machine. Stop at the
+/// first other option or operand so the guest owns all later arguments.
+priv fn bare_cpus(words: Vec<str>) -> Option<u64> fails { Failure } {
+    if words.len() == 1 { return .Some(1) }
+    if words.len() < 2 || words.len() > 3 { return .None }
+    let i = 2u64
+    let count = cpu_flag(words[1], words, mut i)?
+    if i == words.len() { count } else { .None }
+}
+
+priv fn check_smp_cmdline(line: str) fails { Failure } {
+    for flag in line.replace("\t", " ").replace("\n", " ").split(" ") {
+        if flag == "--" { break }
+        if flag == "nosmp" || flag.starts_with("maxcpus=") || flag.starts_with("nr_cpus=") || flag.starts_with("kw.smp=") {
+            fail bad("LINUX_CMDLINE must leave CPU selection to --cpus")
+        }
+    }
+}
+
 priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Signals } fails { Failure } {
     if help_topic(words) is .Some(topic) { return print_help(topic) }
     let t = Tools { root: std.sys.Env.var("HARNESS_ROOT") ?? ".", width: std.num.min(std.os.cpu_count(), 8) }
@@ -35,15 +54,18 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         }
         "setup" => t.setup()?
         "build" => {
-            if words.len() > 1 { return t.docker(words)? }
+            let .Some(cpus) = bare_cpus(words)? else { return t.docker(words)? }
             t.require()?
-            t.build_machine()?
-            say("ready: ${t.machine()}")
+            if cpus == 1 { t.build_machine()? } else { t.build_shared()? }
+            say("ready: ${t.machine(cpus)}")
         }
         "translate" => t.translate()?
         "translator" => t.build_translator()?
         "shared" => t.shared()?
-        "smp" => t.smp()?
+        "smp" => {
+            if words.len() > 2 || words.len() == 2 && words[1] != "--docker" { fail bad("expected smp [--docker]") }
+            t.smp(words.len() == 2)?
+        }
         "network" => return verdict(t.network()?)
         "boots" => {
             t.require()?
@@ -82,10 +104,21 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         }
         "pull" | "images" | "load" | "save" | "inspect" | "tag" | "rmi" | "volume" => return t.docker(words)?
         "run" => {
-            if words.len() > 1 { return t.docker(words)? }
+            let .Some(cpus) = bare_cpus(words)? else { return t.docker(words)? }
             t.require()?
-            t.build_machine()?
-            return if hand_over(t.new_machine())? { 0 } else { 1 }
+            if cpus == 1 {
+                t.build_machine()?
+                return if hand_over(t.new_machine())? { 0 } else { 1 }
+            }
+            let line = std.sys.Env.var("LINUX_CMDLINE") ?? DEFAULT_CMDLINE
+            check_smp_cmdline(line)?
+            let memory = std.sys.Env.var("LINUX_MEMORY_MIB") ?? ""
+            if !memory.is_empty() { check_cpu_memory(cpus, whole(memory)?)? }
+            for name in ["LINUX_SNAPSHOT", "LINUX_SAVE", "LINUX_CODE", "LINUX_BOOT_CODE", "LINUX_LEARN"] {
+                if std.sys.Env.var(name).is_some() { fail bad("$name requires a single CPU") }
+            }
+            t.ready(cpus)?
+            return if hand_over(t.guest_program(cpus, t.initramfs(cpus), line))? { 0 } else { 1 }
         }
         "check" => return verdict(t.check(notes)?)
         "measure" => {
@@ -131,4 +164,24 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         }
     }
     0
+}
+
+test "only a bare run or build reserves the CPU flag for the machine" {
+    assert bare_cpus(["run"])? == .Some(1)
+    assert bare_cpus(["build", "--cpus", "4"])? == .Some(4)
+    assert bare_cpus(["run", "--cpus=2"])? == .Some(2)
+    assert bare_cpus(["build", "--cpus=4", "."])?.is_none()
+    assert bare_cpus(["run", "image", "--cpus=4"])?.is_none()
+    assert bare_cpus(["run", "--cpus", "2", "image"])?.is_none()
+    let missing = try { let _ = bare_cpus(["run", "--cpus"])?; false } catch { _ => true }
+    assert missing
+}
+
+test "shared boot cannot accept a second CPU topology from the kernel command line" {
+    check_smp_cmdline(DEFAULT_CMDLINE)?
+    check_smp_cmdline("console=hvc0 -- maxcpus=4")?
+    for option in ["nosmp", "maxcpus=1", "nr_cpus=2", "kw.smp=1000"] {
+        let refused = try { check_smp_cmdline("$DEFAULT_CMDLINE\t$option")?; false } catch { _ => true }
+        assert refused
+    }
 }

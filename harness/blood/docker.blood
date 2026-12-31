@@ -54,6 +54,7 @@ fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.
     while i < words.len() && words[i].starts_with("-") {
         let word = next_word(words, mut i)?
         if word == "--" { break }
+        if cpu_flag(word, words, mut i)? is .Some(n) { resources.cpus = n; continue }
         if word.starts_with("--pull=") { policy = word[7..word.len()].clone(); continue }
         if word.starts_with("--platform=") { check_platform(word[11..word.len()])?; continue }
         if word.starts_with("--volume=") { resources.volume(word[9..word.len()])?; continue }
@@ -75,6 +76,7 @@ fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.
         }
     }
     if i >= words.len() { fail Failure { message: "run needs an image name" } }
+    check_cpu_memory(resources.cpus, resources.memory_mib)?
     let reference = next_word(words, mut i)?
     for j in i..words.len() { options.args.push(words[j].clone()) }
     let source = t.store().source(reference, policy)?

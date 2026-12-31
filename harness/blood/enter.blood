@@ -48,7 +48,7 @@ fn enter_elf(object: [u8]) -> Vec<u8> fails { Failure } {
 fn Tools.enter_program(t: Tools, dir: str, pin: bool = false) -> Vec<u8> needs { Machine } fails { Failure } {
     let path = "$dir/enter.o"
     let cc = program("clang", ["--target=aarch64-linux-gnu", "-Oz", "-ffreestanding", "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-c", t.at("harness/programs/enter.c"), "-o", path.clone()])
-    run(if pin { cc.with(["-DBLOOD_PIN_CPU"]) } else { cc })?
+    run(if pin { cc.with(["-DBLOOD_PIN_CPU", "-mno-outline-atomics"]) } else { cc })?
     enter_elf(read_bytes(path)?)?
 }
 

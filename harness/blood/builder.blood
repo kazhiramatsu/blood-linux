@@ -3,7 +3,7 @@ namespace harness
 struct BuildOptions {
     tags: Vec<str> = [], args: Vec<str> = []
     target: str = "", file: str = ""
-    quiet: bool = false, pull: str = "missing"
+    quiet: bool = false, pull: str = "missing", cpus: u64 = 1
     // Only the benchmark can substitute go-linux for the RUN guest.
     comparison: Option<Program> = .None
 }
@@ -55,7 +55,7 @@ priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, m
     let dir = if image.spec.workdir.is_empty() { "/" } else { image.spec.workdir.clone() }
     let quiet = options.quiet
     let cmd = linux.Command { args: command, user: image.spec.user.clone(), dir, env: env.clone(), stream: !quiet, max_output: if quiet { 16777216 } else { 0 } }
-    t.ready()?
+    t.ready(options.cpus)?
     let tmp = temporary()?
     defer discard(tmp)
     let base = std.mem.replace(mut cache, linux.BuildTree {})
@@ -66,7 +66,7 @@ priv fn Tools.run_layer(t: Tools, step: linux.Instruction, image: linux.Image, m
         let snapshot = bounded(path, 536870912)?
         return working.finish(mut cache, move snapshot) catch { e => fail runtime_error(e) }
     }
-    let c = t.image_tree(tmp, working.root(), Resources {})?
+    let c = t.image_tree(tmp, working.root(), Resources { cpus: options.cpus })?
     defer c.close()
     trace.push(" ---> Running in ${linux.hash_text(tmp)[7..19]}")
     let done = c.exec(cmd)?
@@ -163,6 +163,7 @@ fn Tools.build_dockerfile(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.
     let (path, i) = ("", 1u64)
     while i < words.len() {
         let arg = next_word(words, mut i)?
+        if cpu_flag(arg, words, mut i)? is .Some(n) { options.cpus = n; continue }
         match arg {
             "-t" | "--tag" => options.tags.push(ref_of(next_word(words, mut i)?)?.name())
             "-f" | "--file" => options.file = next_word(words, mut i)?
