@@ -23,6 +23,41 @@ priv fn smp_quota(cli: Program, image: str, n: u64) needs { Machine } fails { Fa
     if whole(nano)? != n * 1000000000 { fail bad("the Docker endpoint changed the CPU setting") }
 }
 
+/// A quick reply can hide a slow exit. Keep both intervals and
+/// preserve the launch order when counting faster or tied trials.
+priv struct ContainerIntervals {
+    reply: PairedTimes, exit: PairedTimes, exit_ratio: f64, worst: f64
+}
+
+priv fn smp_intervals(blood: ImageTimes, peer: ImageTimes) -> ContainerIntervals fails { Failure } {
+    if blood.ms.len() != blood.end.len() || peer.ms.len() != peer.end.len() {
+        fail bad("missing multi-CPU exit timing")
+    }
+    let reply = paired_times(peer.ms, blood.ms, "multi-CPU reply")?
+    let exit = paired_times(peer.end, blood.end, "multi-CPU exit")?
+    for i in 0..blood.ms.len() {
+        if blood.end[i] < blood.ms[i] || peer.end[i] < peer.ms[i] { fail bad("exit before multi-CPU reply") }
+    }
+    let exit_ratio = median(blood.end) / median(peer.end)
+    let worst = std.num.max(median(blood.ms) / median(peer.ms), exit_ratio)
+    ContainerIntervals { reply, exit, exit_ratio, worst }
+}
+
+test "a multi-CPU launch can win on reply and lose or tie through exit" {
+    let peer = ImageTimes { ms: [2.0, 4.0, 6.0], end: [3.0, 5.0, 7.0] }
+    let fast = ImageTimes { ms: [1.0, 2.0, 3.0], end: [2.0, 10.0, 11.0] }
+    let observed = smp_intervals(fast, peer)?
+    assert observed.reply.faster == 3 && observed.exit.faster == 1 && observed.exit.slower == 2
+    assert observed.worst == 2.0 && observed.exit_ratio == 2.0
+    assert smp_intervals(peer, fast)?.worst == 2.0
+    let tied = smp_intervals(peer, peer)?
+    assert tied.exit.tied == 3 && tied.worst == 1.0
+    for sample in [ImageTimes { ms: [1.0] }, ImageTimes { ms: [2.0], end: [1.0] }] {
+        let invalid = try { let _ = smp_intervals(sample, sample)?; false } catch { _ => true }
+        assert invalid
+    }
+}
+
 priv fn compare_smp(a: Program, b: Program, n: u64, docker: bool) -> f64 needs { Machine } fails { Failure } {
     let r = Results.new()
     let worst = 0.0
@@ -46,8 +81,14 @@ priv fn compare_smp(a: Program, b: Program, n: u64, docker: bool) -> f64 needs {
             if !docker { say("container: direct $n CPUs $task counters unavailable") }
             for j in 0..2 { samples[j].instructions = [] }
         }
-        image_pair(samples[0], samples[1], "$peer.$n.$task", "$api $n CPUs $task", peer, mut r)
-        worst = std.num.max(worst, median(samples[0].ms) / median(samples[1].ms))
+        let label = "$api $n CPUs $task"
+        let times = smp_intervals(samples[0], samples[1])?
+        image_pair(samples[0], samples[1], "$peer.$n.$task", label, peer, mut r)
+        say("container: $label exit ratio blood-linux/$peer ${fixed(times.exit_ratio, 4)}")
+        for (interval, pairs) in [("reply", times.reply), ("exit", times.exit)] {
+            say("container: $label $interval paired median ${fixed(pairs.middle, 4)}, faster ${pairs.faster}, tied ${pairs.tied}, slower ${pairs.slower}")
+        }
+        worst = std.num.max(worst, times.worst)
     }
     worst
 }
