@@ -8,6 +8,33 @@ fn sample_image() -> Image fails { Error } {
     image
 }
 
+test "a prefetch reservation shares the cumulative layer limit" {
+    let data = sample_layer()?
+    let gzip = std.compress.gzip.compress(data)
+    assert expansion_hint(gzip) == data.len() && expansion_hint(data) == data.len()
+    assert expand_bounded(gzip, data.len())? == data
+    assert expansion_hint([0x28u8, 0xb5, 0x2f, 0xfd]) == 0
+    for invalid in [data.len() - 1, MAX_TAR + 1] {
+        let refused = try { let _ = expand_bounded(gzip, invalid)?; false } catch { _ => true }
+        assert refused
+    }
+    let tree = Tree.empty()
+    let remaining = MAX_TAR - data.len()
+    tree.apply_layer(gzip, digest(data), remaining)?
+    for reserved in [remaining + 1, remaining, remaining - data.len() + 1] {
+        let refused = try { let _ = tree.expand_layer(gzip, reserved)?; false } catch { _ => true }
+        assert refused
+    }
+    assert tree.expand_layer(gzip, remaining - data.len())? == data
+    let at = gzip.len() - 4
+    std.bytes.store_u32_le_slice(mut gzip, at, 0xffffffff)
+    assert expansion_hint(gzip) == 0
+    std.bytes.store_u32_le_slice(mut gzip, at, 1)
+    assert expansion_hint(gzip) == 1
+    let refused = try { let _ = expand_bounded(gzip, expansion_hint(gzip))?; false } catch { _ => true }
+    assert refused
+}
+
 test "generated raw layers keep their diff IDs after compression" {
     let image = sample_image()?
     let changes = Tar {}
@@ -278,4 +305,47 @@ test "the final generated tar is validated and bound to its actual bytes" {
         let rejected = try { cache.clone().finish_layer(mut changed, sample_layer()?)?; false } catch { _ => true }
         assert rejected && changed.layers.len() == before.layers.len()
     }
+}
+
+test "a RUN returns only the original base layers and original directory index" {
+    let image = sample_image()?
+    let base = image.files()?
+    let cache = BuildTree {}
+    let run = BuildTree {}.run(image, "/a/b")?
+    assert run.root().has("a/b") && run.root().has("dev") && run.root().text("etc/old") == "old"
+    let first = sample_layer()?
+    let _ = run.finish(mut cache, move first)?
+    let saved = cache.files(image)?
+    assert !saved.has("a") && !saved.has("a/b") && saved.image_archive() == base.image_archive()
+
+    let next = image.clone()
+    let tar = Tar {}
+    tar.file("etc/.wh.old", [], 0)?
+    tar.file("etc/new", std.bytes.of_str("updated"), 420)?
+    next.add_layer(tar.finish())?
+    let over = std.mem.replace(mut cache, BuildTree {}).run(next, "/other")?
+    assert !over.root().has("etc/old") && over.root().text("etc/new") == "updated"
+    let snapshot = sample_layer()?
+    let expected = over.root().changes(snapshot.clone())?
+    let changed = over.finish(mut cache, move snapshot)?
+    assert changed == expected
+    assert cache.files(image)?.image_archive() == base.image_archive()
+    assert cache.files(next)?.text("etc/new") == "updated"
+    let bad = image.clone()
+    bad.layers[0].bytes[0] ^= 1
+    let refused = try { let _ = cache.run(bad, "/")?; false } catch { _ => true }
+    assert refused
+}
+
+test "a RUN on scratch or with an invalid working directory cannot replace a verified base" {
+    let image = sample_image()?
+    let cache = BuildTree {}
+    let _ = cache.files(image)?
+    let scratch = Image.new(Config {}, [], [])
+    let run = std.mem.replace(mut cache, BuildTree {}).run(scratch, "/work")?
+    assert run.root().has("work") && !run.root().has("etc/old")
+    let _ = run.finish(mut cache, sample_layer()?)?
+    assert cache.files(image)?.text("etc/old") == "old"
+    let refused = try { let _ = cache.run(image, "/etc/old")?; false } catch { _ => true }
+    assert refused
 }

@@ -422,6 +422,24 @@ priv fn decode_plain(mut cache: [u64], slot: u64, w: u32) -> u64 {
         imm = signed(w, 5, 19).to_u64() * 4 + (w.to_u64() >> 29 & 3)
         op = 18
     }
+    // Separate frequent register operations before the hot dispatch.
+    if op == 6 && w & 0x60c00000 == 0 {
+        op = if wide { 19 } else { 20 }
+    }
+    if op == 7 && w & 0x200000 == 0 {
+        let logic = w >> 29 & 3
+        let kind = w >> 22 & 3
+        if logic == 2 && !wide {
+            if kind == 3 { op = 21 }
+            else if kind == 1 { op = 22 }
+            else if kind == 0 { op = 23 }
+        } else if imm == 0 && logic < 3 {
+            op = if wide { 24 + logic } else { 27 + logic }
+        }
+    }
+    if op == 11 && w & 15 < 2 {
+        op = 30 + (w & 1)
+    }
     let full = (w.to_u64() << 32) | (op | d << 8 | a << 16 | b << 24).to_u64()
     cache[slot] = full
     cache[slot + 1] = imm
@@ -444,16 +462,16 @@ priv fn plain_loop(mut m: [u8], mut cache: [u64], cpu: u64, regs: u64) -> u32 ne
     let pages: [u64; 256] = [0; 256]
     read_plain(m, mut r, regs)
     let counted = left
+    let pc = r[32]
     let page = ~0u64
     let code = 0u64
     while left > 0 {
-        let pc = r[32]
-        if pc >> 55 & 1 == 0 { pc = pc & 0xffffffffffffff }
-        if pc & 3 != 0 { break }
-        if page != pc >> 12 {
+        if pc & ~4092u64 != page {
+            if pc >> 55 & 1 == 0 { pc = pc & 0xffffffffffffff }
+            if pc & 3 != 0 { break }
             let pte = walk(m, cpu, pc)
             if pte & 0x58 != 0x58 { break }
-            page = pc >> 12
+            page = pc & ~4095u64
             code = word(m, cpu) + ((pte >> 10 & 0xfffffffffff) << 12) - (pc & ~4095u64)
         }
         let w = std.bytes.load_u32_le(m, code + pc)
@@ -510,12 +528,30 @@ priv fn plain_loop(mut m: [u8], mut cache: [u64], cpu: u64, regs: u64) -> u32 ne
             16 => { r[d] = word(m, regs + 280) }
             17 => {}
             18 => { r[d] = if wide { (pc & ~4095u64) + (imm << 12) } else { pc + imm } }
+            19 => { r[d] = r[a] + (r[b] << imm) }
+            20 => { r[d] = (r[a] + (r[b] << imm)) & 0xffffffff }
+            21 => {
+                let val = r[b].to_u32()
+                let n = imm.to_u32()
+                r[d] = (r[a].to_u32() ^ ((val >> n) | (val << ((0u32 - n) & 31)))).to_u64()
+            }
+            22 => { r[d] = (r[a].to_u32() ^ (r[b].to_u32() >> imm.to_u32())).to_u64() }
+            23 => { r[d] = (r[a] ^ (r[b] << imm)) & 0xffffffff }
+            24 => { r[d] = r[a] & r[b] }
+            25 => { r[d] = r[a] | r[b] }
+            26 => { r[d] = r[a] ^ r[b] }
+            27 => { r[d] = (r[a] & r[b]) & 0xffffffff }
+            28 => { r[d] = (r[a] | r[b]) & 0xffffffff }
+            29 => { r[d] = (r[a] ^ r[b]) & 0xffffffff }
+            30 => { if r[33] & 0x40000000 != 0 { next = pc + imm } }
+            31 => { if r[33] & 0x40000000 == 0 { next = pc + imm } }
             _ => { supported = integer_op(mut r, w, pc) }
         }
         if !supported {
             // Keep the entire exclusive sequence in the kernel, including
             // its reservation. Never split an access that may fault.
             if w & 0x3f000000 == 0x08000000 { break }
+            r[32] = pc
             save_plain(mut m, r, regs)
             std.bytes.store_u64_le_slice(mut m, cpu + 24, 1)
             std.bytes.store_u64_le_slice(mut m, cpu + 32, word(m, cpu + 32) + counted - left)
@@ -526,11 +562,13 @@ priv fn plain_loop(mut m: [u8], mut cache: [u64], cpu: u64, regs: u64) -> u32 ne
             if reason != BUDGET_EVENT || left == 0 || unused != 0 { return reason }
             counted = left
             read_plain(m, mut r, regs)
+            pc = r[32]
             continue
         }
-        r[32] = next
+        pc = next
         left -= 1
     }
+    r[32] = pc
     save_plain(mut m, r, regs)
     if left == 0 { return event(mut m, cpu, BUDGET_EVENT, 0, 0, 0, counted) }
     std.bytes.store_u64_le_slice(mut m, cpu + 24, left)

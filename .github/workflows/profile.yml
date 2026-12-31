@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: eddd679bc38f3e81bbf9091b1ba514e21626103a
+          BASELINE: c84e84e988e206ff07c4e7c0c95207d6171d685e
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -115,7 +115,7 @@ jobs:
           test -s "$lib"
           nm -S --size-sort "$lib" 2>/dev/null | grep -E 'plain|integer_op|address_in|logical_number|read_integer|write_integer|arith|shifted_integer|operand|holds|\$\$word\$' | cut -c1-120 | head -32 || true
           objdump -dr --no-show-raw-insn "$lib" > "$RUNNER_TEMP/interpreter.asm"
-          awk '/^[0-9a-f]+ <.*>:/ { active=($0 ~ /plain_loop|wasm2blood_cpu_plain|\$\$plain\$\$/) }
+          awk '/^[0-9a-f]+ <.*>:/ { active=($0 ~ /guest_guest[.]plain[$]/) }
             active && $1 ~ /^[0-9a-f]+:$/ {
               if ($2 ~ /^R_AARCH64_.*(CALL|JUMP)/) calls[$3]++
               else if ($2 !~ /R_AARCH64/) { words[$2]++; count++ }
