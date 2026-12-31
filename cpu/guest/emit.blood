@@ -1,11 +1,11 @@
 namespace guest
 
 // Reserve the host's x30 for call and return prediction. The guest's
-// link register lives in x17. The other resident registers keep their numbers.
-const LINK: u32 = 17
+// link register lives in x27. The other resident registers keep their numbers.
+const LINK: u32 = 27
 const T0: u32 = 16
-const T1: u32 = 30
-const T2: u32 = 27
+const T1: u32 = 17
+const T2: u32 = 30
 /// While a run of accesses lasts: the address of the host for the base register as it was at the start of the run.
 const RUN: u32 = 14
 /// Points at the state.
@@ -15,7 +15,7 @@ const LEFT: u32 = 26
 /// Holds the guest's stack pointer.
 const HOST_SP: u32 = 15
 // x18 is reserved by the platform. Keep x25 in the host register across calls.
-priv const AWAY: u32 = (1 << RUN) | (1 << HOST_SP) | (1 << T0) | (1 << LINK) | (1 << 18) | (1 << LEFT) | (1 << T2) | (1 << ST)
+priv const AWAY: u32 = (1 << RUN) | (1 << HOST_SP) | (1 << T0) | (1 << T1) | (1 << 18) | (1 << LEFT) | (1 << LINK) | (1 << ST)
 
 // The state: an array of 64-bit words, here as byte offsets. The registers x0 to x30 and sp come first.
 const PC: u32 = 256

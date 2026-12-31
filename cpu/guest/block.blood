@@ -894,7 +894,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
         b.done += 1
         // Put the guest continuation immediately after a host call so
         // the return predictor can start fetching it before the tag check.
-        if top >= 0x80 && next & 4095 != 0 && start_of(p, b, next) == 0 {
+        if top >= 0x80 {
             if to >> 12 != b.pc >> 12 {
                 constant(mut c, mut p, mut b, T0, to)
                 go_known(mut c, mut p, mut b, to, 0xd63f0000)
@@ -902,8 +902,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
                 put(mut c, mut b.o, 0x94000000)
                 taken(mut c, mut p, mut b, to)
             }
-            b.pc = next
-            return FOLLOW
+            return go(mut c, mut p, mut b, next)
         }
         return go(mut c, mut p, mut b, to)
     }
@@ -939,10 +938,9 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
         }
         if calls { constant(mut c, mut p, mut b, LINK, next) }
         b.done += 1
-        if calls && next & 4095 != 0 && start_of(p, b, next) == 0 {
+        if calls {
             go_anywhere(mut c, mut p, mut b, from, 0xd63f0000)
-            b.pc = next
-            return FOLLOW
+            return go(mut c, mut p, mut b, next)
         }
         let transfer: u32 = if bits(w, 21, 2) == 2 { 0xd65f0000 } else { 0xd61f0000 }
         go_anywhere(mut c, mut p, mut b, from, transfer)
