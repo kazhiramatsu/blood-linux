@@ -528,17 +528,8 @@ priv fn profile_snapshots(t: Tools, base: str) needs { Machine } fails { Failure
 /// Keep individual process peaks as well as the median. A changing
 /// reference can move a ratio even if the two machines use the same RAM.
 priv fn peak_summary(samples: [f64]) -> str fails { Failure } {
-    if samples.is_empty() { fail bad("missing peak RSS") }
-    let low = samples[0]
-    let high = low
-    let values: Vec<f64> = []
-    for v in samples {
-        if !(v > 0.0 && std.f64.is_finite(v)) { fail bad("invalid peak RSS") }
-        low = std.f64.min(low, v)
-        high = std.f64.max(high, v)
-        values.push(v)
-    }
-    "${fixed(median(values), 2)} MB (${fixed(low, 2)} to ${fixed(high, 2)})"
+    let (middle, low, high) = peak_stats(samples)?
+    "${fixed(middle, 2)} MB (${fixed(low, 2)} to ${fixed(high, 2)})"
 }
 
 test "peak RSS reports the median and both extremes in MB" {
@@ -591,20 +582,12 @@ priv fn profile_workloads(t: Tools, base: str, dir: str, interpret: bool, memory
                 let j = (i + k) % machines.len()
                 let u = measure(machines[j], script)?
                 let best = u.ms
-                let rounds = 0u64
-                let mark: Option<f64> = .None
-                for line in u.lines {
-                    if line.text == "@BEGIN" { mark = .Some(line.at) }
-                    else if checksum(line.text) is .Some(sum) {
-                        let .Some(start) = mark else { fail bad("extra end marker for $name") }
-                        if expected.is_empty() { expected = sum.clone() }
-                        if expected != sum { fail bad("different checksums for $name") }
-                        best = std.f64.min(best, line.at - start)
-                        rounds += 1
-                        mark = .None
-                    }
+                for (time, sum) in u.work_rounds(name, required)? {
+                    if expected.is_empty() { expected = sum.clone() }
+                    if expected != sum { fail bad("different checksums for $name") }
+                    best = std.f64.min(best, time)
                 }
-                if rounds != required || mark.is_some() || best <= 0.0 { fail bad("incomplete timed output for $name") }
+                if best <= 0.0 { fail bad("incomplete timed output for $name") }
                 peaks[j].push(u.peak_mb)
                 if j == 2 { continue }
                 samples[j].ms.push(best)

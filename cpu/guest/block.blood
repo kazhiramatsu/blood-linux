@@ -46,14 +46,14 @@ const CONSTANT: u32 = 19
 const FILL_DIRECT: u32 = 20
 const DIRECT_TARGETS: u32 = PLACES_AT + PAGES_MAX
 const DIRECT_BRANCHES: u32 = 229376
-const DIRECT_COUNT: u32 = 4096
+const DIRECT_COUNT: u32 = 2048
 
 /// A slot belongs to one destination until the code cache is discarded.
 /// Remember this association in the saved tables, never the host pointer.
 fn direct_slot(mut p: [u32], pc: u64) -> u32 {
     if pc == 0 { return 0 }
-    let hash = (pc >> 2 ^ pc >> 14 ^ pc >> 26).to_u32()
-    for i in 0u32..4u32 {
+    let hash = (pc >> 2).to_u32()
+    for i in 0u32..1u32 {
         let n = ((hash & (DIRECT_COUNT - 1)) + i) & (DIRECT_COUNT - 1)
         let at = DIRECT_TARGETS + n * 2
         let key = p[at].to_u64() | p[at + 1].to_u64() << 32
