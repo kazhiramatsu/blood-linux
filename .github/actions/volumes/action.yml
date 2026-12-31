@@ -17,7 +17,7 @@ runs:
       shell: bash
       run: |
         args=()
-        if [[ "$RUNNER_OS" == Linux ]]; then args+=(--postgres); fi
+        if [[ "$RUNNER_OS" == Linux ]]; then args+=(--postgres --repeat 5); fi
         log="$RUNNER_TEMP/volumes.log"
         result=0
         ./harness.sh volume-tests "${args[@]}" > "$log" 2>&1 || result=$?

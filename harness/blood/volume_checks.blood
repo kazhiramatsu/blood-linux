@@ -108,7 +108,7 @@ priv fn Tools.socket_volume_tests(t: Tools, dir: str, store: Store, cli: Program
 }
 
 @derive(Copy, Eq)
-enum VolumeSuite { Direct, Docker, Postgres }
+enum VolumeSuite { Direct, Docker, Postgres { pairs: u64 } }
 
 fn Tools.volume_tests(t: Tools, suite: VolumeSuite) needs { Machine, std.os.Libc } fails { Failure } {
     t.ready()?
@@ -119,5 +119,5 @@ fn Tools.volume_tests(t: Tools, suite: VolumeSuite) needs { Machine, std.os.Libc
     let cli = t.other([])?.set("BLOOD_IMAGE_STORE", store.root)
     direct_volume_tests(cli)?
     if suite != .Direct { t.socket_volume_tests(dir, store, cli)? }
-    if suite == .Postgres { t.postgres_volumes(dir, store, cli)? }
+    if suite is .Postgres(pairs) { t.postgres_volumes(dir, store, cli, pairs)? }
 }

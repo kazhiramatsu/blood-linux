@@ -4,7 +4,7 @@ const VOLUME_USAGE: str = "usage: ./harness.sh volume COMMAND
   create [--size 256m] NAME    create a private ext4 disk with mke2fs
   ls [-q]                     list volumes in this store
   inspect NAME                show the name and capacity
-  clone SOURCE DESTINATION    copy an idle volume to a new name
+  clone [--verbose] SRC DEST  copy an idle volume to a new name
   rm NAME...                  delete idle volumes and their data"
 
 fn Volume.description(v: Volume) -> str {
@@ -58,9 +58,12 @@ fn Store.volume_command(s: Store, words: Vec<str>) needs { Machine, std.os.Libc 
             say("[${s.required_volume(words[2])?.description()}]")
         }
         "clone" => {
-            if words.len() != 4 { fail bad("expected volume clone SOURCE DESTINATION") }
-            s.clone_volume(words[2], words[3])?
-            say(words[3])
+            let verbose = words.len() == 5 && words[2] == "--verbose"
+            if words.len() != 4 && !verbose { fail bad("expected volume clone [--verbose] SOURCE DESTINATION") }
+            let at = if verbose { 3u64 } else { 2u64 }
+            let name = words[at + 1].clone()
+            let method = s.clone_volume(words[at], name)?
+            say(if verbose { "$name ($method)" } else { name.clone() })
         }
         "rm" => {
             if words.len() < 3 { fail bad("expected volume rm NAME...") }

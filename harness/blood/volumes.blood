@@ -212,7 +212,7 @@ priv fn copy_volume_bytes(src: std.os.Fd, mut dst: std.os.Fd, size: u64) needs {
     }
 }
 
-priv fn clone_volume_disk(src: std.os.Fd, path: str, size: u64) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn clone_volume_disk(src: std.os.Fd, path: str, size: u64) -> str needs { Machine, std.os.Libc } fails { Failure } {
     let flags = std.os.O_RDWR | std.os.o_nofollow()
     let cloned = std.os.clone_file_fd_to_path(src, path) catch { e => fail os_problem(e) }
     if !cloned { flags |= std.os.O_CREAT | std.os.O_EXCL }
@@ -228,17 +228,19 @@ priv fn clone_volume_disk(src: std.os.Fd, path: str, size: u64) needs { Machine,
     }
     if !cloned { copy_volume_bytes(src, mut dst, size)? }
     std.os.sync(dst) catch { e => fail os_problem(e) }
+    if cloned { "reflink" } else { "sparse copy" }
 }
 
-fn Store.clone_volume(s: Store, source: str, destination: str) needs { Machine, std.os.Libc } fails { Failure } {
+fn Store.clone_volume(s: Store, source: str, destination: str) -> str needs { Machine, std.os.Libc } fails { Failure } {
     let .Some(v) = s.find_volume(source)? else { fail bad("no such volume: $source") }
     if s.find_volume(destination)? is .Some(_) { fail bad("volume already exists: $destination") }
     let file = s.open_volume(v, .Idle)?
     defer std.os.close_quiet(move file)
     let dir = std.os.temp_dir(s.volumes(), "new-") catch { e => fail os_problem(e) }
     errdefer discard(dir)
-    clone_volume_disk(file, "$dir/disk", v.size)?
+    let method = clone_volume_disk(file, "$dir/disk", v.size)?
     s.publish_volume(dir, Volume { name: destination.clone(), size: v.size })?
+    method
 }
 
 test "streaming a sparse disk preserves the first and last bytes and holes" {
@@ -287,13 +289,13 @@ test "a volume stays locked across opens and a clone has an independent lifetime
             std.os.close_quiet(move second)
             let locked = try { let writer = store.open_volume(v, .Writer)?; std.os.close_quiet(move writer); false } catch { _ => true }
             assert locked
-            let busy = try { store.clone_volume("source", "clone")?; false } catch { _ => true }
+            let busy = try { let _ = store.clone_volume("source", "clone")?; false } catch { _ => true }
             assert busy && store.list_volumes()?.len() == 1
             let kept = try { store.remove_volume(v)?; false } catch { _ => true }
             assert kept
         }
-        store.clone_volume("source", "clone")?
-        let exists_already = try { store.clone_volume("source", "clone")?; false } catch { _ => true }
+        let _ = store.clone_volume("source", "clone")?
+        let exists_already = try { let _ = store.clone_volume("source", "clone")?; false } catch { _ => true }
         assert exists_already && store.list_volumes()?.len() == 2
         let copy = store.required_volume("clone")?
         let bytes = Vec.zeroed_u8(4)

@@ -53,7 +53,7 @@ priv fn original_database(cli: Program, db: Database, id: str) needs { Machine }
     say("volumes: PASS original PostgreSQL row through a daemonless run and fast shutdown")
 }
 
-fn Tools.postgres_volumes(t: Tools, dir: str, store: Store, cli: Program) needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.postgres_volumes(t: Tools, dir: str, store: Store, cli: Program, pairs: u64) needs { Machine, std.os.Libc } fails { Failure } {
     let image = database_image(store)?
     store.tag(image.config.info.id, "blood-pg:16")?
     let socket = "$dir/postgres.sock"
@@ -101,7 +101,63 @@ fn Tools.postgres_volumes(t: Tools, dir: str, store: Store, cli: Program) needs 
     b.finish_volume()?
 
     original_database(cli, seed, id)?
+    if pairs != 0 { volume_pairs(cli, seed, id, pairs)? }
     volume_check(cli.clone().with(["volume", "rm", "pg-left", "pg-right", "pg-base"]), "remove PostgreSQL volumes", "pg-left\npg-right\npg-base")?
     volume_check(cli.clone().with(["volume", "ls", "-q"]), "no failed clone or dangling volume")?
     say("volumes: PASS simultaneous PostgreSQL clones, isolated writes, original row and cleanup")
+}
+
+/// Alternate the order in each pair. The image and the Engine have both
+/// been used before the first pair. Keep the disk command and server
+/// launch separate, and add them per trial before taking the median.
+priv struct VolumeTimes {
+    disk: ImageTimes = ImageTimes {}
+    launch: PgTimes = PgTimes {}
+    total: Vec<f64> = []
+    method: str = ""
+}
+
+priv fn VolumeTimes.trial(mut v: VolumeTimes, cli: Program, seed: Database, id: str, clone: bool, index: u64) needs { Machine } fails { Failure } {
+    let name = if clone { "copy-$index" } else { "new-$index" }
+    let disk: Vec<str> = if clone { ["volume", "clone", "--verbose", "pg-base", name.clone()] } else { ["volume", "create", name.clone()] }
+    let use = measure(cli.clone().with(disk), "")?
+    let method = if clone {
+        if use.out.trim() == "$name (reflink)" { "reflink" }
+        else if use.out.trim() == "$name (sparse copy)" { "sparse copy" }
+        else { fail bad("missing clone method") }
+    } else {
+        if use.out.trim() != name { fail bad("unexpected volume create result") }
+        "create"
+    }
+    v.method = if v.method.is_empty() || v.method == method { method.clone() } else { "mixed" }
+    v.disk.record(use, use.ms)
+    let db = database(seed.cli, name, 26710 + 2 * (index % 100) + if clone { 1 } else { 0 })
+    db.password = seed.password.clone()
+    errdefer db.remove()
+    db.start("blood-pg:16", mut v.launch, name)?
+    v.total.push(use.ms + v.launch.sql[index])
+    if clone { db.check_row(id, "seed")? }
+    else if db.sql("SELECT system_identifier FROM pg_control_system();")? == id { fail bad("fresh volume reused the seed database") }
+    db.finish_volume()?
+    volume_check(cli.clone().with(["volume", "rm", name.clone()]), "remove trial volume", name)?
+}
+
+priv fn VolumeTimes.print(v: VolumeTimes) needs { std.sys.Stdio } {
+    let n = v.total.len()
+    let instructions = if v.disk.instructions.len() == n { "${fixed(median(v.disk.instructions), 3)} M instructions" } else { "counters unavailable" }
+    say("volumes: $n trials, median ${v.method} ${fixed(median(v.disk.ms), 2)} ms, $instructions")
+    say("volumes: ${v.method} launch medians in ms, mounted ${fixed(median(v.launch.mounted), 1)}, TCP ${fixed(median(v.launch.ready), 1)}, SQL ${fixed(median(v.launch.sql), 1)}, login ${fixed(median(v.launch.connect), 2)}")
+}
+
+priv fn volume_pairs(cli: Program, seed: Database, id: str, count: u64) needs { Machine } fails { Failure } {
+    let (fresh, copy) = (VolumeTimes {}, VolumeTimes {})
+    for i in 0..count {
+        if i % 2 == 0 { fresh.trial(cli, seed, id, false, i)? }
+        copy.trial(cli, seed, id, true, i)?
+        if i % 2 != 0 { fresh.trial(cli, seed, id, false, i)? }
+    }
+    fresh.print()
+    copy.print()
+    let (a, b) = (median(fresh.total), median(copy.total))
+    say("volumes: disk command plus first SQL, create ${fixed(a, 1)} ms, clone ${fixed(b, 1)} ms, clone/create ${fixed(b/a, 3)}")
 }

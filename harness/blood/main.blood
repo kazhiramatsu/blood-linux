@@ -13,7 +13,7 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   docker COMMAND                   load, save, inspect and run Linux images (docker help for options)
   volume COMMAND                   create, list, inspect, clone or remove a named volume
   dockerd [-H unix:///PATH]        serve the local subset of the Docker Engine API
-  volume-tests [--docker|--postgres]  test volume persistence, clones and optional Docker CLI workloads
+  volume-tests [--docker|--postgres [--repeat N]]  verify persistence and independent clones
   docker-tests                     run selected official Docker CLI tests in a private store
   docker-times                     compare both Engine sockets on an arm64 GitHub runner
   postgres [--repeat N]            verify PostgreSQL 16 Alpine with psql, add --with-go-linux to compare
@@ -86,8 +86,13 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         "volume-tests" => {
             if words.len() == 1 { t.volume_tests(.Direct)? }
             else if words.len() == 2 && words[1] == "--docker" { t.volume_tests(.Docker)? }
-            else if words.len() == 2 && words[1] == "--postgres" { t.volume_tests(.Postgres)? }
-            else { fail bad("expected volume-tests [--docker|--postgres]") }
+            else if words.len() == 2 && words[1] == "--postgres" { t.volume_tests(.Postgres(0))? }
+            else if words.len() == 4 && words[1] == "--postgres" && words[2] == "--repeat" {
+                let pairs = whole(words[3])?
+                if pairs == 0 { fail bad("expected a positive number of pairs") }
+                t.volume_tests(.Postgres(pairs))?
+            }
+            else { fail bad("expected volume-tests [--docker|--postgres [--repeat N]]") }
         }
         "docker-tests" => { let r = Results.new(); return if t.official(mut r)? == 0 { 0 } else { 1 } }
         "docker-times" => { let r = Results.new(); t.docker_times(mut r)? }
