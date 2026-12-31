@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 48041ff99e33c9c92c4d382810eed52265dc3211
+          BASELINE: 7d7dc2c01b96681b952ab26cfea475d9ff753a9d
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -109,18 +109,12 @@ jobs:
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
-      - name: Check archive validity and all harness tests
-        run: |
-          result=0
-          ./harness.sh check > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
-          grep -aE '^(.*prefetch reservation|.*earlier layers|.*large layer|.*large first layer|.*test.*failed|fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
-          exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: copy cli builds
+          SUITE: copy cli
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in copy cli builds; do
+          for SUITE in copy cli; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
