@@ -6,6 +6,16 @@ namespace harness
 /// lifetime lock. After a crash its private records no longer count.
 fn Store.engine_index(s: Store, state: str) -> str { "${s.volumes()}/engine-${linux.hash_text(state)}" }
 
+/// Normal shutdown retires the index entry. Deletion also reaps entries
+/// left by an interrupted Engine after checking its lifetime lock.
+fn Store.retire_engine(s: Store, state: str) needs { Machine, std.os.Libc } {
+    let path = s.engine_index(state)
+    if !exists(path) { return }
+    let lock = s.volume_lock() catch { _ => return() }
+    defer std.os.close_quiet(move lock)
+    std.os.unlink(path) catch { _ => () }
+}
+
 priv fn live_engine(state: str) -> bool needs { Machine, std.os.Libc } fails { Failure } {
     if !state.starts_with("/tmp/.bl.") || state[5..state.len()].contains("/") { fail bad("invalid volume owner directory") }
     let owner = std.os.open("$state/owner", std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK, 0) catch { e => {
@@ -21,7 +31,7 @@ priv fn live_engine(state: str) -> bool needs { Machine, std.os.Libc } fails { F
     false
 }
 
-/// Caller holds the volume index lock across both creation and publication.
+/// Keep the volume index locked across both creation and publication.
 fn Engine.publish_container(s: Engine, dir: str, id: str, resources: Resources) needs { Machine, std.os.Libc } fails { Failure } {
     let target = s.record_dir(id)?
     if resources.mounts.is_empty() { return rename(dir, target)? }
@@ -59,10 +69,7 @@ fn Store.check_references(s: Store, name: str) needs { Machine, std.os.Libc } fa
 priv fn volume_options(request: std.json.Value) -> (str, u64) fails { Failure } {
     let name = linux.text_of(request, "Name")
     check_volume_name(name)?
-    let driver = linux.field_of(request, "Driver")
-    if !driver.is_null() && (!driver.is_str() || linux.text_of(request, "Driver") != "" && linux.text_of(request, "Driver") != "local") {
-        fail bad("only the local volume driver is supported")
-    }
+    local_driver(linux.field_of(request, "Driver"))?
     if linux.field_of(request, "Labels").len() != 0 || !linux.field_of(request, "ClusterVolumeSpec").is_null() { fail bad("unsupported volume options") }
     let options = linux.field_of(request, "DriverOpts")
     if !options.is_null() && !options.is_object() { fail bad("expected local volume options") }

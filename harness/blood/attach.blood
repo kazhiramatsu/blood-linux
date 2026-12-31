@@ -70,14 +70,23 @@ fn Record.start(c: Record, t: Tools, store: Store, state: str) needs { Machine, 
     if c.live() { return reply(304, "")? }
     if c.done() { return api_error(501, "create a new container after exit")? }
     let dir = c.dir.clone()
-    std.os.mkdir("$dir/started", 448) catch { _ => return reply(304, "")? }
+    let resources = resources_for(c.host())?
+    if resources.mounts.is_empty() {
+        std.os.mkdir("$dir/started", 448) catch { _ => return reply(304, "")? }
+    } else {
+        // Serialize the start marker with removal. A late start must
+        // never recreate a disk after its last reference has gone.
+        let lock = std.os.lock_file_blocking("$dir/transition") catch { e => fail os_problem(e) }
+        defer std.os.close_quiet(move lock)
+        if !c.visible() { return api_error(404, "container was removed")? }
+        std.os.mkdir("$dir/started", 448) catch { _ => return reply(304, "")? }
+    }
     let code = 125u8
     defer { atomic("$dir/exit", std.bytes.of_str("$code")) catch { _ => () } }
     let source = store.header(c.image)?
     let cmd = container_command(source.image.spec, c.request)?
     cmd.relay = dir.clone()
     if !exists(t.machine()) { fail bad("build the machine with ./harness.sh build before starting a container") }
-    let resources = resources_for(c.host())?
     resources.boot_code = "$state/boot-code"
     let current = t.image_with(dir, store, move source, cmd, resources)?
     defer current.close()
@@ -99,7 +108,20 @@ fn signal_name(name: str) -> str fails { Failure } {
     }
 }
 
-fn Record.stop(c: Record, q: Request, kill: bool) needs { Machine, std.os.Libc } fails { Failure } {
+/// The exit marker is published after the unmount and the machine's
+/// last descriptor have gone. Forced stops can otherwise race a clone.
+priv fn Record.released(c: Record, state: str) -> bool needs { Machine, std.os.Libc } {
+    let watch = changes(c.dir, state)
+    defer Changes.close(move watch)
+    let start = std.perf.now_ns()
+    while !c.done() {
+        if std.perf.now_ns() - start > 60000000000 { return false }
+        let _ = watch.wait(.Files)
+    }
+    true
+}
+
+fn Record.stop(c: Record, q: Request, state: str, kill: bool) needs { Machine, std.os.Libc } fails { Failure } {
     if !c.live() {
         if kill { return api_error(409, "container ${c.id} is not running")? }
         return reply(304, "")?
@@ -114,8 +136,23 @@ fn Record.stop(c: Record, q: Request, kill: bool) needs { Machine, std.os.Libc }
     if !kill {
         let seconds = std.num.min(whole(q.param("t")) ?? 10, 600)
         for _ in 0..seconds * 50 { if c.done() { break }; pause_ms(20) }
-        if !c.done() { atomic("${c.dir}/signal", std.bytes.of_str("KILL"))? }
+        if !c.done() {
+            atomic("${c.dir}/signal", std.bytes.of_str("KILL"))?
+            if !resources_for(c.host())?.mounts.is_empty() && !c.released(state) {
+                return api_error(409, "waiting for the volume to be released")?
+            }
+        }
     }
+    reply(204, "")?
+}
+
+priv fn Record.remove(c: Record, q: Request, state: str, wait: bool) needs { Machine, std.os.Libc } fails { Failure } {
+    if c.live() && !q.enabled("force") { return api_error(409, "container is running")? }
+    if c.live() {
+        atomic("${c.dir}/signal", std.bytes.of_str("KILL"))?
+        if wait && !c.released(state) { return api_error(409, "waiting for the volume to be released")? }
+    }
+    write_text("${c.dir}/removed", "")?
     reply(204, "")?
 }
 
@@ -133,8 +170,8 @@ fn Engine.container_endpoint(s: Engine, t: Tools, q: Request) needs { Machine, s
         "POST wait" => c.wait(s.state)?
         "POST attach" => c.attach(s.state, q, false)?
         "GET logs" => c.attach(s.state, q, true)?
-        "POST kill" => c.stop(q, true)?
-        "POST stop" => c.stop(q, false)?
+        "POST kill" => c.stop(q, s.state, true)?
+        "POST stop" => c.stop(q, s.state, false)?
         "POST rename" => {
             let name = q.param("name")
             check_name(name)?
@@ -146,10 +183,10 @@ fn Engine.container_endpoint(s: Engine, t: Tools, q: Request) needs { Machine, s
             reply(204, "")?
         }
         "DELETE " => {
-            if c.live() && !q.enabled("force") { return api_error(409, "container is running")? }
-            if c.live() { atomic("${c.dir}/signal", std.bytes.of_str("KILL"))? }
-            write_text("${c.dir}/removed", "")?
-            reply(204, "")?
+            if resources_for(c.host())?.mounts.is_empty() { return c.remove(q, s.state, false)? }
+            let lock = std.os.lock_file_blocking("${c.dir}/transition") catch { e => fail os_problem(e) }
+            defer std.os.close_quiet(move lock)
+            c.remove(q, s.state, true)?
         }
         _ => api_error(404, "unsupported container operation")?
     }

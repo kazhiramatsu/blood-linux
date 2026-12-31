@@ -55,7 +55,10 @@ priv fn direct_volume_tests(cli: Program) needs { Machine } fails { Failure } {
     volume_check(cli.clone().with(["volume", "rm", "base"]), "remove source", "base")?
     volume_check(guest.clone().with(["-v", "child:/db", "blood-test", "cat /db/proof"]), "clone after source removal", "fork")?
     foreground_volume_test(cli, guest)?
-    volume_rejected(guest.clone().with(["-v", "child:/bin/sh/data", "blood-test", "exit 0"]), "symlink target", "symbolic link")?
+    volume_rejected(guest.clone().with(["-v", "child:/db", "-v", "empty:/bin/sh/data", "blood-test", "exit 0"]), "symlink target", "symbolic link")?
+    let failure = finish(guest.clone().with(["-v", "child:/db", "blood-test", "echo saved >/db/status; exit 23"]))?
+    if failure.code != .Some(23) { fail bad("unmount changed the program exit status") }
+    volume_check(guest.clone().with(["-v", "child:/db:ro", "blood-test", "cat /db/status"]), "committed data on nonzero exit", "saved")?
     volume_check(cli.clone().with(["volume", "rm", "child", "empty"]), "cleanup", "child\nempty")?
     volume_check(cli.clone().with(["volume", "ls", "-q"]), "empty index")?
     say("volumes: PASS independent clone, multiple disks, symlink refusal and cleanup")
@@ -87,10 +90,21 @@ priv fn Tools.socket_volume_tests(t: Tools, dir: str, store: Store, cli: Program
         defer stop_daemon(daemon)
         volume_check(client.clone().with(["run", "--rm", "--pull", "never", "-u", "0", "--mount", "type=volume,src=named,dst=/read,readonly", "blood-test",
             "if touch /read/unexpected 2>/dev/null; then exit 41; fi; cat /read/value"]), "docker --mount after daemon restart", "api")?
+        let sleeper = client.clone().with(["run", "-d", "--name", "sleeper", "--pull", "never", "-v", "named:/db:ro", "blood-test", "exec sleep 90"])
+        if !finish(sleeper)?.ok { fail bad("could not start the forced removal test") }
+        volume_check(cli.clone().with(["run", "-v", "named:/db:ro", "blood-test", "cat /db/value"]), "two simultaneous readers", "api")?
+        volume_rejected(cli.clone().with(["volume", "clone", "named", "busy"]), "cloning an active reader", "in use")?
+        volume_check(client.clone().with(["rm", "-f", "sleeper"]), "remove a running container", "sleeper")?
+        let writer = client.clone().with(["run", "-d", "--name", "stubborn", "--pull", "never", "-v", "named:/db", "blood-test", "trap '' TERM; sleep 90"])
+        if !finish(writer)?.ok { fail bad("could not start the stop timeout test") }
+        volume_check(client.clone().with(["stop", "-t", "0", "stubborn"]), "forced stop", "stubborn")?
+        volume_check(cli.clone().with(["volume", "clone", "named", "stopped"]), "clone immediately after stop", "stopped")?
+        volume_check(client.clone().with(["rm", "stubborn"]), "remove stopped writer", "stubborn")?
+        volume_check(cli.clone().with(["volume", "rm", "stopped"]), "remove stopped clone", "stopped")?
         volume_check(client.clone().with(["volume", "rm", "named"]), "docker volume rm", "named")?
         volume_check(client.clone().with(["volume", "ls", "-q"]), "docker volume cleanup")?
     }
-    say("volumes: PASS Docker client, container references, daemon restart and removal")
+    say("volumes: PASS Docker client, references, daemon restart, simultaneous readers and forced removal")
 }
 
 @derive(Copy, Eq)

@@ -71,7 +71,14 @@ priv fn mount_flag(value: std.json.Value, key: str) -> bool fails { Failure } {
     flag.as_bool() ?? { fail bad("expected a boolean in $key") }
 }
 
+fn local_driver(value: std.json.Value) fails { Failure } {
+    if value.is_null() { return }
+    let name = value.as_str() ?? { fail bad("expected a volume driver name") }
+    if !name.is_empty() && name != "local" { fail bad("only the local volume driver is supported") }
+}
+
 fn Resources.docker_mounts(mut r: Resources, host: std.json.Value) fails { Failure } {
+    local_driver(linux.field_of(host, "VolumeDriver"))?
     let binds = linux.strings(host, "Binds") catch { e => fail runtime_error(e) }
     for spec in binds { r.volume(spec)? }
     let mounts = linux.field_of(host, "Mounts")
@@ -133,4 +140,19 @@ test "volume arguments cannot attach host paths, overlap or change access implic
     for i in 2..16 { r.volume("dir$i:/disk$i")? }
     let too_many = try { r.volume("extra:/xyz")?; false } catch { _ => true }
     assert too_many && r.mounts.len() == 16
+}
+
+test "malformed Docker volume requests fail before any guest or disk is started" {
+    for text in [
+        "{\"Binds\":[\"/host:/db\"]}", "{\"Binds\":[true]}", "{\"Binds\":\"pg:/db\"}",
+        "{\"Mounts\":{}}", "{\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"host\",\"Target\":\"/db\"}]}",
+        "{\"VolumeDriver\":\"remote\",\"Binds\":[\"pg:/db\"]}",
+        "{\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"pg\",\"Target\":\"/db\",\"ReadOnly\":\"true\"}]}",
+        "{\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"pg\",\"Target\":\"/db\",\"VolumeOptions\":{\"Subpath\":\"sub\"}}]}",
+        "{\"Binds\":[\"pg:/db\"],\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"other\",\"Target\":\"/db/child\"}]}"
+    ] {
+        let host = linux.json(std.bytes.of_str(text))?
+        let refused = try { let _ = resources_for(host)?; false } catch { _ => true }
+        assert refused
+    }
 }

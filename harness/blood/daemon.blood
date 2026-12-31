@@ -45,6 +45,7 @@ fn Tools.daemon(t: Tools, words: Vec<str>) needs { Machine, std.os.Libc, std.sys
     let owner = std.os.lock_file("$state/owner") catch { e => { discard(state); fail os_problem(e) } }
     defer std.os.close_quiet(move owner)
     let running = 0u64
+    defer store.retire_engine(state)
     defer close_engine(path, state, inode, running)
     say("DOCKER_HOST=unix://$path")
     let program = t.other(["engine-request", state.clone()])?
