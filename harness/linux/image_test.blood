@@ -389,3 +389,29 @@ test "COPY between stages checks both chains and uses the destination owner and 
     let missing = try { let _ = cache.copy_between(source, base, copy)?; false } catch { _ => true }
     assert missing
 }
+
+test "a build verifies the original stored bytes and the current uncompressed diff separately" {
+    let source = sample_image()?
+    source.layers[0] = layer(std.compress.gzip.compress(source.layers[0].bytes))
+    let cache = BuildTree {}
+    cache.verify_input(source)?
+    assert cache.verified.len() == 1 && cache.verified[0].bytes == source.layers[0].bytes
+    let other = source.clone()
+    other.layers[0].bytes[0] ^= 1
+    let invalid = try { cache.verify_input(other)?; false } catch { _ => true }
+    assert invalid && cache.verified.len() == 1 && cache.verified[0].bytes == source.layers[0].bytes
+    other = source.clone()
+    other.layers[0].info.id = source.diffs[0].clone()
+    let wrong_id = try { let _ = cache.files(other)?; false } catch { _ => true }
+    assert wrong_id
+    other = source.clone()
+    other.layers[0].info.size -= 1
+    let wrong_size = try { let _ = cache.files(other)?; false } catch { _ => true }
+    assert wrong_size
+    other = source.clone()
+    other.diffs[0] = source.layers[0].info.id.clone()
+    let wrong_diff = try { let _ = cache.files(other)?; false } catch { _ => true }
+    assert wrong_diff
+    assert cache.files(source)?.text("etc/old") == "old"
+    cache.finish(source)?
+}
