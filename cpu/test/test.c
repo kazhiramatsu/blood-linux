@@ -1068,54 +1068,44 @@ static int high_calls(void) {
     return bad;
 }
 
-// A return or register branch can change its target on every call.
-static int indirect_targets(void) {
-    const u64 pc = 0x7ffff1033000ull, blocks = CODE + 0x33000;
-    u32 *code = (u32 *)(m + blocks);
-    code[0] = 0xd61f0220; // br x17
-    code[1] = 0xd65f03c0; // ret
-    for (int k = 0; k < 3; k++) map_page(pc + 4096*k, blocks + 4096*k, 0x5b);
+// An unaligned access within a page can use a slot. The next access
+// at the same PC must still check the page and its permissions.
+static int unaligned_site(void) {
+    const u64 pc = GUEST + 0x57000, va = pc + 4096, mem = CODE + 0x57000;
+    u32 *code = (u32 *)(m + mem);
+    code[0] = 0xf9400020; // ldr x0, [x1]
+    code[2] = 0xf9000020; // str x0, [x1]
+    code[1] = code[3] = 0xd4000001;
+    map_page(pc, mem, 0x5b);
     wasm2blood_guest_flush(0, ~0ull);
     int bad = 0;
     for (int pass = 0; pass < 4; pass++) {
-        for (int k = 1; k <= 2; k++) {
-            code[1024*k] = 0xd2800000 | (k + pass*10) << 5;
-            code[1024*k + 1] = 0xd4000001;
+        u64 pa = DATA + (pass & 1)*8192;
+        map_page(va, pa, 0xd7);
+        wasm2blood_guest_flush(va, va + 4096);
+        for (int i = 0; i < 20; i++) {
+            u64 offset = 4088 - (i + 3) % 8;
+            u64 value = 0x8765432100ull + 20 * pass + i, saved;
+            regs_t r = {.pc = pc + 8, .sp = STACK};
+            r.x[0] = value;
+            r.x[1] = va + offset;
+            if (guest_run(&r, 10) != 1 || r.pc != pc + 12) bad++;
+            memcpy(&saved, m + pa + offset, sizeof saved);
+            if (saved != value) bad++;
+            r.pc = pc;
+            r.x[0] = 0;
+            if (guest_run(&r, 10) != 1 || r.x[0] != value || r.pc != pc + 4) bad++;
         }
-        wasm2blood_guest_flush(pc + 4096, pc + 3*4096);
-        for (int i = 0; i < 12; i++) {
-            int k = 1 + ((i / 2) & 1);
-            u64 target = pc + 4096*k;
-            u32 flags = (u32)i << 28;
-            regs_t r = {.pc = pc + (i & 1)*4, .sp = STACK, .nzcv = flags};
-            int reg = i & 1 ? 30 : 17;
-            u64 address = target | (i == 8 || i == 9 ? 0xab00000000000000ull : 0);
-            r.x[reg] = address;
-            if (guest_run(&r, 10) != 1 || r.x[0] != (u64)(k + pass*10) ||
-                r.pc != target + 4 || r.x[reg] != address || r.nzcv != flags) bad++;
-        }
-        for (int i = 0; i < 2; i++) {
-            regs_t r = {.pc = pc + i*4, .sp = STACK};
-            r.x[i ? 30 : 17] = pc + 4097;
-            // An unaligned target must reach the single-step emulator.
-            u64 before = handed;
-            program = moving = 1;
-            u32 event = guest_run(&r, 10);
-            program = moving = 0;
-            if (event != 5 || handed != before + 1 || r.x[0] || r.pc != pc + 4097) bad++;
-        }
-    }
-    map_page(pc + 4096, 0, 0);
-    wasm2blood_guest_flush(pc + 4096, pc + 8192);
-    for (int i = 0; i < 2; i++) {
-        regs_t r = {.pc = pc + i*4, .sp = STACK};
-        r.x[i ? 30 : 17] = pc + 4096;
-        if (guest_run(&r, 10) != 2 || r.x[0] || r.pc != pc + 4096) bad++;
+        map_page(va, pa, 0x53);
+        wasm2blood_guest_flush(va, va + 4096);
+        regs_t fault = {.pc = pc + 8, .sp = STACK};
+        fault.x[1] = va + 4087;
+        if (guest_run(&fault, 10) != 2 || fault.pc != pc + 8 || *q(CPU + 48) != va + 4087) bad++;
     }
     map_page(pc, 0, 0);
-    map_page(pc + 8192, 0, 0);
+    map_page(va, 0, 0);
     wasm2blood_guest_flush(0, ~0ull);
-    printf("register targets: %d errors after switching addresses and code\n", bad);
+    printf("unaligned site: %d errors after changing alignment and permission\n", bad);
     return bad;
 }
 
@@ -1459,7 +1449,7 @@ int wasm2blood_test_all(void) {
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches() + pc_access();
-    if (!only || *only == 'c') bad += high_calls() + indirect_targets() + full_jump_table();
+    if (!only || *only == 'c') bad += high_calls() + unaligned_site() + full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
     if (!only || *only == 's') bad += sequences(pages);

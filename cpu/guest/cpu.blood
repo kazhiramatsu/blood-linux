@@ -575,11 +575,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     s[NEXT_SLOT] = last
                     s[COUNT_TRANSLATED] += 1
                 }
-                if link & LINK_REGISTER != 0 {
-                    Machine.open()
-                    patch_register(mut c, p, link, pc, page - 1, at)
-                    Machine.close(c, link & WORD_MASK, (link & WORD_MASK) + 8)
-                } else if link & LINK_PENDING != 0 {
+                if link & LINK_PENDING != 0 {
                     let site = link & ~LINK_PENDING
                     Machine.open()
                     let end = if unit(s) == 1 {
@@ -611,11 +607,14 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                 let va = s[ADDRESS / 8]
                 let size = info >> 16 & 0xffff
                 if va >> 48 == 0 { empty_if_unused(mut s, tlb_entry(va >> 12)) }
-                let stuck = s[WANDERED / 8] != 0
+                let stuck = s[WANDERED / 8]
                 s[WANDERED / 8] = 0
-                if stuck && (va & 4095) + (size & 4095) <= 4096 {
-                    // Translate the block again, this access without a slot.
-                    take_care(mut s, mut c, mut p, made, WANDERS_AT, pc_page(p, s, s[PC / 8]), s[PC / 8], info >> 32 & 255)
+                if stuck != 0 && (va & 4095) + (size & 4095) <= 4096 {
+                    // On ARM the miss handler leaves the slot's byte offset
+                    // for a correct page and a counter address for repeated
+                    // changes. A single unaligned access only needs bounds.
+                    let table = if unit(s) == 4 && stuck < TLB.to_u64() && size < 4096 { CAREFUL_AT } else { WANDERS_AT }
+                    take_care(mut s, mut c, mut p, made, table, pc_page(p, s, s[PC / 8]), s[PC / 8], info >> 32 & 255)
                     s[LIVE / 8] = 0
                     break
                 }
