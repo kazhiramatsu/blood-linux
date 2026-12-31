@@ -27,7 +27,7 @@ const RETIRED_AT: u32 = PLACES_AT + PAGES_MAX
 const LINK_WORDS: u32 = PAGES_MAX / 64
 const X86_LINKS: u32 = JUMPS / 8 + 4 * JUMP_ENTRIES.to_u32()
 const FIXED_AT: u32 = RETIRED_AT + PAGES_MAX
-const FIXED_PAGES: u32 = 128
+const FIXED_PAGES: u32 = 64
 const FIXED: u32 = SLOTS / 8 + DIRECT_WORDS
 const LINKS: u32 = FIXED + FIXED_PAGES * 2
 const FIRST_POINTER: u32 = DIRECT_WORDS + FIXED_PAGES * 2 + LINK_WORDS
@@ -671,12 +671,12 @@ fn copy(mut c: [u32], mut p: [u32], mut b: Block, w: u32, how: u32) -> u32 {
     ON
 }
 
-/// A constant address in a single page can remember just the offset.
-//// Each guest page keeps its slot for the life of the code. A
+/// Cache the host page for a known, aligned access.
+/// Each guest page keeps its slot for the life of the code. A
 /// collision uses a normal dynamically checked access. Only the
 /// virtual page assignment can be kept with the code.
-priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, va: u32, size: u32, writes: bool) -> bool {
-    if addr >> 48 != 0 || (addr & 4095) + size.to_u64() > 4096 { return false }
+priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, form: u32, rt: u32, size: u32, writes: bool) -> bool {
+    if addr >> 48 != 0 || addr & (size - 1).to_u64() != 0 { return false }
     let page = addr >> 12
     let key = ((page ^ page >> 7 ^ page >> 14) & (FIXED_PAGES - 1).to_u64()).to_u32()
     let at = FIXED_AT + key * 2
@@ -687,7 +687,16 @@ priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, va: u32,
     let slot = FIXED + key * 2 + (if writes { 1u32 } else { 0 })
     load(mut c, mut b.o, T2, slot * 8)
     put(mut c, mut b.o, 0xb4000000 | T2)
-    part(mut p, mut b, if writes { MISS_WRITE } else { MISS_READ }, b.pc, b.done, va, size | slot << 16)
+    let offset = (addr & 4095).to_u32()
+    part(mut p, mut b, if writes { MISS_WRITE } else { MISS_READ }, b.pc, b.done, offset, size | slot << 16)
+    let w = 0x39000000 | form & 0xc4c00000 | offset / size << 10 | T2 << 5
+    if form & (1 << 26) != 0 { put(mut c, mut b.o, w | rt) } else if writes {
+        let src = value(mut c, mut b.o, rt, T1)
+        put(mut c, mut b.o, w | src)
+    } else {
+        put(mut c, mut b.o, w | target(rt, T1))
+        keep(mut c, mut b.o, rt, T1)
+    }
     true
 }
 
@@ -714,12 +723,11 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
         if fp && opc == 3 { return NOT_DONE }
         if fp { need_vectors(mut c, mut p, mut b) }
         let addr = (b.pc.to_i64() + signed(w, 5, 19) * 4).to_u64()
-        constant(mut c, mut p, mut b, T0, addr)
         let size: u32 = if fp { 4u32 << opc } else if opc == 1 { 8 } else { 4 }
-        if !fixed_page(mut c, mut p, mut b, addr, T0, size, false) {
-            check(mut c, mut p, mut b, T0, size, false)
-        }
         let form: u32 = if fp { match opc { 0 => 0x84400000, 1 => 0xc4400000, _ => 0x04c00000 } } else { match opc { 0 => 0x80400000, 1 => 0xc0400000, _ => 0x80800000 } }
+        if fixed_page(mut c, mut p, mut b, addr, form, rt, size, false) { return ON }
+        constant(mut c, mut p, mut b, T0, addr)
+        check(mut c, mut p, mut b, T0, size, false)
         access(mut c, mut b, form, T0, rt)
         return ON
     }
@@ -772,20 +780,13 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
         }
         sum_of(mut c, mut b, w)
     } else {
+        if b.done != 0 && b.known_until == b.pc && b.known_register == rn && b.known >> 48 == 0 && bits(w, 24, 2) == 1 {
+            let addr = b.known + n.to_u64()
+            if fixed_page(mut c, mut p, mut b, addr, w, rt, 1u32 << scale, writes) { return ON }
+        }
         va = address(mut c, mut b, rn, if way == 1 { 0 } else { n })
     }
-    // Only the preceding ADRP within this block establishes the
-    // address. A branch to this instruction starts its own block.
-    let fixed = false
-    if b.done != 0 && rn != 31 && bits(w, 24, 2) == 1 {
-        let prior = read(m, page, mut p, b, b.pc - 4)
-        if prior & 0x9f00001f == (0x90000000 | rn) {
-            let delta = signed(prior, 5, 19) * 4 + bits(prior, 29, 2).to_i64()
-            let addr = ((b.pc & ~4095u64).to_i64() + (delta << 12) + n).to_u64()
-            fixed = fixed_page(mut c, mut p, mut b, addr, va, 1u32 << scale, writes)
-        }
-    }
-    if !fixed { check(mut c, mut p, mut b, va, 1u32 << scale, writes, !indexed && rn == 31, if way == 1 { 0 } else { n }) }
+    check(mut c, mut p, mut b, va, 1u32 << scale, writes, !indexed && rn == 31, if way == 1 { 0 } else { n })
     access(mut c, mut b, w, va, rt)
     if way & 1 == 1 { write_back(mut c, mut p, mut b, rn, n) }
     ON
@@ -1112,6 +1113,9 @@ fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) ->
         let n = signed(w, 5, 19) * 4 + bits(w, 29, 2).to_i64()
         let to = if w >> 31 == 1 { (b.pc & ~4095u64).to_i64() + (n << 12) } else { b.pc.to_i64() + n }
         if rd != 31 {
+            b.known = to.to_u64()
+            b.known_register = rd
+            b.known_until = b.pc + 4
             constant(mut c, mut p, mut b, target(rd, T0), to.to_u64())
             keep(mut c, mut b.o, rd, T0)
         }
@@ -1138,6 +1142,7 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         let begin = b.o.at
         let first = b.pc
         p[STARTS_AT + b.page * 1024 + (first & 4095).to_u32() / 4] = begin.to_u32()
+        b.known_until = 0
         b.done = 0
         b.vectors = false
         b.run_last = 0
@@ -1250,6 +1255,14 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
             let slot = p[at + PART_SIZE] >> 16
             let direct = slot >= SLOTS / 8 && slot < SLOTS / 8 + DIRECT_WORDS
             let fixed = slot >= FIXED && slot < LINKS
+            if fixed {
+                // Reconstruct the address from the code's fixed page key
+                // and the byte offset saved in place of a register.
+                let pair = FIXED_AT + ((slot - FIXED) & ~1u32)
+                let base = ((p[pair].to_u64() | p[pair + 1].to_u64() << 32) - 1) << 12
+                number(mut c, mut b.o, T0, base + va.to_u64())
+                va = T0
+            }
             if fixed || direct || slot == STACK_PAIR / 8 || slot == STACK_PAIR / 8 + 1 {
                 // Populate the fast pair only after checking the primary
                 // TLB entry with the requested access permission.
@@ -1267,7 +1280,11 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
                 put(mut c, mut b.o, 0xd34cfc00 | T1 << 5 | T1)
                 let miss = b.o.at
                 put(mut c, mut b.o, 0xb5000000 | T1)
-                if fixed { store(mut c, mut b.o, T2, slot * 8) } else if direct {
+                if fixed {
+                    put(mut c, mut b.o, 0x9274cc00 | T0 << 5 | T1)
+                    add(mut c, mut b.o, T2, T1, T2, 0)
+                    store(mut c, mut b.o, T2, slot * 8)
+                } else if direct {
                     put(mut c, mut b.o, 0xaa6003e0 | va << 16 | 12 << 10 | T1)
                     store(mut c, mut b.o, T1, slot * 8)
                     store(mut c, mut b.o, T2, slot * 8 + 8)
