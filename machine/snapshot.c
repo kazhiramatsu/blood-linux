@@ -428,7 +428,7 @@ static void reached(int to) {
 #endif
     wasm2blood_watching = phase < LAST;
 }
-void wasm2blood_output(void) { if (answer == 1) { wasm2blood_stamp("response"); answer = 2; } } // Before that, there is only the echo of the input.
+void wasm2blood_output(void) { if (answer == 1) answer = 2; } // Before that, there is only the echo of the input.
 void wasm2blood_called(uint64_t call) {
     enum { WRITE = 64, WRITEV = 66, REBOOT = 142, CLONE = 220, CLONE3 = 435 };
     if (call == CLONE || call == CLONE3) reached(PROGRAM);
@@ -654,16 +654,6 @@ void wasm2blood_restore(void) {
     wasm2blood_start = now() - h->clock;
     wasm2blood_stamp("mapped");
     memcpy(globals, h->globals, sizeof globals);
-    if (known && wasm2blood_timing() && !strcmp(getenv("LINUX_TIME"), "detail")) {
-        int parts[8] = {0}, n[8] = {0};
-        for (uint64_t i = 0; i < h->until[START]; i++) {
-            unsigned k = h->span[i].page / AREA;
-            parts[k]++;
-            n[k] += h->span[i].pages;
-        }
-        fprintf(stderr, "timing: runs %llu, stacks %llu\n", (unsigned long long)h->runs, (unsigned long long)h->stacks);
-        for (int k = 0; k < 7; k++) fprintf(stderr, "timing: area %d spans %d pages %d\n", k, parts[k], n[k]);
-    }
     if (h->stacks) {
         static int64_t stack[STACKS][3];
         memcpy(stack, h->stack, h->stacks * sizeof *stack);

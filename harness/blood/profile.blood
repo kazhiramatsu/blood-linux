@@ -10,12 +10,35 @@ fn Tools.profile_starts(t: Tools) needs { Machine } fails { Failure } {
     // What the kernel wrote, read and waited for, once.
     let once = t.build("once.sh")
     write_text(once, "echo re''ady\npoweroff -f\n")?
-    for i in 0..51 {
-        let entry = finish(t.new_machine().set("LINUX_SNAPSHOT", snapshot).set("LINUX_TIME", if i == 0 { "detail" } else { "1" }).reading(once))?
-        for row in entry.err.lines() {
-            if i == 0 && row.starts_with("timing: ") || i != 0 && row.starts_with("stamps: ") { say(row) }
+    say(finish(t.new_machine().set("LINUX_SNAPSHOT", snapshot).set("LINUX_TIME", "1").set("LINUX_COUNTS", "1").reading(once))?.err)
+    // Snapshots that learned the pages of a start from other input, by turns, and one without these pages. Each machine answers
+    // and ends in one of two ways: `echo` and a program that switches off, or a program and the shell itself switches off.
+    let all: Vec<Starter> = [Starter { name: "native", program: program(t.native_busybox()?, ["sh"]), input: ANSWER }]
+    for (name, learned) in [("nothing", ""), ("line", "\n"), ("uname", "uname -a\n"), ("uname-end", "uname -a\npoweroff -f\n")] {
+        let known = name == "nothing"
+        let from = if known { "$snapshot" } else { t.snapshot("snapshot-$name", learned)? }
+        for (kind, input) in [("echo", "$ASK$POWER_OFF"), ("uname", "uname -a\n$POWER_OFF_FAST")] {
+            let machine = t.new_machine().set("LINUX_SNAPSHOT", from).set("LINUX_HOT", if known { "0" } else { "1" })
+            all.push(Starter { name: "$name,$kind", program: machine, input: input.clone() })
         }
     }
+    say("What was learned before the snapshot, and what the machine is told:")
+    for s in t.take_turns(all, 150)? {
+        say("start ${s.name}: answer after ${fixed(median(s.answer), 2)} ms, end after ${fixed(median(s.end), 2)} ms; best answer ${fixed(least(s.answer), 2)} ms")
+    }
+    t.faults(snapshot, once)?
+    let data = t.build("starts.data")
+    let again: Vec<Starter> = [Starter { name: "snapshot", program: t.new_machine().set("LINUX_SNAPSHOT", snapshot), input: "$ASK$POWER_OFF" }]
+    let events = "page-faults,minor-faults,context-switches,cycles:u,cycles:k,instructions:u,instructions:k"
+    say(finish(perf(["stat", "-e", events], t.starter(again, 200)?))?.err)
+    run(perf(["record", "-q", "-F", "15000", "-o", data.clone()], t.starter(again, 300)?))?
+    for keys in ["comm,dso", "comm,dso,symbol"] { report(data, keys, 70)? }
+    // What the host's kernel does for a machine, with all that it calls.
+    run(perf(["record", "-q", "-g", "-F", "15000", "-o", data.clone()], t.starter(again, 300)?))?
+    say("Of all samples, with what is called:")
+    show(output(program("perf", [
+        "report", "--stdio", "--children", "-g", "none", "--percent-limit", "0.2", "--comm", "blood-linux", "--sort", "symbol", "-i", data
+    ]))?, 140)
 }
 
 priv fn least(values: Vec<f64>) -> f64 {
@@ -75,6 +98,69 @@ priv fn words(line: str) -> Vec<str> {
     let all: Vec<str> = []
     for w in line.replace("\t", " ").split(" ") { if !w.is_empty() { all.push(w.clone()) } }
     all
+}
+
+/// Cumulative times from the executable's monotonic clock. Other
+/// stamps, including terminal echo, can occur between these points.
+priv const RESTORE_POINTS: [str; 8] = ["program", "head", "ram", "cpu", "code", "private", "mapped", "guest"]
+
+priv fn restore_intervals(log: str) -> Vec<f64> fails { Failure } {
+    let times: Vec<f64> = []
+    for row in log.lines() {
+        if !row.starts_with("stamps: ") { continue }
+        if !times.is_empty() { fail bad("duplicate restore timings") }
+        let last = 0.0
+        let fields = row[8..row.len()].clone()
+        for field in fields.split(", ") {
+            let parts = words(field)
+            if parts.len() != 3 || parts[2] != "ms" { fail bad("invalid restore timing") }
+            let now = std.num.parse_f64(parts[1]) catch { _ => fail bad("invalid restore clock") }
+            if !std.f64.is_finite(now) || now < last { fail bad("invalid restore clock") }
+            for name in RESTORE_POINTS {
+                if parts[0] != name { continue }
+                if times.len() >= RESTORE_POINTS.len() || parts[0] != RESTORE_POINTS[times.len()] {
+                    fail bad("unexpected restore stage")
+                }
+                times.push(now)
+                break
+            }
+            last = now
+        }
+    }
+    if times.len() != RESTORE_POINTS.len() || times[0] != 0.0 { fail bad("missing restore timings") }
+    // Subtract within each run before taking medians.
+    let intervals: Vec<f64> = []
+    for i in 1..times.len() { intervals.push((times[i] - times[i-1]) * 1000.0) }
+    intervals
+}
+
+test "restore stages ignore echo and reject incomplete or reversed clocks" {
+    let row = "stamps: program 0 ms, head 1 ms, ram 3 ms, cpu 6 ms, code 7 ms, private 7 ms, mapped 10 ms, output 11 ms, guest 12 ms, end 14 ms"
+    assert restore_intervals("noise\n$row\n")? == [1000.0, 2000.0, 3000.0, 1000.0, 0.0, 3000.0, 2000.0]
+    for invalid in ["", "$row\n$row", row.replace("cpu", "ignored"), row.replace("cpu", "ram"),
+        row.replace("guest 12", "guest 10"), row.replace("14 ms", "NaN ms"), row.replace("code 7 ms", "code 7 us")] {
+        let failed = try { let _ = restore_intervals(invalid)?; false } catch { _ => true }
+        assert failed
+    }
+}
+
+/// Use only the current machine here. An older baseline may lack these
+/// checkpoints. Keep the logged timings out of the paired measurements.
+fn Tools.restore_profile(t: Tools, snapshot: str) needs { Machine } fails { Failure } {
+    let input = t.build("restore-input")
+    write_text(input, "$ASK$POWER_OFF")?
+    let machine = t.new_machine().set("LINUX_SNAPSHOT", snapshot).set("LINUX_TIME", "1").reading(input)
+    let samples: [Vec<f64>; 7] = [[], [], [], [], [], [], []]
+    for _ in 0..51 {
+        let result = finish(machine)?
+        if !result.ok || !result.out.contains("ready") { fail bad("instrumented restore did not answer") }
+        let stages = restore_intervals(result.err)?
+        for i in 0..stages.len() { samples[i].push(stages[i]) }
+    }
+    say("container: after, 51 separate instrumented restores, medians in microseconds")
+    for i in 0..samples.len() {
+        say("container: restore ${RESTORE_POINTS[i]} to ${RESTORE_POINTS[i + 1]} ${fixed(median(samples[i]), 1)} us")
+    }
 }
 
 /// Which mappings one start touches by its page faults, and what touches them.
