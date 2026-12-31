@@ -2,6 +2,9 @@
 
 **Run Linux in a regular process.** Each container boots its own Linux kernel with its own memory and process tree. You can run arm64 Linux images on macOS (Apple silicon) or Linux (arm64 or x86-64) without root privileges, Docker, a background service or a hypervisor.
 
+> **Thank you, [goccy](https://github.com/goccy), for creating [go-linux](https://github.com/goccy/go-linux).**
+> We borrowed most of the ideas behind blood-linux from your work. Seeing a real Linux kernel boot inside a Go process made us wonder if we could do the same in [Blood](https://blood-lang.org).
+
 Try an Alpine shell, build a Dockerfile or give two tests independent copies of the same PostgreSQL database.
 
 [Quick start](#quick-start) · [Examples](#examples) · [Containers](CONTAINERS.md) · [Volume clones](#persistent-volumes-and-independent-clones) · [Performance](#performance) · [Compatibility](#compatibility-and-limits) · [How it works](#how-it-works)
@@ -198,7 +201,7 @@ GitHub Actions measures both Linux hosts on every push to `main`. The [container
 
 ## How it works
 
-[unkernel](https://github.com/pithings/unkernel) compiles Linux to WebAssembly. [wasm2blood](https://github.com/kazhiramatsu/wasm2blood) translates the kernel to [Blood](https://blood-lang.org). At runtime, the [guest CPU](MACHINE.md#the-guests-processor) translates arm64 programs to host instructions and interprets the instructions it cannot translate. The project was inspired by goccy's [go-linux](https://github.com/goccy/go-linux).
+[unkernel](https://github.com/pithings/unkernel) compiles Linux to WebAssembly. [wasm2blood](https://github.com/kazhiramatsu/wasm2blood) translates the kernel to [Blood](https://blood-lang.org). At runtime, the [guest CPU](MACHINE.md#the-guests-processor) translates arm64 programs to host instructions and interprets the instructions it cannot translate.
 
 ### Design principles
 
