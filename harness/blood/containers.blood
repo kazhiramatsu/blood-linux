@@ -259,7 +259,7 @@ test "Docker processor counts select workers and reject unsupported limits" {
     for bad_limit in [
         "{\"NanoCpus\":1}", "{\"NanoCpus\":-1}", "{\"NanoCpus\":1500000000}", "{\"NanoCpus\":17000000000}",
         "{\"NanoCpus\":\"2\"}", "{\"CpuCount\":2,\"NanoCpus\":3000000000}", "{\"CpuCount\":17}",
-        "{\"NanoCpus\":16000000000,\"Memory\":134217728}",
+        "{\"NanoCpus\":16000000000,\"Memory\":134217728}", "{\"NanoCpus\":12000000000,\"Memory\":146800640}",
         "{\"CpuPeriod\":100}", "{\"CpuQuota\":200000}", "{\"CpusetCpus\":\"1-2\"}"
     ] {
         let host = linux.json(std.bytes.of_str(bad_limit))?

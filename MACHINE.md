@@ -24,10 +24,10 @@ The build is optional. The next command starts four CPUs and prints `0-3`. The l
 
 Each processor has its own host worker, registers and kernel stacks. The workers share one Linux kernel, RAM and files. A separate worker delivers network and AF_VSOCK interrupts to CPU 0 when those devices are enabled. The kernel schedules guest tasks and can move them between CPUs.
 
-- Use this mode to test guest concurrency, affinity and shared memory. The host can have fewer physical cores than the guest sees.
+- Select two or more CPUs for concurrent execution with shared memory, or to exercise CPU affinity. The host can have fewer physical cores than the guest sees.
 - The multi-CPU build uses the kernel's interpreter. Memory operations synchronize through the shared WebAssembly memory lock. Expect extra overhead, especially for workloads that share data.
-- Guest RAM covers all processors. The [pinned kernel](https://github.com/pithings/unkernel/blob/8c60aa6/.agents/kernel/smp.md) reserves about 9 MiB per processor for emulation. Allow room for programs and the image as well. For example, 128 MiB cannot hold 16 CPUs. The 256 MiB default works for a 16-CPU BusyBox guest.
-- The single-CPU build supports the JIT, saved translations and snapshots. Leave `LINUX_SAVE`, `LINUX_SNAPSHOT` and `LINUX_CODE` unset for a multi-CPU console. Use [named volumes](CONTAINERS.md#named-volumes) for persistent container data.
+- Guest RAM covers all processors. The [pinned kernel](https://github.com/pithings/unkernel/blob/8c60aa6/.agents/kernel/smp.md) reserves about 9 MiB per processor for emulation. Up to 10 CPUs the minimum is 128 MiB. With 11 to 16 CPUs the launcher requires 40 MiB plus 9 MiB per CPU. For example, 12 CPUs need at least 148 MiB and 16 need 184 MiB. These are boot limits. Leave extra room for programs and large images. The 256 MiB default works for a 16-CPU BusyBox guest.
+- The single-CPU build supports the JIT, saved translations and snapshots. Leave `LINUX_SAVE`, `LINUX_SNAPSHOT`, `LINUX_CODE`, `LINUX_BOOT_CODE` and `LINUX_LEARN` unset for a multi-CPU console. Use [named volumes](CONTAINERS.md#named-volumes) for persistent container data.
 
 The launcher selects `target/smp/blood-linux` and its own boot archive for multi-CPU runs. It sets the worker count and passes `maxcpus=N kw.smp=boot` to bring every CPU online during boot. Leave CPU selection out of a custom `LINUX_CMDLINE`.
 
@@ -38,7 +38,7 @@ These environment variables configure the console machine. [Image runs](CONTAINE
 | Variable | Effect |
 |---|---|
 | `LINUX_INITRD` | Boot archive. The harness uses `target/machine/initrd`. The executable looks for `initrd` in its working directory by default. |
-| `LINUX_MEMORY_MIB` | Guest RAM in MiB, from 128 to 4095. The default is 256. |
+| `LINUX_MEMORY_MIB` | Guest RAM in MiB, from 128 to 4095. The [minimum rises above 10 CPUs](#multiple-cpus). The default is 256. |
 | `LINUX_CMDLINE` | Kernel command line. The default is `console=hvc0 rdinit=/init norandmaps`. Fixed addresses help the guest reuse translations. Replace `norandmaps` with `kw.aslr=1` to randomize addresses. |
 | `LINUX_DISKS` | Colon-separated disk files, exposed as `/dev/wda`, `/dev/wdb` and so on. Append `,ro` to a filename for read-only access. |
 | `LINUX_NET` | Comma-separated [network options](#the-network-and-af_vsock) for `eth0`. Omit this variable to leave the interface disabled. |

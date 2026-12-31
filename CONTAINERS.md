@@ -24,7 +24,7 @@ Each run gets a private root filesystem. The program runs with the image's entry
 | `-e KEY=VALUE`, `-e KEY` | Supply a value or explicitly pass an existing host variable. |
 | `-v NAME:/dir[:ro]`, `--mount type=volume,src=NAME,dst=/dir` | Attach a [named volume](#named-volumes) inside this guest. |
 | `--cpus 2` | Give Linux 1 to 16 CPUs. [Multi-CPU guests](MACHINE.md#multiple-cpus) use the interpreter and require a separate first build. |
-| `-m 1g` | Set guest RAM. The default is 256 MiB and increases for larger images. Supported sizes are 128 through 4095 MiB. Leave room for [every guest CPU](MACHINE.md#multiple-cpus). |
+| `-m 1g` | Set guest RAM. The default is 256 MiB and increases for larger images. The range is 128 to 4095 MiB. The [minimum increases above 10 CPUs](MACHINE.md#multiple-cpus). |
 | `-p 127.0.0.1:25432:5432` | Publish a TCP port on the host loopback interface. The shorter form `-p 25432:5432` also binds only to loopback. |
 | `--timeout-ms N`, `--max-output BYTES` | Bound a command or its combined output. Zero means unlimited. |
 | `--rm` | Accepted for compatibility. Direct runs always discard their machine on exit. |

@@ -23,13 +23,15 @@ fn cpu_flag(flag: str, words: Vec<str>, mut i: u64) -> Option<u64> fails { Failu
     .None
 }
 
-/// The pinned module needs 185 pages of 64 KiB (including CPU 0).
-/// Linux reserves another 9 MiB of emulator state for each secondary
-/// before it can accept a session. Reject impossible sizes before boot.
+/// The emulator takes 9 MiB per CPU. The rest must also hold the
+/// kernel, the archive and Linux's early allocations. Ten CPUs boot
+/// Alpine at the ordinary 128 MiB minimum. Above ten, reserve 40 MiB
+/// beyond the emulators (12 CPUs at 148 MiB and 16 at 184 MiB).
 fn check_cpu_memory(cpus: u64, mib: u64) fails { Failure } {
     if cpus <= 1 || mib == 0 { return }
-    if mib < 12 + (cpus - 1) * 9 {
-        fail bad("$mib MiB cannot hold the kernel and $cpus guest CPUs. Try 256 MiB or fewer CPUs.")
+    let minimum = if cpus <= 10 { 128u64 } else { 40 + cpus * 9 }
+    if mib < minimum {
+        fail bad("$mib MiB cannot hold the boot image with $cpus CPUs. Use at least $minimum MiB or fewer CPUs.")
     }
 }
 
@@ -234,9 +236,9 @@ test "shared machines use separate files and one extra worker for network interr
 
 test "guest RAM must hold the state for every CPU" {
     check_cpu_memory(16, 0)?
-    check_cpu_memory(16, 192)?
-    check_cpu_memory(8, 128)?
-    check_cpu_memory(1, 128)?
-    let refused = try { check_cpu_memory(16, 128)?; false } catch { _ => true }
-    assert refused
+    for (cpus, mib) in [(1u64, 128u64), (8, 128), (10, 128), (12, 148), (16, 184)] { check_cpu_memory(cpus, mib)? }
+    for (cpus, mib) in [(12u64, 128u64), (12, 140), (14, 144), (16, 128), (16, 176), (16, 180)] {
+        let rejected = try { check_cpu_memory(cpus, mib)?; false } catch { Failure { message } => message.contains("Use at least") }
+        assert rejected
+    }
 }

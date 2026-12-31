@@ -230,8 +230,12 @@ priv fn Tools.smp_images(t: Tools, root: str, docker: bool) needs { Machine, std
     let cli = t.other([])?.set("BLOOD_IMAGE_STORE", store.root)
     smp_expect(cli.clone().with(["exec", "--cpus=3", "cat", "/sys/devices/system/cpu/online"]), "exec", "0-2")?
     smp_expect(cli.clone().with(["exec", "--cpus", "$MAX_CPUS", "cat", "/sys/devices/system/cpu/online"]), "maximum CPUs", "0-${MAX_CPUS - 1}")?
-    let denied = finish(cli.clone().with(["run", "--cpus", "16", "-m", "128m", "--pull", "never", "blood-test"]))?
-    if denied.ok || !denied.err.contains("cannot hold") { fail bad("oversubscribed CPU memory was not rejected") }
+    for (n, mib) in [("16", "128"), ("12", "140"), ("16", "180")] {
+        let denied = finish(cli.clone().with(["run", "--cpus", n.clone(), "-m", "${mib}m", "--pull", "never", "blood-test"]))?
+        if denied.ok || !denied.err.contains("cannot hold") { fail bad("oversubscribed CPU memory was not rejected") }
+    }
+    smp_expect(cli.clone().with(["run", "--cpus", "16", "-m", "184m", "--pull", "never", "blood-test",
+        "cat /sys/devices/system/cpu/online"]), "minimum RAM for sixteen CPUs", "0-15")?
     let command = r#"test "$1" = "--cpus=1" || exit 44
 test "$(cat /sys/devices/system/cpu/online)" = "0-1" || exit 45
 test -d /dev/shm || exit 46

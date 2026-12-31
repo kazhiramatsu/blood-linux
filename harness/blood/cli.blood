@@ -45,7 +45,7 @@ Without an image, boot the built-in console. Image runs discard their machine on
   -p [127.0.0.1:]HOST:GUEST      publish a TCP port on host loopback
   -v NAME:/directory[:ro]        attach a named volume
   --mount SPEC                   attach a volume using type=volume,src=NAME,dst=/directory
-  -m MEMORY                      set the guest memory limit
+  -m MEMORY                      set total guest RAM (the minimum rises above 10 CPUs)
   --cpus N                       give Linux 1 to $MAX_CPUS CPUs (default 1, SMP uses the interpreter)
   --platform linux/arm64         select the guest architecture
   --pull always|missing|never    choose when to fetch the image
