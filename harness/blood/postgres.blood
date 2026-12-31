@@ -46,10 +46,13 @@ priv fn pg_diagnostics(dir: str) needs { Machine } {
     }
 }
 
+fn psql_client(password: str, port: u64, statement: str, connect_seconds: u64 = 5) -> Program {
+    program("psql", ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres", "-c", statement.clone()])
+        .set("PGPASSWORD", password).set("PGCONNECT_TIMEOUT", "$connect_seconds").set("PGSSLMODE", "disable")
+}
+
 fn host_query(password: str, port: u64, statement: str) -> str needs { Machine } fails { Failure } {
-    let p = program("psql", ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres", "-c", statement.clone()])
-        .set("PGPASSWORD", password).set("PGCONNECT_TIMEOUT", "5").set("PGSSLMODE", "disable")
-    let result = finish(p)?
+    let result = finish(psql_client(password, port, statement))?
     if !result.ok { fail bad("host psql: ${result.err.trim()}") }
     result.out.trim().clone()
 }

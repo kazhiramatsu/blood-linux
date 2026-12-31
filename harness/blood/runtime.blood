@@ -9,7 +9,7 @@ fn temporary() -> str needs { std.os.Libc } fails { Failure } {
 
 fn discard(dir: str) needs { std.os.Libc } { std.os.remove_all(dir) catch { _ => () } }
 
-struct Resources { cpus: u64 = 1, memory_mib: u64 = 0, network: str = "", boot_code: str = "", mounts: Vec<VolumeMount> = [] }
+struct Resources { cpus: u64 = 1, interpret: bool = false, memory_mib: u64 = 0, network: str = "", boot_code: str = "", mounts: Vec<VolumeMount> = [] }
 
 fn cpu_count(value: str) -> u64 fails { Failure } {
     let n = whole(value) ?? 0
@@ -62,6 +62,7 @@ fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image
         for i in 0..disks.len() { numbers.push("${first + i.to_i32()}") }
         p = p.set("LINUX_DISK_FDS", std.text.join(numbers, ":"))
     }
+    if resources.cpus == 1 && resources.interpret { p = p.set("LINUX_JIT", "0") }
     if resources.cpus == 1 && !resources.boot_code.is_empty() { p = p.set("LINUX_BOOT_CODE", resources.boot_code) }
     p.isolated = true
     Running { child: launch(p, false)?, guest: linux.Machine { socket, connect_ms: if resources.cpus == 1 { 10000 } else { 120000 } } }

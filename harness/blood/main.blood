@@ -143,6 +143,8 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
                     let .Some(base) = option(words, "--baseline") else { fail bad("missing --baseline DIR") }
                     t.profile_containers(base, option(words, "--suite") ?? "all")?
                 }
+                "smp-layout" => t.profile_layout()?
+                "smp-postgres" => t.smp_postgres()?
                 "database" => t.profile_database()?
                 "starts" => t.profile_starts()?
                 "order" => t.profile_order()?
@@ -150,6 +152,10 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
             }
         }
         // Steps of `measure` and `profile` that run as separate processes.
+        "layout-client" => {
+            if words.len() != 2 { fail bad("expected a guest session socket") }
+            return layout_client(words[1])?
+        }
         "sample-database" => t.sample_database()?
         "processor" => {
             let failed = t.processor(notes)?

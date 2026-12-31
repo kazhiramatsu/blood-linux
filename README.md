@@ -75,7 +75,9 @@ blood-linux exec --cpus 2 cat /sys/devices/system/cpu/online
 blood-linux run --rm --cpus 4 alpine:3.22 nproc
 ```
 
-The first command prints `0-1` and the second prints `4`. The first multi-CPU run needs Node.js and builds a separate kernel. Use [multiple CPUs](MACHINE.md#multiple-cpus) to test parallel guest processes. The default single CPU has a JIT. Multi-CPU guests currently interpret programs, so adding CPUs can make a workload slower.
+The first command prints `0-1` and the second prints `4`. The first multi-CPU run needs Node.js and builds a separate kernel.
+
+One CPU can run several processes and uses the JIT by default. For independent jobs, you can run [two single-CPU guests](CONTAINER-PERFORMANCE.md#one-guest-or-two) in parallel. Choose [multiple CPUs](MACHINE.md#multiple-cpus) when processes need to run in parallel inside the same Linux system. This mode currently interprets guest programs, so more CPUs can make a workload slower.
 
 ### Build and run a Dockerfile
 

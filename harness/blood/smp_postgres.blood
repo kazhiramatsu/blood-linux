@@ -1,0 +1,101 @@
+/// Optional end-to-end check on a fresh PostgreSQL volume. The interpreter
+/// can take minutes to initialize a database. Keep its startup and client
+/// timeouts separate from the single-CPU benchmarks.
+namespace harness
+
+priv fn Database.multi_client(db: Database, sql: str) -> Program {
+    psql_client(db.password, db.port, sql, 100)
+}
+
+priv fn Database.multi_query(db: Database, sql: str) -> str needs { Machine } fails { Failure } {
+    let out = finish(db.multi_client(sql))?
+    if !out.ok { fail bad("the multi-CPU database rejected a query: ${out.err.trim()}") }
+    out.out.trim().clone()
+}
+
+priv fn Database.multi_start(db: Database, cpus: u64, hw: std.perf.HwCounters) needs { Machine } fails { Failure } {
+    let before = hw.read().instructions
+    let start = std.perf.now_ns()
+    run(db.launch_command("blood-pg:16", "pg", cpus))?
+    let n = output(db.cli.clone().with(["exec", db.name.clone(), "nproc"]))?
+    if n.trim() != "$cpus" { fail bad("PostgreSQL guest reported the wrong CPU count") }
+    let ready = program("pg_isready", ["-q", "-h", "127.0.0.1", "-p", "${db.port}", "-U", "postgres", "-d", "postgres", "-t", "2"])
+        .set("PGSSLMODE", "disable")
+    while !finish(ready)?.ok {
+        let state = output(db.cli.clone().with(["inspect", "-f", "{{.State.Running}}", db.name.clone()]))?
+        if state.trim() != "true" { fail bad("multi-CPU PostgreSQL exited during initialization") }
+        if elapsed_ms(start) > 1800000.0 { fail bad("multi-CPU PostgreSQL was not ready in 30 minutes") }
+        pause_ms(2000)
+    }
+    let tcp = elapsed_ms(start)
+    let connect = std.perf.now_ns()
+    let identity = db.multi_query("SELECT current_database(), current_user, current_setting('server_version_num')::int / 10000, inet_server_port()")?
+    let login = elapsed_ms(connect)
+    let total = elapsed_ms(start)
+    let instructions = delta(before, hw.read().instructions)
+    if identity != "postgres|postgres|16|5432" { fail bad("unexpected PostgreSQL identity on $cpus CPUs") }
+    say("smp: PASS PostgreSQL 16 on $cpus CPUs, TCP ready ${fixed(tcp, 1)} ms, first psql and SELECT ${fixed(login, 1)} ms")
+    let count = if instructions is .Some(n) { "${fixed(n, 2)} million instructions" } else { "counters unavailable" }
+    say("smp: $cpus CPUs, launch through first authenticated SQL ${fixed(total, 1)} ms, $count")
+}
+
+priv fn Database.multi_write(db: Database) needs { Machine } fails { Failure } {
+    let wrong = finish(psql_client("wrong-${db.password}", db.port, "SELECT 1", 100))?
+    if wrong.ok || !wrong.err.contains("password authentication failed") {
+        fail bad("could not verify password authentication in the shared guest")
+    }
+    let _ = db.multi_query("CREATE TABLE smp (n integer); INSERT INTO smp VALUES (0)")?
+    let local = db.cli.clone().with(["exec", "--user", "postgres", db.name.clone(), "/usr/local/bin/psql",
+        "-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "/var/run/postgresql", "-d", "postgres", "-c", "SELECT n FROM smp"])
+    if output(local)?.trim() != "0" { fail bad("guest psql did not see the TCP client's row") }
+    let update = db.multi_client("UPDATE smp SET n = n + 1")
+    if !simultaneous_clients(update, update)? || db.multi_query("SELECT n FROM smp")? != "2" {
+        fail bad("the two PostgreSQL clients did not commit both updates")
+    }
+    say("smp: PASS password rejection, Unix socket query and two concurrent updates over TCP")
+}
+
+fn Tools.smp_postgres(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready(2)?
+    let dir = temporary()?
+    defer discard(dir)
+    let store = Store { root: "$dir/store" }
+    let image = database_image(store)?
+    store.tag(image.config.info.id, "blood-pg:16")?
+    let socket = "$dir/postgres.sock"
+    make_dir("$dir/config")?
+    // Open before spawning the daemon to include both the clients and the guest.
+    let hw = std.perf.HwCounters.open_inherited()
+    defer hw.close()
+    let daemon = t.start_daemon(socket, store)?
+    defer stop_daemon(daemon)
+    let cli = docker_client(dir, socket, "0")
+    run(cli.clone().with(["volume", "create", "-o", "size=512m", "pg"]))?
+    let db = database(cli, "database", 27652)
+    for n in [2u64, 3] {
+        errdefer db.remove()
+        db.multi_start(n, hw)?
+        if n == 2 { db.multi_write()? }
+        else if db.multi_query("SELECT n FROM smp")? != "2" { fail bad("the restored row changed") }
+        db.stop()?
+        run(cli.clone().with(["rm", db.name.clone()]))?
+        store.check_ext4("pg")?
+    }
+    run(cli.clone().with(["volume", "rm", "pg"]))?
+    say("smp: PASS two clean shutdowns and the committed row on three CPUs")
+}
+
+test "the shared database profile keeps CPU options and timeouts out of the default comparison" {
+    let db = Database { cli: program("docker", []), name: "test", port: 27652, password: "test" }
+    let ordinary = db.launch_command("pg:16", "")
+    assert !ordinary.arguments.contains("--cpus") && !ordinary.arguments.contains("-v")
+    let shared = db.launch_command("pg:16", "saved", 3)
+    let args = std.text.join(shared.arguments, " ")
+    assert args.contains("-v saved:/var/lib/postgresql/data --cpus 3 pg:16 postgres")
+    let probe = psql_client("test", db.port, "SELECT 1")
+    let multi = db.multi_client("SELECT 1")
+    assert probe.arguments == multi.arguments
+    assert probe.environment.contains("PGCONNECT_TIMEOUT=5")
+    assert multi.environment.contains("PGCONNECT_TIMEOUT=100")
+    assert probe.environment.contains("PGSSLMODE=disable") && multi.environment.contains("PGSSLMODE=disable")
+}

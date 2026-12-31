@@ -7,14 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       baseline:
-        description: Earlier commit for paired measurements (unused by database and smp)
+        description: Earlier commit for paired measurements only
         type: string
         required: true
         default: HEAD^
       suite:
-        description: Select a paired suite, sample the database, or check a multi-CPU guest
+        description: Select a paired suite, a database profile or a multi-CPU check
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, builders, copy, initdb, initdb-long, jit, database, smp, smp-pairs]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, builders, copy, initdb, initdb-long, jit, database, smp, smp-pairs, smp-layout, smp-postgres]
         default: all
       runner:
         description: Linux host
@@ -23,7 +23,8 @@ on:
         default: ubuntu-24.04-arm
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A second host or a different suite should not cancel an in-flight measurement.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.suite }}-${{ inputs.runner }}
   cancel-in-progress: true
 
 permissions:
@@ -62,7 +63,7 @@ jobs:
           echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
 
   smp:
-    if: inputs.suite == 'smp'
+    if: inputs.suite == 'smp' || inputs.suite == 'smp-layout' || inputs.suite == 'smp-postgres'
     name: Multi-CPU Linux
     runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
@@ -72,6 +73,24 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/tools
       - uses: ./.github/actions/smp
+        if: inputs.suite == 'smp'
+      - uses: ./.github/actions/postgres
+        if: inputs.suite == 'smp-postgres'
+      - name: Measure two jobs or check a shared database
+        if: inputs.suite != 'smp'
+        env:
+          SUITE: ${{ inputs.suite }}
+          BLOOD_THREADS: '2'
+          BLOOD_JOBS: '1'
+        run: |
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          result=0
+          ./blood-linux profile "$SUITE" > "$RUNNER_TEMP/smp.log" 2>&1 || result=$?
+          grep -aE '^(smp|container): ' "$RUNNER_TEMP/smp.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          if [[ "$result" != 0 ]]; then
+            grep -aE '^(error|failed):' "$RUNNER_TEMP/smp.log" | cut -c1-160 | head || true
+          fi
+          exit "$result"
 
   database:
     if: inputs.suite == 'database'
@@ -104,7 +123,7 @@ jobs:
           exit "$result"
 
   containers:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database' && inputs.suite != 'smp') || (github.event_name == 'push' && startsWith(github.ref_name, 'profile/containers/'))
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database' && inputs.suite != 'smp' && inputs.suite != 'smp-layout' && inputs.suite != 'smp-postgres') || (github.event_name == 'push' && startsWith(github.ref_name, 'profile/containers/'))
     name: Paired container measurements
     runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: ${{ inputs.suite == 'smp-pairs' && 90 || 45 }}

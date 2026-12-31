@@ -1,0 +1,114 @@
+/// Two simultaneous guest processes. A pair of single-CPU machines can
+/// run these independent jobs, but cannot supply shared Linux memory.
+namespace harness
+
+/// Use two harness processes so that neither client waits for the other
+/// before submitting its work. Include both clients in the host counters.
+fn layout_client(socket: str) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+    let vm = linux.Machine { socket: socket.clone(), connect_ms: 120000 }
+    let work = r#"i=0
+n=0
+while [ "$i" -lt 200 ]; do
+    n=$((i+n))
+    i=$((i+1))
+done
+echo "$n""#
+    let result = vm.exec(linux.Command { args: ["sh", "-ec", work], timeout_ms: 90000 }) catch { e => fail runtime_error(e) }
+    if result.status() != 0 || result.stdout != std.bytes.of_str("19900\n") || !result.stderr.is_empty() {
+        fail bad("incorrect result in multi-CPU profile")
+    }
+    0
+}
+
+priv fn check_layout(vm: Running, cpus: u64) needs { std.os.Libc } fails { Failure } {
+    let result = vm.guest.exec(linux.Command {
+        args: ["cat", "/sys/devices/system/cpu/online"], timeout_ms: 30000
+    }) catch { e => fail runtime_error(e) }
+    let expected = if cpus == 2 { "0-1\n" } else { "0\n" }
+    if result.status() != 0 || result.stdout != std.bytes.of_str(expected) { fail bad("unexpected processor count") }
+}
+
+/// Launch both before waiting. Callers limit each client to a small,
+/// bounded reply so neither can fill its pipe.
+fn simultaneous_clients(l: Program, r: Program) -> bool needs { Machine } fails { Failure } {
+    let left = talk(l)?
+    let right = talk(r) catch { e => { reap_process(left); fail e } }
+    let a = left.finish(false) catch { e => { reap_process(right); fail e } }
+    let b = right.finish(false)?
+    a.0 == .Code(0) && b.0 == .Code(0)
+}
+
+struct Layout { name: str, cpus: u64 = 1, separate: bool = false, interpret: bool = false }
+
+priv struct LayoutTimes { startup: ImageTimes = ImageTimes {}, work: ImageTimes = ImageTimes {}, total: ImageTimes = ImageTimes {} }
+
+priv fn Layout.measure(c: Layout, t: Tools, mut times: LayoutTimes) needs { Machine, std.os.Libc } fails { Failure } {
+    let a = temporary()?
+    defer discard(a)
+    let b = temporary()?
+    defer discard(b)
+    let hw = std.perf.HwCounters.open_inherited()
+    defer hw.close()
+    let resources = Resources { cpus: c.cpus, interpret: c.interpret }
+    let archive = t.initramfs(c.cpus)
+    let before = hw.read().instructions
+    let start = std.perf.now_ns()
+    let p = t.start_with(a, archive, resources, -1, 0, [])?
+    defer p.close()
+    let q = if c.separate { t.start_with(b, archive, resources, -1, 0, [])? } else { p }
+    defer { if c.separate { q.close() } }
+    check_layout(p, c.cpus)?
+    if c.separate { check_layout(q, c.cpus)? }
+    times.startup.ms.push(elapsed_ms(start))
+    let ready = hw.read().instructions
+    let l = t.other(["layout-client", p.guest.socket.clone()])?
+    let r = t.other(["layout-client", q.guest.socket.clone()])?
+    let submitted = hw.read().instructions
+    let at = std.perf.now_ns()
+    let ok = simultaneous_clients(l, r)?
+    times.work.ms.push(elapsed_ms(at))
+    times.total.ms.push(elapsed_ms(start))
+    let finished = hw.read().instructions
+    if !ok { fail bad("client failure in ${c.name}") }
+    if delta(before, ready) is .Some(initial) && delta(submitted, finished) is .Some(jobs) &&
+        delta(before, finished) is .Some(all) {
+        times.startup.instructions.push(initial)
+        times.work.instructions.push(jobs)
+        times.total.instructions.push(all)
+    }
+}
+
+fn Tools.profile_layout(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready(1)?
+    t.ready(2)?
+    let cases = [
+        Layout { name: "JIT one guest" }, Layout { name: "JIT two guests", separate: true },
+        Layout { name: "interpreter one guest", interpret: true },
+        Layout { name: "interpreter two guests", interpret: true, separate: true },
+        Layout { name: "two CPUs in one guest", cpus: 2 }
+    ]
+    let samples: Vec<LayoutTimes> = []
+    for _ in cases { samples.push(LayoutTimes {}) }
+    // Warm each layout once. Alternate order to reduce drift.
+    for i in 0..6 {
+        for k in 0..cases.len() {
+            let j = if i % 2 == 0 { k } else { cases.len() - k - 1 }
+            if i == 0 {
+                let warm = LayoutTimes {}
+                cases[j].measure(t, mut warm)?
+            } else { cases[j].measure(t, mut samples[j])? }
+        }
+    }
+    let r = Results.new()
+    for j in 0..cases.len() {
+        if samples[j].total.instructions.len() != samples[j].total.ms.len() {
+            samples[j].startup.instructions = []
+            samples[j].work.instructions = []
+            samples[j].total.instructions = []
+            say("container: ${cases[j].name} instruction counters unavailable")
+        }
+        samples[j].startup.report("boot.$j", "${cases[j].name} startup through topology check", mut r)
+        samples[j].work.report("jobs.$j", "${cases[j].name} both clients", mut r)
+        samples[j].total.report("total.$j", "${cases[j].name} launch through both results", mut r)
+    }
+}

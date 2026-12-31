@@ -29,6 +29,35 @@ The last column is the fraction of the measured blood-linux time needed to match
 2. For connections, use `connections` on an already running server to separate the cost of a new backend from startup. Examine user-mode translation and process creation before changing the socket implementation. Keep fresh psql processes, SCRAM, the wrong-password check and the same SQL.
 3. For a small or inconsistent gain, repeat the interleaved pair. Record the losing cases and discarded change here. A green goal still leaves room to improve. Keep measuring through cleanup and retain the first cold trial.
 
+## One guest or two
+
+For independent work, try running two single-CPU guests in parallel. They each get a JIT, a private kernel and their own RAM. Keep work that uses one shared mapping, process tree or writable volume in the same guest. A single CPU can switch between those tasks. Two virtual CPUs also let Linux schedule them at the same time.
+
+The [layout profile](harness/blood/layout.blood) starts two clients together. Each asks an already running guest to add the integers from 0 through 199 in a shell. Both must return 19,900. Startup ends after reading the online CPU list of every guest. The time for both jobs includes the two clients, the session transport, the shell processes and both exits. It cannot isolate the time for one context switch. The profile also times each trial from the first launch through both results so the total has its own median.
+
+In the [first arm64 comparison](https://github.com/kazhiramatsu/blood-linux/actions/runs/52995453377/job/164088316889), each layout ran once to warm up and five more times in alternating order. These medians describe the initial implementation at [`c3f7cb0`](https://github.com/kazhiramatsu/blood-linux/commit/c3f7cb0).
+
+| Execution model | Startup through CPU check | Both jobs | Host instructions for both jobs |
+|---|---:|---:|---:|
+| One single-CPU guest with JIT | 14.14 ms | 3.92 ms | 39.80 M |
+| Two single-CPU guests with JIT | 15.94 ms | 3.13 ms | 40.69 M |
+| One single-CPU guest with JIT disabled | 25.62 ms | 26.99 ms | 378.65 M |
+| Two single-CPU guests with JIT disabled | 27.54 ms | 14.74 ms | 379.44 M |
+| One two-CPU guest with the shared kernel | 2,108.28 ms | 7,486.74 ms | 22,837.31 M |
+
+The same job also ran a diagnostic build of the shared kernel with only one worker. Its two tasks took 1,642.81 ms. Even without contention, synchronizing individual memory operations was expensive. A [separate sampling job](https://github.com/kazhiramatsu/blood-linux/actions/runs/52994706279/job/164085802055) attributed about 46% of user CPU samples to mutex code with both two and four processors. The sampling excludes time spent asleep.
+
+An image also needs enough working memory to start its first process. The [initial check](https://github.com/kazhiramatsu/blood-linux/actions/runs/52994706279/job/164085802055) and [boundary cases](https://github.com/kazhiramatsu/blood-linux/actions/runs/52998243084/job/164097641723) ran Alpine 3.22 with explicit RAM sizes. Ten CPUs answered at 128 MiB. Twelve timed out at 140 MiB and answered at 148 MiB. Sixteen timed out at 180 MiB and answered at 184 MiB with about 7 MiB available. The [launcher](harness/blood/runtime.blood) rejects undersized configurations before loading the image. The [Alpine check](https://github.com/kazhiramatsu/blood-linux/actions/runs/53003732173/job/164116092399) started a fresh guest at every documented minimum from 10 to 16 CPUs. Recheck those cases when changing the pinned kernel.
+
+### Controls for the first multi-CPU change
+
+For the same revision, the ordinary benchmark used a single CPU, the pinned images and an empty PostgreSQL data directory. Keep these jobs separate from `smp-layout`.
+
+- [Linux arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52995034274/job/164086925076) won all eleven go-linux operations. The highest ratio was 0.533 for OCI import. Seven of eleven Docker CLI operations won. PostgreSQL TCP readiness was 2.532, launch to first SQL 2.519, first login 1.602 and reconnect 1.219. The worst overall ratio was 2.532. The interpreter mean was 0.63 against 0.60 and snapshot startup 2.54 against 2.50.
+- [Linux x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52995034274/job/164090618408) won all eleven go-linux operations, with OCI import at 0.543. The runner had no instruction counters. Native Docker is measured only on arm64. The mean against unkernel was 0.253 against 0.25 and the interpreter mean 0.83 against 0.60.
+
+For the outstanding single-CPU goals, run `initdb` and `connections` on arm64, `interpreter` on each host, `snapshots` on arm64 and the full machine comparison on x86-64. For shared memory, compare any synchronization change with `smp-pairs` on both hosts and run `smp-postgres` to verify data after a CPU count change.
+
 ## Read the measurements
 
 Each ratio is the blood-linux median divided by the comparison median on **one runner in one job**. Smaller is better. Use the unrounded ratio to evaluate a close result. Runner speeds vary too much to subtract times from different jobs. The [KPI definitions](harness/blood/kpi.blood) own all limits.
@@ -79,6 +108,8 @@ gh run view RUN_ID --log | grep 'container:'
 |---|---|
 | `all` | Direct, Docker CLI and fresh PostgreSQL comparisons. Use this for the overall effect. |
 | `smp` | Run [multi-CPU correctness checks](DEVELOPMENT.md#multi-cpu-tests) on one revision. The baseline is unused. |
+| `smp-layout` | Compare [one guest or two](#one-guest-or-two) on one revision. Measure startup and two simultaneous jobs separately with and without JIT, then check a shared two-CPU guest. |
+| `smp-postgres` | Start a fresh PostgreSQL 16 Alpine database on two CPUs through the private Docker endpoint. Require password rejection, SQL over TCP and a Unix socket, two concurrent updates, clean shutdown and persistence on three CPUs. The readiness probe has a two-second timeout and two seconds between attempts. |
 | `smp-pairs` | Choose two revisions with `build --cpus 2` and `exec --cpus N`. Alternate seven pairs after a warmup on two and four CPUs. Compare a fresh BusyBox reply and two concurrent shell computations with checked results. |
 | `direct` | 13 imports with first starts, 21 repeated starts, five exec batches and nine builds. |
 | `cli` | 51 execs, 21 starts and nine builds using the same Docker CLI against two blood-linux daemons. |
