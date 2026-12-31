@@ -1,129 +1,21 @@
-name: Profile
-
-# Where the time goes, for a branch whose name begins with "profile/". The numbers are in the log.
+name: Processor and harness regression checks
 on:
   push:
-    branches: ['profile/**']
-  workflow_dispatch:
-    inputs:
-      baseline:
-        description: Earlier commit to build on the same runner
-        type: string
-        required: true
-        default: HEAD^
-      suite:
-        description: Container operations or guest workloads to pair
-        type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, boots, imports, builds, copy, initdb, jit]
-        default: all
-      runner:
-        description: Linux host
-        type: choice
-        options: [ubuntu-24.04-arm, ubuntu-24.04]
-        default: ubuntu-24.04-arm
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
+    branches: ['profile/budget']
 permissions:
   contents: read
-
 jobs:
-  profile:
-    if: github.event_name == 'push' && !startsWith(github.ref_name, 'profile/budget')
-    name: Profile
+  check:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/tools
-      - uses: actions/cache@v6
-        with:
-          path: |
-            target/machine/libkernel.a
-            target/machine/kernel.stamp
-          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - name: Install perf
-        run: |
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
-          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-      - run: ./harness.sh build
-      - run: ./harness.sh profile starts
-      # These take their time. The message of the commit asks for them.
-      - name: Each workload
-        if: contains(github.event.head_commit.message, 'workloads')
-        run: for name in loop clock spawn file; do echo "Run ./harness.sh profile $name"; ./harness.sh profile $name; done
-      - name: The order of functions
-        if: contains(github.event.head_commit.message, 'order')
-        timeout-minutes: 3
-        run: |
-          time ./harness.sh profile order
-          echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
-
-  containers:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/budget')
-    name: Paired container measurements
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - name: Resolve both revisions
-        env:
-          BASELINE: eddd679bc38f3e81bbf9091b1ba514e21626103a
-        run: |
-          before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
-          git merge-base --is-ancestor "$before" HEAD
-          echo "Before $before"
-          echo "After  $GITHUB_SHA"
-          git worktree add --detach "$RUNNER_TEMP/before" "$before"
       - uses: ./.github/actions/tools
-      - uses: actions/cache@v6
-        with:
-          path: |
-            target/machine/libkernel.a
-            target/machine/kernel.stamp
-          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - name: Build both machines on this runner
-        run: |
-          before="$RUNNER_TEMP/before"
-          build_machine() {
-            ./harness.sh build > "$RUNNER_TEMP/build-$1.log" 2>&1 || {
-              grep -aE '^(error|failed):' "$RUNNER_TEMP/build-$1.log" | cut -c1-160 | head
-              exit 1
-            }
-          }
-          build_machine after
-          # Only identical inputs can share the translated library. All files
-          # stay on this runner. Each checkout links its own machine.
-          if git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/host.blood harness/blood/kernel.blood harness/blood/tools.blood; then
-            mkdir -p "$before/target/machine"
-            cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
-          fi
-          (cd "$before" && ./harness.sh setup && build_machine before)
-      - uses: ./.github/actions/postgres
-        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'initdb' || inputs.suite == 'jit'
-      - name: Native shell for x86-64 snapshot measurements
-        if: runner.arch == 'X64' && inputs.suite == 'snapshots'
-        run: sudo apt-get install -y --no-install-recommends busybox-static
-      - name: Check the interpreter against the processor
+      - name: Test the interpreter and saved translations
         run: |
           result=0
-          ./harness.sh processor > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
-          grep -aE '^(fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
+          ./harness.sh check > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
+          grep -aE '^(budget:|fixed branches: |programs:|full jump table: |saved branch |moved code:|failed:|error:|.*[.]c:.*error:)' "$RUNNER_TEMP/cpu.log" |cut -c1-140 |head -15 || true
           exit "$result"
-      - name: Measure interleaved trials and check outputs
-        env:
-          SUITE: snapshots boots jit
-        run: |
-          sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in snapshots boots jit; do
-            echo "container: suite $SUITE"
-            result=0
-          ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
-          grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-            if [ "$result" -ne 0 ]; then exit "$result"; fi
-          done
