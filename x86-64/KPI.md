@@ -1,9 +1,9 @@
-# KPIs (9981065)
+# KPIs (7d8aaaf)
 
 | Kind | KPI | Limit | Before | Now | Verdict |
 |---|---|---|---|---|---|
 | record | Workloads | at least 6 | 6 | 6 | — |
-| record | Processor of the host | — | — | AMD EPYC 9V74 80-Core Processor | — |
+| record | Processor of the host | — | — | AMD EPYC 9V45 96-Core Processor | — |
 | **must** | Wrong results | at most 0 | 0 | 0 | ✅ |
 | **must** | Failed boots | at most 0 | 0 | 0 | ✅ |
 | **must** | Failed process checks | at most 0 | 0 | 0 | ✅ |
@@ -15,36 +15,36 @@
 | **must** | Failed PostgreSQL checks | at most 0 | 0 | 0 | ✅ |
 | **must** | Failed processor tests | at most 0 | 0 | 0 | ✅ |
 | **must** | Run time vs unkernel (worst) | below 1 | 0.48 | 0.47 | ✅ |
-| goal | Run time vs unkernel (mean) | at most 0.25 | 0.26 | 0.2505 | ⚠️ not reached yet |
-| **must** | Run time vs go-linux (worst) | below 1 | 0.57 | 0.55 | ✅ |
+| goal | Run time vs unkernel (mean) | at most 0.25 | 0.247 | 0.23 | ✅ |
+| **must** | Run time vs go-linux (worst) | below 1 | 0.55 | 0.55 | ✅ |
 | goal | Run time vs go-linux (mean) | at most 0.70 | 0.47 | 0.46 | ✅ |
-| **must** | Run time vs unkernel, both interpreting (worst) | below 1 | 0.91 | 0.91 | ✅ |
-| goal | Run time vs unkernel, both interpreting (mean) | at most 0.60 | 0.83 | 0.83 | ⚠️ not reached yet |
+| **must** | Run time vs unkernel, both interpreting (worst) | below 1 | 0.90 | 0.89 | ✅ |
+| goal | Run time vs unkernel, both interpreting (mean) | at most 0.60 | 0.84 | 0.84 | ⚠️ not reached yet |
 | **must** | Peak memory vs unkernel (worst) | below 1 | 0.33 | 0.33 | ✅ |
 | goal | Peak memory vs unkernel (mean) | at most 0.50 | 0.21 | 0.21 | ✅ |
 | goal | Instructions vs unkernel (mean) | at most 0.40 | — | — | — not measured |
-| goal | Start from a snapshot vs a native process | at most 2.50 | 2.39 | 2.43 | ✅ |
-| goal | Start from a snapshot (ms) | at most 2 | 1.23 | 1.36 | ✅ |
-| goal | Peak memory of a machine from a snapshot (MB) | at most 16 | 9.18 | 9.24 | ✅ |
+| goal | Start from a snapshot vs a native process | at most 2.50 | 2.45 | 2.38 | ✅ |
+| goal | Start from a snapshot (ms) | at most 2 | 1.36 | 0.96 | ✅ |
+| goal | Peak memory of a machine from a snapshot (MB) | at most 16 | 8.93 | 9.18 | ✅ |
 | **must** | Boot vs unkernel | below 1 | 0.06 | 0.06 | ✅ |
-| goal | Boot (ms) | at most 20 | 26.46 | 22.63 | ⚠️ not reached yet |
-| record | First boot (ms) | at most 20 | 32.87 | 32.93 | — |
-| record | Size of a snapshot (MB) | at most 16 | 25.38 | 25.40 | — |
-| record | Room for a snapshot on the disk (MB) | at most 16 | 15.07 | 15.08 | — |
+| goal | Boot (ms) | at most 20 | 22.63 | 14.71 | ✅ |
+| record | First boot (ms) | at most 20 | 22.16 | 21.77 | — |
+| record | Size of a snapshot (MB) | at most 16 | 25.40 | 25.13 | — |
+| record | Room for a snapshot on the disk (MB) | at most 16 | 15.08 | 15.08 | — |
 | **must** | Missing container timing pairs | at most 0 | 0 | 0 | ✅ |
 | goal | All container operations vs both engines (worst) | below 1 | — | — | — not measured |
-| goal | All container operations vs go-linux (worst) | below 1 | 0.55 | 0.52 | ✅ |
-| goal | Dockerfile build vs go-linux | below 1 | 0.10 | 0.09 | ✅ |
-| goal | Alpine to first output vs go-linux | below 1 | 0.05 | 0.05 | ✅ |
-| goal | Alpine through exit vs go-linux | below 1 | 0.05 | 0.05 | ✅ |
-| goal | Live exec vs go-linux | below 1 | 0.10 | 0.10 | ✅ |
-| goal | OCI import vs go-linux | below 1 | 0.55 | 0.52 | ✅ |
-| goal | First start after import vs go-linux | below 1 | 0.06 | 0.05 | ✅ |
-| goal | Import plus first start vs go-linux | below 1 | 0.10 | 0.09 | ✅ |
-| goal | PostgreSQL TCP ready vs go-linux | below 1 | 0.35 | 0.32 | ✅ |
-| goal | First SQL from launch vs go-linux | below 1 | 0.36 | 0.32 | ✅ |
-| goal | First psql and SELECT vs go-linux | below 1 | 0.40 | 0.37 | ✅ |
-| goal | psql reconnect and SELECT vs go-linux | below 1 | 0.48 | 0.49 | ✅ |
+| goal | All container operations vs go-linux (worst) | below 1 | 0.57 | 0.53 | ✅ |
+| goal | Dockerfile build vs go-linux | below 1 | 0.12 | 0.11 | ✅ |
+| goal | Alpine to first output vs go-linux | below 1 | 0.06 | 0.07 | ✅ |
+| goal | Alpine through exit vs go-linux | below 1 | 0.06 | 0.07 | ✅ |
+| goal | Live exec vs go-linux | below 1 | 0.11 | 0.11 | ✅ |
+| goal | OCI import vs go-linux | below 1 | 0.57 | 0.53 | ✅ |
+| goal | First start after import vs go-linux | below 1 | 0.07 | 0.06 | ✅ |
+| goal | Import plus first start vs go-linux | below 1 | 0.11 | 0.11 | ✅ |
+| goal | PostgreSQL TCP ready vs go-linux | below 1 | 0.38 | 0.36 | ✅ |
+| goal | First SQL from launch vs go-linux | below 1 | 0.38 | 0.36 | ✅ |
+| goal | First psql and SELECT vs go-linux | below 1 | 0.39 | 0.39 | ✅ |
+| goal | psql reconnect and SELECT vs go-linux | below 1 | 0.49 | 0.47 | ✅ |
 | goal | All container operations vs native Docker (worst) | below 1 | — | — | — not measured |
 | goal | Dockerfile build vs native Docker | below 1 | — | — | — not measured |
 | goal | Alpine to first output vs native Docker | below 1 | — | — | — not measured |
@@ -64,18 +64,18 @@
 
 | Compared with | loop | clock | spawn | file | sort | sha256 |
 |---|---:|---:|---:|---:|---:|---:|
-| unkernel | 0.16 | 0.17 | 0.22 | 0.47 | 0.19 | 0.43 |
-| go-linux | 0.55 | 0.52 | 0.29 | 0.49 | 0.53 | 0.44 |
+| unkernel | 0.16 | 0.15 | 0.17 | 0.47 | 0.18 | 0.42 |
+| go-linux | 0.55 | 0.53 | 0.31 | 0.51 | 0.49 | 0.43 |
 
 **Run time, ms**
 
 | Engine | loop | clock | spawn | file | sort | sha256 |
 |---|---:|---:|---:|---:|---:|---:|
-| blood-linux | 695.6 | 257.0 | 32.3 | 154.5 | 469.1 | 149.0 |
-| unkernel in Node.js, with its JIT | 4261.2 | 1474.0 | 143.5 | 329.1 | 2440.9 | 348.6 |
-| go-linux, with its JIT for basic blocks | 1261.2 | 498.3 | 110.3 | 316.2 | 880.6 | 336.4 |
-| blood-linux without translation | 11613.3 | 3123.3 | 100.4 | 944.7 | 5288.8 | 2781.0 |
-| unkernel in Node.js, without its JIT | 12972.7 | 3519.4 | 155.7 | 1167.6 | 6220.4 | 3045.2 |
+| blood-linux | 392.8 | 139.8 | 15.8 | 101.6 | 246.0 | 77.9 |
+| unkernel in Node.js, with its JIT | 2465.8 | 902.6 | 90.8 | 214.6 | 1344.5 | 187.7 |
+| go-linux, with its JIT for basic blocks | 712.6 | 264.8 | 51.8 | 200.7 | 504.3 | 181.9 |
+| blood-linux without translation | 9077.7 | 2349.9 | 65.1 | 516.3 | 3085.3 | 1512.3 |
+| unkernel in Node.js, without its JIT | 10228.1 | 2638.3 | 93.1 | 620.5 | 3660.2 | 1717.2 |
 
 For blood-linux and unkernel with translation, peak memory is the median of 9 fresh processes per workload. Each runs three rounds. The first supplies time and instruction counts. See `results.tsv` for all peaks. Other engines use one process per workload.
 
@@ -84,10 +84,10 @@ For blood-linux and unkernel with translation, peak memory is the median of 9 fr
 | Engine | loop | clock | spawn | file | sort | sha256 |
 |---|---:|---:|---:|---:|---:|---:|
 | blood-linux | 37.7 | 37.7 | 37.7 | 73.4 | 39.9 | 37.7 |
-| unkernel in Node.js, with its JIT | 199.5 | 194.8 | 198.2 | 222.5 | 196.3 | 192.1 |
-| go-linux, with its JIT for basic blocks | 101.2 | 100.6 | 102.0 | 134.5 | 103.0 | 101.4 |
-| blood-linux without translation | 35.3 | 31.0 | 30.9 | 64.5 | 35.3 | 31.0 |
-| unkernel in Node.js, without its JIT | 171.4 | 159.0 | 162.6 | 194.9 | 159.8 | 157.9 |
+| unkernel in Node.js, with its JIT | 195.1 | 194.5 | 194.2 | 223.2 | 194.2 | 193.1 |
+| go-linux, with its JIT for basic blocks | 101.3 | 101.6 | 104.0 | 135.1 | 103.5 | 101.7 |
+| blood-linux without translation | 35.3 | 31.0 | 31.0 | 64.6 | 35.4 | 31.0 |
+| unkernel in Node.js, without its JIT | 159.2 | 154.3 | 158.6 | 191.4 | 157.7 | 159.5 |
 
 **Million instructions, boot not included**
 
@@ -103,29 +103,29 @@ For blood-linux and unkernel with translation, peak memory is the median of 9 fr
 
 | What | Answer, ms | End, ms | Peak, MB |
 |---|---:|---:|---:|
-| A native process: /bin/true, start to end | 0.77 | 0.77 | — |
-| A native process: BusyBox sh answers | 0.56 | 0.70 | — |
-| blood-linux from a snapshot: its shell answers | 1.36 | 3.03 | 9.24 |
-| blood-linux boots: its shell answers | 22.63 | 23.72 | 34.30 |
-| blood-linux boots for the first time: its shell answers | 32.93 | 34.11 | 33.98 |
-| unkernel boots: its shell answers | 383.01 | 466.96 | 195.19 |
-| go-linux boots: its shell answers | 425.35 | 431.49 | 99.39 |
+| A native process: /bin/true, start to end | 0.56 | 0.56 | — |
+| A native process: BusyBox sh answers | 0.40 | 0.51 | — |
+| blood-linux from a snapshot: its shell answers | 0.96 | 2.23 | 9.18 |
+| blood-linux boots: its shell answers | 14.71 | 15.61 | 34.25 |
+| blood-linux boots for the first time: its shell answers | 21.77 | 22.87 | 33.94 |
+| unkernel boots: its shell answers | 249.08 | 284.87 | 193.65 |
+| go-linux boots: its shell answers | 249.60 | 255.33 | 99.59 |
 
 **Direct guest operations**. Both use the same Dockerfile builder with different guests for RUN. Imports start from an empty store. Build, start and exec use local images.
 
 | Median time | blood-linux, ms | go-linux, ms | Ratio |
 |---|---:|---:|---:|
-| Dockerfile build | 102.77 | 1096.50 | 0.094 |
-| Alpine to first output | 39.66 | 776.54 | 0.051 |
-| Alpine through exit | 41.50 | 789.67 | 0.053 |
-| Live exec | 0.7824 | 8.0044 | 0.098 |
-| OCI import | 37.49 | 72.26 | 0.519 |
-| First start after import | 36.59 | 763.99 | 0.048 |
-| Import plus first start | 74.58 | 835.98 | 0.089 |
-| PostgreSQL TCP ready | 3318.45 | 10441.45 | 0.318 |
-| First SQL from launch | 3352.69 | 10537.06 | 0.318 |
-| First psql and SELECT | 35.02 | 95.61 | 0.366 |
-| psql reconnect and SELECT | 19.16 | 38.78 | 0.494 |
+| Dockerfile build | 67.52 | 601.46 | 0.112 |
+| Alpine to first output | 27.55 | 411.77 | 0.067 |
+| Alpine through exit | 29.25 | 420.81 | 0.070 |
+| Live exec | 0.4519 | 3.9335 | 0.115 |
+| OCI import | 24.75 | 47.08 | 0.526 |
+| First start after import | 25.67 | 421.87 | 0.061 |
+| Import plus first start | 51.14 | 468.95 | 0.109 |
+| PostgreSQL TCP ready | 2075.91 | 5758.86 | 0.360 |
+| First SQL from launch | 2096.32 | 5813.19 | 0.361 |
+| First psql and SELECT | 20.51 | 52.59 | 0.390 |
+| psql reconnect and SELECT | 12.54 | 26.92 | 0.466 |
 
 | Million user instructions through exit | blood-linux | go-linux |
 |---|---:|---:|
@@ -139,7 +139,7 @@ For blood-linux and unkernel with translation, peak memory is the median of 9 fr
 
 | Image to mount, ms | TCP ready, ms | First SQL from launch, ms | First psql and SELECT, ms | Reconnect and SELECT, ms |
 |---:|---:|---:|---:|---:|
-| 220.52 | 3318.45 | 3352.69 | 35.02 | 19.16 |
+| 180.10 | 2075.91 | 2096.32 | 20.51 | 12.54 |
 
 ## How it is measured
 
