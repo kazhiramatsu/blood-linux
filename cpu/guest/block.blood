@@ -52,16 +52,13 @@ const DIRECT_COUNT: u32 = 2048
 /// Remember this association in the saved tables, never the host pointer.
 fn direct_slot(mut p: [u32], pc: u64) -> u32 {
     if pc == 0 { return 0 }
-    let hash = (pc >> 2).to_u32()
-    for i in 0u32..1u32 {
-        let n = ((hash & (DIRECT_COUNT - 1)) + i) & (DIRECT_COUNT - 1)
-        let at = DIRECT_TARGETS + n * 2
-        let key = p[at].to_u64() | p[at + 1].to_u64() << 32
-        if key == pc || key == 0 {
-            p[at] = pc.to_u32()
-            p[at + 1] = (pc >> 32).to_u32()
-            return n + 1
-        }
+    let bucket = (pc >> 2 & (JUMP_ENTRIES - 1)).to_u32()
+    let at = DIRECT_TARGETS + bucket * 2
+    let key = p[at].to_u64() | p[at + 1].to_u64() << 32
+    if key == pc { return bucket + 1 }
+    if key == 0 {
+        p[at] = pc.to_u32()
+        p[at + 1] = (pc >> 32).to_u32()
     }
     0
 }
