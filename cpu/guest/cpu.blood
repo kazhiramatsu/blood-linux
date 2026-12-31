@@ -337,15 +337,6 @@ priv fn fill(m: [u8], mut s: [u64], cpu: u64, va: u64, writes: bool) -> bool {
 /// Which 64 bytes of a page the translation depends on.
 priv fn lines_of(p: [u32], number: u32) -> u64 { p[LINES_AT + number * 2].to_u64() | p[LINES_AT + number * 2 + 1].to_u64() << 32 }
 
-/// Bound both lines once before comparing all eight words. Keep the
-/// test exact and read only lines used to translate this page.
-@inline @overflow(wrap)
-priv fn same_line(original: [u8], current: [u8]) -> bool {
-    let differs: u64 = 0
-    for i in 0u64..8u64 { differs |= word(original, i * 8) ^ word(current, i * 8) }
-    differs == 0
-}
-
 /// Whether those of the page number `number` are what they were.
 @overflow(wrap)
 priv fn unchanged(p: [u32], k: [u8], now: [u8], number: u32) -> bool {
@@ -354,7 +345,9 @@ priv fn unchanged(p: [u32], k: [u8], now: [u8], number: u32) -> bool {
     while lines != 0 {
         let at = lines.trailing_zeros() * 64
         lines = lines & (lines - 1)
-        if !same_line(k[copy + at..copy + at + 64], now[at..at + 64]) { return false }
+        let differs: u64 = 0
+        for i in 0u64..8u64 { differs = differs | (word(k, copy + at + i * 8) ^ word(now, at + i * 8)) }
+        if differs != 0 { return false }
     }
     true
 }
@@ -521,6 +514,7 @@ priv fn event(mut m: [u8], cpu: u64, kind: u32, access: u64, va: u64, left: u64,
 
 @overflow(wrap)
 priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8], cpu: u64, regs: u64) -> u32 needs { Machine } {
+    s[56000] += 1
     let budget = word(m, cpu + 24)
     let waiting = word(m, cpu + 16)
     if budget == 0 || budget >> 62 != 0 || waiting != 0 && std.bytes.load_u32_le(m, waiting) != 0 { return Machine.interpret(mut m, cpu, regs) }
