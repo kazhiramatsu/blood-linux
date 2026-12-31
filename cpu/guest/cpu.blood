@@ -514,6 +514,7 @@ priv fn event(mut m: [u8], cpu: u64, kind: u32, access: u64, va: u64, left: u64,
 
 @overflow(wrap)
 priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8], cpu: u64, regs: u64) -> u32 needs { Machine } {
+    s[56000] += 1
     let budget = word(m, cpu + 24)
     let waiting = word(m, cpu + 16)
     if budget == 0 || budget >> 62 != 0 || waiting != 0 && std.bytes.load_u32_le(m, waiting) != 0 { return Machine.interpret(mut m, cpu, regs) }

@@ -466,22 +466,13 @@ priv fn pending_branch(mut c: [u32], mut b: Block, pc: u64) {
     jump(mut c, mut b.o, b.common.leave)
 }
 
-/// Take the checked branch itself when the destination fits its
-/// signed displacement. Otherwise leave a TBZ to the fallback.
-priv fn reach_link(mut c: [u32], mut o: Out, index: u32, there: u64) -> bool {
-    load(mut c, mut o, T1, (LINKS + index / 64) * 8)
-    put(mut c, mut o, 0x37000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
-    if aim(mut c, o.at - 1, there) { return true }
-    c[o.at - 1] ^= 1 << 24
-    false
-}
-
 /// Once patched, a miss uses the shared lookup without writing back
 /// to a page of saved code. Only a validated mapping can take the jump.
 fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there: u64, second: u64) -> u64 {
     let o = Out { at: site }
-    if p[RETIRED_AT + index] == 0 && !reach_link(mut c, mut o, index, there) {
-        c[o.at - 1] |= 2 << 5
+    if p[RETIRED_AT + index] == 0 {
+        load(mut c, mut o, T1, (LINKS + index / 64) * 8)
+        put(mut c, mut o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | 2 << 5 | T1)
         jump(mut c, mut o, there)
     }
     number(mut c, mut o, T0, pc)
@@ -493,13 +484,10 @@ fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there:
 fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
         if linked(p, to) is .Some((index, there)) {
-            if reach_link(mut c, mut b.o, index, there.to_u64()) {
-                number(mut c, mut b.o, T0, to)
-                jump(mut c, mut b.o, b.common.second)
-            } else {
-                part(mut p, mut b, UNLINKED, to, b.done, 0, 0)
-                jump(mut c, mut b.o, there.to_u64())
-            }
+            load(mut c, mut b.o, T1, (LINKS + index / 64) * 8)
+            put(mut c, mut b.o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
+            part(mut p, mut b, UNLINKED, to, b.done, 0, 0)
+            jump(mut c, mut b.o, there.to_u64())
             return ENDED
         }
         pending_branch(mut c, mut b, to)
@@ -521,6 +509,15 @@ fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
         if there != 0 && aim(mut c, b.o.at - 1, there.to_u64()) { return }
     }
     part(mut p, mut b, GO, to, b.done, 0, 0)
+}
+
+/// Count a path at a point where T1 and T2 are free. Leave NZCV,
+/// the guest registers and the full instruction budget unchanged.
+fn count_path(mut c: [u32], mut o: Out, i: u32) {
+    put(mut c, mut o, 0x91400000 | 110 << 10 | ST << 5 | T1)
+    put(mut c, mut o, 0xf9400000 | i << 10 | T1 << 5 | T2)
+    put(mut c, mut o, 0x91000400 | T2 << 5 | T2)
+    put(mut c, mut o, 0xf9000000 | i << 10 | T1 << 5 | T2)
 }
 
 /// Finds the page of the guest's address in `va`: T2 is then what to add to it. T1 is lost.
@@ -1166,10 +1163,13 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         put(mut c, mut b.o, 0xd1000000 | LEFT << 5 | LEFT)
         put(mut c, mut b.o, 0xb7f80000 | LEFT)
         part(mut p, mut b, SPENT, first, 0, 0, 0)
+        count_path(mut c, mut b.o, 0)
+        let last = 0u32
         let how = ON
         while how == ON {
             b.at = b.o.at
             let w = read(m, page, mut p, b, b.pc)
+            last = w
             how = step(m, page, mut c, mut p, mut b, w)
             if how == ON {
                 if b.pc < b.run_last { b.run_moved += effect(w, b.host, b.run_base).by }
@@ -1183,6 +1183,16 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
             leave(mut c, mut b, b.pc, INTERPRET.to_u64())
         }
         c[begin] = c[begin] | b.done << 10
+        let top = last >> 24
+        let kind: u32 = if top == 0x54 { 0 } else if top & 0x7e == 0x34 { 1 } else if top & 0x7e == 0x36 { 2 } else { 3 }
+        let distance = if kind == 2 { signed(last, 5, 14) } else { signed(last, 5, 19) }
+        let n: u32 = if distance < 0 { 0 } else if distance < 3 { 1 } else if distance < 5 { 2 }
+            else if distance < 8 { 3 } else if distance < 16 { 4 } else if distance < 32 { 5 }
+            else if distance < 64 { 6 } else if distance < 128 { 7 } else if distance < 256 { 8 } else { 9 }
+        let group = if how == FOLLOW && kind < 3 { 10 * kind + n } else { 30u32 }
+        c[begin + 3] |= group << 10
+        c[begin + 5] |= group << 10
+        if group < 30 { count_path(mut c, mut b.o, group + 32) }
         for i in b.first_part..b.parts {
             let at = PARTS_AT + i * PART_WORDS + PART_DONE
             p[at] = p[at] << 8 | b.done - p[at]
