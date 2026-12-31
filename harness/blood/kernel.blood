@@ -425,7 +425,7 @@ priv fn connect(package: str, machine: str, parts: Parts) needs { std.sys.Fs } f
                 source = freezes(source, at, index)?
                 frozen += 1
             } else {
-                source = if kind == 1 { clears(source, at)? } else { clears_first(source, at)? }
+                if kind == 2 { source = clears_first(source, at)? }
                 cleared += 1
             }
         }

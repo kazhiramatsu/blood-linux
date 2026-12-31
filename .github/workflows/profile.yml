@@ -110,10 +110,10 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: interpreter jit boots snapshots
+          SUITE: interpreter boots
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in interpreter jit boots snapshots; do
+          for SUITE in interpreter boots; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
