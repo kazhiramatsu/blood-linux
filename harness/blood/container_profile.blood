@@ -715,7 +715,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         pg.tags = ["profile-postgres:latest"]
         for rev in revs { rev.store.put(pg)? }
     }
-    if initdb { return profile_initdb(t, base, revs, if suite == "initdb-long" { 25 } else { 3 })? }
+    if initdb { return profile_initdb(t, base, revs, if suite == "initdb-long" { 25 } else { 11 })? }
     if suite == "preparation" { profile_large(revs, true)? }
     if suite == "large" || suite == "preparation" { return profile_large(revs, false)? }
     profile_sockets(revs, dir, suite)?
