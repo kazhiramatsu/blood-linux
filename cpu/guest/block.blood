@@ -50,6 +50,7 @@ const GO: u32 = 16
 const MISSING: u32 = 17
 const VECTORS_NEEDED: u32 = 18
 const CONSTANT: u32 = 19
+const UNLINKED: u32 = 20
 
 const MOST_IN_BLOCK: u32 = 64
 const MOST_BLOCKS: u32 = 12
@@ -440,7 +441,7 @@ priv fn known_block(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> bool {
             if there != 0 {
                 load(mut c, mut b.o, T1, (LINKS + index / 64) * 8)
                 put(mut c, mut b.o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
-                part(mut p, mut b, GO, to, b.done, 0, 0)
+                part(mut p, mut b, UNLINKED, to, b.done, 0, 0)
                 jump(mut c, mut b.o, there.to_u64())
                 return true
             }
@@ -1186,10 +1187,13 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
     let _near = aim(mut c, from, b.o.at)
     match why {
         GO => {
-            if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, LOOKUP.to_u64() | (from + 1) << 32) } else {
-                number(mut c, mut b.o, T0, pc)
-                go_known(mut c, mut p, mut b, pc)
-            }
+            if pc >> 12 == b.pc >> 12 { leave(mut c, mut b, pc, LOOKUP.to_u64() | (from + 1) << 32) }
+            else { pending_branch(mut c, mut b, pc) }
+        }
+        // An existing link whose guard failed still needs a checked lookup.
+        UNLINKED => {
+            number(mut c, mut b.o, T0, pc)
+            go_known(mut c, mut p, mut b, pc)
         }
         MISSING => {
             if p[at + PART_REGISTER] != T0 { copy_to(mut c, mut b.o, T0, p[at + PART_REGISTER]) }
