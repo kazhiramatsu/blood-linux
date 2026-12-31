@@ -31,7 +31,9 @@ For several processes in one guest, start with one CPU. Linux switches between t
 - Guest RAM covers all processors. The [pinned kernel](https://github.com/pithings/unkernel/blob/8c60aa6/.agents/kernel/smp.md) reserves about 9 MiB per processor for emulation. Up to 10 CPUs the minimum is 128 MiB. With 11 to 16 CPUs the launcher requires 40 MiB plus 9 MiB per CPU. For example, 12 CPUs need at least 148 MiB and 16 need 184 MiB. These are [boot limits](CONTAINER-PERFORMANCE.md#one-guest-or-two). Leave extra room for programs and large images. The 256 MiB default works for a 16-CPU BusyBox guest.
 - The single-CPU build supports the JIT, saved translations and snapshots. Leave `LINUX_SAVE`, `LINUX_SNAPSHOT`, `LINUX_CODE`, `LINUX_BOOT_CODE` and `LINUX_LEARN` unset for a multi-CPU console. Use [named volumes](CONTAINERS.md#named-volumes) for persistent container data.
 
-The launcher selects `target/smp/blood-linux` and its own boot archive for multi-CPU runs. It sets the worker count and passes `maxcpus=N kw.smp=boot` to bring every CPU online during boot. Leave CPU selection out of a custom `LINUX_CMDLINE`.
+The launcher selects `target/smp/blood-linux` and its boot archive. The console uses `maxcpus=N kw.smp=boot` so all CPUs are available at the first prompt. Leave CPU selection out of a custom `LINUX_CMDLINE`.
+
+For `exec`, containers and Dockerfile RUN steps, CPU 0 boots Linux and the [kernel starts the remaining CPUs](https://github.com/pithings/unkernel/blob/8c60aa6/.agents/kernel/smp.md) once init is running. The guest command service waits for every CPU to be active before listening. This reduces synchronization at startup while preserving the requested CPU affinity for the first command.
 
 ## Machine settings
 

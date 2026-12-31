@@ -228,8 +228,15 @@ priv fn Tools.smp_images(t: Tools, root: str, docker: bool) needs { Machine, std
     let store = Store { root: "$root/images" }
     store.put(t.test_image(2)?)?
     let cli = t.other([])?.set("BLOOD_IMAGE_STORE", store.root)
-    smp_expect(cli.clone().with(["exec", "--cpus=3", "cat", "/sys/devices/system/cpu/online"]), "exec", "0-2")?
-    smp_expect(cli.clone().with(["exec", "--cpus", "$MAX_CPUS", "cat", "/sys/devices/system/cpu/online"]), "maximum CPUs", "0-${MAX_CPUS - 1}")?
+    // Read this first shell's mask with builtins. A CPU can be online
+    // before it is ready to run user processes.
+    let topology = r#"while read -r key val rest; do
+    if [ "$key" = Cpus_allowed_list: ]; then echo "$val"; break; fi
+done </proc/self/status
+cat /sys/devices/system/cpu/online"#
+    smp_expect(cli.clone().with(["exec", "--cpus=3", "sh", "-ec", topology.clone()]), "first task", "0-2\n0-2")?
+    let all = "0-${MAX_CPUS - 1}"
+    smp_expect(cli.clone().with(["exec", "--cpus", "$MAX_CPUS", "sh", "-ec", topology]), "maximum CPUs", "$all\n$all")?
     for (n, mib) in [("16", "128"), ("12", "140"), ("16", "180")] {
         let denied = finish(cli.clone().with(["run", "--cpus", n.clone(), "-m", "${mib}m", "--pull", "never", "blood-test"]))?
         if denied.ok || !denied.err.contains("cannot hold") { fail bad("oversubscribed CPU memory was not rejected") }

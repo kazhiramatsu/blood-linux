@@ -37,17 +37,20 @@ fn check_cpu_memory(cpus: u64, mib: u64) fails { Failure } {
 
 const DEFAULT_CMDLINE: str = "console=hvc0 rdinit=/init norandmaps"
 
-fn Tools.guest_program(t: Tools, cpus: u64, initrd: str, line: str = DEFAULT_CMDLINE) -> Program {
+fn Tools.guest_program(t: Tools, cpus: u64, initrd: str, line: str = DEFAULT_CMDLINE, session: bool = false) -> Program {
     let p = program(t.machine(cpus), []).set("LINUX_INITRD", initrd)
     if cpus == 1 { return p }
+    // The session service waits for all CPUs to become active. Keep
+    // boot on CPU 0 until init runs. A console needs them at its prompt.
+    let cmdline = if session { line.clone() } else { "maxcpus=$cpus kw.smp=boot $line" }
     // With a network, one additional worker delivers device interrupts.
     p.set("LINUX_CPUS", "$cpus").set("BLOOD_THREADS", "${cpus + 1}")
-        .set("LINUX_CMDLINE", "maxcpus=$cpus kw.smp=boot $line")
+        .set("LINUX_CMDLINE", cmdline)
 }
 
 fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image_fd: i32, size: u64, disks: Vec<i32>) -> Running needs { Machine } fails { Failure } {
     let socket = "$dir/vm"
-    let p = t.guest_program(resources.cpus, initrd).set("LINUX_VSOCK", socket)
+    let p = t.guest_program(resources.cpus, initrd, DEFAULT_CMDLINE, true).set("LINUX_VSOCK", socket)
     if resources.memory_mib > 0 { p = p.set("LINUX_MEMORY_MIB", "${resources.memory_mib}") }
     if !resources.network.is_empty() { p = p.set("LINUX_NET", resources.network) }
     if image_fd >= 0 {
@@ -231,6 +234,9 @@ test "shared machines use separate files and one extra worker for network interr
         assert p.environment.contains("LINUX_CPUS=$n")
         assert p.environment.contains("BLOOD_THREADS=${n + 1}")
         assert p.environment.contains("LINUX_CMDLINE=maxcpus=$n kw.smp=boot $DEFAULT_CMDLINE")
+        let session = t.guest_program(n, t.initramfs(n), DEFAULT_CMDLINE, true)
+        assert session.environment.contains("LINUX_CPUS=$n")
+        assert session.environment.contains("LINUX_CMDLINE=$DEFAULT_CMDLINE")
         assert t.initramfs(n) != t.initramfs() && t.image_prefix(n) != t.image_prefix()
     }
 }
