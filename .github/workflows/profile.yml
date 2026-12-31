@@ -64,7 +64,7 @@ jobs:
   containers:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/containers/mount')
     name: Paired container measurements
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 9dbf0f5d3af4b421635f08c1f85d7af8fcccb52e
+          BASELINE: d25b48a7183c8f13792999cfa102c7fcd86bb21a
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -111,10 +111,10 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends busybox-static
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: boots jit
+          SUITE: large imports initdb
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in boots jit; do
+          for SUITE in large imports initdb; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?

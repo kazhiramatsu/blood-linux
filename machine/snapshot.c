@@ -488,8 +488,7 @@ void *__wrap_calloc(size_t count, size_t size) {
     const size_t large = 2 << 20;
     void *p = mmap(NULL, count * size + large, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return NULL;
-    const size_t first = 512u << 10;
-    memory = (void *)((((uintptr_t)p + first + large - 1) & -(uintptr_t)large) - first);
+    memory = (void *)(((uintptr_t)p + large - 1) & -(uintptr_t)large);
     // A machine that boots writes to thousands of pages. With large ones it takes a tenth more memory, and a sixth less time.
     const char *small = getenv("LINUX_SMALL");
     if (!small || !*small) madvise(memory, count * size, MADV_HUGEPAGE);
