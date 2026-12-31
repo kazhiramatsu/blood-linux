@@ -1034,6 +1034,40 @@ static int fixed_branches(void) {
     return bad;
 }
 
+// The complete pointer in a cold branch fallback takes more room
+// above 4 GiB. Check each return site again after its call was patched.
+static int high_calls(void) {
+    const u64 pc = 0x7ffff1000000ull, pages = CODE + 0x50000;
+    u32 *caller = (u32 *)(m + pages);
+    u32 *body = caller + 1024;
+    for (int i = 0; i < 32; i++) {
+        caller[2*i] = 0x94000400; // bl .+4096
+        caller[2*i+1] = 0xd4000001;
+        body[2*i] = 0xd2800000 | (i + 3) << 5;
+        body[2*i+1] = 0xd65f03c0; // ret
+    }
+    map_page(pc, pages, 0x5b);
+    map_page(pc + 4096, pages + 4096, 0x5b);
+    wasm2blood_guest_flush(0, ~0ull);
+    u64 count = handed;
+    int bad = 0;
+    for (int round = 0; round < 4; round++) {
+        if (round == 2) wasm2blood_guest_flush(pc + 4096, pc + 8192);
+        for (int i = 0; i < 32; i++) {
+            u64 start = pc + 8*i;
+            u32 flags = (u32)(i & 15) << 28;
+            regs_t r = {.pc = start, .sp = STACK, .nzcv = flags};
+            if (guest_run(&r, 10) != 1 || r.pc != start + 4 || r.x[30] != start + 4 ||
+                r.x[0] != 3u + i || r.nzcv != flags || handed != count) bad++;
+        }
+    }
+    map_page(pc, 0, 0);
+    map_page(pc + 4096, 0, 0);
+    wasm2blood_guest_flush(0, ~0ull);
+    printf("high calls: %d errors at 32 return addresses\n", bad);
+    return bad;
+}
+
 // A PC-relative load or store must still see remaps and permissions.
 // Entering at the load itself can give it an unaligned base.
 static int pc_access(void) {
@@ -1049,6 +1083,12 @@ static int pc_access(void) {
     code[12] = 0xb0000421; // adrp x1, .+133 pages
     code[13] = code[1];
     code[14] = code[2];
+    code[16] = 0x9c000002 | (16384 + 4000 - 64) / 4 << 5; // ldr q2, literal
+    code[20] = 0x98000010 | (16384 + 4004 - 80) / 4 << 5; // ldrsw x16, literal
+    code[24] = 0xf0000010; // adrp x16, .+12288
+    code[25] = 0xf9400211 | 1023 << 10; // ldr x17, [x16, #8184]
+    code[28] = 0x58000000 | (16384 + 4092 - 112) / 4 << 5; // crosses a page
+    code[17] = code[21] = code[26] = code[29] = code[2];
     map_page(alias, DATA + 8192, 0xd7);
     *q(DATA + 8192 + 4088) = 1234;
     map_page(va + 4096, 0, 0);
@@ -1057,6 +1097,8 @@ static int pc_access(void) {
     for (int i = 0; i < 4; i++) {
         u64 where = DATA + (i & 1) * 4096;
         *q(where + 4088) = 40 + i;
+        *q(where + 4000) = 0xfffffffe0000abcdull;
+        *q(where + 4008) = 500 + i;
         map_page(va, where, i < 2 ? 0xd7 : 0x53);
         wasm2blood_guest_flush(va, va + 4096);
         for (int k = 0; k < 4; k++) {
@@ -1065,6 +1107,15 @@ static int pc_access(void) {
             regs_t colliding = {.pc = GUEST + 48, .sp = STACK};
             if (guest_run(&colliding, 10) != 1 || colliding.x[0] != 1234) bad++;
         }
+        regs_t vector = {.pc = GUEST + 64, .sp = STACK};
+        if (guest_run(&vector, 10) != 1 || vector.v[2][0] != *q(where + 4000) || vector.v[2][1] != 500u + i) bad++;
+        regs_t sign = {.pc = GUEST + 80, .sp = STACK};
+        if (guest_run(&sign, 10) != 1 || sign.x[16] != ~1ull) bad++;
+        regs_t far = {.pc = GUEST + 96, .sp = STACK};
+        if (guest_run(&far, 10) != 1 || far.x[16] != va - 4096 || far.x[17] != 40u + i) bad++;
+        regs_t split = {.pc = GUEST + 112, .sp = STACK};
+        guest_run(&split, 10);
+        if (split.pc != GUEST + 112 || split.x[0]) bad++;
         regs_t store = {.pc = GUEST + 16, .sp = STACK};
         store.x[0] = 900;
         if (guest_run(&store, 10) != (i < 2 ? 1u : 2u) || *q(where + 4088) != (i < 2 ? 900u : 40u + i)) bad++;
@@ -1357,7 +1408,7 @@ int wasm2blood_test_all(void) {
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches() + pc_access();
-    if (!only || *only == 'c') bad += full_jump_table();
+    if (!only || *only == 'c') bad += high_calls() + full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
     if (!only || *only == 's') bad += sequences(pages);

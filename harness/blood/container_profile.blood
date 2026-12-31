@@ -445,7 +445,7 @@ priv fn profile_initdb(t: Tools, base: str, revs: [Revision]) needs { Machine, s
     defer hw.close()
     let pg = [PgTimes {}, PgTimes {}]
     let whole = [ImageTimes {}, ImageTimes {}]
-    for i in 0..11 {
+    for i in 0..25 {
         for k in 0..2 {
             let j = (i + k) % 2
             let machine = if j == 0 { before } else { t }

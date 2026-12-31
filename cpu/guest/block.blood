@@ -22,10 +22,12 @@ const PLACES_AT: u32 = 307200
 /// A record reused for different code can never validate an older
 /// direct branch. Keep this information with the saved translations.
 const RETIRED_AT: u32 = PLACES_AT + PAGES_MAX
-/// ARM puts page bits after the byte entries for short load offsets.
+/// ARM keeps page bits after the byte and fixed-page entries.
 /// x86-64 uses the space immediately after both ways of the jump table.
 const LINK_WORDS: u32 = PAGES_MAX / 64
 const X86_LINKS: u32 = JUMPS / 8 + 4 * JUMP_ENTRIES.to_u32()
+/// Fixed access keys stay in the saved tables. Each key holds a guest
+/// page number plus one. Zero denotes an unassigned pair of slots.
 const FIXED_AT: u32 = RETIRED_AT + PAGES_MAX
 const FIXED_PAGES: u32 = 64
 const FIXED: u32 = SLOTS / 8 + DIRECT_WORDS
@@ -780,6 +782,8 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
         }
         sum_of(mut c, mut b, w)
     } else {
+        // A separate entry at the load cannot assume it followed an
+        // ADR or ADRP. Only use the immediately preceding instruction.
         if b.done != 0 && b.known_until == b.pc && b.known_register == rn && b.known >> 48 == 0 && bits(w, 24, 2) == 1 {
             let addr = b.known + n.to_u64()
             if fixed_page(mut c, mut p, mut b, addr, w, rt, 1u32 << scale, writes) { return ON }
