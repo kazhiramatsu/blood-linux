@@ -25,6 +25,23 @@ static unsigned number(const char *s) {
     return n;
 }
 
+#ifdef BLOOD_PIN_CPU
+// Only for the two-CPU console test. Its BusyBox has no taskset.
+// Run an absolute path on the requested processor and inherit the environment.
+__attribute__((used)) static void run(word *stack) {
+    enum { SCHED_SETAFFINITY = 122 };
+    word count = stack[0];
+    char **a = (char **)(stack + 1);
+    if (count < 3) end(126);
+    unsigned cpu = number(a[1]);
+    if (cpu > 1) end(126);
+    word mask = 1ul << cpu;
+    long result = call(SCHED_SETAFFINITY, 0, sizeof mask, (long)&mask);
+    if (result < 0) end((int)-result);
+    call(EXECVE, (long)a[2], (long)(a + 2), (long)(a + count + 1));
+    end(127);
+}
+#else
 // root cwd uid gid group-count [groups...] env-count [env...] path-count [paths...] argv...
 __attribute__((used)) static void run(word *stack) {
     word count = stack[0];
@@ -73,5 +90,6 @@ __attribute__((used)) static void run(word *stack) {
     }
     end(status);
 }
+#endif
 
 __asm__(".text\n.globl _start\n_start: mov x0, sp\nb run\n");
