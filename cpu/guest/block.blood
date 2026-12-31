@@ -288,21 +288,12 @@ fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u3
     let run = run_of(m, page, mut p, b, w, a)
     if !run.ok { return false }
     let rn = bits(w, 5, 5)
-    let size = (run.high - run.low).to_u32()
-    let fixed = false
-    if b.done != 0 && b.known_until == b.pc && b.known_register == rn && b.known >> 48 == 0 {
-        let low = (b.known.to_i64() + run.low).to_u64()
-        fixed = fixed_check(mut c, mut p, mut b, low, size, run.writes)
-        if fixed { add_number(mut c, mut b.o, RUN, T2, (low & 4095).to_i64() - run.low) }
-    }
-    if !fixed {
-        let va = address(mut c, mut b, rn, run.low)
-        check(mut c, mut p, mut b, va, size, run.writes, rn == 31, run.low)
-        add(mut c, mut b.o, RUN, va, T2, 0)
-        if run.low != 0 { add_number(mut c, mut b.o, RUN, RUN, 0 - run.low) }
-    }
+    let va = address(mut c, mut b, rn, run.low)
+    check(mut c, mut p, mut b, va, (run.high - run.low).to_u32(), run.writes, rn == 31, run.low)
     let of = PARTS_AT + (b.parts - 1) * PART_WORDS + PART_SIZE
     p[of] = p[of] | 4096
+    add(mut c, mut b.o, RUN, va, T2, 0)
+    if run.low != 0 { add_number(mut c, mut b.o, RUN, RUN, 0 - run.low) }
     b.run_last = run.last
     b.run_base = rn
     b.run_moved = 0
@@ -459,6 +450,41 @@ fn linked(p: [u32], to: u64) -> Option<(u32, u32)> {
         of = p[at + 2]
     }
     .None
+}
+
+/// Learn the first target of one register branch. Keep its regular
+/// jump table lookup immediately behind the reserved space.
+const LINK_REGISTER: u64 = 0x40000000
+const WORD_MASK: u64 = 0xffffff
+
+priv fn predict(mut c: [u32], mut p: [u32], mut b: Block, target: u32) {
+    let site = b.o.at
+    let link = LINK_REGISTER | target.to_u64() << 24 | site
+    if target != T0 { copy_to(mut c, mut b.o, T0, target) }
+    number(mut c, mut b.o, T1, LOOKUP.to_u64() | link << 32)
+    jump(mut c, mut b.o, b.common.leave)
+    while b.o.at < site + 8 { put(mut c, mut b.o, 0) }
+    go_anywhere(mut c, mut p, mut b, target)
+}
+
+/// A different computed address or a stale mapping always takes the
+/// original path. Only a constant guest PC and a page key are saved.
+fn patch_register(mut c: [u32], p: [u32], link: u64, pc: u64, index: u32, there: u64) {
+    let site = link & WORD_MASK
+    let target = ((link >> 24) & 31).to_u32()
+    let o = Out { at: site }
+    if p[RETIRED_AT + index] != 0 {
+        jump(mut c, mut o, site + 8)
+        return
+    }
+    put(mut c, mut o, 0x58000000 | 6 << 5 | T1)
+    sub(mut c, mut o, T1, T1, target)
+    put(mut c, mut o, 0xb5000000 | 6 << 5 | T1)
+    load(mut c, mut o, T1, (LINKS + index / 64) * 8)
+    put(mut c, mut o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | 4 << 5 | T1)
+    jump(mut c, mut o, there)
+    put(mut c, mut o, pc.to_u32())
+    put(mut c, mut o, (pc >> 32).to_u32())
 }
 
 /// Resolve a fixed destination on its first jump. The site index fits
@@ -686,8 +712,8 @@ fn copy(mut c: [u32], mut p: [u32], mut b: Block, w: u32, how: u32) -> u32 {
 /// Each guest page keeps its slot for the life of the code. A
 /// collision uses a normal dynamically checked access. Only the
 /// virtual page assignment can be kept with the code.
-priv fn fixed_check(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, size: u32, writes: bool) -> bool {
-    if addr >> 48 != 0 || (addr & 4095) + size.to_u64() > 4096 { return false }
+priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, form: u32, rt: u32, size: u32, writes: bool) -> bool {
+    if addr >> 48 != 0 || addr & (size - 1).to_u64() != 0 { return false }
     let page = addr >> 12
     let key = ((page ^ page >> 7 ^ page >> 14) & (FIXED_PAGES - 1).to_u64()).to_u32()
     let at = FIXED_AT + key * 2
@@ -700,12 +726,6 @@ priv fn fixed_check(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, size: u
     put(mut c, mut b.o, 0xb4000000 | T2)
     let offset = (addr & 4095).to_u32()
     part(mut p, mut b, if writes { MISS_WRITE } else { MISS_READ }, b.pc, b.done, offset, size | slot << 16)
-    true
-}
-
-priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, form: u32, rt: u32, size: u32, writes: bool) -> bool {
-    if addr & (size - 1).to_u64() != 0 || !fixed_check(mut c, mut p, mut b, addr, size, writes) { return false }
-    let offset = (addr & 4095).to_u32()
     let w = 0x39000000 | form & 0xc4c00000 | offset / size << 10 | T2 << 5
     if form & (1 << 26) != 0 { put(mut c, mut b.o, w | rt) } else if writes {
         let src = value(mut c, mut b.o, rt, T1)
@@ -1043,7 +1063,9 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
         }
         if calls { constant(mut c, mut p, mut b, 30, next) }
         b.done += 1
-        go_anywhere(mut c, mut p, mut b, from)
+        if w == 0xd65f03c0 {
+            predict(mut c, mut p, mut b, from)
+        } else { go_anywhere(mut c, mut p, mut b, from) }
         return ENDED
     }
     let rt = bits(w, 0, 5)
