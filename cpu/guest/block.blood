@@ -647,21 +647,11 @@ fn need_vectors(mut c: [u32], mut p: [u32], mut b: Block) {
 }
 
 /// An instruction that only touches registers.
-@overflow(wrap)
 fn copy(mut c: [u32], mut p: [u32], mut b: Block, w: u32, how: u32) -> u32 {
     if how & VECTOR != 0 { need_vectors(mut c, mut p, mut b) }
     let out = w
     let rd = bits(w, 0, 5)
     let rn = bits(w, 5, 5)
-    // A 64-bit ADD immediate often completes a PC-relative address.
-    // Require consecutive instructions in this block. A fresh entry
-    // at the ADD or at a later access has no known input register.
-    if b.done != 0 && b.known_until == b.pc && b.known_register == rn && rn != 31 && rd != 31 && w & 0xff800000 == 0x91000000 {
-        let shift: u64 = if bits(w, 22, 1) == 0 { 0 } else { 12 }
-        b.known += bits(w, 10, 12).to_u64() << shift
-        b.known_register = rd
-        b.known_until = b.pc + 4
-    }
     if how & RN != 0 { out = out & ~(31u32 << 5) | value(mut c, mut b.o, rn, T0) << 5 }
     if how & RN_SP != 0 { out = out & ~(31u32 << 5) | base(mut c, mut b.o, rn, T0) << 5 }
     if how & RM != 0 { out = out & ~(31u32 << 16) | value(mut c, mut b.o, bits(w, 16, 5), T1) << 16 }
@@ -792,7 +782,8 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
         }
         sum_of(mut c, mut b, w)
     } else {
-        // The previous instruction must have set the base within this block.
+        // A separate entry at the load cannot assume it followed an
+        // ADR or ADRP. Only use the immediately preceding instruction.
         if b.done != 0 && b.known_until == b.pc && b.known_register == rn && b.known >> 48 == 0 && bits(w, 24, 2) == 1 {
             let addr = b.known + n.to_u64()
             if fixed_page(mut c, mut p, mut b, addr, w, rt, 1u32 << scale, writes) { return ON }

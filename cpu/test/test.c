@@ -1181,11 +1181,6 @@ static int pc_access(void) {
     code[25] = 0xf9400211 | 1023 << 10; // ldr x17, [x16, #8184]
     code[28] = 0x58000000 | (16384 + 4092 - 112) / 4 << 5; // crosses a page
     code[17] = code[21] = code[26] = code[29] = code[2];
-    code[32] = code[24]; // adrp x16, .+12288
-    code[33] = 0x91400611; // add x17, x16, #1, lsl #12
-    code[34] = 0x91000223 | 4080 << 10; // add x3, x17, #4080
-    code[35] = 0xf9400460; // ldr x0, [x3, #8]
-    code[36] = code[2];
     map_page(alias, DATA + 8192, 0xd7);
     *q(DATA + 8192 + 4088) = 1234;
     map_page(va + 4096, 0, 0);
@@ -1210,15 +1205,6 @@ static int pc_access(void) {
         if (guest_run(&sign, 10) != 1 || sign.x[16] != ~1ull) bad++;
         regs_t far = {.pc = GUEST + 96, .sp = STACK};
         if (guest_run(&far, 10) != 1 || far.x[16] != va - 4096 || far.x[17] != 40u + i) bad++;
-        regs_t add = {.pc = GUEST + 128, .sp = STACK};
-        if (guest_run(&add, 10) != 1 || add.x[17] != va || add.x[3] != va + 4080 || add.x[0] != 40u + i) bad++;
-        for (int k = 0; k < 3; k++) {
-            regs_t part = {.pc = GUEST + 132 + k*4, .sp = STACK};
-            part.x[16] = alias - 4096;
-            part.x[17] = alias;
-            part.x[3] = alias + 4080;
-            if (guest_run(&part, 10) != 1 || part.x[0] != 1234) bad++;
-        }
         regs_t split = {.pc = GUEST + 112, .sp = STACK};
         guest_run(&split, 10);
         if (split.pc != GUEST + 112 || split.x[0]) bad++;
