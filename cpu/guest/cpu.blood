@@ -62,7 +62,7 @@ const FAULT_EVENT: u32 = 2
 priv fn tlb_entry(page: u64) -> u64 { (TLB / 8).to_u64() + tlb_number(page) * 4 }
 /// The same as `number_of` in translated code.
 @inline
-priv fn tlb_number(page: u64) -> u64 { (page ^ page >> 16) & (TLB_ENTRIES - 1) }
+priv fn tlb_number(page: u64) -> u64 { (page ^ page >> 12) & (TLB_ENTRIES - 1) }
 @inline
 fn jump_entry(pc: u64) -> u64 { (JUMPS / 8).to_u64() + (pc >> 2 & (JUMP_ENTRIES - 1)) * 4 }
 
@@ -168,14 +168,18 @@ priv fn note_jump(mut s: [u64], pc: u64, at: u64) {
 priv fn forget(mut s: [u64], mut p: [u32], words: u64) {
     s[NEXT_WORD] = words
     s[NEXT_PAGE] = 0
+    if unit(s) == 4 {
+        std.slice.fill(mut p[FIXED_AT..FIXED_AT + FIXED_PAGES * 2], 0u32)
+        std.slice.fill(mut s[FIXED..LINKS], 0u64)
+    }
     unlink_pages(mut s)
     s[ROUND] = 1
     for i in 0u32..BUCKETS { p[i] = 0 }
     empty_jumps(mut s)
 }
 
-/// Keep the pointer slots separate from the direct byte entries and
-/// verified code pages. Both start empty in a fresh or restored machine.
+/// Keep the pointer slots separate from the direct byte entries, fixed
+/// mappings and verified code pages. Those entries always start empty.
 priv fn ready_slots(mut s: [u64], count: u64) {
     let start = s[SLOTS_READY]
     let first = FIRST_POINTER.to_u64()
@@ -250,11 +254,11 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
     let count = s[CHANGED]
     if count == 0 { return }
     s[CHANGED] = 0
-    // Direct entries hold a copy of the mapping. A TLB flush alone
+    // Direct and fixed entries hold a copy of the mapping. A TLB flush alone
     // cannot invalidate the copy when a guest changes permissions.
     if unit(s) == 4 {
         let start = (SLOTS / 8).to_u64()
-        std.slice.fill(mut s[start..start + DIRECT_WORDS.to_u64()], 0u64)
+        std.slice.fill(mut s[start..LINKS.to_u64()], 0u64)
     }
     // A remap or permission change can affect either stack mapping.
     empty_pair(mut s, STACK_PAIR.to_u64() / 8)
@@ -571,7 +575,12 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     s[NEXT_SLOT] = last
                     s[COUNT_TRANSLATED] += 1
                 }
-                if link & LINK_PENDING != 0 {
+                if link & LINK_X17 != 0 {
+                    let site = link & ~LINK_X17
+                    Machine.open()
+                    resolve_x17(mut c, p, site, pc, page - 1, at)
+                    Machine.close(c, site, site + 8)
+                } else if link & LINK_PENDING != 0 {
                     let site = link & ~LINK_PENDING
                     Machine.open()
                     let end = if unit(s) == 1 {

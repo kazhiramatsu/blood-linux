@@ -464,7 +464,7 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
 /// rd = the number of the first place in the TLB for the address in `va`. The stack, the heap and the libraries lie far
 /// apart, often at the same distance from a multiple of 16 MB, so the bits above count as well.
 fn number_of(mut c: [u32], mut o: Out, rd: u32, va: u32) {
-    put(mut c, mut o, 0xca400000 | va << 16 | 16 << 10 | va << 5 | rd) // eor rd, va, va, lsr #16
+    put(mut c, mut o, 0xca400000 | va << 16 | 12 << 10 | va << 5 | rd) // eor rd, va, va, lsr #12
     put(mut c, mut o, 0xd3400000 | 12 << 16 | 23 << 10 | rd << 5 | rd)
 }
 
