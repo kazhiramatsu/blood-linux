@@ -4,22 +4,24 @@ The goal is to beat both comparison engines on every measured operation. Start w
 
 ## Open goals and next experiments
 
-A measured reference for the 11 operations is [`792ef9b`](https://github.com/kazhiramatsu/blood-linux/commit/792ef9b) on main. All six [Actions jobs](https://github.com/kazhiramatsu/blood-linux/actions/runs/52890360758) passed, including the seven upstream CLI cases and example build. The [published results](https://github.com/kazhiramatsu/blood-linux/tree/5727528) include both sets of raw measurements. Read the linked reports for the latest revision and keep separate records for each host.
+A measured reference for the 11 operations is [`9981065`](https://github.com/kazhiramatsu/blood-linux/commit/9981065) on main. All six [Actions jobs](https://github.com/kazhiramatsu/blood-linux/actions/runs/52894123078) passed, including the seven upstream CLI cases and example build. The [published results](https://github.com/kazhiramatsu/blood-linux/tree/84a601d) include both sets of raw measurements. Read the linked reports for the latest revision and keep separate records for each host.
 
 | Host and comparison | Result in that job | Follow-up |
 |---|---|---|
-| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52890360758/job/163740634326) against go-linux | All 11 operations won. OCI import was closest at 0.546. | Use `imports` for load and first use, then check `connections` with fresh clients. |
-| arm64 against Docker 28.0.4 | Seven wins. The four losses below give both `native.worst` and `container.worst` a ratio of 2.521. | Start with `initdb`, then verify both sockets with the normal KPI job. |
-| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52890360758/job/163741428089) against go-linux | All 11 operations won. OCI import was closest at 0.535. Native Docker is only measured on arm64. This runner lacked instruction counters. | Select `ubuntu-24.04`. Repeat a pair if the host does not expose counters. |
-| Both hosts against unkernel and go-linux | All six machine workloads won against both on both hosts. The interpreter mean against unkernel missed on arm64 (0.63) and x86-64 (0.81). | Use `interpreter` for the translated kernel and `workloads` for the guest JIT. File and SHA-256 on x86-64 had time ratios of 0.47 and 0.42 against unkernel. |
-| Startup | For arm64 and x86-64 respectively, boot with saved code took 18.92 and 26.46 ms against a goal of 20 ms. The snapshot ratios were 2.58 and 2.40 against a goal of 2.50. | Use `snapshots` for the restored shell. Use `boots` to check the first and repeated boot separately. |
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52894123078/job/163753064065) against go-linux | All 11 operations won. psql reconnect and SELECT was closest at 0.545. | Use `imports` for load and first use, then check `connections` with fresh clients. |
+| arm64 against Docker 28.0.4 | Seven wins. The four losses below give both `native.worst` and `container.worst` a ratio of 2.536. | Start with `initdb`, then verify both sockets with the normal KPI job. |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52894123078/job/163755030513) against go-linux | All 11 operations won. OCI import was closest at 0.519. Native Docker is only measured on arm64. This runner lacked instruction counters. | Select `ubuntu-24.04`. Repeat a pair if the host does not expose counters. |
+| Both hosts against unkernel and go-linux | All six machine workloads won against both on both hosts. With translation, the means against unkernel were 0.17 and 0.2505, respectively, for a goal of 0.25. The interpreter mean against unkernel missed on arm64 (0.64) and x86-64 (0.83). | Use `interpreter` for the translated kernel and `workloads` for the guest JIT. File and SHA-256 on x86-64 had time ratios of 0.47 and 0.43 against unkernel. |
+| Startup | For arm64 and x86-64 respectively, boot with saved code took 16.85 and 22.63 ms against a goal of 20 ms. The snapshot ratios were 2.48 and 2.43 against a goal of 2.50. | Use `snapshots` for the restored shell. Use `boots` to check the first and repeated boot separately. |
 
-| arm64 operation | blood-linux ms | Native Docker ms | Ratio |
-|---|---:|---:|---:|
-| Fresh database to TCP readiness | 2997.28 | 1188.85 | 2.521 |
-| Fresh database to first SQL response | 3029.89 | 1208.93 | 2.506 |
-| First psql and SELECT | 31.99 | 20.08 | 1.593 |
-| Fresh psql reconnect and SELECT | 17.42 | 14.16 | 1.230 |
+| arm64 operation | blood-linux ms | Native Docker ms | Ratio | Reduction to tie |
+|---|---:|---:|---:|---:|
+| Fresh database to TCP readiness | 2805.52 | 1106.15 | 2.536 | 60.6% |
+| Fresh database to first SQL response | 2835.13 | 1125.62 | 2.519 | 60.3% |
+| First psql and SELECT | 28.75 | 18.70 | 1.538 | 35.0% |
+| Fresh psql reconnect and SELECT | 14.57 | 12.20 | 1.194 | 16.3% |
+
+The last column is the fraction of the measured blood-linux time needed to match Docker on the same runner. Winning requires a further reduction. These intervals overlap. Do not add the gaps.
 
 1. For startup, use the [phase breakdown](#where-the-database-spends-time) to isolate post-bootstrap from archive loading. Measure one change to the translated memory checks or the jump path. Keep the single-page checks, guest faults and instruction budget exact. Exercise the CPU tests before merging. A faster mount can still lose at readiness.
 2. For connections, use `connections` on an already running server to separate the cost of a new backend from startup. Examine user-mode translation and process creation before changing the socket implementation. Keep fresh psql processes, SCRAM, the wrong-password check and the same SQL.
@@ -88,13 +90,16 @@ gh run view RUN_ID --log | grep 'container:'
 | `postgres` | Five fresh databases per revision. Inspect detached start, TCP readiness, first SQL, first login, 25 fresh reconnects and cleanup separately. |
 | `database` | Sample user CPU time during bootstrap, post-bootstrap and 303 authenticated logins on one revision. This is a separate Actions job. The paired baseline is unused. |
 | `initdb` | Use the same instrumented harness with both machines. Alternate eleven fresh databases each. Check mount, bootstrap, post-bootstrap, TCP, SQL and full cleanup including instruction counts. |
+| `initdb-long` | Repeat `initdb` with 25 new databases and 125 reconnects per revision. Use this to check a small change or a split result. |
 | `connections` | Alternate 51 fresh authenticated clients per revision after two independent servers have started. No pooling. |
 | `workloads` | Compare the six standard machine workloads on seven independent machines per revision. Verify all three rounds in each VM and compare the fastest round. Instruction counts cover the full machine lifetime. |
 | `memory` | Rotate both revisions and unkernel through 15 fresh VMs each per workload. Use all three KPI rounds, check every output and report median, minimum and maximum peak RSS and the median of each ratio. This diagnostic leaves the normal KPI unchanged. |
 | `jit` | Run `workloads` and `initdb` together. This covers six machine workloads, then 11 cold databases and 55 fresh reconnects per revision. |
 | `interpreter` | Run the same six workloads with the guest JIT disabled. Check one round per VM, seven VMs per workload. |
-| `boots` | Pair 31 first boots and 61 boots with saved translations. Each revision primes its own file. Time to the same first shell reply as the KPI, count instructions through shutdown. |
+| `boots` | Pair 31 first boots and 61 boots with saved translations. Each revision primes its own file. Time to the same first shell reply as the KPI, count instructions through shutdown. On Linux, follow with 21 separate instrumented boots of each kind on the candidate. |
 | `snapshots` | Compare four sets of 200 shell restores with native sh. Collect instruction counts separately from 60 more restores per revision. On Linux, break down 51 extra restores on the current revision. |
+
+The database pairs retain the first cold launch and alternate which side goes first. Check both launch orders separately. Both ratios are candidate divided by baseline. Also compare the median of the five new clients on each database, pairing one server with one server. In an [arm64 control with identical machines](https://github.com/kazhiramatsu/blood-linux/actions/runs/52895962869/job/163759082988) the 25 TCP pairs gave a median ratio of 1.0015, with 12 wins. The medians for the two launch orders were 1.0074 and 0.9994. Reconnects grouped by server gave 1.0104 with seven wins. Repeat small differences before crediting a change.
 
 A socket profile opens counters **before** spawning both daemons. Counts include the client, the two process trees and the idle peer. The native Docker KPI intentionally omits client-only instruction counts. A measured improvement should have a paired run, revision IDs, trial count, time and instructions in the commit. If counters are unavailable, repeat on a fresh runner. Confirm the full test workflow before merging. Keep regressions and cold costs visible.
 
@@ -242,6 +247,11 @@ There are costs to check on the next change. In the import experiment, import it
 
 ## Experiments to avoid repeating unchanged
 
+- [Combining the ARM x16 and x17 spills before a linkage branch](https://github.com/kazhiramatsu/blood-linux/actions/runs/52895426303/job/163757317244) helped both connection medians and TCP readiness. Spawn lost six of seven pairs, 34.64 → 35.66 ms and 782.32 → 784.29 M instructions. Clock, file, sort and both boot modes also slowed.
+
+- [Folding every ARM displacement into a run](https://github.com/kazhiramatsu/blood-linux/actions/runs/52894367880/job/163753852717) helped loop, clock and sort. Spawn lost all seven pairs at 33.36 → 33.89 ms with 782.20 → 781.76 M instructions. File and SHA-256 also lost. Reconnect took 17.10 → 17.34 ms. [Restricting this to aligned ranges up to 256 bytes](https://github.com/kazhiramatsu/blood-linux/actions/runs/52896342785/job/163760308342) helped all seven loop and sort pairs but lost eight of eleven readiness pairs, 2879.02 → 2918.96 ms. Through cleanup the counts were 15448.46 → 15439.19 M.
+- A predicted BR x17 destination helped [nine of eleven ARM starts](https://github.com/kazhiramatsu/blood-linux/actions/runs/52893515047/job/163751030805) to TCP readiness, 1767.84 → 1743.08 ms. The [25-pair repeat](https://github.com/kazhiramatsu/blood-linux/actions/runs/52894770952/job/163755171285) won eleven readiness pairs and lost fourteen. Time through cleanup rose from 3060.35 to 3165.04 ms while instructions fell from 15440.63 to 15436.59 M. First SQL, first login, reconnect and file also lost. Keep the test that changes the branch address, removes a page, replaces code, passes a tagged address and checks the exception on unaligned destinations.
+
 - [Predicting all ARM RET x30 targets](https://github.com/kazhiramatsu/blood-linux/actions/runs/52893816639/job/163752044993) helped spawn by 4.56% and TCP readiness by 1.31%. Loop, clock, file, sort and SHA-256 medians rose. Clock lost seven of seven, 188.35 → 191.29 ms and 5965.25 → 5996.71 M instructions. Distinguish a stable linkage stub from a return shared by many callers.
 - [Increasing the number of fixed ARM pages to 256](https://github.com/kazhiramatsu/blood-linux/actions/runs/52893986020/job/163752606011) lowered database instructions from 15459.71 to 15277.31 M but raised time through cleanup from 3148.59 to 3163.75 ms. All six workload medians rose. Loop and clock lost every pair.
 
@@ -346,6 +356,12 @@ For `0779268`, TCP readiness won seven of eleven, reconnect won 35 of 55 and sor
 - [Adding the base to the host displacement for indexed loads](https://github.com/kazhiramatsu/blood-linux/actions/runs/52879727663/job/163705343293) improved file on x86-64 from 123.42 to 114.43 ms despite a rise from 4667.74 to 4763.85 M instructions. Clock, sort and SHA-256 were slower. Keep the full address for permission checks. Isolate unscaled reads before trying a different arrangement of the two additions.
 
 ## Boot and restore experiments
+
+The `boots` diagnostic timestamps machine setup, RAM, the archive, the first guest call and the first complete shell reply. It totals time in the guest processor calls and counts exits back to the kernel, listing reasons that account for at least 1% of exits or of the gaps following them. It reports only aggregates. The trace adds clock reads. Use the preceding uninstrumented pairs for speed and subtract timestamps within a boot before taking medians. The medians need not add up.
+
+- On [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52897335170/job/163763516601) with saved translations the median from closing the archive to entering the guest was 3206 µs. Translator entry to the shell reply took 6464.9 µs with 4088.2 µs inside guest calls and 2362.4 µs outside. Faults (event 2) accounted for 35,853 of 71,261 exits in 21 boots.
+- On [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52897377951/job/163763652154) those medians were 5213, 11974.0, 7353.8 and 4620.2 µs. Faults accounted for 36,500 of 72,640 exits. Count and duration answer different questions. Keep the same shell startup and guest page permissions.
+- In a [separate arm64 trace](https://github.com/kazhiramatsu/blood-linux/actions/runs/52898084378/job/163765946516) with saved translations the gaps after 36,170 faults averaged 541.9 µs per boot in total. The 852 calls to `execve` accounted for 561.5 µs per boot and 769 calls to `exit_group` for 315.0 µs. These are sums over 21 boots divided by 21. A gap ends on the next guest entry or the shell reply. It can include scheduling, host I/O and work for another process. Never attribute it exclusively to one system call. Check translation reuse across program changes before optimizing the fault handler.
 
 [Preparing writable guest RAM on a second thread](https://github.com/kazhiramatsu/blood-linux/actions/runs/52892380068/job/163747269303) lost 674 of 800 arm64 restores. The median rose from 0.4869 to 0.5481 ms with 1.94 M user instructions on each side. Starting a thread for those 70 pages is too costly here.
 

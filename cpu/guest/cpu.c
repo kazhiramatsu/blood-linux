@@ -65,7 +65,7 @@ static void *map_at(uint64_t place, size_t by, size_t size, int prot) {
 // the last page starts and the copies of the pages. Each is one mapping. The file has to be
 // from this build, which whoever names it sees to: then the code that all blocks share is what this one would make.
 enum { PART = 16384, SLOT_COUNT = 4000 }; // SLOT_COUNT as in emit.blood.
-#define TRANSLATED "translated 29"
+#define TRANSLATED "translated 28"
 typedef struct {
     char magic[16];
     uint64_t host, next_word, next_page, round, next_slot, slots, common, walks, finds;
@@ -422,7 +422,22 @@ static uint64_t digest(const uint8_t *r) {
 static uint32_t run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs) {
     if (ready < 0) return wasm2blood_kw_run(m, mn, g, cpu, regs);
     globals = g; memory = m; memory_size = mn;
-    return wasm2blood_cpu_run(m, mn, state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS, copies, PAGES * 4096ul, cpu, regs);
+    uint32_t result = wasm2blood_cpu_run(m, mn, state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS, copies, PAGES * 4096ul, cpu, regs);
+    if ((state[56000] & 1023) == 0 && getenv("PROFILE_TOTALS")) {
+        static FILE *counts;
+        if (!counts) {
+            char name[512];
+            snprintf(name, sizeof name, "%s/counts-%ld", getenv("PROFILE_TOTALS"), (long)getpid());
+            counts = fopen(name, "a");
+        }
+        if (counts) {
+            for (int i = 0; i < 5; i++) fprintf(counts, "%llu ", (unsigned long long)state[COUNTS + i]);
+            fprintf(counts, "%llu %llu ", (unsigned long long)state[NEXT_WORD], (unsigned long long)state[NEXT_PAGE]);
+            for (int i = 0; i < 25; i++) fprintf(counts, "%llu%c", (unsigned long long)state[56000 + i], i == 24 ? '\n' : ' ');
+            fflush(counts);
+        }
+    }
+    return result;
 }
 
 static void show_code(const uint8_t *m, uint64_t cpu, uint64_t pc) {

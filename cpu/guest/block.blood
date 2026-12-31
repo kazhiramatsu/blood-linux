@@ -452,37 +452,6 @@ fn linked(p: [u32], to: u64) -> Option<(u32, u32)> {
     .None
 }
 
-/// A BR x17 often ends a linkage stub. T0 holds its current destination.
-/// Learn the first valid destination once and check both the full PC
-/// and the page's live link bit before using a direct branch.
-const LINK_X17: u64 = 0x40000000
-
-priv fn pending_x17(mut c: [u32], mut b: Block) {
-    let site = b.o.at
-    number(mut c, mut b.o, T1, LOOKUP.to_u64() | (site | LINK_X17) << 32)
-    jump(mut c, mut b.o, b.common.leave)
-    while b.o.at < site + 8 { put(mut c, mut b.o, 0) }
-    // Use the same checked fallback as a resolved cross-page branch.
-    jump(mut c, mut b.o, b.common.second)
-}
-
-fn resolve_x17(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there: u64) {
-    let o = Out { at: site }
-    if p[RETIRED_AT + index] != 0 {
-        jump(mut c, mut o, site + 8)
-        return
-    }
-    // The two literal words hold a guest address, never a host pointer.
-    put(mut c, mut o, 0x58000000 | 6 << 5 | T1)
-    sub(mut c, mut o, T1, T1, T0)
-    put(mut c, mut o, 0xb5000000 | 6 << 5 | T1)
-    load(mut c, mut o, T1, (LINKS + index / 64) * 8)
-    put(mut c, mut o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | 4 << 5 | T1)
-    jump(mut c, mut o, there)
-    put(mut c, mut o, pc.to_u32())
-    put(mut c, mut o, (pc >> 32).to_u32())
-}
-
 /// Resolve a fixed destination on its first jump. The site index fits
 /// in 24 bits. Bit 31 of the index distinguishes a cross-page link.
 const LINK_PENDING: u64 = 0x80000000
@@ -1059,8 +1028,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
         }
         if calls { constant(mut c, mut p, mut b, 30, next) }
         b.done += 1
-        if w == 0xd61f0220 && from == T0 { pending_x17(mut c, mut b) }
-        else { go_anywhere(mut c, mut p, mut b, from) }
+        go_anywhere(mut c, mut p, mut b, from)
         return ENDED
     }
     let rt = bits(w, 0, 5)
