@@ -22,8 +22,10 @@ const PLACES_AT: u32 = 307200
 /// A record reused for different code can never validate an older
 /// direct branch. Keep this information with the saved translations.
 const RETIRED_AT: u32 = PLACES_AT + PAGES_MAX
-/// ARM keeps the page bits after the direct byte entries in the state.
+/// ARM puts page bits after the byte entries for short load offsets.
+/// x86-64 uses the space immediately after both ways of the jump table.
 const LINK_WORDS: u32 = PAGES_MAX / 64
+const X86_LINKS: u32 = JUMPS / 8 + 4 * JUMP_ENTRIES.to_u32()
 const FIXED_AT: u32 = RETIRED_AT + PAGES_MAX
 const FIXED_PAGES: u32 = 128
 const FIXED: u32 = SLOTS / 8 + DIRECT_WORDS
@@ -431,9 +433,9 @@ fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
     put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
 }
 
-/// Check the exact page record of a known block, then jump to its code
-/// directly. A miss still uses the normal checked lookup for this PC.
-priv fn known_block(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> bool {
+/// A candidate for a direct branch. At execution time both processors
+/// check the bit for this exact page record before entering the block.
+fn linked(p: [u32], to: u64) -> Option<(u32, u32)> {
     let page = to >> 12
     let of = p[page & 1023]
     while of != 0 {
@@ -441,17 +443,11 @@ priv fn known_block(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> bool {
         let at = PAGES_AT + index * PAGE_WORDS
         if p[at].to_u64() | p[at + 1].to_u64() << 32 == page && p[RETIRED_AT + index] == 0 {
             let there = p[STARTS_AT + index * 1024 + (to & 4095).to_u32() / 4]
-            if there != 0 {
-                load(mut c, mut b.o, T1, (LINKS + index / 64) * 8)
-                put(mut c, mut b.o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
-                part(mut p, mut b, UNLINKED, to, b.done, 0, 0)
-                jump(mut c, mut b.o, there.to_u64())
-                return true
-            }
+            if there != 0 { return .Some((index, there)) }
         }
         of = p[at + 2]
     }
-    false
+    .None
 }
 
 /// Resolve a fixed destination on its first jump. The site index fits
@@ -485,7 +481,13 @@ fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there:
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
-        if known_block(mut c, mut p, mut b, to) { return ENDED }
+        if linked(p, to) is .Some((index, there)) {
+            load(mut c, mut b.o, T1, (LINKS + index / 64) * 8)
+            put(mut c, mut b.o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
+            part(mut p, mut b, UNLINKED, to, b.done, 0, 0)
+            jump(mut c, mut b.o, there.to_u64())
+            return ENDED
+        }
         pending_branch(mut c, mut b, to)
         return ENDED
     }
@@ -670,7 +672,7 @@ fn copy(mut c: [u32], mut p: [u32], mut b: Block, w: u32, how: u32) -> u32 {
 }
 
 /// A constant address in a single page can remember just the offset.
-/// The page of each pair stays fixed for the life of the code. A
+//// Each guest page keeps its slot for the life of the code. A
 /// collision uses a normal dynamically checked access. Only the
 /// virtual page assignment can be kept with the code.
 priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, va: u32, size: u32, writes: bool) -> bool {
@@ -678,10 +680,10 @@ priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, va: u32,
     let page = addr >> 12
     let key = ((page ^ page >> 7 ^ page >> 14) & (FIXED_PAGES - 1).to_u64()).to_u32()
     let at = FIXED_AT + key * 2
-    let old = p[at].to_u64() | p[at+1].to_u64() << 32
+    let old = p[at].to_u64() | p[at + 1].to_u64() << 32
     if old != 0 && old != page + 1 { return false }
     p[at] = (page + 1).to_u32()
-    p[at+1] = ((page + 1) >> 32).to_u32()
+    p[at + 1] = ((page + 1) >> 32).to_u32()
     let slot = FIXED + key * 2 + (if writes { 1u32 } else { 0 })
     load(mut c, mut b.o, T2, slot * 8)
     put(mut c, mut b.o, 0xb4000000 | T2)
