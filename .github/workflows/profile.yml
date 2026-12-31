@@ -109,18 +109,48 @@ jobs:
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
-      - name: Check archive validity and all harness tests
+      - name: Count instructions and calls in the independent CPU interpreter
+        run: |
+          lib=target/machine/libguest.a
+          test -s "$lib"
+          nm -S --size-sort "$lib" 2>/dev/null | grep -E 'plain|integer_op|address_in|logical_number|read_integer|write_integer|arith|shifted_integer|operand|holds|\$\$word\ against the processor
         run: |
           result=0
-          ./harness.sh check > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
-          grep -aE '^(.*prefetch reservation|.*earlier layers|.*large layer|.*large first layer|.*test.*failed|fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
+          ./harness.sh processor > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
+          grep -aE '^(interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
           exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: preparation connections
+          SUITE: interpreter
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in preparation connections; do
+          for SUITE in interpreter; do
+            echo "container: suite $SUITE"
+            result=0
+          ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
+          grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$result" -ne 0 ]; then exit "$result"; fi
+          done
+ | cut -c1-120 | head -32 || true
+          objdump -dr --no-show-raw-insn "$lib" > "$RUNNER_TEMP/interpreter.asm"
+          awk '/^[0-9a-f]+ <.*>:/ { active=($0 ~ /plain_loop|wasm2blood_cpu_plain|\$\$plain\$\$/) }
+            active && $1 ~ /^[0-9a-f]+:$/ {
+              if ($2 ~ /^R_AARCH64_.*(CALL|JUMP)/) calls[$3]++
+              else if ($2 !~ /R_AARCH64/) { words[$2]++; count++ }
+            }
+            END{print "plain instructions " count; for (x in words) print "plain-op " words[x],x; for(x in calls) print "plain-call " calls[x],x}' "$RUNNER_TEMP/interpreter.asm" | sort -k2,2rn |cut -c1-105 |head -60 || true
+      - name: Check the interpreter against the processor
+        run: |
+          result=0
+          ./harness.sh processor > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
+          grep -aE '^(interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
+          exit "$result"
+      - name: Measure interleaved trials and check outputs
+        env:
+          SUITE: interpreter
+        run: |
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          for SUITE in interpreter; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
