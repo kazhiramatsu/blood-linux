@@ -496,7 +496,9 @@ priv fn take_data(package: str, to: str) needs { std.sys.Fs } fails { Failure } 
 
 /// Writes the package of the kernel, and its data and its initramfs next to the machine.
 fn Tools.translate(t: Tools) needs { Machine } fails { Failure } {
-    let parts = prepare(read_bytes(t.unkernel("dist/unkernel.wasm"))?, 4096)?
+    let tuned = t.build("tuned.wasm")
+    run(program("wasm-opt", [t.unkernel("dist/unkernel.wasm"), "-g", "-O3", "--enable-threads", "--enable-bulk-memory", "--enable-mutable-globals", "--enable-sign-ext", "--enable-nontrapping-float-to-int", "--enable-simd", "--enable-multivalue", "-o", tuned.clone()]))?
+    let parts = prepare(read_bytes(tuned)?, 4096)?
     let package = t.build("kernel")
     // The package holds nothing but what this function writes, and old files would be compiled too.
     remove(package)?

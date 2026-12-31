@@ -1,9 +1,5 @@
 namespace guest
 
-fn labels(first: u64, end: u64, id: u32) needs { Machine } {
-    Machine.labels(first, end, id)
-}
-
 // The tables, in 32-bit words: the first page of each bucket, the pages, the parts that follow the block being made, and
 // for each page where the code for each of its instructions starts.
 const PAGES_MAX: u32 = 4096
@@ -26,8 +22,10 @@ const PLACES_AT: u32 = 307200
 /// A record reused for different code can never validate an older
 /// direct branch. Keep this information with the saved translations.
 const RETIRED_AT: u32 = PLACES_AT + PAGES_MAX
-/// ARM keeps the page bits after the direct byte entries in the state.
+/// ARM puts page bits after the byte entries for short load offsets.
+/// x86-64 uses the space immediately after both ways of the jump table.
 const LINK_WORDS: u32 = PAGES_MAX / 64
+const X86_LINKS: u32 = JUMPS / 8 + 4 * JUMP_ENTRIES.to_u32()
 const LINKS: u32 = SLOTS / 8 + DIRECT_WORDS
 const FIRST_POINTER: u32 = DIRECT_WORDS + LINK_WORDS
 /// For each page and each of its instructions, where its code starts. The last part, as only as much of it is used as there are pages.
@@ -281,7 +279,7 @@ fn run_of(m: [u8], page: u64, mut p: [u32], b: Block, w: u32, a: Access) -> Run 
 }
 
 /// Begins a run at the access at hand if others with the same base register follow.
-fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> bool needs { Machine } {
+fn begin_run(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> bool {
     let run = run_of(m, page, mut p, b, w, a)
     if !run.ok { return false }
     let rn = bits(w, 5, 5)
@@ -332,7 +330,7 @@ fn indexed_run_of(m: [u8], page: u64, mut p: [u32], b: Block, w: u32) -> Run {
 }
 
 /// The same for accesses that add the same index to the same base.
-fn begin_indexed(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> bool needs { Machine } {
+fn begin_indexed(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> bool {
     let run = indexed_run_of(m, page, mut p, b, w)
     if !run.ok { return false }
     sum_of(mut c, mut b, w)
@@ -400,19 +398,16 @@ fn in_run(mut c: [u32], mut p: [u32], mut b: Block, w: u32, a: Access) -> u32 {
 }
 
 /// Goes to the address of the guest in the register `to`, which may be anywhere.
-fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32, kind: u32) needs { Machine } {
+fn go_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
     put(mut c, mut b.o, 0xd3400000 | 2 << 16 | JUMP_BITS + 1 << 10 | to << 5 | T1)
     add(mut c, mut b.o, T1, ST, T1, 5)
     put(mut c, mut b.o, 0x91400000 | JUMPS / 4096 << 10 | T1 << 5 | T1)
-    labels(b.o.at - 3, b.o.at + 4, kind)
-    labels(b.o.at - 3, b.o.at, 80)
-    for k in 0u64..4u64 { labels(b.o.at + k, b.o.at + k + 1, 81 + k.to_u32()) }
     jump_at(mut c, mut p, mut b, to, JUMPS % 4096 / 8)
 }
 
 /// A direct branch across pages needs the same address check, but its
 /// jump table index is known before the branch runs. T0 holds the target.
-fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64) needs { Machine } {
+fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64) {
     let at = jump_entry(pc).to_u32()
     let low = at % 512
     if low < 64 || low >= 448 {
@@ -425,7 +420,6 @@ fn go_known(mut c: [u32], mut p: [u32], mut b: Block, pc: u64) needs { Machine }
         add(mut c, mut b.o, T1, ST, T1, 3)
         jump_at(mut c, mut p, mut b, T0, 0)
     }
-    for k in 0u64..4u64 { labels(b.o.at - 4 + k, b.o.at - 3 + k, 76 + k.to_u32()) }
 }
 
 fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
@@ -436,9 +430,9 @@ fn jump_at(mut c: [u32], mut p: [u32], mut b: Block, to: u32, offset: u32) {
     put(mut c, mut b.o, 0xd61f0000 | T2 << 5)
 }
 
-/// Check the exact page record of a known block, then jump to its code
-/// directly. A miss still uses the normal checked lookup for this PC.
-priv fn known_block(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> bool needs { Machine } {
+/// A candidate for a direct branch. At execution time both processors
+/// check the bit for this exact page record before entering the block.
+fn linked(p: [u32], to: u64) -> Option<(u32, u32)> {
     let page = to >> 12
     let of = p[page & 1023]
     while of != 0 {
@@ -446,25 +440,18 @@ priv fn known_block(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> bool n
         let at = PAGES_AT + index * PAGE_WORDS
         if p[at].to_u64() | p[at + 1].to_u64() << 32 == page && p[RETIRED_AT + index] == 0 {
             let there = p[STARTS_AT + index * 1024 + (to & 4095).to_u32() / 4]
-            if there != 0 {
-                load(mut c, mut b.o, T1, (LINKS + index / 64) * 8)
-                put(mut c, mut b.o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
-                part(mut p, mut b, UNLINKED, to, b.done, 0, 0)
-                jump(mut c, mut b.o, there.to_u64())
-                labels(b.o.at - 3, b.o.at, 100)
-                return true
-            }
+            if there != 0 { return .Some((index, there)) }
         }
         of = p[at + 2]
     }
-    false
+    .None
 }
 
 /// Resolve a fixed destination on its first jump. The site index fits
 /// in 24 bits. Bit 31 of the index distinguishes a cross-page link.
 const LINK_PENDING: u64 = 0x80000000
 
-priv fn pending_branch(mut c: [u32], mut b: Block, pc: u64) needs { Machine } {
+priv fn pending_branch(mut c: [u32], mut b: Block, pc: u64) {
     let site = b.o.at
     // The request in T1 takes at most three words. Reserve exactly
     // three so a successful lookup can replace it with a guarded jump.
@@ -472,8 +459,6 @@ priv fn pending_branch(mut c: [u32], mut b: Block, pc: u64) needs { Machine } {
     if b.o.at < site + 3 { put(mut c, mut b.o, 0xd503201f) }
     number(mut c, mut b.o, T0, pc)
     jump(mut c, mut b.o, b.common.leave)
-    labels(site, site + 3, 101)
-    labels(site + 3, b.o.at, 102)
 }
 
 /// Once patched, a miss uses the shared lookup without writing back
@@ -491,9 +476,15 @@ fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there:
 }
 
 /// Ends the block by going to `to`.
-fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 needs { Machine } {
+fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
-        if known_block(mut c, mut p, mut b, to) { return ENDED }
+        if linked(p, to) is .Some((index, there)) {
+            load(mut c, mut b.o, T1, (LINKS + index / 64) * 8)
+            put(mut c, mut b.o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
+            part(mut p, mut b, UNLINKED, to, b.done, 0, 0)
+            jump(mut c, mut b.o, there.to_u64())
+            return ENDED
+        }
         pending_branch(mut c, mut b, to)
         return ENDED
     }
@@ -520,8 +511,7 @@ fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
 /// processor need not know the address to get there, and goes on with a guess while it computes one from the other.
 /// The slot may lead to any page, also to the next one, so both ends of the access have to be in it. For one that is a
 /// multiple of its size a single mask tells; others lose their slot.
-fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: bool, stack: bool = false, offset: i64 = 0) needs { Machine } {
-    let in_check = b.o.at
+fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: bool, stack: bool = false, offset: i64 = 0) {
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let busy = b.pc <= b.run_last && b.run_last != 0
@@ -589,20 +579,6 @@ fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: b
     }
     put(mut c, mut b.o, 0xb5000000 | T1)
     part(mut p, mut b, if writes { MISS_WRITE } else { MISS_READ }, b.pc, b.done, va, size | slot << 16)
-    let group: u32 = if slot >= SLOTS / 8 && slot < SLOTS / 8 + DIRECT_WORDS { 61 } else if slot == STACK_PAIR / 8 { 57 } else if slot == STACK_PAIR / 8 + 1 { 58 } else if slot == 0 {
-        if stack { 54 } else if busy { 18 } else if size <= 8 { 19 } else { 20 }
-    } else {
-        if stack { 53 } else if busy { 15 } else if size <= 8 { 13 } else { 14 }
-    }
-    if group == 13 {
-        for k in 0u64..4u64 { labels(in_check + k, in_check + k + 1, 63 + k.to_u32()) }
-        labels(in_check + 4, b.o.at, 67)
-    } else if group == 19 {
-        labels(in_check, in_check + 4, 87)
-        labels(in_check + 4, in_check + 5, 88)
-        labels(in_check + 5, b.o.at - 1, 89)
-        labels(b.o.at - 1, b.o.at, 90)
-    } else { labels(in_check, b.o.at, group) }
 }
 
 /// Leaves translated code after this instruction if the stack pointer is no longer a multiple of 16.
@@ -693,7 +669,7 @@ fn copy(mut c: [u32], mut p: [u32], mut b: Block, w: u32, how: u32) -> u32 {
 }
 
 /// Loads and stores.
-fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { Machine } {
+fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let a = access_of(w)
     if a.ok {
         if a.fp { need_vectors(mut c, mut p, mut b) }
@@ -778,7 +754,7 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) 
     ON
 }
 
-fn pair(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { Machine } {
+fn pair(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let rt = bits(w, 0, 5)
     let rn = bits(w, 5, 5)
     let second = bits(w, 10, 5)
@@ -810,7 +786,7 @@ fn pair(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { Machine
 }
 
 /// LD1 to LD4 and ST1 to ST4.
-fn structures(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { Machine } {
+fn structures(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     if w >> 31 == 1 || bits(w, 29, 1) == 1 { return NOT_DONE }
     let rn = bits(w, 5, 5)
     let quad = bits(w, 30, 1)
@@ -865,7 +841,7 @@ fn structures(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { M
 }
 
 /// Load and store exclusive, with a monitor of our own; and loads and stores with an order.
-fn exclusive(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { Machine } {
+fn exclusive(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let scale = w >> 30
     let rt = bits(w, 0, 5)
     let rn = bits(w, 5, 5)
@@ -933,7 +909,7 @@ fn exclusive(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { Ma
     ON
 }
 
-fn atomic(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { Machine } {
+fn atomic(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     if b.host & HAS_LSE == 0 { return NOT_DONE }
     let code = bits(w, 12, 4)
     if code == 12 {
@@ -954,7 +930,7 @@ fn atomic(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { Machi
 
 /// An atomic instruction with the registers Rs and Rt. Compare and swap reads both and writes Rs, the others read Rs and
 /// write Rt.
-fn modify(mut c: [u32], mut p: [u32], mut b: Block, w: u32, scale: u32, swaps: bool) -> u32 needs { Machine } {
+fn modify(mut c: [u32], mut p: [u32], mut b: Block, w: u32, scale: u32, swaps: bool) -> u32 {
     let rs = bits(w, 16, 5)
     let rt = bits(w, 0, 5)
     let va = address(mut c, mut b, bits(w, 5, 5), 0)
@@ -969,7 +945,7 @@ fn modify(mut c: [u32], mut p: [u32], mut b: Block, w: u32, scale: u32, swaps: b
 }
 
 /// Branches, and what else is in their part of the instructions.
-fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { Machine } {
+fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let top = w >> 24
     let next = b.pc + 4
     if top & 0x7c == 0x14 {
@@ -1010,8 +986,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { Mach
         }
         if calls { constant(mut c, mut p, mut b, 30, next) }
         b.done += 1
-        let kind: u32 = if w & 0xfffffc1f == 0xd65f0000 { 96 } else if calls { 97 } else if bits(w, 5, 5) == 17 { 98 } else { 99 }
-        go_anywhere(mut c, mut p, mut b, from, kind)
+        go_anywhere(mut c, mut p, mut b, from)
         return ENDED
     }
     let rt = bits(w, 0, 5)
@@ -1080,7 +1055,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { Mach
 }
 
 /// DC ZVA: clears 64 bytes.
-fn zero(mut c: [u32], mut p: [u32], mut b: Block, rt: u32) -> u32 needs { Machine } {
+fn zero(mut c: [u32], mut p: [u32], mut b: Block, rt: u32) -> u32 {
     let from = value(mut c, mut b.o, rt, T0)
     put(mut c, mut b.o, 0x927ae400 | from << 5 | T0)
     check(mut c, mut p, mut b, T0, 64, true)
@@ -1089,7 +1064,7 @@ fn zero(mut c: [u32], mut p: [u32], mut b: Block, rt: u32) -> u32 needs { Machin
     ON
 }
 
-fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 needs { Machine } {
+fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let how = plan(w, b.host)
     if how != 0 { return copy(mut c, mut p, mut b, w, how) }
     let group = bits(w, 25, 4)
@@ -1117,7 +1092,7 @@ fn leave(mut c: [u32], mut b: Block, pc: u64, why: u64) {
 
 /// Translates the code at `pc`, whose page is at `page` of the memory, and returns where it starts.
 @overflow(wrap)
-fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u64 needs { Machine } {
+fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u64 {
     // Where the processor begins to read, so that a loop is as fast in one place as in another. Nothing runs through these words.
     while b.o.at % 8 != 0 { put(mut c, mut b.o, 0) }
     let start = b.o.at
@@ -1133,41 +1108,11 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         put(mut c, mut b.o, 0xd1000000 | LEFT << 5 | LEFT)
         put(mut c, mut b.o, 0xb7f80000 | LEFT)
         part(mut p, mut b, SPENT, first, 0, 0, 0)
-        labels(begin, begin + 1, if blocks == 0 { 72 } else { 74 })
-        labels(begin + 1, b.o.at, if blocks == 0 { 73 } else { 75 })
         let how = ON
         while how == ON {
             b.at = b.o.at
             let w = read(m, page, mut p, b, b.pc)
-            let active = b.run_last != 0 && b.pc <= b.run_last
             how = step(m, page, mut c, mut p, mut b, w)
-            let group = bits(w, 25, 4)
-            let cat: u32 = if group & 5 == 4 {
-                if active || b.pc < b.run_last { 46 }
-                else if bits(w, 5, 5) == 31 { 44 }
-                else if bits(w, 27, 3) == 5 { 43 }
-                else if bits(w, 26, 1) != 0 { 45 }
-                else { 2 }
-            } else if group & 14 == 10 {
-                if w >> 26 == 37 { 51 } else if w & 0xfffffc1f == 0xd65f0000 { 52 } else { 3 }
-            } else if group & 7 == 7 { 56 } else { 1 }
-            for pos in b.at..b.o.at {
-                let op = c[pos]
-                if (op & 0xff8003e0) == (0xf9000000 | ST << 5) && (op >> 10 & 4095) < 31 {
-                    let r = op >> 10 & 4095
-                    let tag: u32 = if r == 16 { 103 } else if r == 17 { 104 } else if r == 14 || r == 15 { 105 } else if r == 18 { 106 } else { 107 }
-                    labels(pos, pos + 1, tag)
-                }
-            }
-            if cat == 1 && bits(w, 24, 5) == 16 { labels(b.at, b.o.at, 108) }
-            if cat == 2 {
-                let tag: u32 = if bits(w, 27, 3) == 3 { 109 } else if index_of(w) != 0 { 110 } else if bits(w, 24, 2) == 1 { 111 } else { 112 }
-                labels(b.at, b.o.at, tag)
-            }
-            if cat == 3 && w >> 24 == 0x54 { labels(b.at, b.o.at, 93) }
-            if cat == 3 && w >> 24 & 0x7e == 0x36 { labels(b.at, b.o.at, 94) }
-            if cat == 3 && w >> 24 & 0x7e == 0x34 { labels(b.at, b.o.at, 95) }
-            labels(b.at, b.o.at, cat)
             if how == ON {
                 if b.pc < b.run_last { b.run_moved += effect(w, b.host, b.run_base).by }
                 b.done += 1
@@ -1214,24 +1159,14 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
     }
     let i: u32 = 0
     while i < b.parts {
-        let begin_part = b.o.at
-        let record = PARTS_AT + i * PART_WORDS
         finish(mut c, mut p, mut b, i)
-        let group: u32 = match p[record + PART_WHY] {
-            MISSING => 23
-            VECTORS_NEEDED => 24
-            MISS_READ | MISS_WRITE => if p[record + PART_SIZE] >> 16 == STACK_PAIR / 8 { 59 } else if p[record + PART_SIZE] >> 16 == STACK_PAIR / 8 + 1 { 60 } else if p[record + PART_SIZE] >> 16 >= SLOTS / 8 && p[record + PART_SIZE] >> 16 < SLOTS / 8 + DIRECT_WORDS { 62 } else if p[record + PART_SIZE] >> 16 != 0 { 21 } else { 22 }
-            GO => 6
-            _ => 9
-        }
-        labels(begin_part, b.o.at, group)
         i += 1
     }
     start
 }
 
 /// Makes the part `i`.
-fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) needs { Machine } {
+fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
     let at = PARTS_AT + i * PART_WORDS
     let from = p[at + PART_FROM].to_u64()
     let why = p[at + PART_WHY]
@@ -1280,7 +1215,6 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) needs { Machine } {
             if direct || slot == STACK_PAIR / 8 || slot == STACK_PAIR / 8 + 1 {
                 // Populate the fast pair only after checking the primary
                 // TLB entry with the requested access permission.
-                let refill_start = b.o.at
                 let half: u32 = if why == MISS_WRITE { 1 } else { 0 }
                 number_of(mut c, mut b.o, T1, va)
                 add(mut c, mut b.o, T1, ST, T1, 5)
@@ -1304,10 +1238,6 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) needs { Machine } {
                     put(mut c, mut b.o, 0xa9000000 | (STACK_PAIR / 8 + half * 2) << 15 | T2 << 10 | ST << 5 | T1)
                 }
                 jump(mut c, mut b.o, from + 1)
-                if direct {
-                    labels(refill_start, miss + 1, 91)
-                    labels(miss + 1, b.o.at, 92)
-                }
                 let _other = aim(mut c, miss, b.o.at)
                 slot = 0
             }

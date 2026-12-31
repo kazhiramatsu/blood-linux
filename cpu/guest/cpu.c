@@ -1,6 +1,5 @@
 // The guest's processor: memory for translated code, and the ways into it and back.
 #include <errno.h>
-#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -66,7 +65,7 @@ static void *map_at(uint64_t place, size_t by, size_t size, int prot) {
 // the last page starts and the copies of the pages. Each is one mapping. The file has to be
 // from this build, which whoever names it sees to: then the code that all blocks share is what this one would make.
 enum { PART = 16384, SLOT_COUNT = 4000 }; // SLOT_COUNT as in emit.blood.
-#define TRANSLATED "translated 25"
+#define TRANSLATED "translated 27"
 typedef struct {
     char magic[16];
     uint64_t host, next_word, next_page, round, next_slot, slots, common, walks, finds;
@@ -205,24 +204,6 @@ static void counts(void) {
 static struct { uint64_t kind, pc, at; } last[64];
 static unsigned long long lasts;
 static void note(uint64_t kind, uint64_t pc, uint64_t at) { last[lasts % 64].kind = kind; last[lasts % 64].pc = pc; last[lasts++ % 64].at = at; }
-
-// Per-instruction categories only. Leave address resolution to the profiler.
-void wasm2blood_cpu_labels(uint64_t start, uint64_t end, uint32_t id) {
-    static uint8_t *tags;
-    if (!tags) {
-        const char *dir = getenv("BLOOD_OPS_DIR");
-        if (!dir) return;
-        char path[512];
-        int n = snprintf(path, sizeof path, "%s/%ld.tags", dir, (long)getpid());
-        if (n < 0 || (size_t)n >= sizeof path) abort();
-        int fd = open(path, O_RDWR | O_CLOEXEC | O_CREAT | O_EXCL, 0600);
-        if (fd < 0 || ftruncate(fd, CODE_WORDS)) abort();
-        tags = mmap(NULL, CODE_WORDS, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        close(fd);
-        if (tags == MAP_FAILED) abort();
-    }
-    for (uint64_t i = start; i < end && i < CODE_WORDS; ++i) if (!tags[i]) tags[i] = (uint8_t)id;
-}
 
 static void on_end(int signal) {
     counts();
