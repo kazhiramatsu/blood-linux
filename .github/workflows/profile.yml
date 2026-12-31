@@ -65,7 +65,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref_name, 'profile/budget')
     name: Paired container measurements
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 76
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Resolve both revisions
         env:
-          BASELINE: 6bfc3859e7b415c902baa1d3a3a35f44e4dc0dc6
+          BASELINE: 2420d0d3c3d20b5e8b6975f2004d468f403c44f1
         run: |
           before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
           git merge-base --is-ancestor "$before" HEAD
@@ -81,17 +81,18 @@ jobs:
           echo "After  $GITHUB_SHA"
           git worktree add --detach "$RUNNER_TEMP/before" "$before"
       - uses: ./.github/actions/tools
-      - name: Install the packaged Binaryen tools
-        run: |
-          sudo apt-get update -qq > "$RUNNER_TEMP/apt-update.log" 2>&1
-          sudo apt-get install -qq -y binaryen > "$RUNNER_TEMP/apt.log" 2>&1
-          wasm-opt --version
+      - uses: actions/cache@v6
+        with:
+          path: |
+            target/machine/libkernel.a
+            target/machine/kernel.stamp
+          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
       - name: Build both machines on this runner
         run: |
           before="$RUNNER_TEMP/before"
           build_machine() {
             ./harness.sh build > "$RUNNER_TEMP/build-$1.log" 2>&1 || {
-              grep -aE '^(error|failed):|^Fatal:|^\[wasm-validator error' "$RUNNER_TEMP/build-$1.log" | cut -c1-160 | head
+              grep -aE '^(error|failed):' "$RUNNER_TEMP/build-$1.log" | cut -c1-160 | head
               exit 1
             }
           }
@@ -108,12 +109,18 @@ jobs:
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
+      - name: Check the interpreter against the processor
+        run: |
+          result=0
+          ./harness.sh processor > "$RUNNER_TEMP/cpu.log" 2>&1 || result=$?
+          grep -aE '^(register targets|high calls|PC-relative memory|fixed branches|full jump table|interpreter|instructions on registers:|loads and stores:|handoff |[a-z ]+: failed|error:|failed:|faults: |.*test.c:.*error:)' "$RUNNER_TEMP/cpu.log" |head -15 |cut -c1-180 || true
+          exit "$result"
       - name: Measure interleaved trials and check outputs
         env:
-          SUITE: interpreter boots
+          SUITE: jit boots snapshots
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          for SUITE in interpreter boots; do
+          for SUITE in jit boots snapshots; do
             echo "container: suite $SUITE"
             result=0
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?

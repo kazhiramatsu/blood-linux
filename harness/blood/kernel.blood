@@ -425,7 +425,7 @@ priv fn connect(package: str, machine: str, parts: Parts) needs { std.sys.Fs } f
                 source = freezes(source, at, index)?
                 frozen += 1
             } else {
-                if kind == 2 { source = clears_first(source, at)? }
+                source = if kind == 1 { clears(source, at)? } else { clears_first(source, at)? }
                 cleared += 1
             }
         }
@@ -496,9 +496,7 @@ priv fn take_data(package: str, to: str) needs { std.sys.Fs } fails { Failure } 
 
 /// Writes the package of the kernel, and its data and its initramfs next to the machine.
 fn Tools.translate(t: Tools) needs { Machine } fails { Failure } {
-    let tuned = t.build("tuned.wasm")
-    run(program("wasm-opt", [t.unkernel("dist/unkernel.wasm"), "-g", "-O3", "--enable-threads", "--enable-bulk-memory", "--enable-mutable-globals", "--enable-sign-ext", "--enable-nontrapping-float-to-int", "--enable-simd", "--enable-multivalue", "-o", tuned.clone()]))?
-    let parts = prepare(read_bytes(tuned)?, 4096)?
+    let parts = prepare(read_bytes(t.unkernel("dist/unkernel.wasm"))?, 4096)?
     let package = t.build("kernel")
     // The package holds nothing but what this function writes, and old files would be compiled too.
     remove(package)?
