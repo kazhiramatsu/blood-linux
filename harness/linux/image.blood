@@ -197,6 +197,26 @@ pub struct BuildTree {
     diffs: Vec<str> = []
 }
 
+/// A local FROM must authenticate its blobs even if it is followed
+/// only by configuration. Let the first expansion reuse that evidence
+/// while a private copy of the verified bytes fits the build budget.
+pub fn BuildTree.verify_input(mut cache: BuildTree, image: Image) fails { Error } {
+    for layer in image.layers { layer.info.check(layer.bytes)? }
+    if cache.diffs.is_empty() && image.size() <= CACHE_BYTES {
+        cache.verified = image.layers.clone()
+    }
+}
+
+priv fn BuildTree.same_input(cache: BuildTree, image: Image) -> bool {
+    if cache.verified.len() != image.layers.len() { return false }
+    for i in 0..image.layers.len() {
+        let blob = image.layers[i]
+        if cache.verified[i].info.id != blob.info.id || blob.info.size != blob.bytes.len() ||
+            std.bytes.cmp(cache.verified[i].bytes, blob.bytes) != .Equal { return false }
+    }
+    true
+}
+
 priv fn BuildTree.matches(cache: BuildTree, image: Image) -> bool {
     if cache.diffs.is_empty() || cache.diffs.len() > image.layers.len() { return false }
     for i in 0..cache.diffs.len() {
@@ -253,39 +273,22 @@ pub fn BuildTree.files(mut cache: BuildTree, image: Image) -> Tree fails { Error
     tree
 }
 
-priv fn BuildTree.retain(mut cache: BuildTree, image: Image, size: u64, checked: bool = false) -> bool fails { Error } {
+priv fn BuildTree.retain(mut cache: BuildTree, image: Image, size: u64) -> bool fails { Error } {
     // Keep retained layer data bounded even for long multi-stage builds.
     if !image.layers.is_empty() && size <= CACHE_BYTES {
+        let reuse = cache.same_input(image)
         let ids: Vec<str> = []
         for layer in image.layers {
-            if !checked { layer.info.check(layer.bytes)? }
+            if !reuse { layer.info.check(layer.bytes)? }
             ids.push(layer.info.id.clone())
         }
         cache.blobs = move ids
-        cache.verified = if size + image.size() <= CACHE_BYTES { image.layers.clone() } else { [] }
+        if size + image.size() > CACHE_BYTES { cache.verified = [] }
+        else if !reuse { cache.verified = image.layers.clone() }
         cache.diffs = image.diffs.clone()
         return true
     }
     false
-}
-
-priv fn Image.verify_layers(image: Image) -> Option<Error> {
-    for layer in image.layers { layer.info.check(layer.bytes) catch { e => return .Some(e) } }
-    .None
-}
-
-/// The input blobs stay immutable while the builder expands them and
-/// checks their diff IDs. Join the digest checks before exposing a tree.
-priv fn Image.validated_tree(image: Image) -> Tree needs { std.tasks.Tasks } fails { Error } {
-    let error: Option<Error> = .None
-    let tree = scope(max_concurrency = 2) {
-        let checks = fork { image.verify_layers() }
-        let tree = image.files() catch { e => { error = .Some(e); Tree.empty() } }
-        if std.tasks.Task.join_ok(move checks) is .Some(e) { error = .Some(e) }
-        tree
-    }
-    if error is .Some(e) { fail e }
-    tree
 }
 
 /// The base and the working index refer to the same immutable layers.
@@ -298,13 +301,13 @@ pub struct RunTree {
 
 pub fn RunTree.root(run: RunTree) -> view Tree { run.files }
 
-pub fn BuildTree.run(move cache: BuildTree, image: Image, dir: str) -> RunTree needs { std.tasks.Tasks } fails { Error } {
+pub fn BuildTree.run(move cache: BuildTree, image: Image, dir: str) -> RunTree fails { Error } {
     let working = cache.working_tree(image)?
     working.files.prepare(dir)?
     working
 }
 
-priv fn BuildTree.working_tree(move cache: BuildTree, image: Image) -> RunTree needs { std.tasks.Tasks } fails { Error } {
+priv fn BuildTree.working_tree(move cache: BuildTree, image: Image) -> RunTree fails { Error } {
     let shared = cache.checked(image)?
     let files = if shared {
         let blobs = std.mem.replace(mut cache.base.layers, [])
@@ -312,9 +315,8 @@ priv fn BuildTree.working_tree(move cache: BuildTree, image: Image) -> RunTree n
         tree.layers = move blobs
         image.extend(move tree)?
     } else {
-        let parallel = image.size() >= 1048576
-        let tree = if parallel { image.validated_tree()? } else { image.files()? }
-        shared = cache.retain(image, tree.bytes, parallel)?
+        let tree = image.files()?
+        shared = cache.retain(image, tree.bytes)?
         if shared {
             let blobs = std.mem.replace(mut tree.layers, [])
             cache.base = tree.clone()
@@ -344,7 +346,7 @@ priv fn RunTree.restore(move run: RunTree) -> BuildTree fails { Error } {
 
 /// Resolve the destination before the source borrows its base layers.
 /// This includes user and group lookups for COPY --chown.
-pub fn BuildTree.copy_between(mut cache: BuildTree, source: Image, dest: Image, spec: CopySpec) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+pub fn BuildTree.copy_between(mut cache: BuildTree, source: Image, dest: Image, spec: CopySpec) -> Vec<u8> fails { Error } {
     if cache.diffs.len() == dest.layers.len() && source.diffs.len() == source.layers.len() && cache.matches(source) && cache.checked(dest)? {
         let target = spec.target(cache.base)?
         let run = std.mem.replace(mut cache, BuildTree {}).working_tree(source)?
