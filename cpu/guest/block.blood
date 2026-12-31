@@ -452,6 +452,41 @@ fn linked(p: [u32], to: u64) -> Option<(u32, u32)> {
     .None
 }
 
+/// Learn the first target of one register branch. Keep its regular
+/// jump table lookup immediately behind the reserved space.
+const LINK_REGISTER: u64 = 0x40000000
+const WORD_MASK: u64 = 0xffffff
+
+priv fn predict(mut c: [u32], mut p: [u32], mut b: Block, target: u32) {
+    let site = b.o.at
+    let link = LINK_REGISTER | target.to_u64() << 24 | site
+    if target != T0 { copy_to(mut c, mut b.o, T0, target) }
+    number(mut c, mut b.o, T1, LOOKUP.to_u64() | link << 32)
+    jump(mut c, mut b.o, b.common.leave)
+    while b.o.at < site + 8 { put(mut c, mut b.o, 0) }
+    go_anywhere(mut c, mut p, mut b, target)
+}
+
+/// A different computed address or a stale mapping always takes the
+/// original path. Only a constant guest PC and a page key are saved.
+fn patch_register(mut c: [u32], p: [u32], link: u64, pc: u64, index: u32, there: u64) {
+    let site = link & WORD_MASK
+    let target = ((link >> 24) & 31).to_u32()
+    let o = Out { at: site }
+    if p[RETIRED_AT + index] != 0 {
+        jump(mut c, mut o, site + 8)
+        return
+    }
+    put(mut c, mut o, 0x58000000 | 6 << 5 | T1)
+    sub(mut c, mut o, T1, T1, target)
+    put(mut c, mut o, 0xb5000000 | 6 << 5 | T1)
+    load(mut c, mut o, T1, (LINKS + index / 64) * 8)
+    put(mut c, mut o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | 4 << 5 | T1)
+    jump(mut c, mut o, there)
+    put(mut c, mut o, pc.to_u32())
+    put(mut c, mut o, (pc >> 32).to_u32())
+}
+
 /// Resolve a fixed destination on its first jump. The site index fits
 /// in 24 bits. Bit 31 of the index distinguishes a cross-page link.
 const LINK_PENDING: u64 = 0x80000000
@@ -681,16 +716,9 @@ priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, form: u3
     if addr >> 48 != 0 || addr & (size - 1).to_u64() != 0 { return false }
     let page = addr >> 12
     let key = ((page ^ page >> 7 ^ page >> 14) & (FIXED_PAGES - 1).to_u64()).to_u32()
-    // Resolve collisions once when compiling, never while executing
-    // the check. A key cannot be replaced while code still uses it.
     let at = FIXED_AT + key * 2
-    for i in 0..4 {
-        let old = p[at].to_u64() | p[at + 1].to_u64() << 32
-        if old == 0 || old == page + 1 { break }
-        if i == 3 { return false }
-        key = (key + 1) & (FIXED_PAGES - 1)
-        at = FIXED_AT + key * 2
-    }
+    let old = p[at].to_u64() | p[at + 1].to_u64() << 32
+    if old != 0 && old != page + 1 { return false }
     p[at] = (page + 1).to_u32()
     p[at + 1] = ((page + 1) >> 32).to_u32()
     let slot = FIXED + key * 2 + (if writes { 1u32 } else { 0 })
@@ -1035,7 +1063,9 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
         }
         if calls { constant(mut c, mut p, mut b, 30, next) }
         b.done += 1
-        go_anywhere(mut c, mut p, mut b, from)
+        if w == 0xd61f0220 {
+            predict(mut c, mut p, mut b, from)
+        } else { go_anywhere(mut c, mut p, mut b, from) }
         return ENDED
     }
     let rt = bits(w, 0, 5)
