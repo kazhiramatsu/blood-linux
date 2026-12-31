@@ -184,3 +184,11 @@ jobs:
           ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$result"
+      - name: Sample both multi-CPU machines after the timed trials
+        if: inputs.suite == 'smp-pairs'
+        run: |
+          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
+          result=0
+          ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-samples > "$RUNNER_TEMP/samples.log" 2>&1 || result=$?
+          grep -aE '^(smp|error|failed):' "$RUNNER_TEMP/samples.log" | cut -c1-160 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          exit "$result"

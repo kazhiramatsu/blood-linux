@@ -33,7 +33,7 @@ The last column is the fraction of the measured blood-linux time needed to match
 
 For independent work, try running two single-CPU guests in parallel. They each get a JIT, a private kernel and their own RAM. Keep work that uses one shared mapping, process tree or writable volume in the same guest. A single CPU can switch between those tasks. Two virtual CPUs also let Linux schedule them at the same time.
 
-The [layout profile](harness/blood/layout.blood) starts two clients together. Each asks an already running guest to add the integers from 0 through 199 in a shell. Both must return 19,900. Startup ends after reading the online CPU list of every guest. The time for both jobs includes the two clients, the session transport, the shell processes and both exits. It cannot isolate the time for one context switch. The profile also times each trial from the first launch through both results so the total has its own median.
+The [layout profile](harness/blood/layout.blood) starts two clients together. An extra control on two CPUs starts the second client only after the first exits. This keeps the kernel, CPU count and workload fixed while varying the overlap. Each asks an already running guest to add the integers from 0 through 199 in a shell. Both must return 19,900. Startup ends after reading the online CPU list of every guest. The time for both jobs includes the two clients, the session transport, the shell processes and both exits. It cannot isolate the time for one context switch. The profile also times each trial from the first launch through both results so the total has its own median.
 
 In the [first arm64 comparison](https://github.com/kazhiramatsu/blood-linux/actions/runs/52995453377/job/164088316889), each layout ran once to warm up and five more times in alternating order. These medians describe the initial implementation at [`c3f7cb0`](https://github.com/kazhiramatsu/blood-linux/commit/c3f7cb0).
 
@@ -55,6 +55,12 @@ Run `smp-containers` in [Profile](.github/workflows/profile.yml). The [driver](h
 
 - **Direct commands** compare `blood-linux run` with the [go-linux driver](harness/programs/golinux/image/main.go) using [`CPU.Count`](https://github.com/goccy/go-linux/blob/v0.4.1/README.md) and its basic block JIT. Each engine must expose the requested online CPU list. Counters include the process tree through exit when available.
 - **Docker CLI** runs on Linux arm64. The same installed Docker client targets the private blood-linux socket and the native daemon. The harness checks the quota recorded by each endpoint and the online CPUs in the blood-linux guest. Docker's [`--cpus`](https://docs.docker.com/engine/containers/resource_constraints/#cpu) limits CPU time on the host. It can leave other CPUs visible inside a container. The profile skips counts above the daemon's capacity. Client counters alone would omit the servers, so this series reports time only.
+
+### Shared memory CPU samples
+
+After the timed trials, `smp-pairs` runs both builds again on the same runner. It uses the [same commands](harness/blood/container_profile.blood) and checks each answer before it [classifies the samples](harness/blood/profile.blood). Search the step summary for `smp: before` and `smp: after`.
+
+The percentages describe user CPU samples in the machine executable at 997 Hz. A worker waiting off CPU contributes no samples. An inlined function counts toward its caller. Use the paired elapsed times and instruction counts to decide whether a change helped. The job keeps addresses, symbols and raw perf data out of the summary and uploads no profile files.
 
 ### Controls for the first multi-CPU change
 
@@ -118,7 +124,7 @@ gh run view RUN_ID --log | grep 'container:'
 | `smp-layout` | Compare [one guest or two](#one-guest-or-two) on one revision. Measure startup and two simultaneous jobs separately with and without JIT, then check a shared two-CPU guest. |
 | `smp-postgres` | Start a fresh PostgreSQL 16 Alpine database on two CPUs through the private Docker endpoint. Require password rejection, SQL over TCP and a Unix socket, two concurrent updates, clean shutdown and persistence on three CPUs. The readiness probe has a two-second timeout and two seconds between attempts. |
 | `smp-containers` | [Compare Alpine launches and two shell computations](#multi-cpu-container-comparisons) with go-linux and, on arm64, native Docker. |
-| `smp-pairs` | Choose two revisions with `build --cpus 2` and `exec --cpus N`. Alternate seven pairs after a warmup on two and four CPUs. Compare a fresh BusyBox reply and two concurrent shell computations with checked results. |
+| `smp-pairs` | Choose two revisions with `build --cpus 2` and `exec --cpus N`. Alternate seven pairs after a warmup on two and four CPUs. Compare a fresh BusyBox reply and two concurrent shell computations with checked results. The final step [samples each revision](#shared-memory-cpu-samples) outside the timed trials. |
 | `direct` | 13 imports with first starts, 21 repeated starts, five exec batches and nine builds. |
 | `cli` | 51 execs, 21 starts and nine builds using the same Docker CLI against two blood-linux daemons. |
 | `daemon` | 13 first requests on independent fresh daemons. Server setup is outside the timer. |
