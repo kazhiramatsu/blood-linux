@@ -245,7 +245,7 @@ priv fn send_pending(fd: std.os.Fd, bytes: [u8], opened: bool) -> Option<u64> ne
     .Some(n)
 }
 
-priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>) -> Output needs { std.os.Libc } fails { Error } {
+priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>, signal_fd: i32, next_signal: () -> Option<str> fails E) -> Output needs { std.os.Libc } fails { Error, E } {
     let r = Receiver { output: Output {} }
     let partial: Vec<u8> = []
     let (start, pending, sent, at, eof) = (now(), move opening, 0u64, 0u64, false)
@@ -293,7 +293,10 @@ priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>) -> Output n
         let events = if sent < pending.len() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
         let p = std.os.poll_batch(fd.borrow().raw_fd(), events)
         if read_input { p.items[1] = std.os.PollFd { fd: 0, events: std.os.POLLIN, revents: 0 } }
-        if poll(mut p, if read_input { 2 } else { 1 }, ms)? == 0 { continue }
+        let index = if read_input { 2u64 } else { 1u64 }
+        let forward = signal_fd >= 0 && !closed && r.output.pid != 0 && sent == pending.len()
+        if forward { p.items[index] = std.os.PollFd { fd: signal_fd, events: std.os.POLLIN, revents: 0 } }
+        if poll(mut p, if forward { index + 1 } else { index }, ms)? == 0 { continue }
         if p.items[0].revents & (std.os.POLLIN | std.os.POLLERR | std.os.POLLHUP) != 0 {
             let n = std.os.recv(fd, mut buffer) catch { e => { if e.code == std.os.EAGAIN { continue }; fail io(e) } }
             if n == 0 { fail Error { message: "connection closed without a guest exit status" } }
@@ -305,6 +308,13 @@ priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>) -> Output n
                 closed = true
                 eof = true
                 sent = pending.len()
+            }
+        }
+        if forward && p.items[index].revents != 0 {
+            if next_signal()? is .Some(signal) {
+                pending = frame(SIGNAL, std.bytes.of_str(signal))
+                sent = 0
+                continue
             }
         }
         if read_input && p.items[1].revents != 0 {
@@ -322,7 +332,16 @@ pub fn Machine.exec(m: Machine, cmd: Command) -> Output needs { std.os.Libc } fa
     let opening = cmd.open()?
     let fd = m.connect(10000)?
     defer std.os.close_quiet(move fd)
-    transfer(fd, cmd, move opening)?
+    transfer(fd, cmd, move opening, -1, { => .None })?
+}
+
+/// Forward terminal signals to a foreground guest without racing writes
+/// to the session. The caller owns the pollable signal watcher.
+pub fn Machine.exec_signals(m: Machine, cmd: Command, signal_fd: i32, next_signal: () -> Option<str> fails E) -> Output needs { std.os.Libc } fails { Error, E } {
+    let opening = cmd.open()?
+    let fd = m.connect(10000)?
+    defer std.os.close_quiet(move fd)
+    transfer(fd, cmd, move opening, signal_fd, next_signal)?
 }
 
 test "opening keeps each argument separate and rejects malformed settings" {
@@ -394,7 +413,7 @@ test "a closed input pipe after OPEN can still have an exit status to read" {
         answer.push_bytes(frame(DATA, std.bytes.of_str("ready\n")))
         answer.push_bytes(frame(EXIT, [0u8, 19, 0]))
         std.os.write_all(peer, answer)?
-        let got = transfer(client, Command { args: ["true"], timeout_ms: 1000 }, [])?
+        let got = transfer(client, Command { args: ["true"], timeout_ms: 1000 }, [], -1, { => .None })?
         assert got.status() == 19 && got.stdout == std.bytes.of_str("ready\n")
     }
 }

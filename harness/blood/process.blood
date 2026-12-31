@@ -14,6 +14,7 @@ struct PipeEnds { read: i32, write: i32 }
 struct Awaited { fd: i32, events: i16, happened: i16 }
 
 extern service Kernel {
+    fn clone_disk(dst: i32, request: u64, ...src: i32) -> i32 fails { std.os.Errno } = "ioctl"
     fn pipe(mut p: PipeEnds) -> i32 fails { std.os.Errno } = "pipe"
     fn read(fd: i32, @ptr mut to: [u8], size: u64) -> i64 fails { std.os.Errno } = "read"
     fn write(fd: i32, @ptr from: [u8], size: u64) -> i64 fails { std.os.Errno } = "write"
@@ -86,6 +87,13 @@ fn launch(p: Program, on_terminal: bool) -> Child needs { std.sys.Env, Kernel } 
             // A session owns its own pipes. The kernel console must never fill a pipe,
             // consume caller stdin, or mix its messages with the command's output.
             let null = std.ffi.CStr.from_str("/dev/null") catch { _ => fail Failure { message: "invalid console path" } }
+            let first = p.disk_start()
+            for i in 0..p.disk_fds.len() {
+                if Kernel.copy(mut actions, p.disk_fds[i], first + i.to_i32()) != 0 {
+                    let _ = Kernel.end(mut actions)
+                    fail bad("cannot pass a volume to the machine")
+                }
+            }
             if p.image_fd >= 0 && Kernel.copy(mut actions, p.image_fd, p.image_target()) != 0 {
                 let _ = Kernel.end(mut actions)
                 fail Failure { message: "cannot pass the prepared image to the machine" }
@@ -148,6 +156,10 @@ fn Child.finish(c: Child, kill: bool) -> (std.sys.Exit, std.perf.RusageDelta) ne
     let end = std.perf.wait4_rusage(c.pid) catch { _ => fail Failure { message: "${c.name}: nothing to wait for" } }
     for fd in [c.input, c.output] { if fd >= 0 { let _ = Kernel.close(fd) } }
     end
+}
+
+fn reap_process(child: Child) needs { Machine } {
+    let _ = child.finish(true) catch { _ => return() }
 }
 
 /// Starts a program that someone talks with.

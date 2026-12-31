@@ -1,0 +1,112 @@
+namespace harness
+
+/// An Engine can retain stopped containers until docker rm. Register only
+/// Engines which use volumes so a second socket or the daemonless CLI cannot
+/// delete a disk still referenced by a container. Only the daemon holds the
+/// lifetime lock. After a crash its private records no longer count.
+fn Store.engine_index(s: Store, state: str) -> str { "${s.volumes()}/engine-${linux.hash_text(state)}" }
+
+priv fn live_engine(state: str) -> bool needs { Machine, std.os.Libc } fails { Failure } {
+    if !state.starts_with("/tmp/.bl.") || state[5..state.len()].contains("/") { fail bad("invalid volume owner directory") }
+    let owner = std.os.open("$state/owner", std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK, 0) catch { e => {
+        if e.code == std.os.ENOENT { return false }
+        fail os_problem(e)
+    } }
+    defer std.os.close_quiet(move owner)
+    if (std.sys.Fs.stat_fd(owner) catch { e => fail problem(e) }).kind != .File { fail bad("invalid volume owner") }
+    std.os.flock(owner, .SharedNonBlocking) catch { e => {
+        if e.code == std.os.EAGAIN { return true }
+        fail os_problem(e)
+    } }
+    false
+}
+
+/// Caller holds the volume index lock across both creation and publication.
+fn Engine.publish_container(s: Engine, dir: str, id: str, resources: Resources) needs { Machine, std.os.Libc } fails { Failure } {
+    let target = s.record_dir(id)?
+    if resources.mounts.is_empty() { return rename(dir, target)? }
+    let lock = s.store.volume_lock()?
+    defer std.os.close_quiet(move lock)
+    for m in resources.mounts { let _ = s.store.ensure_volume(m.name, 0)? }
+    let index = s.store.engine_index(s.state)
+    if !exists(index) { state_file(index, std.bytes.of_str(s.state))? }
+    rename(dir, target)?
+}
+
+fn Store.check_references(s: Store, name: str) needs { Machine, std.os.Libc } fails { Failure } {
+    let dir = s.volumes()
+    let entries = std.sys.Fs.list(dir) catch { e => fail problem(e) }
+    for entry in entries {
+        if !entry.name.starts_with("engine-") { continue }
+        let path = "$dir/${entry.name}"
+        let bytes = bounded(path, 256)?
+        let state = std.text.from_utf8_lossy(bytes)
+        if path != s.engine_index(state) { fail bad("invalid volume owner record") }
+        if !live_engine(state)? {
+            std.os.unlink(path) catch { e => fail os_problem(e) }
+            continue
+        }
+        let engine = Engine { state, store: s.clone() }
+        for c in engine.records()? {
+            if !c.visible() { continue }
+            for m in resources_for(c.host())?.mounts {
+                if m.name == name { fail bad("volume $name is in use by container ${c.name}") }
+            }
+        }
+    }
+}
+
+priv fn volume_options(request: std.json.Value) -> (str, u64) fails { Failure } {
+    let name = linux.text_of(request, "Name")
+    check_volume_name(name)?
+    let driver = linux.field_of(request, "Driver")
+    if !driver.is_null() && (!driver.is_str() || linux.text_of(request, "Driver") != "" && linux.text_of(request, "Driver") != "local") {
+        fail bad("only the local volume driver is supported")
+    }
+    if linux.field_of(request, "Labels").len() != 0 || !linux.field_of(request, "ClusterVolumeSpec").is_null() { fail bad("unsupported volume options") }
+    let options = linux.field_of(request, "DriverOpts")
+    if !options.is_null() && !options.is_object() { fail bad("expected local volume options") }
+    let size = 0u64
+    for key in names_of(options) {
+        if key != "size" { fail bad("unsupported local volume option: $key") }
+        size = volume_size(linux.text_of(options, key))?
+    }
+    (name, size)
+}
+
+fn Engine.volume_endpoint(s: Engine, q: Request) needs { Machine, std.os.Libc } fails { Failure } {
+    let lock = s.store.volume_lock()?
+    defer std.os.close_quiet(move lock)
+    if q.path == "/volumes/create" && q.method == "POST" {
+        let (name, size) = volume_options(q.json()?)?
+        return reply(201, s.store.ensure_volume(name, size)?.description())?
+    }
+    if q.path == "/volumes" && q.method == "GET" {
+        let filters = q.param("filters")
+        if !filters.is_empty() && filters != "{}" && filters != "null" { return api_error(501, "volume filters are unsupported")? }
+        let items: Vec<str> = []
+        for volume in s.store.list_volumes()? { items.push(volume.description()) }
+        return reply(200, "{\"Volumes\":[${std.text.join(items, ",")}],\"Warnings\":[]}")?
+    }
+    if q.path.starts_with("/volumes/") && (q.method == "GET" || q.method == "DELETE") {
+        let name = q.path[9..q.path.len()].clone()
+        let .Some(volume) = s.store.find_volume(name)? else { return api_error(404, "No such volume: $name")? }
+        if q.method == "GET" { return reply(200, volume.description())? }
+        s.store.remove_volume(volume) catch { e => {
+            if e.message.starts_with("volume $name is in use") { return api_error(409, e.message)? }
+            fail e
+        } }
+        return reply(204, "")?
+    }
+    api_error(404, "unsupported volume operation")?
+}
+
+test "volume requests reject driver options that would imply a host mount" {
+    let options = linux.json(std.bytes.of_str("{\"Name\":\"db\",\"Driver\":\"local\",\"DriverOpts\":{\"size\":\"64m\"}}"))?
+    assert volume_options(options)? == ("db", 67108864u64)
+    for text in ["{}", "{\"Name\":\"db\",\"Driver\":\"other\"}", "{\"Name\":\"db\",\"DriverOpts\":{\"device\":\"/tmp\"}}"] {
+        let request = linux.json(std.bytes.of_str(text))?
+        let refused = try { let _ = volume_options(request)?; false } catch { _ => true }
+        assert refused
+    }
+}

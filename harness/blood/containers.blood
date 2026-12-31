@@ -100,12 +100,13 @@ fn check_name(name: str) fails { Failure } {
 
 fn resources_for(host: std.json.Value) -> Resources fails { Failure } {
     if boolean(host, "Privileged") || boolean(host, "ReadonlyRootfs") { fail bad("privileged and read-only modes are unsupported") }
-    for key in ["Binds", "Mounts", "Devices", "CapAdd", "DeviceRequests", "VolumesFrom", "ExtraHosts", "SecurityOpt"] {
+    for key in ["Devices", "CapAdd", "DeviceRequests", "VolumesFrom", "ExtraHosts", "SecurityOpt"] {
         if linux.field_of(host, key).len() != 0 { fail bad("unsupported HostConfig field: $key") }
     }
     let network = linux.text_of(host, "NetworkMode")
     if !network.is_empty() && network != "default" && network != "bridge" && network != "none" { fail bad("unsupported network mode") }
     let r = Resources {}
+    r.docker_mounts(host)?
     let memory = linux.field_of(host, "Memory").as_u64() ?? 0
     if memory > 0 { r.memory_mib = memory_size("$memory")? }
     let bindings = linux.field_of(host, "PortBindings")
@@ -146,7 +147,7 @@ fn Engine.create(s: Engine, q: Request) needs { Machine, std.os.Libc } fails { F
     let request = q.json()?
     let source = linux.text_of(request, "Image")
     let .Some(image) = (s.store.resolve(source) ?? .None) else { return api_error(404, "No such image: $source")? }
-    let _ = resources_for(linux.field_of(request, "HostConfig"))?
+    let resources = resources_for(linux.field_of(request, "HostConfig"))?
     let stored = s.store.header(image)?
     let _ = container_command(stored.image.spec, request)?
     let dir = std.os.temp_dir(s.state, "new-") catch { e => fail os_problem(e) }
@@ -166,16 +167,17 @@ fn Engine.create(s: Engine, q: Request) needs { Machine, std.os.Libc } fails { F
     state_file("$dir/log", [])?
     atomic("$dir/id", std.bytes.of_str(id))?
     s.index_name(name, id)?
-    rename(dir, s.record_dir(id)?)?
+    s.publish_container(dir, id, resources)?
     published = true
     reply(201, "{\"Id\":\"$id\",\"Warnings\":[]}")?
 }
 
-fn Record.inspect(c: Record) -> str needs { Machine } {
+fn Record.inspect(c: Record) -> str needs { Machine } fails { Failure } {
+    let mounts = resources_for(c.host())?.mounts_json()
     let pid = if c.live() { whole(read_text("${c.dir}/pid") ?? "0") ?? 0 } else { 0 }
     let state = "{\"Status\":\"${c.state()}\",\"Running\":${c.live()},\"Pid\":$pid,\"ExitCode\":${c.exit_code()},\"Error\":\"\"}"
     let ports = linux.field_of(c.host(), "PortBindings").encode()
-    "{\"Id\":\"${c.id}\",\"Name\":\"/${c.name}\",\"State\":$state,\"Image\":\"${c.image}\",\"Config\":${c.request.encode()},\"HostConfig\":${c.host().encode()},\"NetworkSettings\":{\"Ports\":$ports,\"Networks\":{}},\"Mounts\":[],\"Platform\":\"linux\"}"
+    "{\"Id\":\"${c.id}\",\"Name\":\"/${c.name}\",\"State\":$state,\"Image\":\"${c.image}\",\"Config\":${c.request.encode()},\"HostConfig\":${c.host().encode()},\"NetworkSettings\":{\"Ports\":$ports,\"Networks\":{}},\"Mounts\":$mounts,\"Platform\":\"linux\"}"
 }
 
 fn Engine.list_containers(s: Engine, q: Request) -> str needs { Machine } fails { Failure } {
@@ -183,7 +185,8 @@ fn Engine.list_containers(s: Engine, q: Request) -> str needs { Machine } fails 
     for c in s.records()? {
         if !c.visible() || !q.enabled("all") && !c.live() { continue }
         let image = std.json.encode(linux.text_of(c.request, "Image"))
-        objects.push("{\"Id\":\"${c.id}\",\"Names\":[\"/${c.name}\"],\"Image\":$image,\"ImageID\":\"${c.image}\",\"State\":\"${c.state()}\",\"Status\":\"${c.state()}\",\"Ports\":[],\"Labels\":{}}")
+        let mounts = resources_for(c.host())?.mounts_json()
+        objects.push("{\"Id\":\"${c.id}\",\"Names\":[\"/${c.name}\"],\"Image\":$image,\"ImageID\":\"${c.image}\",\"State\":\"${c.state()}\",\"Status\":\"${c.state()}\",\"Ports\":[],\"Labels\":{},\"Mounts\":$mounts}")
     }
     "[${std.text.join(objects, ",")}]"
 }

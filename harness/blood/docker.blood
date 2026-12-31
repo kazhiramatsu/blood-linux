@@ -9,10 +9,12 @@ const DOCKER_USAGE: str = "usage: ./harness.sh docker COMMAND
   inspect IMAGE                    show the image configuration
   tag IMAGE NEW_NAME               add or replace a tag
   rmi IMAGE                        remove a tag or image
+  volume COMMAND                   manage named volumes (volume help for options)
   run [OPTIONS] IMAGE [ARG...]     run an image in a fresh Linux guest
 
 Run options include -e KEY[=VALUE], -w DIR, -u USER[:GROUP], -i, -t, --entrypoint PATH,
 -m MEMORY, -p [127.0.0.1:]HOST_PORT:GUEST_PORT, --pull always|missing|never,
+-v NAME:/directory[:ro], --mount type=volume,src=NAME,dst=/directory,
 --platform linux/arm64, --timeout-ms N and --max-output BYTES."
 
 fn check_platform(value: str) fails { Failure } {
@@ -60,7 +62,7 @@ fn Tools.archive_io(t: Tools, words: Vec<str>) needs { Machine, std.os.Libc } fa
     }
 }
 
-fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Signals } fails { Failure } {
     let i = 1u64
     let policy = "missing"
     let resources = Resources {}
@@ -71,9 +73,13 @@ fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.
         if word == "--" { break }
         if word.starts_with("--pull=") { policy = word[7..word.len()].clone(); continue }
         if word.starts_with("--platform=") { check_platform(word[11..word.len()])?; continue }
+        if word.starts_with("--volume=") { resources.volume(word[9..word.len()])?; continue }
+        if word.starts_with("--mount=") { resources.mount(word[8..word.len()])?; continue }
         if process_flag(mut options, word, words, mut i)? { continue }
         match word {
             "--rm" => ()
+            "-v" | "--volume" => resources.volume(next_word(words, mut i)?)?
+            "--mount" => resources.mount(next_word(words, mut i)?)?
             "-m" | "--memory" => resources.memory_mib = memory_size(next_word(words, mut i)?)?
             "-p" | "--publish" => resources.publish(next_word(words, mut i)?)?
             "--pull" => policy = next_word(words, mut i)?
@@ -93,7 +99,7 @@ fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.
     t.run_image(move source, cmd, resources)?
 }
 
-fn Tools.docker(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.docker(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Signals } fails { Failure } {
     if words.is_empty() || words[0] == "help" || words[0] == "--help" { say(DOCKER_USAGE); return 0 }
     let store = t.store()
     match words[0] {
@@ -135,6 +141,7 @@ fn Tools.docker(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc } 
             if words.len() != 2 { fail Failure { message: "rmi needs an image or tag" } }
             store.delete(words[1])?
         }
+        "volume" => store.volume_command(words)?
         "run" => return t.container_run(words)?
         _ => fail Failure { message: "unknown docker command: ${words[0]}" }
     }

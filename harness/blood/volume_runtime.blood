@@ -1,0 +1,140 @@
+namespace harness
+
+fn Tools.start_image(t: Tools, dir: str, initrd: str, resources: Resources, image_fd: i32, size: u64, store: Store) -> Running needs { Machine, std.os.Libc } fails { Failure } {
+    if resources.mounts.is_empty() { return t.start_with(dir, initrd, resources, image_fd, size, [])? }
+    let lock = store.volume_lock()?
+    defer std.os.close_quiet(move lock)
+    let files = Vec.new_linear<std.os.Fd>()
+    defer Vec.drain_with(move files) { move fd => std.os.close_quiet(move fd) }
+    let disks: Vec<i32> = []
+    for m in resources.mounts {
+        let volume = store.ensure_volume(m.name, 0)?
+        let file = store.open_volume(volume, if m.read_only { .Reader } else { .Writer })?
+        disks.push(file.borrow().raw_fd())
+        files.push_linear(move file)
+    }
+    t.start_with(dir, initrd, resources, image_fd, size, disks)?
+}
+
+test "inherited disks cannot overwrite the prepared image or a later source" {
+    let p = program("machine", [])
+    p.image_fd = 9
+    p.disk_fds = [3, 6, 4]
+    assert p.disk_start() == 10
+    p.image_fd = 3
+    p.disk_fds = [8, 14, 4]
+    assert p.disk_start() == 15
+}
+
+/// The commands run in the guest initramfs before entering the image.
+/// Only positional parameters contain paths. Check each component before
+/// mkdir, then atomically publish the contents on the first writable use.
+priv const ATTACH_VOLUME: str = "set -eu
+target=/image
+left=$$1
+while [ -n \"$$left\" ]
+do
+    left=$${left#/}
+    part=$${left%%/*}
+    target=$$target/$$part
+    left=$${left#\"$$part\"}
+    test ! -L \"$$target\" || exit 41
+done
+mkdir -p \"$$target\" || exit 42
+stage=/mnt/blood-$$2
+mkdir -p \"$$stage\"
+mount -t ext4 -o \"$$3\" \"/dev/wd$$2\" \"$$stage\" || exit 43
+trap 'umount \"$$stage\"' EXIT
+data=$$stage/data
+test ! -L \"$$data\" || exit 44
+if [ ! -e \"$$data\" ]
+then
+    if [ \"$$3\" = ro ]
+    then
+        data=$$stage/empty
+    else
+        rm -rf \"$$stage/new\"
+        if [ \"$$4\" = copy ]
+        then
+            cp -a \"$$target\" \"$$stage/new\" || exit 45
+        else
+            mkdir \"$$stage/new\"
+        fi
+        mv \"$$stage/new\" \"$$data\" || exit 46
+    fi
+fi
+test -d \"$$data\" && test ! -L \"$$data\" || exit 44
+mount -o bind \"$$data\" \"$$target\" || exit 47
+trap - EXIT"
+
+priv const DETACH_VOLUME: str = "set -eu
+sync
+umount \"/image$$1\" || exit 48
+umount \"/mnt/blood-$$2\" || exit 49"
+
+priv fn Running.volume_command(vm: Running, m: VolumeMount, index: u64, attach: bool) needs { std.os.Libc } fails { Failure } {
+    let action = if attach { "mount" } else { "unmount" }
+    let script = if attach { ATTACH_VOLUME } else { DETACH_VOLUME }
+    let args: Vec<str> = ["/bin/sh", "-c", script, "sh", m.target.clone(), "abcdefghijklmnop"[index..index + 1].clone(),
+        if m.read_only { "ro" } else { "rw" }, if m.nocopy { "nocopy" } else { "copy" }]
+    let done = vm.guest.exec(linux.Command { args, timeout_ms: 60000, max_output: 4096 }) catch { e => fail runtime_error(e) }
+    if done.status() != 0 {
+        let reason = match done.status() {
+            41 => "target contains a symbolic link"
+            42 => "target is not a directory"
+            43 => "cannot mount the ext4 disk"
+            44 => "invalid volume contents"
+            45 | 46 => "cannot initialize the volume"
+            47 => "cannot bind the volume directory"
+            48 | 49 => "cannot unmount the volume cleanly"
+            _ => "guest operation failed"
+        }
+        fail bad("cannot $action volume ${m.name} at ${m.target}: $reason (exit ${done.status()})")
+    }
+}
+
+/// Make a best effort to close every disk even after a partial setup.
+fn Running.unmount_volumes(vm: Running, mounts: [VolumeMount]) -> bool needs { std.os.Libc, std.sys.Stdio } {
+    let ok = true
+    let count = mounts.len()
+    while count > 0 {
+        count -= 1
+        vm.volume_command(mounts[count], count, false) catch { e => { warn(e.message); ok = false } }
+    }
+    ok
+}
+
+fn Running.mount_volumes(vm: Running, mounts: [VolumeMount]) needs { std.os.Libc, std.sys.Stdio } fails { Failure } {
+    for i in 0..mounts.len() {
+        vm.volume_command(mounts[i], i, true) catch { e => {
+            let _ = vm.unmount_volumes(mounts[0..i])
+            fail e
+        } }
+    }
+}
+
+/// A foreground database must see Ctrl-C before its machine goes away.
+/// Install the watcher before spawning the machine, so a terminal signal
+/// cannot terminate the child while the guest is committing a transaction.
+fn Tools.run_with_volumes(t: Tools, dir: str, move source: ImageSource, cmd: linux.Command, resources: Resources) -> u8 needs { Machine, std.os.Libc, std.sys.Signals } fails { Failure } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail problem(e) }
+    defer { std.sys.Signals.close(move signals) catch { _ => () } }
+    let .Some(input) = std.sys.Signals.poll_fd(signals) else { fail bad("a foreground volume needs a signal watcher") }
+    let container = t.image_with(dir, t.store(), move source, cmd, resources)?
+    defer container.close()
+    errdefer { let _ = container.vm.unmount_volumes(resources.mounts) }
+    let enter = container.accounts.enter(cmd) catch { e => fail runtime_error(e) }
+    let result = try {
+        let done = container.vm.guest.exec_signals(enter, input.raw_fd()) { =>
+            let received = std.sys.Signals.try_recv(signals) catch { _ => fail linux.Error { message: "cannot forward a terminal signal" } }
+            match received {
+                .Some(.Int) => .Some("INT")
+                .Some(.Term) => .Some("TERM")
+                .Some(.Hup) => .Some("HUP")
+                _ => .None
+            }
+        }?
+        done.status()
+    } catch { linux.Error { message, status } => { warn("error: $message"); status } }
+    if container.vm.unmount_volumes(resources.mounts) { result } else { 125 }
+}

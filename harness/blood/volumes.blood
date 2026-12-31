@@ -1,0 +1,327 @@
+/// Named volumes are separate from images, running machines and the
+/// daemon's temporary records. A directory rename publishes a complete disk.
+namespace harness
+
+const VOLUME_MIB: u64 = 1048576
+const DEFAULT_VOLUME: u64 = 256 * VOLUME_MIB
+
+struct Volume {
+    name: str
+    size: u64
+}
+
+fn check_volume_name(name: str) fails { Failure } {
+    if name.is_empty() || name.len() > 255 { fail bad("expected a volume name of 1 to 255 characters") }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alnum(b) { continue }
+        if i == 0 || b != '-' && b != '_' && b != '.' {
+            fail bad("expected a named volume starting with a letter or digit, host paths are unsupported")
+        }
+    }
+}
+
+fn volume_size(text: str) -> u64 fails { Failure } {
+    if text.is_empty() { fail bad("missing volume size") }
+    let factor = match std.text.ascii_lower(text.byte(text.len() - 1)) {
+        'm' => VOLUME_MIB
+        'g' => 1024 * VOLUME_MIB
+        _ => 1u64
+    }
+    let n = if factor == 1 { whole(text)? } else { whole(text[0..text.len()-1])? }
+    if n > 0x7fffffffffffffffu64 / factor || n * factor < 32 * VOLUME_MIB || n * factor % VOLUME_MIB != 0 {
+        fail bad("use a whole number of MiB, at least 32m")
+    }
+    n * factor
+}
+
+fn Store.volumes(s: Store) -> str { "${s.root}/volumes-v1" }
+
+fn Store.volume_dir(s: Store, name: str) -> str { "${s.volumes()}/${linux.hash_text(name)}" }
+
+/// Hold this only while changing the index or opening the disks. Each
+/// running machine inherits its file locks and releases them on exit.
+fn Store.volume_lock(s: Store) -> std.os.Fd needs { Machine, std.os.Libc } fails { Failure } {
+    make_dir(s.root)?
+    let dir = s.volumes()
+    std.os.mkdir(dir, 448) catch { e => { if e.code != std.os.EEXIST { fail os_problem(e) } } }
+    let st = std.sys.Fs.lstat(dir) catch { e => fail problem(e) }
+    if st.kind != .Dir || st.mode & 63 != 0 { fail bad("expected a private volume directory at $dir") }
+    let lock = std.os.open("$dir/.lock", std.os.O_CREAT | std.os.O_RDWR | std.os.o_nofollow() | std.os.O_NONBLOCK, 384) catch { e => fail os_problem(e) }
+    errdefer std.os.close_quiet(move lock)
+    if (std.sys.Fs.stat_fd(lock) catch { e => fail problem(e) }).kind != .File { fail bad("invalid volume lock") }
+    std.os.flock(lock, .Exclusive) catch { e => fail os_problem(e) }
+    move lock
+}
+
+/// Caller holds volume_lock. Never treat damaged metadata as an empty volume.
+priv fn read_volume(dir: str, key: str) -> Volume needs { Machine } fails { Failure } {
+    let st = std.sys.Fs.lstat(dir) catch { e => fail problem(e) }
+    if st.kind != .Dir || st.mode & 63 != 0 { fail bad("invalid volume directory") }
+    let data = bounded("$dir/metadata", 1024)?
+    let meta = linux.json(data) catch { _ => fail bad("invalid volume metadata") }
+    let name = linux.text_of(meta, "name")
+    check_volume_name(name)?
+    let size = linux.field_of(meta, "size").as_u64() ?? 0
+    if linux.hash_text(name) != key || volume_size("$size")? != size { fail bad("inconsistent volume metadata") }
+    let disk = std.sys.Fs.lstat("$dir/disk") catch { e => fail problem(e) }
+    if disk.kind != .File || disk.len != size || disk.nlink != 1 || disk.mode & 63 != 0 {
+        fail bad("invalid disk for volume $name")
+    }
+    Volume { name, size }
+}
+
+fn Store.find_volume(s: Store, name: str) -> Option<Volume> needs { Machine } fails { Failure } {
+    check_volume_name(name)?
+    let path = s.volume_dir(name)
+    let _ = std.sys.Fs.lstat(path) catch { e => {
+        if e.kind == .NotFound { return .None }
+        fail problem(e)
+    } }
+    let volume = read_volume(path, linux.hash_text(name))?
+    if volume.name != name { fail bad("volume name mismatch") }
+    .Some(volume)
+}
+
+fn Store.list_volumes(s: Store) -> Vec<Volume> needs { Machine } fails { Failure } {
+    let items: Vec<Volume> = []
+    let dir = s.volumes()
+    let entries = std.sys.Fs.list(dir) catch { e => fail problem(e) }
+    for item in entries {
+        if !linux.valid_digest(item.name) { continue }
+        items.push(read_volume("$dir/${item.name}", item.name)?)
+    }
+    items
+}
+
+@derive(Copy, Eq)
+enum VolumeAccess { Reader, Writer, Idle }
+
+/// A clone or removal requires the source to be completely idle, including readers.
+fn Store.open_volume(s: Store, v: Volume, access: VolumeAccess) -> std.os.Fd needs { Machine, std.os.Libc } fails { Failure } {
+    let path = "${s.volume_dir(v.name)}/disk"
+    let mode = if access == .Writer { std.os.O_RDWR } else { std.os.O_RDONLY }
+    let f = std.os.open(path, mode | std.os.o_nofollow() | std.os.O_NONBLOCK, 0) catch { e => fail os_problem(e) }
+    errdefer std.os.close_quiet(move f)
+    let st = std.sys.Fs.stat_fd(f) catch { e => fail problem(e) }
+    if st.kind != .File || st.len != v.size || st.nlink != 1 || st.mode & 63 != 0 {
+        fail bad("invalid opened disk for volume ${v.name}")
+    }
+    std.os.flock(f, if access == .Reader { .SharedNonBlocking } else { .ExclusiveNonBlocking }) catch { e => {
+        if e.code == std.os.EAGAIN { fail bad("volume ${v.name} is in use") }
+        fail os_problem(e)
+    } }
+    move f
+}
+
+/// e2fsprogs formats an ordinary file. Only the guest mounts it.
+priv fn ext4_tool() -> str needs { Machine } {
+    for path in ["/usr/sbin/mke2fs", "/sbin/mke2fs", "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs", "/usr/local/opt/e2fsprogs/sbin/mke2fs"] {
+        if exists(path) { return path.clone() }
+    }
+    "mke2fs"
+}
+
+priv fn make_volume_disk(dir: str, size: u64) needs { Machine, std.os.Libc } fails { Failure } {
+    let path = "$dir/disk"
+    let file = std.os.open(path, std.os.O_CREAT | std.os.O_EXCL | std.os.O_RDWR, 384) catch { e => fail os_problem(e) }
+    defer std.os.close_quiet(move file)
+    std.os.ftruncate(mut file, size) catch { e => fail os_problem(e) }
+    // Keep a pristine empty directory for read-only use before the first
+    // writer. PostgreSQL requires PGDATA to be free of lost+found.
+    let seed = "$dir/seed"
+    make_dir("$seed/empty")?
+    let p = program(ext4_tool(), ["-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0", "-d", seed.clone(), path.clone()])
+    let made = finish(p) catch { _ => fail bad("volume creation needs mke2fs from e2fsprogs") }
+    if !made.ok { fail bad("formatting the ext4 volume failed: ${made.err.trim()}") }
+    remove(seed)?
+    std.os.sync(file) catch { e => fail os_problem(e) }
+}
+
+priv fn Store.publish_volume(s: Store, dir: str, v: Volume) needs { Machine, std.os.Libc } fails { Failure } {
+    let metadata = "{\"name\":${std.json.encode(v.name)},\"size\":${v.size}}"
+    atomic("$dir/metadata", std.bytes.of_str(metadata))?
+    let _ = read_volume(dir, linux.hash_text(v.name))?
+    std.os.sync_dir(dir) catch { e => fail os_problem(e) }
+    rename(dir, s.volume_dir(v.name))?
+    std.os.sync_dir(s.volumes()) catch { e => fail os_problem(e) }
+}
+
+/// Size zero means the caller accepts the size of an existing volume.
+fn Store.ensure_volume(s: Store, name: str, size: u64) -> Volume needs { Machine, std.os.Libc } fails { Failure } {
+    if s.find_volume(name)? is .Some(v) {
+        if size != 0 && v.size != size { fail bad("volume $name already has a different size") }
+        return v
+    }
+    let v = Volume { name: name.clone(), size: if size == 0 { DEFAULT_VOLUME } else { volume_size("$size")? } }
+    let dir = std.os.temp_dir(s.volumes(), "new-") catch { e => fail os_problem(e) }
+    errdefer discard(dir)
+    make_volume_disk(dir, v.size)?
+    s.publish_volume(dir, v)?
+    v
+}
+
+fn Store.remove_volume(s: Store, v: Volume) needs { Machine, std.os.Libc } fails { Failure } {
+    s.check_references(v.name)?
+    let source = s.open_volume(v, .Idle)?
+    defer std.os.close_quiet(move source)
+    let tomb = std.os.temp_dir(s.volumes(), "deleted-") catch { e => fail os_problem(e) }
+    errdefer discard(tomb)
+    rename(s.volume_dir(v.name), "$tomb/unused")?
+    std.os.sync_dir(s.volumes()) catch { e => fail os_problem(e) }
+    remove(tomb)?
+}
+
+/// Skip holes when the host reports them. A filesystem without SEEK_DATA
+/// still gets a bounded streaming copy with zero-filled regions left sparse.
+priv fn copy_volume_bytes(src: std.os.Fd, mut dst: std.os.Fd, size: u64) needs { std.os.Libc } fails { Failure } {
+    std.os.ftruncate(mut dst, size) catch { e => fail os_problem(e) }
+    let seek_data = if std.os.linux() { 3i32 } else { 4 }
+    let seek_hole = if std.os.linux() { 4i32 } else { 3 }
+    let buf = Vec.zeroed_u8(262144)
+    let zeros = Vec.zeroed_u8(buf.len())
+    let at = 0u64
+    let sparse = true
+    while at < size {
+        let end = size
+        if sparse {
+            at = src.lseek(at.to_i64(), seek_data) catch { e => {
+                // ENXIO means the rest of the file is a hole.
+                if e.code == 6 { return }
+                if e.code != std.os.EINVAL && e.code != std.os.ENOTSUP { fail os_problem(e) }
+                sparse = false
+                at
+            } }
+            if sparse { end = src.lseek(at.to_i64(), seek_hole) catch { e => fail os_problem(e) } }
+        }
+        if end <= at || end > size { fail bad("unexpected extent in the volume disk") }
+        while at < end {
+            let n = std.num.min(end - at, buf.len())
+            let read = src.pread(mut buf[0..n], at) catch { e => fail os_problem(e) }
+            if read == 0 { fail bad("unexpected end of volume data") }
+            if std.bytes.cmp(buf.view_of()[0..read], zeros.view_of()[0..read]) != .Equal {
+                let written = 0u64
+                while written < read {
+                    let count = dst.pwrite(buf.view_of()[written..read], at + written) catch { e => fail os_problem(e) }
+                    if count == 0 { fail bad("short write to cloned volume") }
+                    written += count
+                }
+            }
+            at += read
+        }
+    }
+}
+
+priv fn clone_volume_disk(src: std.os.Fd, path: str, size: u64) needs { Machine, std.os.Libc } fails { Failure } {
+    let flags = std.os.O_RDWR | std.os.o_nofollow()
+    let cloned = std.os.clone_file_fd_to_path(src, path) catch { e => fail os_problem(e) }
+    if !cloned { flags |= std.os.O_CREAT | std.os.O_EXCL }
+    let dst = std.os.open(path, flags, 384) catch { e => fail os_problem(e) }
+    defer std.os.close_quiet(move dst)
+    if std.os.linux() {
+        // FICLONE shares extents until either file is modified.
+        cloned = try { Kernel.clone_disk(dst.borrow().raw_fd(), 0x40049409, src.borrow().raw_fd())? == 0 } catch { e => {
+            if e.code != std.os.ENOTSUP && e.code != std.os.ENOTTY && e.code != std.os.EINVAL && e.code != std.os.EXDEV &&
+                e.code != std.os.ENOSYS && e.code != std.os.EPERM { fail os_problem(e) }
+            false
+        } }
+    }
+    if !cloned { copy_volume_bytes(src, mut dst, size)? }
+    std.os.sync(dst) catch { e => fail os_problem(e) }
+}
+
+fn Store.clone_volume(s: Store, source: str, destination: str) needs { Machine, std.os.Libc } fails { Failure } {
+    let .Some(v) = s.find_volume(source)? else { fail bad("no such volume: $source") }
+    if s.find_volume(destination)? is .Some(_) { fail bad("volume already exists: $destination") }
+    let file = s.open_volume(v, .Idle)?
+    defer std.os.close_quiet(move file)
+    let dir = std.os.temp_dir(s.volumes(), "new-") catch { e => fail os_problem(e) }
+    errdefer discard(dir)
+    clone_volume_disk(file, "$dir/disk", v.size)?
+    s.publish_volume(dir, Volume { name: destination.clone(), size: v.size })?
+}
+
+test "streaming a sparse disk preserves the first and last bytes and holes" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let flags = std.os.O_CREAT | std.os.O_EXCL | std.os.O_RDWR
+        let src = std.os.open("$dir/source", flags, 384)?
+        defer std.os.close_quiet(move src)
+        let dst = std.os.open("$dir/destination", flags, 384)?
+        defer std.os.close_quiet(move dst)
+        let end = 1048591u64
+        for offset in [0u64, 262141u64, end - 5] {
+            assert src.pwrite(std.bytes.of_str("hello"), offset)? == 5
+        }
+        copy_volume_bytes(src, mut dst, end)?
+        assert read_bytes("$dir/source")? == read_bytes("$dir/destination")?
+        assert dst.pwrite(std.bytes.of_str("world"), 0)? == 5
+        assert read_bytes("$dir/source")? != read_bytes("$dir/destination")?
+    }
+}
+
+test "a volume stays locked across opens and a clone has an independent lifetime" {
+    provide { Machine, std.os.Libc } {
+        let root = temporary()?
+        defer discard(root)
+        let store = Store { root: root.clone() }
+        let lock = store.volume_lock()?
+        defer std.os.close_quiet(move lock)
+        let dir = std.os.temp_dir(store.volumes(), "new-")?
+        let v = Volume { name: "source", size: 32 * VOLUME_MIB }
+        {
+            let f = std.os.open("$dir/disk", std.os.O_CREAT | std.os.O_EXCL | std.os.O_RDWR, 384)?
+            defer std.os.close_quiet(move f)
+            std.os.ftruncate(mut f, v.size)?
+            assert f.pwrite(std.bytes.of_str("base"), v.size - 4)? == 4
+        }
+        store.publish_volume(dir, v)?
+        assert store.ensure_volume("source", 0)?.size == v.size
+        let mismatch = try { let _ = store.ensure_volume("source", 2 * v.size)?; false } catch { _ => true }
+        assert mismatch
+        {
+            let reader = store.open_volume(v, .Reader)?
+            defer std.os.close_quiet(move reader)
+            let second = store.open_volume(v, .Reader)?
+            std.os.close_quiet(move second)
+            let locked = try { let writer = store.open_volume(v, .Writer)?; std.os.close_quiet(move writer); false } catch { _ => true }
+            assert locked
+            let busy = try { store.clone_volume("source", "clone")?; false } catch { _ => true }
+            assert busy && store.list_volumes()?.len() == 1
+            let kept = try { store.remove_volume(v)?; false } catch { _ => true }
+            assert kept
+        }
+        store.clone_volume("source", "clone")?
+        let exists_already = try { store.clone_volume("source", "clone")?; false } catch { _ => true }
+        assert exists_already && store.list_volumes()?.len() == 2
+        let copy = store.required_volume("clone")?
+        let bytes = Vec.zeroed_u8(4)
+        {
+            let dest = store.open_volume(copy, .Writer)?
+            defer std.os.close_quiet(move dest)
+            assert dest.pread(mut bytes, v.size - 4)? == 4 && bytes == std.bytes.of_str("base")
+            assert dest.pwrite(std.bytes.of_str("copy"), v.size - 4)? == 4
+        }
+        store.remove_volume(copy)?
+        {
+            let original = store.open_volume(v, .Reader)?
+            defer std.os.close_quiet(move original)
+            assert original.pread(mut bytes, v.size - 4)? == 4 && bytes == std.bytes.of_str("base")
+        }
+        let path = "${store.volume_dir(v.name)}/disk"
+        std.os.link(path, "$root/alias")?
+        let linked = try { let _ = store.find_volume("source")?; false } catch { _ => true }
+        assert linked
+        std.os.unlink("$root/alias")?
+        rename(path, "$root/original")?
+        std.os.symlink("$root/original", path)?
+        let redirected = try { let _ = store.find_volume("source")?; false } catch { _ => true }
+        assert redirected
+        std.os.unlink(path)?
+        rename("$root/original", path)?
+        write_text("${store.volume_dir(v.name)}/metadata", "{}")?
+        let damaged = try { let _ = store.ensure_volume("source", 0)?; false } catch { _ => true }
+        assert damaged && exists(path)
+    }
+}

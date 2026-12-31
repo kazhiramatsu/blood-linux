@@ -1,0 +1,89 @@
+namespace harness
+
+const VOLUME_USAGE: str = "usage: ./harness.sh volume COMMAND
+  create [--size 256m] NAME    create a private ext4 disk with mke2fs
+  ls [-q]                     list volumes in this store
+  inspect NAME                show the name and capacity
+  clone SOURCE DESTINATION    copy an idle volume to a new name
+  rm NAME...                  delete idle volumes and their data"
+
+fn Volume.description(v: Volume) -> str {
+    let name = std.json.encode(v.name)
+    "{\"Name\":$name,\"Driver\":\"local\",\"Scope\":\"local\",\"Mountpoint\":\"\",\"Labels\":{},\"Options\":{\"size\":\"${v.size}\"},\"Status\":{\"Filesystem\":\"ext4\"}}"
+}
+
+priv fn create_options(words: Vec<str>) -> (str, u64) fails { Failure } {
+    let (name, size) = ("", 0u64)
+    let i = 2u64
+    while i < words.len() {
+        let word = next_word(words, mut i)?
+        if word == "--size" || word.starts_with("--size=") || word == "-o" || word == "--opt" {
+            if size != 0 { fail bad("specify volume size only once") }
+            let arg = if word.starts_with("--size=") { word[7..word.len()].clone() } else { next_word(words, mut i)? }
+            if word == "-o" || word == "--opt" {
+                if !arg.starts_with("size=") { fail bad("expected -o size=SIZE") }
+                size = volume_size(arg[5..arg.len()])?
+            } else { size = volume_size(arg)? }
+        } else if !word.starts_with("-") && name.is_empty() { name = word.clone() }
+        else { fail bad("unexpected volume create argument: $word") }
+    }
+    check_volume_name(name)?
+    (name, size)
+}
+
+fn Store.required_volume(s: Store, name: str) -> Volume needs { Machine } fails { Failure } {
+    s.find_volume(name)? ?? { fail bad("no such volume: $name") }
+}
+
+fn Store.volume_command(s: Store, words: Vec<str>) needs { Machine, std.os.Libc } fails { Failure } {
+    if words.len() < 2 || words[1] == "help" || words[1] == "--help" { say(VOLUME_USAGE); return }
+    let lock = s.volume_lock()?
+    defer std.os.close_quiet(move lock)
+    match words[1] {
+        "create" => {
+            let (name, size) = create_options(words)?
+            say(s.ensure_volume(name, size)?.name)
+        }
+        "ls" => {
+            let quiet = words.len() == 3 && (words[2] == "-q" || words[2] == "--quiet")
+            if !quiet && words.len() != 2 { fail bad("expected volume ls [-q]") }
+            let names: Vec<str> = []
+            for volume in s.list_volumes()? { names.push(volume.name.clone()) }
+            names.sort()
+            if !quiet { say("DRIVER    VOLUME NAME") }
+            for name in names { say(if quiet { name.clone() } else { "local     $name" }) }
+        }
+        "inspect" => {
+            if words.len() != 3 { fail bad("expected volume inspect NAME") }
+            say("[${s.required_volume(words[2])?.description()}]")
+        }
+        "clone" => {
+            if words.len() != 4 { fail bad("expected volume clone SOURCE DESTINATION") }
+            s.clone_volume(words[2], words[3])?
+            say(words[3])
+        }
+        "rm" => {
+            if words.len() < 3 { fail bad("expected volume rm NAME...") }
+            for i in 2..words.len() {
+                s.remove_volume(s.required_volume(words[i])?)?
+                say(words[i])
+            }
+        }
+        _ => fail bad("unknown volume command: ${words[1]}")
+    }
+}
+
+test "volumes have bounded names and an explicit capacity in bytes, MiB or GiB" {
+    for name in ["pg-01", "1", "pg.test_2"] { check_volume_name(name)? }
+    for name in ["", ".", "../pg", "a/b", "-x", "/tmp", "vol:ro", "a b", "a\0b"] {
+        let refused = try { check_volume_name(name)?; false } catch { _ => true }
+        assert refused
+    }
+    assert create_options(["volume", "create", "pg"])? == ("pg", 0u64)
+    assert create_options(["volume", "create", "pg", "--size=1g"])? == ("pg", 1073741824u64)
+    assert create_options(["volume", "create", "-o", "size=32M", "pg"])? == ("pg", 33554432u64)
+    assert volume_size("33554432")? == 33554432
+    for bad_size in ["", "0", "1m", "33554433", "1k", "18446744073709551615g"] {
+        assert (volume_size(bad_size) ?? 0) == 0
+    }
+}

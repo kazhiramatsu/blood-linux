@@ -35,6 +35,10 @@ runs:
           exit "$result"
         fi
 
+    # Keep the initialized disks out of the fresh-database benchmarks.
+    - uses: ./.github/actions/volumes
+      if: ${{ !cancelled() && steps.measure.outcome != 'skipped' }}
+
     - name: Show the result
       if: always()
       shell: bash

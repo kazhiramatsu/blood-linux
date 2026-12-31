@@ -20,10 +20,6 @@ fn serve_process(dir: str, timed: bool) -> u8 needs { Machine, std.os.Libc } fai
     code
 }
 
-priv fn reap_process(child: Child) needs { Machine } {
-    let _ = child.finish(true) catch { _ => return() }
-}
-
 fn database_image(store: Store) -> linux.Image needs { Machine, std.os.Libc } fails { Failure } {
     let name = "library/postgres@$POSTGRES"
     store.pull("mirror.gcr.io/$name") catch { _ => store.pull(name)? }
@@ -50,7 +46,7 @@ priv fn pg_diagnostics(dir: str) needs { Machine } {
     }
 }
 
-priv fn host_query(password: str, port: u64, statement: str) -> str needs { Machine } fails { Failure } {
+fn host_query(password: str, port: u64, statement: str) -> str needs { Machine } fails { Failure } {
     let p = program("psql", ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres", "-c", statement.clone()])
         .set("PGPASSWORD", password).set("PGCONNECT_TIMEOUT", "5").set("PGSSLMODE", "disable")
     let result = finish(p)?

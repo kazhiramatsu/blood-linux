@@ -80,6 +80,7 @@ jobs:
             exit 1
           }
           grep -aE '^(boots|sessions|images|dockerfile|processes):' boots.txt
+      - uses: ./.github/actions/volumes
 
   kpi-x86-64:
     name: KPI (x86-64)

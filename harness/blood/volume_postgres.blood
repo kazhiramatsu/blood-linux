@@ -1,0 +1,107 @@
+/// Exercise a real PostgreSQL data directory. Keep this scenario separate
+/// from all comparisons which start with a fresh, empty database.
+namespace harness
+
+priv fn Database.sql(db: Database, query: str) -> str needs { Machine } fails { Failure } {
+    host_query(db.password, db.port, query)?
+}
+
+priv fn Database.check_row(db: Database, id: str, expected: str) needs { Machine } fails { Failure } {
+    let actual = db.sql("SELECT system_identifier, value FROM pg_control_system() CROSS JOIN volume_check;")?
+    if actual != "$id|$expected" { fail bad("wrong PostgreSQL cluster or row in ${db.name}") }
+}
+
+priv fn Database.start_volume(db: Database, volume: str, phase: str) needs { Machine } fails { Failure } {
+    let times = PgTimes {}
+    db.start("blood-pg:16", mut times, volume)?
+    say("volumes: PostgreSQL $phase mounted ${fixed(times.mounted[0], 1)} ms, TCP ready ${fixed(times.ready[0], 1)} ms, first SQL ${fixed(times.sql[0], 1)} ms")
+}
+
+priv fn Database.finish_volume(db: Database) needs { Machine } fails { Failure } {
+    db.stop()?
+    volume_check(db.cli.clone().with(["rm", "-v", db.name.clone()]), "remove ${db.name}", db.name)?
+    if finish(db.cli.clone().with(["container", "inspect", db.name.clone()]))?.ok {
+        fail bad("removed PostgreSQL container still present")
+    }
+}
+
+priv fn clone_database(cli: Program, destination: str) needs { Machine } fails { Failure } {
+    let use = measure(cli.clone().with(["volume", "clone", "pg-base", destination.clone()]), "")?
+    if use.out.trim() != destination { fail bad("unexpected clone result") }
+    let instructions = if use.minstr is .Some(n) { "${fixed(n, 3)} M instructions" } else { "counters unavailable" }
+    say("volumes: clone $destination ${fixed(use.ms, 2)} ms, $instructions")
+}
+
+/// Bring the original disk back through the daemonless entry point and
+/// forward the same fast shutdown signal used by docker kill -s INT.
+priv fn original_database(cli: Program, db: Database, id: str) needs { Machine } fails { Failure } {
+    let run = cli.clone().set("POSTGRES_PASSWORD", db.password).with([
+        "run", "--rm", "--pull", "never", "-m", "1g", "-p", "127.0.0.1:${db.port}:5432", "--timeout-ms", "60000",
+        "-e", "POSTGRES_PASSWORD", "-v", "pg-base:/var/lib/postgresql/data", "blood-pg:16"
+    ]).with(pg_command())
+    let times = PgTimes {}
+    let began = std.perf.now_ns()
+    let child = talk(run)?
+    let finished = false
+    defer { if !finished { reap_process(child) } }
+    probe_database("", db.port, db.password, began, mut times)?
+    db.check_row(id, "seed")?
+    if Kernel.kill(child.pid, std.os.SIGINT) != 0 { fail bad("cannot signal the foreground database") }
+    let status = child.finish(false)?.0
+    finished = true
+    if status != .Code(0) { fail bad("foreground PostgreSQL did not shut down cleanly") }
+    say("volumes: PASS original PostgreSQL row through a daemonless run and fast shutdown")
+}
+
+fn Tools.postgres_volumes(t: Tools, dir: str, store: Store, cli: Program) needs { Machine, std.os.Libc } fails { Failure } {
+    let image = database_image(store)?
+    store.tag(image.config.info.id, "blood-pg:16")?
+    let socket = "$dir/postgres.sock"
+    let daemon = t.start_daemon(socket, store)?
+    defer stop_daemon(daemon)
+    let client = docker_client(dir, socket, "0")
+    volume_check(cli.clone().with(["volume", "create", "pg-base"]), "create pg-base", "pg-base")?
+    let seed = database(client, "seed", 26701)
+    errdefer seed.remove()
+    seed.start_volume("pg-base", "empty")?
+    let id = seed.sql("CREATE TABLE volume_check(value text NOT NULL); INSERT INTO volume_check VALUES ('seed'); SELECT system_identifier FROM pg_control_system();")?
+    if id.is_empty() { fail bad("PostgreSQL did not return a system identifier") }
+    seed.check_row(id, "seed")?
+    volume_rejected(cli.clone().with(["volume", "clone", "pg-base", "partial"]), "cloning a live database", "in use")?
+    volume_rejected(cli.clone().with(["volume", "rm", "pg-base"]), "removing a live database", "in use")?
+    volume_rejected(cli.clone().with(["run", "-v", "pg-base:/db", "blood-test", "exit 0"]), "a second writer", "in use")?
+    seed.finish_volume()?
+
+    let restored = database(client, "restored", 26702)
+    restored.password = seed.password.clone()
+    errdefer restored.remove()
+    restored.start_volume("pg-base", "recreated")?
+    restored.check_row(id, "seed")?
+    restored.finish_volume()?
+    say("volumes: PASS PostgreSQL row and cluster identity after container removal and recreation")
+
+    clone_database(cli, "pg-left")?
+    clone_database(cli, "pg-right")?
+    let a = database(client, "left", 26703)
+    let b = database(client, "right", 26704)
+    a.password = seed.password.clone()
+    b.password = seed.password.clone()
+    errdefer a.remove()
+    errdefer b.remove()
+    a.start_volume("pg-left", "left")?
+    b.start_volume("pg-right", "right")?
+    a.check_row(id, "seed")?
+    b.check_row(id, "seed")?
+    let _ = a.sql("UPDATE volume_check SET value='left';")?
+    b.check_row(id, "seed")?
+    let _ = b.sql("UPDATE volume_check SET value='right';")?
+    a.check_row(id, "left")?
+    b.check_row(id, "right")?
+    a.finish_volume()?
+    b.finish_volume()?
+
+    original_database(cli, seed, id)?
+    volume_check(cli.clone().with(["volume", "rm", "pg-left", "pg-right", "pg-base"]), "remove PostgreSQL volumes", "pg-left\npg-right\npg-base")?
+    volume_check(cli.clone().with(["volume", "ls", "-q"]), "no failed clone or dangling volume")?
+    say("volumes: PASS simultaneous PostgreSQL clones, isolated writes, original row and cleanup")
+}

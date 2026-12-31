@@ -1,0 +1,136 @@
+namespace harness
+
+/// Both interfaces produce the same ordered set of guest block devices.
+/// A target is a guest directory. No host path reaches the mount command.
+struct VolumeMount {
+    name: str
+    target: str
+    read_only: bool = false
+    nocopy: bool = false
+}
+
+fn Resources.add_mount(mut r: Resources, move m: VolumeMount) fails { Failure } {
+    check_volume_name(m.name)?
+    let path = m.target.clone()
+    if !path.starts_with("/") || path.len() < 2 || path.len() > 4096 || path.ends_with("/") || path.contains("//") {
+        fail bad("expected an absolute directory below the image root")
+    }
+    for i in 0..path.len() {
+        if path.byte(i) < 32 || path.byte(i) == 127 { fail bad("invalid control character in volume target") }
+    }
+    for part in path.split("/") {
+        if part == "." || part == ".." || part.len() > 255 { fail bad("invalid directory in volume target") }
+    }
+    for reserved in ["/dev", "/proc", "/sys"] {
+        if path == reserved || path.starts_with("$reserved/") { fail bad("cannot mount over $reserved") }
+    }
+    for v in r.mounts {
+        if v.name == m.name { fail bad("volume ${m.name} already attached") }
+        if v.target == path || v.target.starts_with("$path/") || path.starts_with("${v.target}/") {
+            fail bad("volume targets overlap")
+        }
+    }
+    if r.mounts.len() >= 16 { fail bad("a machine supports at most 16 volumes") }
+    r.mounts.push(move m)
+}
+
+fn Resources.volume(mut r: Resources, spec: str) fails { Failure } {
+    let parts = spec.split(":")
+    if parts.len() < 2 || parts.len() > 3 { fail bad("expected NAME:/directory[:ro|rw,nocopy]") }
+    let m = VolumeMount { name: parts[0].clone(), target: parts[1].clone() }
+    let access = false
+    if parts.len() == 3 {
+        for word in parts[2].split(",") {
+            if !access && (word == "ro" || word == "rw") { access = true; m.read_only = word == "ro" }
+            else if !m.nocopy && word == "nocopy" { m.nocopy = true }
+            else { fail bad("invalid volume mode: $word") }
+        }
+    }
+    r.add_mount(move m)?
+}
+
+fn Resources.mount(mut r: Resources, spec: str) fails { Failure } {
+    let m = VolumeMount { name: "", target: "" }
+    let volume = false
+    for item in spec.split(",") {
+        let (key, value) = cut(item, "=") ?? (item.clone(), "")
+        if !volume && key == "type" && value == "volume" { volume = true }
+        else if m.name.is_empty() && (key == "src" || key == "source") && !value.is_empty() { m.name = value.clone() }
+        else if m.target.is_empty() && (key == "dst" || key == "target" || key == "destination") && !value.is_empty() { m.target = value.clone() }
+        else if !m.read_only && (item == "ro" || item == "readonly") { m.read_only = true }
+        else if !m.nocopy && item == "volume-nocopy" { m.nocopy = true }
+        else { fail bad("unsupported or duplicate --mount option: $item") }
+    }
+    if !volume { fail bad("expected --mount type=volume,src=NAME,dst=/directory") }
+    r.add_mount(move m)?
+}
+
+priv fn mount_flag(value: std.json.Value, key: str) -> bool fails { Failure } {
+    let flag = linux.field_of(value, key)
+    if flag.is_null() { return false }
+    flag.as_bool() ?? { fail bad("expected a boolean in $key") }
+}
+
+fn Resources.docker_mounts(mut r: Resources, host: std.json.Value) fails { Failure } {
+    let binds = linux.strings(host, "Binds") catch { e => fail runtime_error(e) }
+    for spec in binds { r.volume(spec)? }
+    let mounts = linux.field_of(host, "Mounts")
+    if mounts.is_null() { return }
+    if !mounts.is_array() { fail bad("expected a list of mounts") }
+    for i in 0..mounts.len() {
+        let mount = linux.at(mounts, i)
+        if linux.text_of(mount, "Type") != "volume" { fail bad("only named volume mounts are supported") }
+        let options = linux.field_of(mount, "VolumeOptions")
+        if !options.is_null() && !options.is_object() { fail bad("expected volume options") }
+        for key in names_of(options) {
+            if key != "NoCopy" && !linux.field_of(options, key).is_null() { fail bad("unsupported volume option: $key") }
+        }
+        for key in ["BindOptions", "TmpfsOptions", "ImageOptions", "ClusterOptions"] {
+            if !linux.field_of(mount, key).is_null() { fail bad("unsupported mount option: $key") }
+        }
+        r.add_mount(VolumeMount {
+            name: linux.text_of(mount, "Source"), target: linux.text_of(mount, "Target")
+            read_only: mount_flag(mount, "ReadOnly")?, nocopy: mount_flag(options, "NoCopy")?
+        })?
+    }
+}
+
+fn Resources.mounts_json(r: Resources) -> str {
+    let entries: Vec<str> = []
+    for m in r.mounts {
+        let mode = if m.read_only { "ro" } else { "rw" }
+        if m.nocopy { mode.push(",nocopy") }
+        entries.push("{\"Type\":\"volume\",\"Name\":${std.json.encode(m.name)},\"Source\":\"\",\"Destination\":${std.json.encode(m.target)},\"Driver\":\"local\",\"Mode\":\"$mode\",\"RW\":${!m.read_only}}")
+    }
+    "[${std.text.join(entries, ",")}]"
+}
+
+test "the run flags and Docker API agree on names, targets and read-only access" {
+    let r = Resources {}
+    r.volume("pg:/var/lib/postgresql/data:rw")?
+    r.mount("type=volume,src=reference,dst=/read only,readonly,volume-nocopy")?
+    let host = linux.json(std.bytes.of_str("{\"Binds\":[\"pg:/var/lib/postgresql/data\"],\"Mounts\":[{\"Type\":\"volume\",\"Source\":\"reference\",\"Target\":\"/read only\",\"ReadOnly\":true,\"VolumeOptions\":{\"NoCopy\":true}}]}"))?
+    assert resources_for(host)?.mounts_json() == r.mounts_json()
+    let second = linux.at(linux.json(std.bytes.of_str(r.mounts_json()))?, 1)
+    assert !linux.field_of(second, "RW").as_bool().get()?
+    assert linux.text_of(second, "Mode") == "ro,nocopy"
+    assert linux.text_of(second, "Destination") == "/read only"
+}
+
+test "volume arguments cannot attach host paths, overlap or change access implicitly" {
+    let r = Resources {}
+    r.volume("one:/ok:ro")?
+    r.mount("source=two,type=volume,target=/else/child")?
+    for spec in ["/host:/path", "x", "x:/", "x:relative", "x:/foo/..", "x:/./foo", "x://foo", "x:/path\n", "x:/dev/shm", "x:/proc", "x:/sys/sub",
+        "x:/path:shared", "x:/path:ro,rw", "x:/path:ro,ro", "one:/one", "three:/ok", "three:/ok/sub", "three:/else"] {
+        let refused = try { r.volume(spec)?; false } catch { _ => true }
+        assert refused
+    }
+    for spec in ["type=bind,src=host,dst=/p", "src=vol,dst=/p", "type=volume,dst=/p", "type=volume,src=x,src=y,dst=/p", "type=volume,src=x,dst=/p,ro,ro"] {
+        let refused = try { r.mount(spec)?; false } catch { _ => true }
+        assert refused
+    }
+    for i in 2..16 { r.volume("dir$i:/disk$i")? }
+    let too_many = try { r.volume("extra:/xyz")?; false } catch { _ => true }
+    assert too_many && r.mounts.len() == 16
+}

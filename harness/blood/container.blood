@@ -10,11 +10,11 @@ fn Tools.image_machine(t: Tools, dir: str, image: linux.Image, cmd: linux.Comman
 }
 
 fn Tools.image_tree(t: Tools, dir: str, tree: linux.Tree, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
-    t.boot_image(dir, prepared(tree), limits)?
+    t.boot_image(dir, t.store(), prepared(tree), limits)?
 }
 
 fn Tools.image_with(t: Tools, dir: str, store: Store, move source: ImageSource, cmd: linux.Command, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
-    t.boot_image(dir, store.for_run(move source, cmd.dir)?, limits)?
+    t.boot_image(dir, store, store.for_run(move source, cmd.dir)?, limits)?
 }
 
 fn Tools.image_prefix(t: Tools) -> str { t.build("image-initrd-v4") }
@@ -66,7 +66,7 @@ test "temporary images pass the same open bytes without leaving a file name" {
     }
 }
 
-priv fn Tools.boot_image(t: Tools, dir: str, move p: Prepared, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
+priv fn Tools.boot_image(t: Tools, dir: str, store: Store, move p: Prepared, limits: Resources) -> Container needs { Machine, std.os.Libc } fails { Failure } {
     defer Prepared.close(move p)
     // With an inherited image descriptor the machine reads the original
     // prefix in place. Only the combined fallback file belongs to this VM.
@@ -83,7 +83,7 @@ priv fn Tools.boot_image(t: Tools, dir: str, move p: Prepared, limits: Resources
     if resources.memory_mib == 0 && p.expanded > 64 * 1048576 {
         resources.memory_mib = 256 + 2 * ((p.expanded + 1048575) / 1048576)
     }
-    let vm = t.start_with(dir, initrd, resources, fd, p.bytes.len())?
+    let vm = t.start_image(dir, initrd, resources, fd, p.bytes.len(), store)?
     let setup = linux.Command {
         args: ["/blood-enter", "--mount", "/dev", "/image/dev", "/proc", "/image/proc", "/sys", "/image/sys",
             "/image/dev/shm", "tmpfs", "mode=1777,size=64m"]
@@ -91,6 +91,7 @@ priv fn Tools.boot_image(t: Tools, dir: str, move p: Prepared, limits: Resources
     }
     let done = vm.guest.exec(setup) catch { e => { vm.close(); fail runtime_error(e) } }
     if done.status() != 0 { vm.close(); fail Failure { message: "cannot mount dev, proc or sys in image (exit ${done.status()})" } }
+    vm.mount_volumes(resources.mounts) catch { e => { vm.close(); fail e } }
     if fd < 0 { let _ = std.os.unlink(initrd) catch { _ => () } }
     Container { vm, accounts: p.accounts.clone() }
 }
@@ -100,10 +101,11 @@ fn Container.exec(c: Container, cmd: linux.Command) -> linux.Output needs { std.
     c.vm.guest.exec(enter) catch { e => fail runtime_error(e) }
 }
 
-fn Tools.run_image(t: Tools, move source: ImageSource, cmd: linux.Command, resources: Resources) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.run_image(t: Tools, move source: ImageSource, cmd: linux.Command, resources: Resources) -> u8 needs { Machine, std.os.Libc, std.sys.Signals } fails { Failure } {
     t.ready()?
     let dir = temporary()?
     defer discard(dir)
+    if !resources.mounts.is_empty() { return t.run_with_volumes(dir, move source, cmd, resources)? }
     let container = t.image_with(dir, t.store(), move source, cmd, resources)?
     defer container.close()
     let enter = container.accounts.enter(cmd) catch { e => fail runtime_error(e) }
@@ -161,7 +163,7 @@ fn Tools.images_test(t: Tools, mut r: Results) needs { Machine, std.os.Libc } fa
     if p.descriptor() < 0 { Prepared.close(move p); fail bad("image import did not prepare a file") }
     store.delete("blood-test") catch { e => { Prepared.close(move p); fail e } }
     let code = "$dir/boot-code"
-    let c = t.boot_image(dir, move p, Resources { boot_code: code.clone() })?
+    let c = t.boot_image(dir, store, move p, Resources { boot_code: code.clone() })?
     defer c.close()
     let failed = 0u64
     let first = c.exec(cmd)?

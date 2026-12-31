@@ -1,0 +1,109 @@
+/// Exercise the public commands in a disposable store. Keep guest bytes
+/// and test credentials out of the CI log, including on failure.
+namespace harness
+
+fn volume_check(p: Program, step: str, expected: str = "") needs { Machine } fails { Failure } {
+    let result = finish(p)?
+    if !result.ok || result.out.trim() != expected {
+        let code = result.code ?? 125
+        let detail = ""
+        if result.err.starts_with("error: cannot mount volume ") || result.err.starts_with("cannot unmount volume ") {
+            detail = " ${result.err.trim()}"
+        }
+        fail bad("volume test $step failed (exit $code)$detail")
+    }
+}
+
+fn volume_rejected(p: Program, step: str, message: str) needs { Machine } fails { Failure } {
+    let result = finish(p)?
+    if result.ok || !result.err.contains(message) { fail bad("expected volume refusal for $step") }
+}
+
+/// A real foreground process must hold the disk lock after spawn and
+/// handle the terminal interrupt before the VM syncs its files.
+priv fn foreground_volume_test(cli: Program, guest: Program) needs { Machine } fails { Failure } {
+    let p = guest.clone().with(["-v", "child:/db", "blood-test",
+        "trap 'echo committed >/db/last; exit 0' INT; echo ready; while true; do sleep 1; done"])
+    let child = talk(p)?
+    let finished = false
+    defer { if !finished { reap_process(child) } }
+    let line = std.bytes.Bytes.new()
+    if !child.hear(mut line, 15000) || text_from(line, 0).trim() != "ready" { fail bad("foreground volume did not start") }
+    volume_rejected(cli.clone().with(["volume", "clone", "child", "busy"]), "foreground clone", "in use")?
+    volume_rejected(cli.clone().with(["volume", "rm", "child"]), "foreground deletion", "in use")?
+    volume_rejected(guest.clone().with(["-v", "child:/db:ro", "blood-test", "exit 0"]), "read during write", "in use")?
+    if Kernel.kill(child.pid, std.os.SIGINT) != 0 { fail bad("could not interrupt the volume writer") }
+    let status = child.finish(false)?.0
+    finished = true
+    if status != .Code(0) { fail bad("volume writer did not shut down cleanly") }
+    volume_check(guest.clone().with(["-v", "child:/db:ro", "blood-test", "cat /db/last"]), "last write before exit", "committed")?
+    say("volumes: PASS foreground locks, interrupt forwarding and final write")
+}
+
+priv fn direct_volume_tests(cli: Program) needs { Machine } fails { Failure } {
+    volume_check(cli.clone().with(["volume", "create", "--size", "64m", "base"]), "create", "base")?
+    let guest = cli.clone().with(["run", "--rm", "--pull", "never", "-u", "0:0", "--timeout-ms", "10000"])
+    volume_check(guest.clone().with(["-v", "base:/etc", "-v", "empty:/two words:ro", "blood-test",
+        "set -e; test -s /etc/passwd; test -z \"$$(ls -A '/two words')\"; echo seed >/etc/proof; echo private >/gone"]), "initialize and write")?
+    volume_check(guest.clone().with(["--mount", "type=volume,source=base,target=/db,readonly", "-v", "empty:/etc:nocopy", "blood-test",
+        "set -e; test ! -e /gone; test ! -e /etc/passwd; test -s /db/passwd; if touch /db/unexpected 2>/dev/null; then exit 40; fi; cat /db/proof"]), "read-only after recreation", "seed")?
+    say("volumes: PASS recreation, image contents, nocopy and read-only access")
+    volume_check(cli.clone().with(["docker", "volume", "clone", "base", "child"]), "clone", "child")?
+    volume_rejected(cli.clone().with(["volume", "clone", "base", "child"]), "duplicate clone", "already exists")?
+    volume_check(guest.clone().with(["--volume=base:/a:ro", "--mount=type=volume,src=child,dst=/b", "blood-test",
+        "set -e; cat /b/proof; echo fork >/b/proof; cat /a/proof"]), "independent writes", "seed\nseed")?
+    volume_check(cli.clone().with(["volume", "rm", "base"]), "remove source", "base")?
+    volume_check(guest.clone().with(["-v", "child:/db", "blood-test", "cat /db/proof"]), "clone after source removal", "fork")?
+    foreground_volume_test(cli, guest)?
+    volume_rejected(guest.clone().with(["-v", "child:/bin/sh/data", "blood-test", "exit 0"]), "symlink target", "symbolic link")?
+    volume_check(cli.clone().with(["volume", "rm", "child", "empty"]), "cleanup", "child\nempty")?
+    volume_check(cli.clone().with(["volume", "ls", "-q"]), "empty index")?
+    say("volumes: PASS independent clone, multiple disks, symlink refusal and cleanup")
+}
+
+/// Use the installed docker CLI against a private socket, including after
+/// replacing the Engine. No call in this suite targets the host daemon.
+priv fn Tools.socket_volume_tests(t: Tools, dir: str, store: Store, cli: Program) needs { Machine, std.os.Libc } fails { Failure } {
+    let socket = "$dir/docker.sock"
+    let client = docker_client(dir, socket, "0")
+    make_dir("$dir/config")?
+    {
+        let daemon = t.start_daemon(socket, store)?
+        defer stop_daemon(daemon)
+        volume_check(client.clone().with(["volume", "create", "-o", "size=64m", "named"]), "docker volume create", "named")?
+        volume_check(client.clone().with(["volume", "ls", "-q"]), "docker volume ls", "named")?
+        volume_check(client.clone().with(["volume", "inspect", "--format", "{{.Name}}/{{.Driver}}", "named"]), "docker volume inspect", "named/local")?
+        let create = client.clone().with(["create", "--pull", "never", "--name", "writer", "-u", "0", "-v", "named:/db", "blood-test", "echo api >/db/value"])
+        if !finish(create)?.ok { fail bad("docker create with a named volume failed") }
+        volume_check(client.clone().with(["inspect", "--format", "{{range .Mounts}}{{.Name}} {{.Destination}} {{.RW}}{{end}}", "writer"]), "docker inspect mounts", "named /db true")?
+        volume_rejected(client.clone().with(["volume", "rm", "-f", "named"]), "created container", "in use")?
+        volume_check(client.clone().with(["start", "writer"]), "docker start", "writer")?
+        volume_check(client.clone().with(["wait", "writer"]), "docker wait for writer", "0")?
+        volume_rejected(cli.clone().with(["volume", "rm", "named"]), "stopped container", "in use")?
+        volume_check(client.clone().with(["rm", "-v", "writer"]), "docker rm with volumes", "writer")?
+    }
+    {
+        let daemon = t.start_daemon(socket, store)?
+        defer stop_daemon(daemon)
+        volume_check(client.clone().with(["run", "--rm", "--pull", "never", "-u", "0", "--mount", "type=volume,src=named,dst=/read,readonly", "blood-test",
+            "if touch /read/unexpected 2>/dev/null; then exit 41; fi; cat /read/value"]), "docker --mount after daemon restart", "api")?
+        volume_check(client.clone().with(["volume", "rm", "named"]), "docker volume rm", "named")?
+        volume_check(client.clone().with(["volume", "ls", "-q"]), "docker volume cleanup")?
+    }
+    say("volumes: PASS Docker client, container references, daemon restart and removal")
+}
+
+@derive(Copy, Eq)
+enum VolumeSuite { Direct, Docker, Postgres }
+
+fn Tools.volume_tests(t: Tools, suite: VolumeSuite) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready()?
+    let dir = temporary()?
+    defer discard(dir)
+    let store = Store { root: "$dir/store: with spaces" }
+    store.put(t.test_image()?)?
+    let cli = t.other([])?.set("BLOOD_IMAGE_STORE", store.root)
+    direct_volume_tests(cli)?
+    if suite != .Direct { t.socket_volume_tests(dir, store, cli)? }
+    if suite == .Postgres { t.postgres_volumes(dir, store, cli)? }
+}

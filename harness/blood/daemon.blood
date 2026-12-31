@@ -42,6 +42,8 @@ fn Tools.daemon(t: Tools, words: Vec<str>) needs { Machine, std.os.Libc, std.sys
     defer std.os.close_quiet(move listener)
     let inode = (std.sys.Fs.lstat(path) catch { e => fail problem(e) }).inode
     let state = std.os.temp_dir("/tmp", "bl") catch { e => fail os_problem(e) }
+    let owner = std.os.lock_file("$state/owner") catch { e => { discard(state); fail os_problem(e) } }
+    defer std.os.close_quiet(move owner)
     let running = 0u64
     defer close_engine(path, state, inode, running)
     say("DOCKER_HOST=unix://$path")
@@ -94,6 +96,7 @@ fn Engine.respond(s: Engine, t: Tools, q: Request) needs { Machine, std.os.Libc 
         return reply(200, "{\"Name\":\"blood-linux\",\"OperatingSystem\":\"blood-linux\",\"OSType\":\"linux\",\"Architecture\":\"aarch64\",\"Images\":$count,\"NCPU\":1,\"ServerVersion\":\"0.1.0\",\"Driver\":\"initramfs\",\"DockerRootDir\":${std.json.encode(s.store.root)},\"SecurityOptions\":[],\"Warnings\":[]}")?
     }
     if q.path == "/build" && q.method == "POST" { return s.build_request(t, q)? }
+    if q.path == "/volumes" || q.path.starts_with("/volumes/") { return s.volume_endpoint(q)? }
     if q.path.starts_with("/images/") { return s.images(q)? }
     if q.path.starts_with("/containers/") { return s.container_endpoint(t, q)? }
     if q.path.starts_with("/exec/") { return s.exec_endpoint(q)? }

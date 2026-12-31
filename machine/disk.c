@@ -8,6 +8,7 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,23 +38,43 @@ static _Noreturn void fail(const char *name, const char *why) { fprintf(stderr, 
 
 /// Opens the disks. `kept`: this machine goes on from a snapshot, or will be one.
 void wasm2blood_disks(int kept) {
-    const char *names = getenv("LINUX_DISKS");
+    // Containers pass the open, locked files themselves. Never reopen a
+    // volume by name between validation and the first guest request.
+    const char *fds = getenv("LINUX_DISK_FDS");
+    int inherited = fds && *fds;
+    const char *names = inherited ? fds : getenv("LINUX_DISKS");
     if (!names || !*names) return;
     char *list = strdup(names);
     for (char *name = list, *next; name; name = next) {
         if ((next = strchr(name, ':'))) *next++ = 0;
         if (disks == DISKS) fail(name, "there can be 16 disks");
-        size_t length = strlen(name);
-        int f = -1, writes = !(length > 3 && !strcmp(name + length - 3, ",ro"));
-        if (!writes) name[length - 3] = 0;
-        else f = open(name, O_RDWR | O_CLOEXEC);
-        if (writes && f < 0 && (errno == EACCES || errno == EPERM || errno == EROFS)) writes = 0;
-        if (!writes) f = open(name, O_RDONLY | O_CLOEXEC);
+        int f = -1, writes;
+        if (inherited) {
+            char *end;
+            long fd = strtol(name, &end, 10);
+            if (*end || fd < 3 || fd > INT_MAX) fail(name, "invalid inherited disk");
+            f = (int)fd;
+            int mode = fcntl(f, F_GETFL);
+            if (mode < 0 || fcntl(f, F_SETFD, FD_CLOEXEC)) fail(name, strerror(errno));
+            writes = (mode & O_ACCMODE) == O_RDWR;
+            if ((!writes && (mode & O_ACCMODE) != O_RDONLY) || (mode & O_APPEND)) fail(name, "invalid disk access mode");
+        } else {
+            size_t length = strlen(name);
+            writes = !(length > 3 && !strcmp(name + length - 3, ",ro"));
+            if (!writes) name[length - 3] = 0;
+            else f = open(name, O_RDWR | O_CLOEXEC);
+            if (writes && f < 0 && (errno == EACCES || errno == EPERM || errno == EROFS)) writes = 0;
+            if (!writes) f = open(name, O_RDONLY | O_CLOEXEC);
+        }
         struct stat s;
         if (f < 0 || fstat(f, &s)) fail(name, strerror(errno));
+        if (inherited && !S_ISREG(s.st_mode)) fail(name, "expected a regular disk file");
         // What a machine knows of a file system would be wrong as soon as another one has written to it.
         if (writes && kept) fail(name, "a snapshot can only have disks that nobody writes: add \",ro\"");
-        if (flock(f, (writes ? LOCK_EX : LOCK_SH) | LOCK_NB) && errno == EWOULDBLOCK) fail(name, writes ? "another machine uses it" : "another machine writes to it");
+        if (flock(f, (writes ? LOCK_EX : LOCK_SH) | LOCK_NB)) {
+            if (errno == EWOULDBLOCK) fail(name, writes ? "another machine uses it" : "another machine writes to it");
+            if (inherited) fail(name, strerror(errno));
+        }
         off_t end = lseek(f, 0, SEEK_END); // Of a device as well.
         if (end < SECTOR) fail(name, "it is not as long as one sector");
 #if defined(__APPLE__)

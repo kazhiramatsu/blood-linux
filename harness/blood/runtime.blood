@@ -9,9 +9,9 @@ fn temporary() -> str needs { std.os.Libc } fails { Failure } {
 
 fn discard(dir: str) needs { std.os.Libc } { std.os.remove_all(dir) catch { _ => () } }
 
-struct Resources { memory_mib: u64 = 0, network: str = "", boot_code: str = "" }
+struct Resources { memory_mib: u64 = 0, network: str = "", boot_code: str = "", mounts: Vec<VolumeMount> = [] }
 
-fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image_fd: i32, size: u64) -> Running needs { Machine } fails { Failure } {
+fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image_fd: i32, size: u64, disks: Vec<i32>) -> Running needs { Machine } fails { Failure } {
     let socket = "$dir/vm"
     let p = program(t.machine(), []).set("LINUX_INITRD", initrd).set("LINUX_VSOCK", socket)
     if resources.memory_mib > 0 { p = p.set("LINUX_MEMORY_MIB", "${resources.memory_mib}") }
@@ -21,17 +21,24 @@ fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image
         let target = p.image_target()
         p = p.set("LINUX_IMAGE_FD", "$target:$size")
     }
+    if !disks.is_empty() {
+        p.disk_fds = disks.clone()
+        let numbers: Vec<str> = []
+        let first = p.disk_start()
+        for i in 0..disks.len() { numbers.push("${first + i.to_i32()}") }
+        p = p.set("LINUX_DISK_FDS", std.text.join(numbers, ":"))
+    }
     if !resources.boot_code.is_empty() { p = p.set("LINUX_BOOT_CODE", resources.boot_code) }
     p.isolated = true
     Running { child: launch(p, false)?, guest: linux.Machine { socket } }
 }
 
 fn Tools.start(t: Tools, dir: str, initrd: str) -> Running needs { Machine } fails { Failure } {
-    t.start_with(dir, initrd, Resources {}, -1, 0)?
+    t.start_with(dir, initrd, Resources {}, -1, 0, [])?
 }
 
 fn Running.close(vm: Running) needs { Machine } {
-    let _ = vm.child.finish(true) catch { _ => return() }
+    reap_process(vm.child)
 }
 
 fn Tools.ready(t: Tools) needs { Machine } fails { Failure } {

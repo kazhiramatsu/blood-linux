@@ -82,11 +82,13 @@ fn database(cli: Program, name: str, port: u64) -> Database {
     Database { cli: cli.clone(), name: name.clone(), port, password }
 }
 
-fn Database.start(db: Database, image: str, mut times: PgTimes) needs { Machine } fails { Failure } {
+fn Database.start(db: Database, image: str, mut times: PgTimes, volume: str = "") needs { Machine } fails { Failure } {
     let start = db.cli.clone().set("POSTGRES_PASSWORD", db.password).with([
         "run", "--pull", "never", "-d", "--name", db.name.clone(), "-m", "1g", "-p", "127.0.0.1:${db.port}:5432",
-        "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_INITDB_ARGS=$PG_INIT", image.clone()
-    ]).with(pg_command())
+        "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_INITDB_ARGS=$PG_INIT"
+    ])
+    if !volume.is_empty() { start = start.with(["-v", "$volume:/var/lib/postgresql/data"]) }
+    start = start.with([image.clone()]).with(pg_command())
     let began = std.perf.now_ns()
     run(start)?
     times.mounted.push(elapsed_ms(began))

@@ -11,7 +11,9 @@ const USAGE: str = "usage: ./harness.sh COMMAND
   network                          test the network, without a kernel
   boots                            boot the machine many times, and try its disks, its network and its snapshots
   docker COMMAND                   load, save, inspect and run Linux images (docker help for options)
+  volume COMMAND                   create, list, inspect, clone or remove a named volume
   dockerd [-H unix:///PATH]        serve the local subset of the Docker Engine API
+  volume-tests [--docker|--postgres]  test volume persistence, clones and optional Docker CLI workloads
   docker-tests                     run selected official Docker CLI tests in a private store
   docker-times                     compare both Engine sockets on an arm64 GitHub runner
   postgres [--repeat N]            verify PostgreSQL 16 Alpine with psql, add --with-go-linux to compare
@@ -81,6 +83,12 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
         "exec" => return t.execute(words)?
         "dockerd" => t.daemon(words)?
         "engine-request" => { if words.len() != 2 { return 2 }; t.request(words[1]) }
+        "volume-tests" => {
+            if words.len() == 1 { t.volume_tests(.Direct)? }
+            else if words.len() == 2 && words[1] == "--docker" { t.volume_tests(.Docker)? }
+            else if words.len() == 2 && words[1] == "--postgres" { t.volume_tests(.Postgres)? }
+            else { fail bad("expected volume-tests [--docker|--postgres]") }
+        }
         "docker-tests" => { let r = Results.new(); return if t.official(mut r)? == 0 { 0 } else { 1 } }
         "docker-times" => { let r = Results.new(); t.docker_times(mut r)? }
         "image-build" => { if words.len() != 3 { return 2 }; t.image_build(words[1], words[2])? }
@@ -97,7 +105,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
             for i in 1..words.len() { args.push(words[i].clone()) }
             return t.docker(args)?
         }
-        "pull" | "images" | "load" | "save" | "inspect" | "tag" | "rmi" => return t.docker(words)?
+        "pull" | "images" | "load" | "save" | "inspect" | "tag" | "rmi" | "volume" => return t.docker(words)?
         "run" => {
             if words.len() > 1 { return t.docker(words)? }
             t.require()?

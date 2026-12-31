@@ -81,6 +81,7 @@ fn Record.start(c: Record, t: Tools, store: Store, state: str) needs { Machine, 
     resources.boot_code = "$state/boot-code"
     let current = t.image_with(dir, store, move source, cmd, resources)?
     defer current.close()
+    defer { if !current.vm.unmount_volumes(resources.mounts) { code = 125 } }
     let enter = current.accounts.enter(cmd) catch { e => fail runtime_error(e) }
     c.save_exec_defaults(cmd, current.accounts)?
     reply(204, "")?
@@ -126,7 +127,7 @@ fn Engine.container_endpoint(s: Engine, t: Tools, q: Request) needs { Machine, s
     let .Some(c) = s.find_container(parts[0], op == "wait")? else { return api_error(404, "No such container: ${parts[0]}")? }
     let action = "${q.method} $op"
     match action {
-        "GET json" => reply(200, c.inspect())?
+        "GET json" => reply(200, c.inspect()?)?
         "POST exec" => s.prepare_exec(c, q)?
         "POST start" => c.start(t, s.store, s.state)?
         "POST wait" => c.wait(s.state)?
