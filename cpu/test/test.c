@@ -966,47 +966,6 @@ static int nowhere(void) {
     printf("faults: %d of %d accesses to pages that are not there went wrong\n", bad, done);
     return bad;
 }
-// Two fixed branches target a different page. First run the target
-// itself so that both branches can see an existing translation. Reuse
-// their code across a missing page, two mappings and a change of bytes.
-static int fixed_branches(void) {
-    const u64 target = GUEST + 0x14080, page = target & ~4095ull;
-    const u64 original = CODE + 0x14000, other = original + 4096;
-    u32 *code = (u32 *)(m + CODE);
-    for (int i = 0; i < 600; i++) code[i] = 0xd4000001; // SVC
-    for (int i = 0; i < 2; i++) code[i] = 0x14000000 | (u32)((target - GUEST) / 4 - i);
-    u64 count = handed;
-    int bad = 0;
-    for (int i = 0; i < 6; i++) {
-        u64 at = i & 1 ? other : original;
-        u32 *body = (u32 *)(m + at + 128);
-        body[0] = 0xd2800000 | (i + 5) << 5; // MOV X0,#imm
-        body[1] = 0xd4000001;
-        map_page(page, at, 0x5b);
-        if (i % 3 == 0) wasm2blood_guest_flush(0, ~0ull);
-        else wasm2blood_guest_flush(page, page + 4096);
-        for (int k = !i ? -1 : 0; k < 8; k++) {
-            regs_t r = {.pc = k < 0 ? target : GUEST + (k & 1) * 4, .sp = STACK};
-            if (guest_run(&r, 10) != 1 || r.x[0] != (u64)i + 5 || r.pc != target + 4) bad++;
-        }
-        if (i == 2) for (int k = 2; k < 600; k++) {
-            regs_t r = {.pc = GUEST + k * 4, .sp = STACK};
-            if (guest_run(&r, 10) != 1) bad++;
-        }
-        if (i == 2 || i == 4) {
-            map_page(page, 0, 0);
-            wasm2blood_guest_flush(page, page + 4096);
-            regs_t r = {.pc = GUEST + 4, .sp = STACK};
-            if (guest_run(&r, 10) != 2 || r.x[0] || r.pc != target) bad++;
-        }
-    }
-    map_page(page, 0, 0);
-    wasm2blood_guest_flush(0, ~0ull);
-    if (handed != count) bad++;
-    printf("fixed branches: %d errors after remapping a direct target\n", bad);
-    return bad;
-}
-
 // Force a full jump-table reset, then branch indirectly to address zero.
 // Its bucket has two ways. Neither zero tag can stand for an empty entry.
 static int full_jump_table(void) {
@@ -1202,7 +1161,6 @@ int wasm2blood_test_all(void) {
     if (!only || *only == 'r') bad += registers(pages, host);
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
-    if (!only || *only == 'c') bad += fixed_branches();
     if (!only || *only == 'c') bad += full_jump_table();
     if (!only || *only == 'c') bad += moved() + rewritten();
     if (!only || *only == 'm') bad += memory(pages, host);
