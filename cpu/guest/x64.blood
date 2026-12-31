@@ -506,7 +506,7 @@ fn jump_place(mut c: [u32], mut o: guest.Out) {
     ins(mut c, mut o, MOV, false, T1, reg(T0))
     with_number(mut c, mut o, AND, false, reg(T1), JUMP_MASK)
 }
-const JUMP_MASK: i64 = (guest.JUMP_ENTRIES.to_i64() - 1) * 4
+const JUMP_MASK: i64 = 2047 * 4
 
 const PLACES: i64 = 4095 * 32
 priv const SECOND: i64 = 2048 * 32
