@@ -822,6 +822,33 @@ test "each CPU placement runs once per round and twice in each position" {
     }
 }
 
+fn Tools.cpu_share(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready(2)?
+    let root = temporary()?
+    defer discard(root)
+    let archive = t.cpu_test_archive(root, 2)?
+    let hw = std.perf.HwCounters.open_inherited()
+    defer hw.close()
+    t.fixed_work(archive, hw)?
+}
+
+priv fn schedule(vm: Running) -> [u64; 3] needs { Machine } fails { Failure } {
+    let dir = "/proc/${vm.child.pid}/task"
+    let sums = [0u64, 0, 0]
+    for task in names(dir) {
+        let row = read_text("$dir/$task/schedstat")?
+        let k = 0u64
+        for f in row.trim().split(" ") {
+            if f.is_empty() { continue }
+            if k < 3 { sums[k] += (whole(f) ?? 0) }
+            k += 1
+        }
+        if k < 3 { fail bad("missing scheduling counters") }
+    }
+    if sums[0] == 0 { fail bad("no host scheduling data") }
+    sums
+}
+
 priv fn Tools.fixed_work(t: Tools, archive: str, hw: std.perf.HwCounters) needs { Machine, std.os.Libc } fails { Failure } {
     let dir = temporary()?
     defer discard(dir)
@@ -835,6 +862,7 @@ priv fn Tools.fixed_work(t: Tools, archive: str, hw: std.perf.HwCounters) needs 
     for i in 0..1 + PLACEMENTS.len() * 2 {
         for width in PLACEMENTS[i % PLACEMENTS.len()] {
             let cmd = linux.Command { args: ["/blood-enter", "f", "$width"], timeout_ms: 90000 }
+            let old = schedule(vm)?
             let before = hw.read().instructions
             let start = std.perf.now_ns()
             let result = vm.guest.exec(cmd) catch { e => fail runtime_error(e) }
@@ -844,6 +872,9 @@ priv fn Tools.fixed_work(t: Tools, archive: str, hw: std.perf.HwCounters) needs 
                 fail bad("fixed work failed with $width CPUs (exit ${result.status()})")
             }
             if i == 0 { continue }
+            let now = schedule(vm)?
+            if now[0] < old[0] || now[1] < old[1] || now[2] < old[2] { fail bad("worker list changed") }
+            say("smp: measured $width ${fixed(ms, 6)} ${now[0]-old[0]} ${now[1]-old[1]} ${now[2]-old[2]}")
             for j in 0..comparisons.len() {
                 let (a, b) = comparisons[j]
                 if width == a { probes[j].record(0, ms, count) }

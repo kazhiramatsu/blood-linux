@@ -31,24 +31,25 @@ jobs:
         if: steps.counters.outputs.available == 'yes'
       - uses: ./.github/actions/tools
         if: steps.counters.outputs.available == 'yes'
-      - name: Check topology and shared helpers
+      - name: Prepare a four CPU JIT guest
         if: steps.counters.outputs.available == 'yes'
-        shell: bash
-        run: |
-          log="$RUNNER_TEMP/smp.log"
-          result=0
-          ./blood-linux smp --docker > "$log" 2>&1 || result=$?
-          grep -aE '^smp: ' "$log" | cut -c1-200 || true
-          if [[ "$result" != 0 ]]; then
-            grep -aE '^(error|failed|ld.lld: error|\[check\] rejected|clang: error|\[build\] rejected)' "$log" | cut -c1-155 | head || true
-            exit "$result"
-          fi
-      - name: Profile smp-jit
-        if: steps.counters.outputs.available == 'yes'
-        shell: bash
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
+          echo "smp: host cores $(lscpu -p=core,socket | grep -v '^#' | sort -u | wc -l)"
+          grep '^Cpus_allowed_list:' /proc/self/status
           result=0
-          ./blood-linux profile smp-jit > "$RUNNER_TEMP/smp-jit.log" 2>&1 || result=$?
-          grep -aE '^(smp|container|error|failed):' "$RUNNER_TEMP/smp-jit.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          ./blood-linux build --cpus 2 > "$RUNNER_TEMP/build.log" 2>&1 || result=$?
+          grep -aE '^(smp|error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-155 || true
           exit "$result"
+      - name: Measure the time on CPU and runnable time off CPU
+        if: steps.counters.outputs.available == 'yes'
+        run: |
+          for loops in 1 16 128; do
+            echo "smp: passes per process $loops"
+            git show HEAD:harness/programs/enter.c | sed "s/n < 16; ++n) compute(i)/n < $loops; ++n) compute(i)/" > harness/programs/enter.c
+            grep -Fq "n < $loops; ++n) compute(i)" harness/programs/enter.c
+            result=0
+            ./blood-linux profile smp-jit > "$RUNNER_TEMP/fixed-$loops.log" 2>&1 || result=$?
+            grep -aE '^(smp: measured|container:|error:|failed:)' "$RUNNER_TEMP/fixed-$loops.log" | cut -c1-160 || true
+            if [[ $result != 0 ]]; then exit "$result"; fi
+          done
