@@ -518,6 +518,18 @@ static unsigned total;
 static size_t local_bytes;
 static int statistics;
 
+static _Atomic int login_ready;
+// Diagnostic only. The network worker reads the published counts,
+// never registers, RAM or a translator's private state.
+void wasm2blood_login_counts(uint64_t *v) {
+    if (!atomic_load(&login_ready)) return;
+    for (unsigned i = 0; i < 2; i++) {
+        v[2 + i] = atomic_load(&processors[i].translations);
+        v[4 + i] = atomic_load(&processors[i].invalidations);
+        v[6 + i] = atomic_load(&processors[i].retired);
+    }
+}
+
 static void report_processors(void) {
     for (unsigned i = 0; i < total; i++) {
         processor *p = processors + i;
@@ -574,8 +586,9 @@ void wasm2blood_guest_pool(uint32_t n, uint64_t address, uint64_t len, uint64_t 
         p->state[VECTORS] = (uintptr_t)(p->local + REGS_AT + 288);
         wasm2blood_cpu_begin(p->state, STATE_WORDS, p->code, CODE_WORDS, p->tables, TABLE_WORDS);
     }
-    statistics = getenv("LINUX_COUNTS") != NULL;
+    statistics = range != NULL || getenv("LINUX_COUNTS") != NULL;
     if (statistics) atexit(report_processors);
+    if (range && total == 2) atomic_store(&login_ready, 1);
 }
 
 void wasm2blood_guest_invalidate(uint64_t index, int64_t from, int64_t to) {
