@@ -30,7 +30,7 @@ enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 3
 enum { MEMORY = 4064, CODE = 4065, HOST = 4066, NEXT_WORD = 4067, NEXT_PAGE = 50, ROUND = 51, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, NOBODYS = 63, COUNTS = 53248, NEXT_SLOT = COUNTS + 9, SLOTS_READY = COUNTS + 11 };
 // The shared machine reserves the gap before the TLB for the bounds
 // and the three words polled on every edge into a native block.
-enum { SHARED = 1024, RAM_SIZE = 4068, IRQ = 4069, CLOSED = 4070, EPOCH = 4071, SEEN = 4072, STALE = 54416 };
+enum { SHARED = 1024, RAM_SIZE = 4068, IRQ = 4069, CLOSED = 4070, EPOCH = 4071, SEEN = 4072, FRAME_TABLE = 4076, STALE = 54416 };
 enum { GUARDS_AT = 303104, STARTS_AT = 327680 }; // Of the tables, as in block.blood. All that is before it has the same size however many pages there are.
 
 void wasm2blood_cpu_slots(uint64_t *s, size_t sn, uint64_t count);
@@ -607,6 +607,9 @@ int64_t wasm2blood_guest_shared(uint64_t index, uint64_t cpu, uint64_t regs) {
     uint64_t irq = fields[2], budget = fields[3];
     if (!budget || budget >> 62 || !irq || (irq & 3) || irq > s[RAM_SIZE] - 4 ||
         (fields[0] | fields[1]) & 4095 || fields[0] >= s[RAM_SIZE] || fields[1] >= s[RAM_SIZE] - fields[0]) return -1;
+    // Page table entries hold frame numbers relative to the start
+    // of physical RAM. Bias the private table by that same amount.
+    s[FRAME_TABLE] = (uintptr_t)(m + LOCAL_BYTES + (fields[0] >> 12));
     s[IRQ] = (uintptr_t)(mem + irq);
     uint64_t pending = wasm2blood_cpu_word((uintptr_t)(mem + (irq & ~UINT64_C(7))));
     if ((uint32_t)(pending >> ((irq & 4) * 8))) return -1;
