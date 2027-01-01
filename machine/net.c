@@ -292,8 +292,9 @@ int32_t wasm2blood_net_host_outcome(int32_t f) {
 // Private two-CPU diagnostic. Observe direction changes on the
 // forwarded socket without seeing the input or output buffer.
 uint64_t wasm2blood_plug_turn(uint32_t);
-static int listener = -1, observed = -1, turns_fd = -1, position;
-static uint64_t marks[9][14];
+static int listener = -1, observed = -1, turns_fd = -1, position, full_clients;
+static char ops_path[4096];
+static uint64_t marks[9][32];
 static void mark_turn(int f, int direction) {
     if (f != observed || f < 0 || position >= 9 || (position & 1) != direction) return;
     struct timespec t;
@@ -302,18 +303,30 @@ static void mark_turn(int f, int direction) {
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
     v[1] = t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
     for (unsigned k = 0; k < 6; ++k) v[2 + k] = wasm2blood_plug_turn(k);
-    for (unsigned k = 0; k < 6; ++k)
-        v[8+k] = wasm2blood_plug_turn(6+2*k) + wasm2blood_plug_turn(7+2*k);
+    for (unsigned k = 0; k < 24; ++k)
+        v[8 + k] = wasm2blood_plug_turn(6 + 2 * k) + wasm2blood_plug_turn(7 + 2 * k);
     if (position == 9) {
         for (int i = 0; i < 9; i++) {
             uint64_t *a = marks[i];
-            if (dprintf(turns_fd, "%d %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n", i,
-                (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
-                (unsigned long long)a[3], (unsigned long long)a[4], (unsigned long long)a[5],
-                (unsigned long long)a[6], (unsigned long long)a[7],
-                (unsigned long long)a[8], (unsigned long long)a[9], (unsigned long long)a[10],
-                (unsigned long long)a[11], (unsigned long long)a[12], (unsigned long long)a[13]) < 0) abort();
+            if (dprintf(turns_fd, "%d", i) < 0) abort();
+            for (int c = 0; c < 32; c++)
+                if (dprintf(turns_fd, " %llu", (unsigned long long)a[c]) < 0) abort();
+            if (dprintf(turns_fd, "\n") < 0) abort();
         }
+        if (ops_path[0] && full_clients < 2) {
+            int ofd = open(ops_path, O_CREAT | O_WRONLY | O_APPEND, 0600);
+            if (ofd >= 0) {
+                for (unsigned k = 0; k < 32; k++) {
+                    uint64_t cnt = wasm2blood_plug_turn(101 + 2 * k);
+                    if (!cnt) break;
+                    uint64_t ke = wasm2blood_plug_turn(100 + 2 * k);
+                    if (dprintf(ofd, "c%d %08x %u %llu\n", full_clients, (unsigned)(ke >> 32), (unsigned)(ke & 0xffffffffu),
+                        (unsigned long long)cnt) < 0) break;
+                }
+                close(ofd);
+            }
+        }
+        full_clients++;
     }
 }
 
@@ -327,6 +340,7 @@ int32_t wasm2blood_net_host_listen(uint32_t port) {
     if (range && turns_fd < 0) {
         char path[4096];
         if (snprintf(path, sizeof path, "%s.turns", range) >= (int)sizeof path) abort();
+        if (snprintf(ops_path, sizeof ops_path, "%s.ops", range) >= (int)sizeof ops_path) abort();
         turns_fd = open(path, O_CREAT | O_WRONLY | O_EXCL, 0600);
         if (turns_fd < 0) abort();
         listener = f;
@@ -340,6 +354,7 @@ int32_t wasm2blood_net_host_accept(int32_t f) {
     if (one >= 0 && f == listener) {
         position = 0;
         observed = one;
+        wasm2blood_plug_turn(99);
         mark_turn(one, 0);
     }
     return one;

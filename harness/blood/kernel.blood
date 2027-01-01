@@ -639,8 +639,8 @@ priv fn connect_shared(package: str, machine: str, parts: Parts) needs { std.sys
     for (name, call) in [
         ("kw_run", "run_user(mut w, mut g, p0, p1)")
         ("kw_flush_tlb_range", "Host.invalidate(g.index, p1, p2)\n  o#(move w, mut g, p0, p1, p2)")
-        ("kw_flush_tlb_all", "Host.invalidate(g.index, 0i64, -1i64)\n  o#(move w, mut g, p0)")
-        ("kw_set_pgd", "Host.invalidate(g.index, 0i64, -1i64)\n  o#(move w, mut g, p0, p1)")
+        ("kw_flush_tlb_all", "Host.invalidate(g.index, 0i64, -3i64)\n  o#(move w, mut g, p0)")
+        ("kw_set_pgd", "Host.invalidate(g.index, p1, -2i64)\n  o#(move w, mut g, p0, p1)")
     ] {
         let index = parts.index(name)?
         replaced.push(Replacement { index, call: call.replace("#", "$index"), found: 0 })

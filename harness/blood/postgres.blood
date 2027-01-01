@@ -228,13 +228,13 @@ fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: 
         if mode is .Timed {
             let records = read_text("$dir/arena.turns")?
             let count = 0u64
-            let last: [u64; 14] = [0; 14]
+            let last: [u64; 32] = [0; 32]
             let base = times.begins.len() - 6
             for line in records.trim().lines() {
                 let f = line.split(" ")
-                if f.len() != 15 { fail bad("invalid round counters") }
-                let a: [u64; 14] = [0; 14]
-                for i in 0..14 { a[i] = whole(f[1+i])? }
+                if f.len() != 33 { fail bad("invalid round counters") }
+                let a: [u64; 32] = [0; 32]
+                for i in 0..32 { a[i] = whole(f[1+i])? }
                 for j in 0..6 {
                     let begin = times.begins[base+j]
                     let end = times.ends[base+j]
@@ -259,6 +259,12 @@ fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: 
                                 counts.push(" ${a[k]-last[k]}")
                             }
                             say("smp: events $where$counts")
+                            let why = ""
+                            for k in 14..32 {
+                                if a[k] < last[k] { fail bad("flush counter did not advance") }
+                                why.push(" ${a[k]-last[k]}")
+                            }
+                            say("smp: why $where$why")
                             if where == 8 { say("smp: tail ${(end-a[0])/1000}") }
                         }
                         last = a
@@ -266,6 +272,11 @@ fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: 
                 }
             }
             if count != 54 { fail bad("expected four exchanges for each psql, observed $count marks") }
+            if exists("$dir/arena.ops") {
+                for line in read_text("$dir/arena.ops")?.trim().lines() {
+                    if !line.is_empty() { say("smp: ops ${port - 27632} $line") }
+                }
+            }
         }
         let (bootstrap, post) = initdb_intervals(frames, stamps)?
         times.bootstrap.push(bootstrap)

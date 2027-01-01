@@ -843,12 +843,14 @@ priv fn writable_data(m: [u8], s: [u64], cpu: u64, va: u64) -> bool needs { Mach
 @overflow(wrap)
 priv fn prepare_step(mut m: [u8], mut s: [u64], cpu: u64, split_store: u64) -> u32 needs { Machine } {
     let pc = s[PC / 8]
+    s[HANDED] = 0
     let entry = walk(m, s, cpu, pc)
     if entry & 0x58 != 0x58 || pc & 3 != 0 { return STEP }
     let address = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
     mark_code(mut m, mut s, address)
     let pair = Machine.ram_word(s[MEMORY] + address + (pc & 4088))
     let w = (pair >> ((pc & 4) * 8)).to_u32()
+    s[HANDED] = w.to_u64()
     // Do not split an interpreted exclusive sequence across engines.
     // Losing a native reservation can cause a single failed store. Give
     // the whole retry loop to one emulator until the next kernel event.

@@ -1,6 +1,7 @@
 // The guest's processor: memory for translated code, and the ways into it and back.
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -28,7 +29,7 @@ enum { UNIT = 1 };
 
 enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 327680 + PAGES * 1024 };
 // Words 46 to 49 hold stack mappings within reach of LDP. The build metadata follows the slots.
-enum { MEMORY = 4064, CODE = 4065, HOST = 4066, NEXT_WORD = 4067, NEXT_PAGE = 50, ROUND = 51, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, NOBODYS = 63, COUNTS = 53248, NEXT_SLOT = COUNTS + 9, SLOTS_READY = COUNTS + 11 };
+enum { MEMORY = 4064, CODE = 4065, HOST = 4066, NEXT_WORD = 4067, NEXT_PAGE = 50, ROUND = 51, ROOT_WORD = 55, PHYSICAL_WORD = 56, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, NOBODYS = 63, COUNTS = 53248, NEXT_SLOT = COUNTS + 9, HANDED_WORD = COUNTS + 10, SLOTS_READY = COUNTS + 11 };
 // The shared machine reserves the gap before the TLB for the bounds
 // and the three words polled on every edge into a native block.
 enum { SHARED = 1024, RAM_SIZE = 4068, IRQ = 4069, CLOSED = 4070, EPOCH = 4071, SEEN = 4072, FRAME_TABLE = 4076, STALE = 54416 };
@@ -511,30 +512,93 @@ typedef struct {
     uint64_t *state;
     uint32_t *code, *tables;
     uint8_t *copies, *local;
+    uint64_t last_pgd, prev_pages, prev_round;
     _Atomic uint64_t retired, translations, interpreted, invalidations;
     _Atomic uint64_t entries, fills, matches, lines, slices;
+    _Atomic uint64_t rounds, inv_all, inv_pgd_same, inv_pgd_diff;
+    _Atomic uint64_t inv_rng_small, inv_rng_big, inv_rng_hi, inv_ovf;
+    _Atomic uint64_t root_chg, epoch_chg, ev0, ev1, ev2, ev7, ev9;
+    _Atomic uint64_t match_fail, stale_after, page_allocs;
 } processor;
 static processor *processors;
 static unsigned total;
 static size_t local_bytes;
 static int statistics;
 
-static _Thread_local uint64_t compared_pages, compared_lines;
+enum { SMP_OPS = 32 };
+static pthread_mutex_t smp_ops_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint32_t kind, event; uint64_t count; } smp_ops[SMP_OPS];
+static void note_smp_op(uint32_t w, uint32_t event) {
+    uint32_t kind = w ? ((w & 0xffc00000) == 0xd5000000 ? w & ~31u : w & 0xffe0fc00) : 0;
+    pthread_mutex_lock(&smp_ops_lock);
+    for (int i = 0; i < SMP_OPS; i++) {
+        if (!smp_ops[i].count) {
+            smp_ops[i].kind = kind;
+            smp_ops[i].event = event;
+            smp_ops[i].count = 1;
+            break;
+        }
+        if (smp_ops[i].kind == kind && smp_ops[i].event == event) {
+            smp_ops[i].count++;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&smp_ops_lock);
+}
+
+static _Thread_local uint64_t compared_pages, compared_lines, compared_fails;
 static _Atomic int login_ready;
 // Diagnostic only. The network worker reads the published counts,
 // never registers, RAM or a translator's private state.
 uint64_t wasm2blood_guest_turn(uint32_t counter) {
-    if (!atomic_load(&login_ready) || counter >= 18) return 0;
+    if (!atomic_load(&login_ready)) return 0;
+    if (counter == 99) {
+        pthread_mutex_lock(&smp_ops_lock);
+        memset(smp_ops, 0, sizeof smp_ops);
+        pthread_mutex_unlock(&smp_ops_lock);
+        return 0;
+    }
+    if (counter >= 100 && counter < 100 + 2 * SMP_OPS) {
+        unsigned idx = (counter - 100) / 2;
+        uint64_t out;
+        pthread_mutex_lock(&smp_ops_lock);
+        out = ((counter - 100) & 1) ? smp_ops[idx].count
+            : (((uint64_t)smp_ops[idx].kind << 32) | smp_ops[idx].event);
+        pthread_mutex_unlock(&smp_ops_lock);
+        return out;
+    }
+    if (counter >= 54) return 0;
     processor *p = processors + (counter & 1);
-    if (counter < 2) return atomic_load(&p->translations);
-    if (counter < 4) return atomic_load(&p->invalidations);
-    if (counter < 6) return atomic_load(&p->retired);
-    if (counter < 8) return atomic_load(&p->entries);
-    if (counter < 10) return atomic_load(&p->fills);
-    if (counter < 12) return atomic_load(&p->matches);
-    if (counter < 14) return atomic_load(&p->lines);
-    if (counter < 16) return atomic_load(&p->interpreted);
-    return atomic_load(&p->slices);
+    switch (counter >> 1) {
+    case 0: return atomic_load(&p->translations);
+    case 1: return atomic_load(&p->invalidations);
+    case 2: return atomic_load(&p->retired);
+    case 3: return atomic_load(&p->entries);
+    case 4: return atomic_load(&p->fills);
+    case 5: return atomic_load(&p->matches);
+    case 6: return atomic_load(&p->lines);
+    case 7: return atomic_load(&p->interpreted);
+    case 8: return atomic_load(&p->slices);
+    case 9: return atomic_load(&p->rounds);
+    case 10: return atomic_load(&p->inv_all);
+    case 11: return atomic_load(&p->inv_pgd_same);
+    case 12: return atomic_load(&p->inv_pgd_diff);
+    case 13: return atomic_load(&p->inv_rng_small);
+    case 14: return atomic_load(&p->inv_rng_big);
+    case 15: return atomic_load(&p->inv_rng_hi);
+    case 16: return atomic_load(&p->inv_ovf);
+    case 17: return atomic_load(&p->root_chg);
+    case 18: return atomic_load(&p->epoch_chg);
+    case 19: return atomic_load(&p->ev0);
+    case 20: return atomic_load(&p->ev1);
+    case 21: return atomic_load(&p->ev2);
+    case 22: return atomic_load(&p->ev7);
+    case 23: return atomic_load(&p->ev9);
+    case 24: return atomic_load(&p->match_fail);
+    case 25: return atomic_load(&p->stale_after);
+    case 26: return atomic_load(&p->page_allocs);
+    default: return 0;
+    }
 }
 
 static void report_processors(void) {
@@ -599,7 +663,35 @@ void wasm2blood_guest_pool(uint32_t n, uint64_t address, uint64_t len, uint64_t 
 }
 
 void wasm2blood_guest_invalidate(uint64_t index, int64_t from, int64_t to) {
-    if (index < total) record_flush(processors[index].state, (uint64_t)from, (uint64_t)to);
+    if (index >= total) return;
+    processor *p = processors + index;
+    uint64_t ufrom = (uint64_t)from, uto = (uint64_t)to;
+    if (to == -3) {
+        if (statistics) atomic_fetch_add(&p->inv_all, 1);
+        record_flush(p->state, 0, ~UINT64_C(0));
+        return;
+    }
+    if (to == -2) {
+        if (statistics) {
+            if (p->last_pgd && p->last_pgd == ufrom) atomic_fetch_add(&p->inv_pgd_same, 1);
+            else atomic_fetch_add(&p->inv_pgd_diff, 1);
+            p->last_pgd = ufrom;
+        }
+        record_flush(p->state, 0, ~UINT64_C(0));
+        return;
+    }
+    if (statistics) {
+        enum { CHANGED = COUNTS + 12, MOST = 64 };
+        if (uto >> 48) atomic_fetch_add(&p->inv_rng_hi, 1);
+        else {
+            uint64_t first = ufrom >> 12;
+            uint64_t pages = ((uto + 4095) >> 12) - first;
+            if (pages <= 64) atomic_fetch_add(&p->inv_rng_small, 1);
+            else atomic_fetch_add(&p->inv_rng_big, 1);
+            if (p->state[CHANGED] == MOST) atomic_fetch_add(&p->inv_ovf, 1);
+        }
+    }
+    record_flush(p->state, ufrom, uto);
 }
 
 // Read only naturally aligned words of shared RAM. The caller checks
@@ -631,7 +723,7 @@ uint32_t wasm2blood_cpu_matches(const uint8_t *saved, size_t size, uint64_t addr
             memcpy(&word, saved + at, 8);
             difference |= word ^ __atomic_load_n((lane *)(address + at), __ATOMIC_RELAXED);
         }
-        if (difference) return 0;
+        if (difference) { compared_fails++; return 0; }
         lines &= lines - 1;
     }
     return 1;
@@ -666,7 +758,15 @@ int64_t wasm2blood_guest_shared(uint64_t index, uint64_t cpu, uint64_t regs) {
     uint64_t pending = wasm2blood_cpu_word((uintptr_t)(mem + (irq & ~UINT64_C(7))));
     if ((uint32_t)(pending >> ((irq & 4) * 8))) return -1;
     uint64_t epoch = wasm2blood_cpu_word(s[EPOCH]);
-    if (s[SEEN] != epoch) { s[SEEN] = epoch; s[STALE] = 1; }
+    if (s[SEEN] != epoch) {
+        s[SEEN] = epoch;
+        s[STALE] = 1;
+        if (statistics) atomic_fetch_add(&p->epoch_chg, 1);
+    }
+    if (statistics && s[ROOT_WORD] != 0 &&
+        (s[ROOT_WORD] != (uintptr_t)(mem + fields[0] + fields[1]) || s[PHYSICAL_WORD] != (uintptr_t)(mem + fields[0]))) {
+        atomic_fetch_add(&p->root_chg, 1);
+    }
     wasm2blood_cpu_copy(m + REGS_AT, 8 * REG_WORDS, (uintptr_t)(mem + regs));
     uint32_t event = wasm2blood_cpu_run(m, local_bytes, s, STATE_WORDS, p->code, CODE_WORDS, p->tables, TABLE_WORDS,
                                        p->copies, PAGES * 4096ul, 0, REGS_AT);
@@ -676,12 +776,27 @@ int64_t wasm2blood_guest_shared(uint64_t index, uint64_t cpu, uint64_t regs) {
         atomic_fetch_add(&p->retired, budget - fields[3]);
         atomic_store(&p->translations, s[COUNTS + 2]);
         atomic_store(&p->entries, s[COUNTS]);
-        atomic_store(&p->fills, s[COUNTS+3]);
+        atomic_store(&p->fills, s[COUNTS + 3]);
         atomic_store(&p->matches, compared_pages);
         atomic_store(&p->lines, compared_lines);
+        atomic_store(&p->match_fail, compared_fails);
         atomic_fetch_add(&p->slices, 1);
         atomic_store(&p->invalidations, s[COUNTS + 4]);
-        if (event == 8) atomic_fetch_add(&p->interpreted, 1);
+        uint64_t rd = s[ROUND];
+        if (rd > p->prev_round) atomic_fetch_add(&p->rounds, rd - p->prev_round);
+        else if (rd < p->prev_round) atomic_fetch_add(&p->rounds, rd);
+        p->prev_round = rd;
+        if (s[STALE]) atomic_fetch_add(&p->stale_after, 1);
+        uint64_t np = s[NEXT_PAGE];
+        if (np > p->prev_pages) atomic_fetch_add(&p->page_allocs, np - p->prev_pages);
+        else if (np < p->prev_pages) atomic_fetch_add(&p->page_allocs, np);
+        p->prev_pages = np;
+        if (event == 0) atomic_fetch_add(&p->ev0, 1);
+        else if (event == 1) atomic_fetch_add(&p->ev1, 1);
+        else if (event == 2) atomic_fetch_add(&p->ev2, 1);
+        else if (event == 7) atomic_fetch_add(&p->ev7, 1);
+        else if (event == 8) { atomic_fetch_add(&p->interpreted, 1); note_smp_op((uint32_t)s[HANDED_WORD], 8); }
+        else if (event == 9) { atomic_fetch_add(&p->ev9, 1); note_smp_op((uint32_t)s[HANDED_WORD], 9); }
     }
     return event;
 }

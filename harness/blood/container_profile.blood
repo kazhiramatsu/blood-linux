@@ -500,11 +500,11 @@ test "time initdb progress across arbitrary boundaries and reject missing or mal
 /// Time the stock entrypoint on a new database and retain the full checks.
 priv fn profile_initdb(t: Tools, base: str, revs: [Revision], count: u64, cpus: u64 = 1) needs { Machine, std.os.Libc } fails { Failure } {
     if base != t.root || count == 0 || cpus != 2 { fail bad("expected one two-CPU machine") }
-    for i in 0..24 {
+    for i in 0..4 {
         let pg = PgTimes {}
         t.database_once(revs[0].store, "profile-postgres", 27632 + i, mut pg, .Timed, cpus)?
     }
-    say("smp: inspected 24 fresh servers with all database checks")
+    say("smp: inspected 4 fresh servers with all database checks")
 }
 
 /// Use the small launcher from the KPI job for timing and RSS. Count

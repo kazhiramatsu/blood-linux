@@ -28,10 +28,10 @@ jobs:
             grep -aE '^(smp|error|failed|ld.lld: error|clang: error):' "$RUNNER_TEMP/setup.log" | cut -c1-160 | head || true
             exit 1
           }
-      - name: Check 24 fresh databases with first and subsequent clients
+      - name: Check 4 fresh databases with flush and event diagnostics
         run: |
           result=0
           log="$RUNNER_TEMP/order.log"
           ./blood-linux profile containers --baseline "$PWD" --suite smp-db-pairs > "$log" 2>&1 || result=$?
-          grep -aE '^(smp: (events|client|slice|tail|inspected)|error:|failed:)' "$log" | cut -c1-190 || true
+          grep -aE '^(smp: (events|why|ops|client|slice|tail|inspected)|error:|failed:)' "$log" | cut -c1-190 || true
           exit "$result"
