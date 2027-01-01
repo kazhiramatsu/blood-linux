@@ -697,6 +697,40 @@ worker
 wait "$job"
 echo ready"#
 
+priv struct CpuProbe {
+    label: str
+    flag: str = ""
+    samples: [ImageTimes; 2] = [ImageTimes {}, ImageTimes {}]
+}
+
+priv fn CpuProbe.record(mut probe: CpuProbe, side: u64, ms: f64, instructions: Option<f64>) {
+    probe.samples[side].ms.push(ms)
+    if instructions is .Some(count) { probe.samples[side].instructions.push(count) }
+}
+
+/// Never publish an instruction ratio based on a subset of the pairs.
+priv fn CpuProbe.complete(mut probe: CpuProbe) {
+    for j in 0..2 {
+        if probe.samples[j].instructions.len() != probe.samples[j].ms.len() {
+            probe.samples[0].instructions = []
+            probe.samples[1].instructions = []
+            return
+        }
+    }
+}
+
+test "a missing counter discards only the CPU probe's instruction comparison" {
+    let probe = CpuProbe { label: "work" }
+    for k in 0..2 { probe.record(k, 2.0, .Some(3.0)) }
+    probe.complete()
+    assert probe.samples[0].instructions == [3.0] && probe.samples[1].instructions == [3.0]
+    probe.record(0, 1.0, .Some(2.0))
+    probe.record(1, 4.0, .None)
+    probe.complete()
+    assert probe.samples[0].ms == [2.0, 1.0] && probe.samples[1].ms == [2.0, 4.0]
+    assert probe.samples[0].instructions.is_empty() && probe.samples[1].instructions.is_empty()
+}
+
 /// Compare the two dispatch modes of one shared machine or the defaults
 /// of two prepared revisions. Both run the very same guest program. Only
 /// one guest is alive per interval for inherited instruction counters.
@@ -710,11 +744,16 @@ fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc 
     let archive = t.cpu_test_archive(root, 2)?
     let hw = std.perf.HwCounters.open_inherited()
     defer hw.close()
+    let worst = 0.0
+    let slowest = ""
     for n in [2u64, 4] {
-        let work = [ImageTimes {}, ImageTimes {}]
-        let sync = [ImageTimes {}, ImageTimes {}]
-        let messages = [ImageTimes {}, ImageTimes {}]
-        let startup = [ImageTimes {}, ImageTimes {}]
+        let probes = [
+            CpuProbe { label: "startup" }
+            CpuProbe { label: "pinned arithmetic", flag: "w" }
+            CpuProbe { label: "atomics and migration" }
+            CpuProbe { label: "release and acquire", flag: "m" }
+            CpuProbe { label: "LSE add and compare", flag: "l" }
+        ]
         // One warmup followed by seven pairs in alternating order.
         for i in 0..8 {
             for k in 0..2 {
@@ -729,16 +768,11 @@ fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc 
                 check_layout(vm, n)?
                 let boot = elapsed_ms(start)
                 let ready = hw.read().instructions
-                if i > 0 {
-                    startup[j].ms.push(boot)
-                    if delta(before, ready) is .Some(count) { startup[j].instructions.push(count) }
-                }
-                for task in ["compute", "synchronize", "messages"] {
-                    let args: Vec<str> = match task {
-                        "compute" => ["/blood-enter", "w", "$n"]
-                        "messages" => ["/blood-enter", "m", "$n"]
-                        _ => ["/blood-enter", "$n"]
-                    }
+                if i > 0 { probes[0].record(j, boot, delta(before, ready)) }
+                for task in 1..probes.len() {
+                    let args: Vec<str> = ["/blood-enter"]
+                    if !probes[task].flag.is_empty() { args.push(probes[task].flag.clone()) }
+                    args.push("$n")
                     let cmd = linux.Command { args, timeout_ms: 90000 }
                     let initial = hw.read().instructions
                     let at = std.perf.now_ns()
@@ -746,29 +780,23 @@ fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc 
                     let ms = elapsed_ms(at)
                     let total = delta(initial, hw.read().instructions)
                     if result.status() != 0 || !result.stdout.is_empty() || !result.stderr.is_empty() {
-                        fail bad("SMP $task failed with $n CPUs (exit ${result.status()})")
+                        fail bad("SMP ${probes[task].label} failed with $n CPUs (exit ${result.status()})")
                     }
-                    if i == 0 { continue }
-                    if task == "compute" {
-                        work[j].ms.push(ms)
-                        if total is .Some(count) { work[j].instructions.push(count) }
-                    } else if task == "messages" {
-                        messages[j].ms.push(ms)
-                        if total is .Some(count) { messages[j].instructions.push(count) }
-                    } else {
-                        sync[j].ms.push(ms)
-                        if total is .Some(count) { sync[j].instructions.push(count) }
-                    }
+                    if i > 0 { probes[task].record(j, ms, total) }
                 }
             }
         }
         if modes { say("smp: $n CPUs, before uses the interpreter, after uses the JIT") }
         else { say("smp: $n CPUs, each revision uses its default dispatcher") }
-        paired_report("$n CPUs startup", startup[0], startup[1])?
-        paired_report("$n CPUs pinned arithmetic", work[0], work[1])?
-        paired_report("$n CPUs atomics and migration", sync[0], sync[1])?
-        paired_report("$n CPUs release and acquire", messages[0], messages[1])?
+        for probe in mut probes {
+            probe.complete()
+            let label = "$n CPUs ${probe.label}"
+            paired_report(label, probe.samples[0], probe.samples[1])?
+            let ratio = median(probe.samples[1].ms) / median(probe.samples[0].ms)
+            if ratio > worst { worst = ratio; slowest = label.clone() }
+        }
     }
+    say("smp: worst after/before time ratio ${fixed(worst, 4)} for $slowest")
 }
 
 /// Measure the complete exec command through its reply and exit. Each pair

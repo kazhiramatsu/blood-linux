@@ -1127,15 +1127,19 @@ fn zero(mut c: [u32], mut p: [u32], mut b: Block, rt: u32) -> u32 {
     ON
 }
 
-/// Both hosts support a single exclusive register, CLREX, LDAR and STLR.
-/// Keep paired operations, LSE, barriers and IC IVAU with the emulator.
+/// Both hosts support a single exclusive register, CLREX, LDAR, STLR,
+/// CAS, LDADD and SWP. The ARM emitter also checks the host's LSE bit.
 fn needs_smp_emulator(w: u32) -> bool {
     if w & 0x3f000000 == 0x08000000 {
+        if w & 0x00a07c00 == 0x00a07c00 { return false } // CAS
         if w & 0x00bffc00 == 0x009ffc00 { return false } // LDAR or STLR
         return w & 0x00a07c00 != 0x7c00 || w & 0x400000 != 0 && bits(w, 16, 5) != 31
     }
-    w & 0x3b200c00 == 0x38200000 ||
-        w & 0xfffff01f == 0xd503301f && bits(w, 5, 3) != 2 || w & 0xffffffe0 == 0xd50b7520
+    if w & 0x3b200c00 == 0x38200000 {
+        let op = bits(w, 12, 4)
+        return op != 0 && op != 8 // LDADD and SWP
+    }
+    w & 0xfffff01f == 0xd503301f && bits(w, 5, 3) != 2 || w & 0xffffffe0 == 0xd50b7520
 }
 
 fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
