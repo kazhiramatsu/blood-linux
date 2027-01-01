@@ -114,7 +114,7 @@ fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgT
 priv fn query_database(c: Container, dir: str, port: u64, password: str, began: u64, mut times: PgTimes, mode: DatabaseMode, cpus: u64) needs { Machine, std.os.Libc } fails { Failure } {
     probe_database(dir, port, password, began, mut times)?
     if cpus > 1 || mode is .CpuProfile(_) { check_layout(c.vm, cpus)? }
-    if mode is .Sample {
+    if mode is .Sample(_) {
         let from = std.perf.now_ns()
         for _ in 0..101 { verify_identity(password, port)? }
         say("window reconnect $from ${std.perf.now_ns()}")
@@ -182,7 +182,7 @@ fn pg_command() -> Vec<str> {
 }
 
 // CpuProfile records initdb phases too. Its flag disables the guest JIT.
-enum DatabaseMode { Normal, Timed, Sample, CpuProfile(bool) }
+enum DatabaseMode { Normal, Timed, Sample(str), CpuProfile(bool) }
 
 fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: PgTimes, mode: DatabaseMode = .Normal, cpus: u64 = 1) needs { Machine, std.os.Libc } fails { Failure } {
     let dir = temporary()?
@@ -197,6 +197,7 @@ fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: 
     }, .None) catch { e => fail runtime_error(e) }
     let resources = Resources { memory_mib: 1024, cpus }
     if mode is .CpuProfile(interpret) { resources.dispatch = profile_dispatch(interpret) }
+    if mode is .Sample(file) && !file.is_empty() { resources.dispatch = .ProfileJit(file.clone()) }
     resources.publish("127.0.0.1:$port:5432")?
     let c = t.image_with(dir, store, move source, cmd, resources)?
     defer c.close()
@@ -212,7 +213,7 @@ fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: 
     if !(mode is .Normal) {
         let stamps: Vec<u64> = std.json.decode(read_text("$dir/times")?) catch { _ => fail bad("invalid database frame times") }
         let frames = bounded("$dir/log", 4194304)?
-        if mode is .Sample {
+        if mode is .Sample(_) {
             let marks = initdb_marks(frames, stamps)?
             say("window bootstrap ${marks[0]} ${marks[1]}")
             say("window post-bootstrap ${marks[1]} ${marks[2]}")
