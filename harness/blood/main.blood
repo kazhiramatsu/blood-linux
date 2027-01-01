@@ -77,6 +77,20 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
             return verdict(t.try_out()?)
         }
         "exec" => return t.execute(words)?
+        "live-worker" => { if words.len() != 2 { return 2 }; return t.live_worker(words[1])? }
+        "snapshot" => t.store().snapshot_command(words)?
+        "restore" => t.restore_live(words)?
+        "snapshot-tests" => {
+            if words.len() == 1 { t.snapshot_tests(false, 0)? }
+            else if words.len() == 2 && words[1] == "--postgres" { t.snapshot_tests(true, 0)? }
+            else if words.len() == 4 && words[1] == "--postgres" && words[2] == "--repeat" {
+                let pairs = whole(words[3])?
+                if pairs == 0 { fail bad("expected a positive number of pairs") }
+                t.snapshot_tests(true, pairs)?
+            }
+            else { fail bad("expected snapshot-tests [--postgres [--repeat N]]") }
+        }
+        "ps" | "logs" | "stop" | "rm" | "wait" => t.store().live_command(words)?
         "dockerd" => t.daemon(words)?
         "engine-request" => { if words.len() != 2 { return 2 }; t.request(words[1]) }
         "volume-tests" => {

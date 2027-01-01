@@ -1,0 +1,156 @@
+namespace harness
+
+const LIVE_SQL: str = "SELECT system_identifier, extract(epoch FROM pg_postmaster_start_time()), split_part(pg_read_file('postmaster.pid'), chr(10), 1) FROM pg_control_system()"
+
+priv fn seeded_server(cli: Program, name: str, volume: str, port: u64, password: str) -> Program {
+    cli.clone().set("POSTGRES_PASSWORD", password).set("POSTGRES_INITDB_ARGS", PG_INIT).with([
+        "run", "-d", "--name", name.clone(), "--pull", "never", "-m", "1g", "-p", "127.0.0.1:$port:5432"
+        "-v", "$volume:/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_INITDB_ARGS", "blood-pg:16"
+    ]).with(pg_command())
+}
+
+priv fn pg_live_check(password: str, port: u64, expected: str, value: str) needs { Machine } fails { Failure } {
+    let actual = host_query(password, port, "$LIVE_SQL CROSS JOIN live_check WHERE value = '$value'")?
+    if actual != expected { fail bad("PostgreSQL process, start time, cluster or row changed at port $port") }
+}
+
+priv fn pg_resume(cli: Program, from: str, name: str, port: u64) needs { Machine } fails { Failure } {
+    live_check(cli, ["restore", from.clone(), "--name", name.clone(), "-p", "$port:5432"], name)?
+}
+
+priv fn pg_shutdown(cli: Program, name: str) needs { Machine } fails { Failure } {
+    live_check(cli, ["stop", "--signal", "INT", name.clone()], name)?
+    live_check(cli, ["wait", name.clone()], "0")?
+}
+
+/// A restored file system is a private copy, outside the named volume
+/// index. Only inspect it after the session owner reports clean shutdown.
+fn Store.check_live_disk(s: Store, name: str, index: u64 = 0) needs { Machine, std.os.Libc } fails { Failure } {
+    let c = s.named(name)?
+    if c.running()? { fail bad("cannot check a live disk") }
+    let done = finish(program(ext4_tool("e2fsck"), ["-f", "-n", "${c.dir}/disk-$index"]).set("LC_ALL", "C"))?
+    if !done.ok || done.out.contains("journal recovery") || done.err.contains("journal recovery") {
+        fail bad("private disk failed the read-only ext4 check")
+    }
+}
+
+fn snapshot_postgres(cli: Program, store: Store, pairs: u64) needs { Machine, std.os.Libc } fails { Failure } {
+    let image = database_image(store)?
+    store.tag(image.config.info.id, "blood-pg:16")?
+    let password = linux.hash_text("${store.root}-${std.perf.now_ns()}")[7..39].clone()
+    let (seed, left, right) = (26911u64, 26912u64, 26913u64)
+    let times = PgTimes {}
+    let start = std.perf.now_ns()
+    let server = seeded_server(cli, "source", "original", seed, password)
+    let boot = finish(server)?
+    if !boot.ok || boot.out.trim() != "source" { fail bad("could not launch named PostgreSQL container") }
+    errdefer stop_live_test(cli, "source")
+    probe_database(store.named("source")?.dir, seed, password, start, mut times)?
+    let id = host_query(password, seed, "CREATE TABLE live_check(value text NOT NULL); INSERT INTO live_check VALUES ('seed'); $LIVE_SQL")?
+    if id.split("|").len() != 3 { fail bad("missing PostgreSQL process identity") }
+    busy_client(cli, "source", psql_session(password, seed), "SELECT 'ready';\n", "SELECT 'done';\n\\q\n")?
+    say("snapshots: PASS refused capture with an open TCP session and kept the same client connected")
+    let began = std.perf.now_ns()
+    live_check(cli, ["snapshot", "create", "source", "ready"], "ready")?
+    let saved_ms = elapsed_ms(began)
+    pg_live_check(password, seed, id, "seed")?
+    say("snapshots: PASS saved a running PostgreSQL 16 server and kept its original connection endpoint")
+    live_reject(cli, ["restore", "ready", "--name", "left", "-p", "$seed:5432"], "published host ports")?
+    pg_live_check(password, seed, id, "seed")?
+    errdefer stop_live_test(cli, "left")
+    errdefer stop_live_test(cli, "right")
+    for (name, port) in [("left", left), ("right", right)] {
+        let restored = std.perf.now_ns()
+        pg_resume(cli, "ready", name, port)?
+        probe_database(store.named(name)?.dir, port, password, restored, mut times)?
+        pg_live_check(password, port, id, "seed")?
+        live_check(cli, ["exec", "--container", name.clone(), "-u", "postgres", "psql", "-XqAtw", "-d", "postgres", "-c", "SELECT value FROM live_check"], "seed")?
+    }
+    say("snapshots: PASS same postmaster PID, start time, system identifier and row, new TCP clients and guest sockets")
+    if std.os.linux() { say("snapshots: one live PostgreSQL capture including disk and sync ${fixed(saved_ms, 1)} ms") }
+    let _ = host_query(password, left, "UPDATE live_check SET value = 'left'")?
+    pg_live_check(password, right, id, "seed")?
+    let _ = host_query(password, right, "UPDATE live_check SET value = 'right'")?
+    pg_live_check(password, left, id, "left")?
+    pg_live_check(password, seed, id, "seed")?
+    live_check(cli, ["snapshot", "create", "left", "next"], "next")?
+    pg_shutdown(cli, "source")?
+    store.check_ext4("original")?
+    for name in ["left", "right"] {
+        pg_shutdown(cli, name)?
+        store.check_live_disk(name)?
+    }
+    live_check(cli, ["rm", "source", "left", "right"], "source\nleft\nright")?
+    say("snapshots: PASS independent commits, fast shutdown and clean ext4 on all three machines")
+    if pairs > 0 { live_pairs(cli, store, id, password, pairs)? }
+    live_check(cli, ["volume", "rm", "original"], "original")?
+    live_check(cli, ["rmi", image.config.info.id.clone()])?
+    if !store.resolve(image.config.info.id)?.is_none() { fail bad("the test image was not removed") }
+    pg_resume(cli, "next", "final", 26914)?
+    errdefer stop_live_test(cli, "final")
+    pg_live_check(password, 26914, id, "left")?
+    live_check(cli, ["snapshot", "rm", "ready", "next"], "ready\nnext")?
+    pg_live_check(password, 26914, id, "left")?
+    pg_shutdown(cli, "final")?
+    store.check_live_disk("final")?
+    live_check(cli, ["rm", "final"], "final")?
+    say("snapshots: PASS restored a second generation after deleting the original image, volume and running containers")
+}
+
+/// Each side creates a private copy of the same initialized cluster.
+/// One side boots the image and starts PostgreSQL on the stopped disk.
+/// The other resumes the saved server. No initdb, pull or capture enters
+/// this window. Keep the host probes and the first authenticated SQL equal.
+priv struct LiveTrials {
+    times: PgTimes = PgTimes {}
+    instructions: Vec<f64> = []
+}
+
+priv fn LiveTrials.trial(mut v: LiveTrials, cli: Program, store: Store, id: str, password: str, resume: bool) needs { Machine, std.os.Libc } fails { Failure } {
+    let name = "trial"
+    let port = 26915u64
+    let server = seeded_server(cli, name, name, port, password)
+    let instance = store.instance(name)?
+    errdefer stop_live_test(cli, name)
+    let hw = std.perf.HwCounters.open_inherited()
+    defer hw.close()
+    let before = hw.read().instructions
+    let began = std.perf.now_ns()
+    if resume { pg_resume(cli, "ready", name, port)? }
+    else {
+        live_check(cli, ["volume", "clone", "original", name.clone()], name)?
+        volume_check(server, "start the initialized cluster", name)?
+    }
+    v.times.mounted.push(elapsed_ms(began))
+    first_sql(instance.dir, port, password, began, mut v.times)?
+    if delta(before, hw.read().instructions) is .Some(n) { v.instructions.push(n) }
+    let actual = host_query(password, port, "$LIVE_SQL CROSS JOIN live_check WHERE value = 'seed'")?
+    if resume {
+        if actual != id { fail bad("trial did not resume the saved server") }
+    } else if actual.split("|").len() != 3 || actual.split("|")[0] != id.split("|")[0] || actual.split("|")[1] == id.split("|")[1] {
+        fail bad("trial did not restart the initialized cluster")
+    }
+    pg_shutdown(cli, name)?
+    live_check(cli, ["rm", name.clone()], name)?
+    if !resume { live_check(cli, ["volume", "rm", name.clone()], name)? }
+}
+
+priv fn LiveTrials.report(v: LiveTrials, label: str) needs { std.sys.Stdio } {
+    let n = v.times.sql.len()
+    let ins = if v.instructions.len() == n { "${fixed(median(v.instructions), 2)} M instructions" } else { "counters unavailable" }
+    say("snapshots: $label, $n trials, medians in ms, detached ${fixed(median(v.times.mounted), 1)}, TCP ${fixed(median(v.times.ready), 1)}, first SQL ${fixed(median(v.times.sql), 1)}, login ${fixed(median(v.times.connect), 2)}, through SQL $ins")
+}
+
+priv fn live_pairs(cli: Program, store: Store, id: str, password: str, count: u64) needs { Machine, std.os.Libc } fails { Failure } {
+    let (restart, resume, warm) = (LiveTrials {}, LiveTrials {}, LiveTrials {})
+    for live in [false, true] { warm.trial(cli, store, id, password, live)? }
+    for i in 0..count {
+        if i % 2 == 0 { resume.trial(cli, store, id, password, true)? }
+        restart.trial(cli, store, id, password, false)?
+        if i % 2 != 0 { resume.trial(cli, store, id, password, true)? }
+    }
+    restart.report("volume clone + restart")
+    resume.report("live restore")
+    let ratio = median(resume.times.sql) / median(restart.times.sql)
+    say("snapshots: first SQL including disk copy, live restore / initialized restart ${fixed(ratio, 3)}")
+}

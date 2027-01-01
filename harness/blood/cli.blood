@@ -20,7 +20,14 @@ Run arm64 Linux programs and containers in a regular process.
 
   setup                            download the pinned tools
 $IMAGE_COMMANDS
-  exec [OPTIONS] PROGRAM [ARG...]  run a program in a fresh BusyBox machine
+  exec [OPTIONS] PROGRAM [ARG...]  run a program in BusyBox or a named container
+  snapshot create|ls|rm            save a running container or manage saved states
+  restore SNAPSHOT --name NAME     resume an independent copy in the background
+  ps [-a]                          list running or all named containers
+  logs NAME                        print the main process's terminal output
+  stop NAME...                     signal the main processes and release their disks
+  wait NAME...                     print the guest exit codes
+  rm NAME...                       remove stopped containers and their private copies
   dockerd [-H unix:///PATH]        serve the local Docker Engine API
   postgres                         test a temporary PostgreSQL 16 database
   version                          print the blood-linux version
@@ -29,6 +36,7 @@ $IMAGE_COMMANDS
   blood-linux run --rm alpine:3.22 /bin/echo ready
   blood-linux run -it alpine:3.22 sh
   blood-linux exec --cpus 2 cat /sys/devices/system/cpu/online
+  blood-linux help snapshot
 
 Use 'blood-linux run' for the console, 'blood-linux build' to build the machine,
 and 'blood-linux help harness' for development and performance checks."
@@ -36,8 +44,9 @@ and 'blood-linux help harness' for development and performance checks."
 const RUN_USAGE: str = "usage: blood-linux run [OPTIONS] IMAGE [ARG...]
        blood-linux run [--cpus N]
 
-Without an image, boot the built-in console. Image runs discard their machine on exit.
+Without an image, boot the built-in console. Foreground runs discard their machine on exit.
 
+  -d --name NAME                 run in the background with one CPU and a detachable terminal
   -i, -t                         forward stdin, request a terminal
   -e KEY[=VALUE]                 set a guest environment variable
   -w DIR, -u USER[:GROUP]        choose a guest directory and user
@@ -49,9 +58,33 @@ Without an image, boot the built-in console. Image runs discard their machine on
   --cpus N                       give Linux 1 to $MAX_CPUS CPUs (default 1, SMP uses the interpreter)
   --platform linux/arm64         select the guest architecture
   --pull always|missing|never    choose when to fetch the image
-  --rm                           accepted for Docker compatibility
+  --rm                           accepted for foreground runs
   --timeout-ms N                 limit the run time
-  --max-output BYTES             limit the combined output"
+  --max-output BYTES             limit the combined output
+
+Use 'blood-linux exec --container NAME PROGRAM' to run another command.
+Detached runs keep logs until rm and exclude -i, --timeout-ms and --max-output."
+
+const SNAPSHOT_USAGE: str = "usage: blood-linux snapshot create CONTAINER [SNAPSHOT]
+       blood-linux snapshot ls
+       blood-linux snapshot rm SNAPSHOT...
+
+Start with 'blood-linux run -d --name NAME IMAGE ...'. Close TCP clients
+and exec sessions first. Saving pauses the guest while copying memory and
+all disks, then resumes it. The snapshot name defaults to the container name.
+
+Keep snapshots private. They include credentials, memory and executable
+code tied to this machine build. Restore as many independent copies as needed.
+
+  blood-linux snapshot create db ready
+  blood-linux restore ready --name test-1 -p 15432:5432
+  blood-linux restore ready --name test-2 -p 25432:5432"
+
+const RESTORE_USAGE: str = "usage: blood-linux restore SNAPSHOT --name NAME [-p [127.0.0.1:]HOST:GUEST]...
+
+Resume the saved process in a new background machine with private disks.
+Choose new loopback ports for this copy. No host ports carry over.
+Use 'blood-linux stop NAME' and 'blood-linux rm NAME' to remove the copy."
 
 const HARNESS_USAGE: str = "usage: blood-linux COMMAND
 
@@ -61,6 +94,7 @@ const HARNESS_USAGE: str = "usage: blood-linux COMMAND
   network                          test the network, without a kernel
   boots                            boot the machine many times, and try its disks, its network and its snapshots
   volume-tests [--docker|--postgres [--repeat N]]  verify persistence and independent clones
+  snapshot-tests [--postgres [--repeat N]]  verify live clones and compare prepared PostgreSQL starts
   docker-tests                     run selected official Docker CLI tests in a private store
   docker-times                     compare both Engine sockets on an arm64 GitHub runner
   image-starts                     compare Alpine load, build, startup and live exec with go-linux
@@ -104,7 +138,15 @@ priv fn usage(topic: str) -> str {
         "docker" => "usage: blood-linux docker COMMAND\n$IMAGE_COMMANDS\n\n$RUN_USAGE"
         "setup" => "usage: blood-linux setup\nDownload the pinned tools before the first build."
         "build" => "usage: blood-linux build [--cpus N] [-t NAME] [-f FILE] [--build-arg KEY=VALUE] [--target STAGE] DIR\n       blood-linux build [--cpus N]\nGive each RUN 1 to $MAX_CPUS CPUs. Omit DIR to build the machine itself."
-        "exec" => "usage: blood-linux exec [-it] [-e KEY=VALUE] [-w DIR] [-u USER] [--cpus N] PROGRAM [ARG...]\nStart BusyBox with 1 to $MAX_CPUS CPUs (default 1). SMP uses the interpreter."
+        "exec" => "usage: blood-linux exec [--container NAME | --cpus N] [-it] [-e KEY=VALUE] [-w DIR] [-u USER] PROGRAM [ARG...]\nWith --container, inherit the running container's environment, directory and user.\nOtherwise start BusyBox with 1 to $MAX_CPUS CPUs (default 1). SMP uses the interpreter."
+        "snapshot" => SNAPSHOT_USAGE
+        "restore" => RESTORE_USAGE
+        "ps" => "usage: blood-linux ps [-a]\nShow running containers in this store. Include exited containers with -a."
+        "logs" => "usage: blood-linux logs NAME\nPrint the main terminal output since this instance started."
+        "stop" => "usage: blood-linux stop [-s SIGNAL] NAME...\nUse the image stop signal or TERM. After ten seconds send KILL and wait for disk release."
+        "wait" => "usage: blood-linux wait NAME...\nWait for disk release and print the guest exit code for each container."
+        "rm" => "usage: blood-linux rm NAME...\nRemove stopped instances, logs and private disk copies. Named volumes and snapshots remain."
+        "snapshot-tests" => "usage: blood-linux snapshot-tests [--postgres [--repeat N]]\nExercise detached machines and ext4 on GitHub Actions. Add --postgres for psql and pg_isready."
         "dockerd" => "usage: blood-linux dockerd [-H unix:///absolute/socket/path]\nUse 'blood-linux build --cpus 2' before serving multi-CPU containers."
         "shared" => "usage: blood-linux shared [--sanitize]\nCheck Wasm memory and the machine RAM adapter. On Linux, --sanitize adds a standalone test with Clang sanitizers."
         "smp" => "usage: blood-linux smp [--docker]\nCheck shared Linux machines. Add --docker to test the Docker CLI and ext4."
@@ -141,6 +183,10 @@ test "help describes the public commands and leaves guest arguments alone" {
         assert usage(name).starts_with("usage: blood-linux")
     }
     assert usage("run").contains("--mount") && usage("volume").contains("clone")
+    for name in ["snapshot", "restore", "ps", "logs", "stop", "wait", "rm", "snapshot-tests"] {
+        assert usage(name).starts_with("usage: blood-linux $name")
+    }
+    assert usage("run").contains("-d --name") && usage("exec").contains("--container NAME")
     for topic in ["run", "build", "exec"] { assert usage(topic).contains("--cpus N") }
     for task in ["smp-layout", "smp-postgres", "smp-containers", "smp-databases"] { assert usage("harness").contains("profile $task") }
     assert usage("missing").is_empty()

@@ -1,5 +1,5 @@
-name: Named volumes
-description: Check ext4 persistence and clone isolation in fresh Linux machines
+name: Named volumes and live snapshots
+description: Check ext4 persistence and clone isolation across fresh and resumed machines
 runs:
   using: composite
   steps:
@@ -25,6 +25,21 @@ runs:
         result=0
         ./harness.sh volume-tests "${args[@]}" > "$log" 2>&1 || result=$?
         grep -aE "$report" "$log" | cut -c1-180 | tee -a "$GITHUB_STEP_SUMMARY" || true
+        if [[ "$result" != 0 ]]; then
+          grep -aE '^(error|failed):' "$log" | cut -c1-160 | head || true
+          exit "$result"
+        fi
+    - name: Restore running Linux processes and PostgreSQL
+      shell: bash
+      run: |
+        args=(--postgres)
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          args+=(--repeat 5)
+        fi
+        log="$RUNNER_TEMP/snapshots.log"
+        result=0
+        ./harness.sh snapshot-tests "${args[@]}" > "$log" 2>&1 || result=$?
+        grep -aE '^snapshots:' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
         if [[ "$result" != 0 ]]; then
           grep -aE '^(error|failed):' "$log" | cut -c1-160 | head || true
           exit "$result"

@@ -9,7 +9,12 @@ fn temporary() -> str needs { std.os.Libc } fails { Failure } {
 
 fn discard(dir: str) needs { std.os.Libc } { std.os.remove_all(dir) catch { _ => () } }
 
-struct Resources { cpus: u64 = 1, interpret: bool = false, memory_mib: u64 = 0, network: str = "", boot_code: str = "", mounts: Vec<VolumeMount> = [] }
+struct Resources {
+    cpus: u64 = 1, interpret: bool = false, memory_mib: u64 = 0
+    network: str = "", boot_code: str = "", mounts: Vec<VolumeMount> = []
+    /// Only a named, detachable machine accepts live checkpoint requests.
+    live: str = "", live_owner: u32 = 0, restoring: bool = false
+}
 
 fn cpu_count(value: str) -> u64 fails { Failure } {
     let n = whole(value) ?? 0
@@ -53,10 +58,14 @@ fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image
     let p = t.guest_program(resources.cpus, initrd, DEFAULT_CMDLINE, true).set("LINUX_VSOCK", socket)
     if resources.memory_mib > 0 { p = p.set("LINUX_MEMORY_MIB", "${resources.memory_mib}") }
     if !resources.network.is_empty() { p = p.set("LINUX_NET", resources.network) }
+    if !resources.live.is_empty() {
+        p = p.set("LINUX_LIVE", resources.live).set("LINUX_LIVE_OWNER", "${resources.live_owner}")
+    }
     if image_fd >= 0 {
         p.image_fd = image_fd
         let target = p.image_target()
-        p = p.set("LINUX_IMAGE_FD", "$target:$size")
+        if resources.restoring { p = p.set("LINUX_LIVE_FD", "$target") }
+        else { p = p.set("LINUX_IMAGE_FD", "$target:$size") }
     }
     if !disks.is_empty() {
         p.disk_fds = disks.clone()
@@ -68,7 +77,9 @@ fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image
     if resources.cpus == 1 && resources.interpret { p = p.set("LINUX_JIT", "0") }
     if resources.cpus == 1 && !resources.boot_code.is_empty() { p = p.set("LINUX_BOOT_CODE", resources.boot_code) }
     p.isolated = true
-    Running { child: launch(p, false)?, guest: linux.Machine { socket, connect_ms: if resources.cpus == 1 { 10000 } else { 120000 } } }
+    let vm = Running { child: launch(p, false)?, guest: linux.Machine { socket, connect_ms: if resources.cpus == 1 { 10000 } else { 120000 } } }
+    if !resources.live.is_empty() { vm.await_listener()? }
+    vm
 }
 
 fn Tools.start(t: Tools, dir: str, initrd: str) -> Running needs { Machine } fails { Failure } {
@@ -123,17 +134,24 @@ fn process_status(vm: linux.Machine, cmd: linux.Command) -> u8 needs { std.os.Li
 }
 
 fn Tools.execute(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
-    let cmd = linux.Command { args: [], stream: true }
+    let cmd = linux.Command { args: [], stream: true, user: "" }
+    let (named, selected) = ("", false)
     let resources = Resources {}
     let i = 1u64
     while i < words.len() && words[i].starts_with("-") {
         let flag = next_word(words, mut i)?
         if flag == "--" { break }
-        if cpu_flag(flag, words, mut i)? is .Some(n) { resources.cpus = n; continue }
+        if flag == "--container" { named = next_word(words, mut i)?; check_name(named)?; continue }
+        if cpu_flag(flag, words, mut i)? is .Some(n) { resources.cpus = n; selected = true; continue }
         if !process_flag(mut cmd, flag, words, mut i)? { fail Failure { message: "unknown exec option: $flag" } }
     }
     for j in i..words.len() { cmd.args.push(words[j].clone()) }
     if cmd.args.is_empty() { fail Failure { message: "exec needs a command" } }
+    if !named.is_empty() {
+        if selected { fail bad("cannot change the CPU count of a running container") }
+        return t.store().named(named)?.execute(cmd)?
+    }
+    if cmd.user.is_empty() { cmd.user = "root" }
     t.ready(resources.cpus)?
     let dir = temporary()?
     defer discard(dir)

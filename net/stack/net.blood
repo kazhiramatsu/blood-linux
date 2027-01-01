@@ -359,7 +359,7 @@ priv fn Connection.events(c: Connection) -> i16 {
         for k in 1..waits.len() {
             if waits[k].happened == 0 { continue }
             let i = whose[k]
-            if k == third { v.call() } else if k > third { v.happened(i) } else if k < first { n.call(i) } else if k >= second { n.answers(i) } else if n.connections[i].state == .Connecting { n.connections[i].connected(mut n.out) } else {
+            if k == third { v.call() } else if k > third { v.happened(i, n.connections.is_empty()) } else if k < first { n.call(i) } else if k >= second { n.answers(i) } else if n.connections[i].state == .Connecting { n.connections[i].connected(mut n.out) } else {
                 n.connections[i].send_up(mut n.out)
                 n.connections[i].get_down(mut n.out)
             }

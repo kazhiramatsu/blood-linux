@@ -31,6 +31,8 @@ enum Phase {
     Free
     /// Somebody on the host has connected, but not said yet to which port.
     Greeting
+    /// A host control request that never opens a guest session.
+    Checkpoint
     /// The guest has been asked.
     Asked
     Open
@@ -261,6 +263,11 @@ priv fn Stream.greeted(mut s: Stream) -> bool needs { Host } {
             continue
         }
         let words = s.line.trim().split(" ")
+        if words.len() == 2 && words[0] == "SAVE" && words[1].len() == 16 {
+            s.line = words[1].clone()
+            s.phase = .Checkpoint
+            return true
+        }
         if words.len() != 2 || words[0] != "CONNECT" { return false }
         let port = std.num.parse_u64(words[1]) catch { _ => return false }
         if port >= 0xffffffff { return false }
@@ -281,10 +288,29 @@ fn Vsock.call(mut v: Vsock) needs { Host } {
     if !v.place(Stream.new(.Greeting, socket, v.next_port, 0)) { Host.close(socket, true) }
 }
 
+/// Only the main detachable session can survive a restore. Refuse
+/// extra clients and outstanding output while taking the checkpoint.
+priv fn Vsock.idle(v: Vsock, except: u64) -> bool {
+    let main = false
+    for i in 0..v.streams.len() {
+        let s = v.streams[i]
+        if i == except || s.phase == .Free { continue }
+        if main || s.phase != .Open || s.guest_port != 1022 || s.up.size != 0 || s.host_silent || s.guest_silent || s.owes != 0 || s.owes_end { return false }
+        main = true
+    }
+    main && v.resets.is_empty()
+}
+
 /// Something has happened at the socket of a stream.
-fn Vsock.happened(mut v: Vsock, i: u64) needs { Host } {
+fn Vsock.happened(mut v: Vsock, i: u64, tcp_idle: bool) needs { Host } {
     if v.streams[i].phase == .Greeting {
         if !v.streams[i].greeted() { v.end(i, false, false) }
+        else if v.streams[i].phase == .Checkpoint {
+            let socket = v.streams[i].socket
+            if tcp_idle && v.idle(i) { Host.checkpoint(socket, std.bytes.of_str(v.streams[i].line)) }
+            else { let _ = Host.send(socket, std.bytes.of_str("B")) }
+            v.end(i, false, false)
+        }
         return
     }
     v.streams[i].send_up()
@@ -355,6 +381,6 @@ fn Stream.events(s: Stream, room: bool) -> i16 {
         .Greeting => READABLE
         .Open => (if s.up.size > 0 { WRITABLE } else { 0 }) | (if room && !s.host_silent && s.credit() > 0 { READABLE } else { 0 })
         .Leaving => WRITABLE
-        .Free | .Asked => 0
+        .Free | .Asked | .Checkpoint => 0
     }
 }

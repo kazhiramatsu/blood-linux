@@ -48,6 +48,7 @@ fn Tools.archive_io(t: Tools, words: Vec<str>) needs { Machine, std.os.Libc } fa
 fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Signals } fails { Failure } {
     let i = 1u64
     let policy = "missing"
+    let (name, detached, remove) = ("", false, false)
     let resources = Resources {}
     let options = linux.Command { args: [], user: "", stream: true }
     let entry: Option<Vec<str>> = .None
@@ -59,9 +60,16 @@ fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.
         if word.starts_with("--platform=") { check_platform(word[11..word.len()])?; continue }
         if word.starts_with("--volume=") { resources.volume(word[9..word.len()])?; continue }
         if word.starts_with("--mount=") { resources.mount(word[8..word.len()])?; continue }
+        if word == "--name" || word.starts_with("--name=") {
+            if !name.is_empty() { fail bad("give only one container name") }
+            name = if word == "--name" { next_word(words, mut i)? } else { word[7..word.len()].clone() }
+            check_name(name)?
+            continue
+        }
         if process_flag(mut options, word, words, mut i)? { continue }
         match word {
-            "--rm" => ()
+            "--rm" => remove = true
+            "-d" | "--detach" => detached = true
             "-v" | "--volume" => resources.volume(next_word(words, mut i)?)?
             "--mount" => resources.mount(next_word(words, mut i)?)?
             "-m" | "--memory" => resources.memory_mib = memory_size(next_word(words, mut i)?)?
@@ -76,11 +84,24 @@ fn Tools.container_run(t: Tools, words: Vec<str>) -> u8 needs { Machine, std.os.
         }
     }
     if i >= words.len() { fail Failure { message: "run needs an image name" } }
+    if detached != !name.is_empty() { fail bad("use run -d --name NAME for a detachable container") }
+    if detached && remove { fail bad("use rm NAME after a detached container exits") }
+    if detached && (resources.cpus != 1 || options.interactive || options.timeout_ms != 0 || options.max_output != 0) {
+        fail bad("a detachable container needs one CPU and no interactive input or session limits")
+    }
     check_cpu_memory(resources.cpus, resources.memory_mib)?
     let reference = next_word(words, mut i)?
     for j in i..words.len() { options.args.push(words[j].clone()) }
     let source = t.store().source(reference, policy)?
     let cmd = source.image.spec.command(options, entry) catch { e => fail runtime_error(e) }
+    if detached {
+        t.start_live(name, LiveStart {
+            image: source.image.config.info.id.clone(), args: cmd.args.clone(), env: cmd.env.clone()
+            workdir: cmd.dir.clone(), user: cmd.user.clone(), memory_mib: resources.memory_mib
+            network: resources.network.clone(), mounts: resources.mounts.clone()
+        })?
+        return 0
+    }
     t.run_image(move source, cmd, resources)?
 }
 

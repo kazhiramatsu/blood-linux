@@ -20,6 +20,10 @@ pub struct Command {
     /// Print output as it arrives instead of capturing it.
     stream: bool = false
     terminal: bool = false
+    /// Keep the main terminal alive across a kernel restore. A nonzero
+    /// PID requests the existing session and verifies its owner.
+    detachable: bool = false
+    resume_pid: u32 = 0
     /// The local Engine keeps logs and accepts input while a client is detached.
     relay: str = ""
     /// The Actions profiler can correlate output frames with guest milestones.
@@ -69,12 +73,27 @@ priv fn frame(kind: u8, payload: [u8]) -> Vec<u8> {
 }
 
 priv fn Command.open(cmd: Command) -> Vec<u8> fails { Error } {
-    if cmd.args.is_empty() || cmd.args[0].is_empty() { fail Error { message: "missing executable" } }
     let b = std.bytes.Bytes.new()
     b.push_u16_le(1)
     b.push_u16_le(cmd.rows)
     b.push_u16_le(cmd.columns)
     b.push_u32_le(0)
+    if cmd.detachable || cmd.resume_pid != 0 {
+        if !cmd.terminal { fail Error { message: "a detachable session requires a terminal" } }
+        // One detachable main process per machine. The guest's session
+        // service handles transport resets and binds this ID on OPEN.
+        let id = "blood-linux"
+        if cmd.resume_pid != 0 {
+            if !cmd.args.is_empty() { fail Error { message: "cannot start a program while attaching" } }
+            option(mut b, 9, id)?
+            return frame(OPEN, b.view_of())
+        }
+        b.push_byte(128 | 8)
+        b.push_u16_le((4 + id.len()).to_u16())
+        b.push_u32_le(0)
+        b.push_str(id)
+    }
+    if cmd.args.is_empty() || cmd.args[0].is_empty() { fail Error { message: "missing executable" } }
     if !cmd.terminal { option(mut b, 5, "")? }
     option(mut b, 7, cmd.user)?
     for v in cmd.env {
@@ -174,6 +193,12 @@ priv fn Receiver.receive(mut r: Receiver, cmd: Command, kind: u8, flags: u8, bod
         if r.output.pid == 0 || features & 4 == 0 || !cmd.terminal && features & 1 == 0 {
             fail Error { message: "guest does not support these session options" }
         }
+        if (cmd.detachable || cmd.resume_pid != 0) && features & 8 == 0 {
+            fail Error { message: "guest has no detachable terminal support" }
+        }
+        if cmd.resume_pid != 0 && cmd.resume_pid != r.output.pid {
+            fail Error { message: "restored terminal has another process" }
+        }
         if !cmd.relay.is_empty() { relay_pid(cmd.relay, r.output.pid)? }
         return false
     }
@@ -254,6 +279,9 @@ priv fn transfer(fd: std.os.Fd, cmd: Command, move opening: Vec<u8>, signal_fd: 
     let closed = false
     while true {
         let elapsed = now() - start
+        if r.output.pid == 0 && (cmd.detachable || cmd.resume_pid != 0) && elapsed > 10000 {
+            fail Error { message: "guest did not acknowledge the main terminal" }
+        }
         if cmd.timeout_ms != 0 && elapsed >= cmd.timeout_ms {
             if !closed && sent == pending.len() { let _ = std.os.send(fd, frame(SIGNAL, std.bytes.of_str("KILL"))) ?? 0 }
             fail Error { status: 124, message: "guest command timed out after ${cmd.timeout_ms} ms" }
@@ -356,6 +384,31 @@ test "opening keeps each argument separate and rejects malformed settings" {
     assert (cmd.open() ?? []).is_empty()
     cmd.args = []
     assert (cmd.open() ?? []).is_empty()
+}
+
+test "a restored terminal must acknowledge the original process without another command" {
+    provide { std.os.Libc } {
+        let start = Command { args: ["serve"], detachable: true, terminal: true }
+        let open = start.open()?
+        assert open[14] == 136 && std.bytes.load_u16_le(open, 15) == 15
+        assert std.bytes.load_u32_le(open, 17) == 0
+        let resume = Command { args: [], resume_pid: 32, terminal: true }
+        let attach = resume.open()?
+        assert attach.len() == 28 && attach[14] == 137 && std.bytes.load_u16_le(attach, 15) == 11
+        let r = Receiver { output: Output {} }
+        let reply = [1u8, 0, 13, 0, 0, 0, 32, 0, 0, 0, 1, 0, 0, 0]
+        assert !r.receive(resume, OPEN, 1, reply)? && r.output.pid == 32
+        r = Receiver { output: Output {} }
+        reply[6] = 33
+        assert r.receive(resume, OPEN, 1, reply) ?? true
+        r = Receiver { output: Output {} }
+        reply[2] = 5
+        assert r.receive(start, OPEN, 1, reply) ?? true
+        start.terminal = false
+        assert (start.open() ?? []).is_empty()
+        resume.args = ["serve"]
+        assert (resume.open() ?? []).is_empty()
+    }
 }
 
 test "read the same exchange at every chunk size from one byte to all frames" {

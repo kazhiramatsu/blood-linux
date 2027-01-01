@@ -46,9 +46,13 @@ priv fn pg_diagnostics(dir: str) needs { Machine } {
     }
 }
 
-fn psql_client(password: str, port: u64, statement: str, connect_seconds: u64 = 5) -> Program {
-    program("psql", ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres", "-c", statement.clone()])
+fn psql_session(password: str, port: u64, connect_seconds: u64 = 5) -> Program {
+    program("psql", ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres"])
         .set("PGPASSWORD", password).set("PGCONNECT_TIMEOUT", "$connect_seconds").set("PGSSLMODE", "disable")
+}
+
+fn psql_client(password: str, port: u64, statement: str, connect_seconds: u64 = 5) -> Program {
+    psql_session(password, port, connect_seconds).with(["-c", statement.clone()])
 }
 
 fn host_query(password: str, port: u64, statement: str) -> str needs { Machine } fails { Failure } {
@@ -72,7 +76,7 @@ fn verify_identity(password: str, port: u64) needs { Machine } fails { Failure }
     if result != "postgres|postgres|16|5432" { fail bad("unexpected PostgreSQL server identity") }
 }
 
-fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine } fails { Failure } {
+fn first_sql(dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine } fails { Failure } {
     let ready = program("pg_isready", ["-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres", "-t", "1"])
     let start = std.perf.now_ns()
     while !finish(ready)?.ok {
@@ -86,6 +90,10 @@ fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgT
     verify_identity(password, port)?
     times.connect.push(elapsed_ms(connected))
     times.sql.push(elapsed_ms(began))
+}
+
+fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine } fails { Failure } {
+    first_sql(dir, port, password, began, mut times)?
     // Keep the first authenticated session above. Measure separate
     // clients against the same running database without pooling.
     for _ in 0..RECONNECTS {

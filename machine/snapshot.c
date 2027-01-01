@@ -29,11 +29,13 @@
 // guest boots with fresh memory, files, devices, entropy and running processes.
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -50,6 +52,9 @@
 
 #ifndef MAP_NORESERVE
 #define MAP_NORESERVE 0
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
 #endif
 
 enum { PAGE = 4096, PART = 16384, HEAD = 65536, RUNS = 1000, NEAR = 32, SPANS = 2000, STACKS = 500 };
@@ -93,6 +98,9 @@ uint64_t wasm2blood_stack_end(int64_t stack);
 _Noreturn void wasm2blood_stacks_go(int64_t (*at)[3], int n, uint64_t size);
 void wasm2blood_aside(void (*then)(void)), wasm2blood_run(void (*first)(void));
 void wasm2blood_disks(int kept), wasm2blood_disks_known(uint64_t known[16][2]);
+int wasm2blood_live_disks(uint64_t known[16][2], uint64_t identity[16][2]);
+int wasm2blood_checkpoint_take(char token[17]);
+void wasm2blood_checkpoint_done(void);
 void wasm2blood_net_known(uint64_t known[2]);
 int wasm2blood_net_again(const uint64_t known[2]);
 // Where a machine has its memory that goes on from a snapshot. Its stacks refer to these addresses.
@@ -133,7 +141,7 @@ void wasm2blood_stamps(void) {
     for (ssize_t n; maps >= 0 && (n = read(maps, part, sizeof part)) > 0;) fwrite(part, 1, (size_t)n, stderr);
 }
 
-int wasm2blood_restoring(void) { return getenv("LINUX_SNAPSHOT") != NULL; }
+int wasm2blood_restoring(void) { return getenv("LINUX_SNAPSHOT") != NULL || getenv("LINUX_LIVE_FD") != NULL; }
 
 #if defined(__linux__)
 extern const Elf64_Ehdr __ehdr_start; // From the linker, as these.
@@ -181,12 +189,18 @@ int wasm2blood_learning(void) {
 
 static _Noreturn void fail(const char *what) { fprintf(stderr, "snapshot: %s: %s\n", what, strerror(errno)); exit(5); }
 
-static void put(int f, const uint8_t *p, size_t n, uint64_t at) {
+static int write_at(int f, const uint8_t *p, size_t n, uint64_t at) {
     while (n) {
         ssize_t w = pwrite(f, p, n, (off_t)at);
-        if (w < 0) { if (errno == EINTR) continue; fail("write"); }
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { if (!w) errno = EIO; return 0; }
         p += w; n -= (size_t)w; at += (uint64_t)w;
     }
+    return 1;
+}
+
+static void put(int f, const uint8_t *p, size_t n, uint64_t at) {
+    if (!write_at(f, p, n, at)) fail("write");
 }
 
 static int held(const uint8_t *m, uint64_t page, const uint8_t *map, uint64_t bits) {
@@ -251,7 +265,7 @@ static uint64_t put_memory(int f, const uint8_t *m, size_t len, const void *g, c
         // A small hole is cheaper than another mapping.
         if (r && (i - last <= NEAR || h->runs == RUNS)) { at += (i - last - 1) * PART; r->size = (i + 1) * PART - r->at; }
         else { r = &h->run[h->runs++]; r->at = i * PART; r->size = PART; r->from = at; }
-        put(f, part, PART, at);
+        if (!write_at(f, part, PART, at)) return 0;
         at += PART;
         last = i;
     }
@@ -292,6 +306,7 @@ static _Noreturn void put_all(void) {
     char next[4096];
     int f = new_file(path, next, sizeof next);
     uint64_t at = put_memory(f, cold.m, cold.len, cold.g, NULL, 0), end = at, size = 0, first = (uint64_t)wasm2blood_stacks_at();
+    if (!at) fail("write");
     int n = cold.m == (uint8_t *)MEMORY ? wasm2blood_stacks(h->stack, STACKS, &size) : 0;
     if (!n) { // The first snapshot is still there.
         fprintf(stderr, "snapshot: cannot keep the stacks\n");
@@ -319,15 +334,67 @@ int32_t wasm2blood_freeze(uint8_t *m, size_t len, void *g) {
     return 1;
 }
 
+static const char live_magic[16] = "blood-live 1";
+
+// Write a fresh file only in the private staging directory selected
+// by the harness. A cancelled or failed save must leave the source alive.
+static int save_live(int dir, const uint8_t *m, size_t len, const void *g, const uint8_t *map,
+                     uint64_t bits, uint64_t identity[16][2]) {
+    int fd = openat(dir, "memory", O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return 0;
+    uint64_t at = put_memory(fd, m, len, g, map, bits);
+    memcpy(file.h.magic, live_magic, sizeof live_magic);
+    int ok = at && wasm2blood_live_disks(file.h.disks, identity);
+    if (ok && !put_code(fd, at)) ok = !ftruncate(fd, (off_t)at);
+    ok = ok && write_at(fd, file.bytes, HEAD, 0) && !fsync(fd);
+    return !close(fd) && ok;
+}
+
+// The CPU is parked and block I/O is synchronous. Hold this exact
+// point until the harness has made independent copies of all disks.
+// A disconnected client or a lost acknowledgement aborts publication.
+static char capture(int client, const char *key, uint8_t *m, size_t len, void *g, int result,
+                    const uint8_t *map, uint64_t bits) {
+    if (result) return 'P';
+    if (!*key) return 'B';
+    const char *root = getenv("LINUX_LIVE");
+    char path[4096];
+    int n = root ? snprintf(path, sizeof path, "%s/save-%s", root, key) : -1;
+    if (n < 0 || (size_t)n >= sizeof path) return 'F';
+    int dir = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return 'F';
+    uint64_t identity[16][2] = {{0}};
+    wasm2blood_reset(m, len, g, wasm2blood_processor);
+    int ok = save_live(dir, m, len, g, map, bits, identity);
+    close(dir);
+    if (!ok) return 'F';
+    if (send(client, "H", 1, MSG_NOSIGNAL) != 1 ||
+        send(client, identity, sizeof identity, MSG_NOSIGNAL) != sizeof identity) return 'F';
+    struct pollfd p = {client, POLLIN, 0};
+    char reply;
+    if (poll(&p, 1, 60000) != 1 || recv(client, &reply, 1, 0) != 1 || reply != 'D') return 'T';
+    return 'K';
+}
+
 // Every task is at rest: what is in memory is the whole machine.
 int32_t wasm2blood_snapshot(uint8_t *m, size_t len, void *g, int32_t result, int64_t blocker, int64_t map, int64_t bits) {
+    char key[17];
+    int client = wasm2blood_checkpoint_take(key);
+    if (client >= 0) {
+        char answer = capture(client, key, m, len, g, result, map ? m + map : NULL, (uint64_t)bits);
+        send(client, &answer, 1, MSG_NOSIGNAL);
+        wasm2blood_checkpoint_done();
+        return answer == 'K' ? 0 : -16;
+    }
     const char *path = getenv("LINUX_SAVE");
     if (!path || !asked) return -16;
     if (result) { fprintf(stderr, "snapshot: a task did not come to rest: %.64s (%d)\n", (const char *)m + blocker, result); exit(5); }
     wasm2blood_reset(m, len, g, wasm2blood_processor); // Instead of in every machine that goes on from here.
     char next[4096];
     int f = new_file(path, next, sizeof next);
-    uint64_t at = put_memory(f, m, len, g, map ? m + map : NULL, (uint64_t)bits), code = put_code(f, at);
+    uint64_t at = put_memory(f, m, len, g, map ? m + map : NULL, (uint64_t)bits);
+    if (!at) fail("write");
+    uint64_t code = put_code(f, at);
     finish(f, next, path);
     say("", at + code, code);
     try(path, fixed() ? FREEZE : TRANSLATE);
@@ -587,20 +654,30 @@ static _Noreturn void go_on(void) {
 
 void wasm2blood_restore(void) {
     const char *path = getenv("LINUX_SNAPSHOT");
+    const char *live = getenv("LINUX_LIVE_FD");
+    if (live && (path || getenv("LINUX_SAVE") || getenv("LINUX_DISKS") || !getenv("LINUX_LIVE") ||
+                 (*live != '3' && *live != '4') || live[1])) { fprintf(stderr, "snapshot: invalid live configuration\n"); exit(5); }
 #if defined(__linux__)
-    memory_is_next = !path;
+    memory_is_next = !path && !live;
 #endif
     wasm2blood_disks(path || getenv("LINUX_SAVE"));
+    if (live) path = "container snapshot";
     if (!path) { take_code(); wasm2blood_stamp("code"); return; }
-    int f = open(path, O_RDONLY | O_CLOEXEC);
+    int f = live ? *live - '0' : open(path, O_RDONLY | O_CLOEXEC);
     struct stat s;
     if (f < 0 || fstat(f, &s)) fail(path);
     const head *h = s.st_size < HEAD ? NULL : mmap(NULL, HEAD, PROT_READ, MAP_PRIVATE, f, 0);
     if (h == MAP_FAILED) fail(path);
-    if (!h || strcmp(h->magic, "blood-linux 8") || h->runs > RUNS || h->stacks > STACKS) { fprintf(stderr, "snapshot: %s is not one\n", path); exit(5); }
-    if (strcmp(h->id, KERNEL_ID) || memcmp(h->build, build(), sizeof h->build)) { fprintf(stderr, "snapshot: %s belongs to another build\n", path); exit(5); }
+    if (!h || (live ? memcmp(h->magic, live_magic, sizeof live_magic) || h->stacks || !S_ISREG(s.st_mode) ||
+               s.st_uid != geteuid() || (s.st_mode & 077) || (fcntl(f, F_GETFL) & O_ACCMODE) != O_RDONLY
+             : strncmp(h->magic, "blood-linux 8", sizeof h->magic)) || h->runs > RUNS || h->stacks > STACKS) {
+        fprintf(stderr, "snapshot: %s is not one\n", path);
+        exit(5);
+    }
+    if (strncmp(h->id, KERNEL_ID, sizeof h->id) || memcmp(h->build, build(), sizeof h->build)) { fprintf(stderr, "snapshot: %s belongs to another build\n", path); exit(5); }
     uint64_t disks[16][2];
-    wasm2blood_disks_known(disks);
+    if (live) wasm2blood_live_disks(disks, NULL);
+    else wasm2blood_disks_known(disks);
     if (memcmp(h->disks, disks, sizeof disks)) { fprintf(stderr, "snapshot: %s was made with other disks, or they have changed\n", path); exit(5); }
     if (!wasm2blood_net_again(h->network)) { fprintf(stderr, "snapshot: %s was made with%s a network and with%s AF_VSOCK\n", path, h->network[0] & 1 ? "" : "out", h->network[0] & 2 ? "" : "out"); exit(5); }
     wasm2blood_stamp("head");

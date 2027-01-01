@@ -20,7 +20,7 @@ int32_t wasm2blood_prepare_shared(int32_t limit) {
         exit(2);
     }
     if (getenv("LINUX_SNAPSHOT") || getenv("LINUX_SAVE") || getenv("LINUX_CODE") ||
-        getenv("LINUX_BOOT_CODE") || getenv("LINUX_LEARN")) {
+        getenv("LINUX_BOOT_CODE") || getenv("LINUX_LEARN") || getenv("LINUX_LIVE") || getenv("LINUX_LIVE_FD")) {
         fprintf(stderr, "shared machines do not support snapshots or saved translations\n");
         exit(2);
     }

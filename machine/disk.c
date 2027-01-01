@@ -92,6 +92,25 @@ void wasm2blood_disks_known(uint64_t known[DISKS][2]) {
     for (int i = 0; i < DISKS; i++) { known[i][0] = i < disks ? disk[i].size : 0; known[i][1] = i < disks ? disk[i].changed : 0; }
 }
 
+// A managed restore supplies fresh private copies through inherited
+// descriptors. Compare geometry and access modes on every restore.
+// During capture, also identify the exact locked files to the harness.
+int wasm2blood_live_disks(uint64_t known[DISKS][2], uint64_t identity[DISKS][2]) {
+    memset(known, 0, DISKS * 2 * sizeof(uint64_t));
+    for (int i = 0; i < disks; i++) {
+        known[i][0] = disk[i].size;
+        known[i][1] = disk[i].writes;
+        if (identity) {
+            struct stat s;
+            if (fstat(disk[i].file, &s) || !S_ISREG(s.st_mode) || s.st_nlink != 1 ||
+                (uint64_t)s.st_size != disk[i].size) return 0;
+            identity[i][0] = (uint64_t)s.st_dev;
+            identity[i][1] = (uint64_t)s.st_ino;
+        }
+    }
+    return 1;
+}
+
 int32_t wasm2blood_disk_info(uint8_t *m, size_t len, uint32_t number, uint64_t info) {
     if (number >= (uint32_t)disks) return NO_DEVICE;
     uint32_t more[2] = {disk[number].writes ? FLUSHES : READ_ONLY, SECTOR};

@@ -3,13 +3,20 @@ namespace harness
 /// Keep the effective settings and account files with the running machine.
 /// Starting another command needs no image store, decompression or layer walk.
 fn Record.save_exec_defaults(c: Record, cmd: linux.Command, accounts: linux.Accounts) needs { Machine } fails { Failure } {
+    atomic("${c.dir}/defaults", std.bytes.of_str(exec_settings(cmd, accounts)))?
+}
+
+fn exec_settings(cmd: linux.Command, accounts: linux.Accounts) -> str {
     let defaults = linux.Config { workdir: cmd.dir.clone(), user: cmd.user.clone(), env: cmd.env.clone() }
     let fields: Vec<str> = [defaults.encode(), accounts.passwd.clone(), accounts.groups.clone()]
-    atomic("${c.dir}/defaults", std.bytes.of_str(std.json.encode(fields)))?
+    std.json.encode(fields)
 }
 
 priv fn Record.exec_defaults(c: Record) -> (linux.Config, linux.Accounts) needs { Machine } fails { Failure } {
-    let text = read_text("${c.dir}/defaults")?
+    parse_settings(read_text("${c.dir}/defaults")?)?
+}
+
+fn parse_settings(text: str) -> (linux.Config, linux.Accounts) fails { Failure } {
     let fields: Vec<str> = std.json.decode(text) catch { _ => fail bad("invalid exec settings") }
     if fields.len() != 3 { fail bad("missing exec settings") }
     let json = std.json.Value.parse(fields[0]) catch { _ => fail bad("invalid exec config") }

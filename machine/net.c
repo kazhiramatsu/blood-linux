@@ -56,6 +56,17 @@ static _Atomic uint32_t raised; // and those that the kernel's thread has not pu
 static _Atomic int refused; // The kernel has a packet that did not fit.
 static _Atomic uint32_t largest = LARGEST; // The largest packet that it takes.
 static const char *words, *vsock;
+static pid_t live_owner;
+
+// A local SAVE request is handed from the network thread to the CPU.
+// No socket is serviced and no device can modify RAM during the copy.
+// The network owns the client descriptor until the CPU drops this lock.
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t done;
+    int client;
+    char token[17];
+} checkpoint = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, -1, {0}};
 
 static _Noreturn void fail(const char *what, const char *why) { fprintf(stderr, "network: %s: %s\n", what, why); exit(7); }
 
@@ -140,8 +151,61 @@ uint32_t wasm2blood_net_host_largest_packet(void) { return atomic_load(&largest)
 static bool goes_on(way *w) { return oldest(&w->from_guest) || (atomic_load(&w->full) && room(&w->to_guest)); }
 static void went_on(way *w) { if (room(&w->to_guest)) atomic_store(&w->full, 0); }
 
+static int queued(void) {
+    return oldest(&frames->to_guest) || oldest(&packets->to_guest) ||
+           oldest(&frames->from_guest) || oldest(&packets->from_guest) || atomic_load(&refused);
+}
+
+void wasm2blood_net_host_checkpoint(int fd, const uint8_t *token, size_t size) {
+    uint32_t *word = atomic_load(&interrupts);
+    if (!word || !getenv("LINUX_LIVE") || size != 16) return;
+    for (size_t i = 0; i < size; ++i)
+        if (!(token[i] >= '0' && token[i] <= '9') && !(token[i] >= 'a' && token[i] <= 'f')) return;
+    if (unsaid || queued()) { send(fd, "B", 1, MSG_NOSIGNAL); return; }
+    pthread_mutex_lock(&checkpoint.lock);
+    memcpy(checkpoint.token, token, size);
+    checkpoint.client = fd;
+    const uint32_t request = 1u << 8; // IRQ_SNAPSHOT
+    atomic_fetch_or(&raised, request);
+    __atomic_fetch_or(word, request, __ATOMIC_SEQ_CST);
+    wake(&kernel);
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 10;
+    while (checkpoint.client >= 0) {
+        if (pthread_cond_timedwait(&checkpoint.done, &checkpoint.lock, &until) && checkpoint.client >= 0) {
+            checkpoint.client = -1;
+            send(fd, "T", 1, MSG_NOSIGNAL);
+        }
+    }
+    pthread_mutex_unlock(&checkpoint.lock);
+}
+
+// A successful call holds the network lock until checkpoint_done.
+int wasm2blood_checkpoint_take(char token[17]) {
+    pthread_mutex_lock(&checkpoint.lock);
+    int fd = checkpoint.client;
+    if (fd < 0) { pthread_mutex_unlock(&checkpoint.lock); return -1; }
+    memcpy(token, checkpoint.token, 17);
+    // A task may have written a packet on its way to the park point.
+    if (queued()) token[0] = 0;
+    return fd;
+}
+
+void wasm2blood_checkpoint_done(void) {
+    checkpoint.client = -1;
+    pthread_cond_signal(&checkpoint.done);
+    pthread_mutex_unlock(&checkpoint.lock);
+}
+
 // Waits for the sockets in `all`, for frames, and for room for some if there was none. The first place in `all` is for this.
 int32_t wasm2blood_net_host_wait(struct pollfd *all, size_t n, int32_t ms) {
+    // A killed relay must not leave a machine holding disks or ports.
+    // A regular shutdown is initiated by the relay after guest unmount.
+    if (live_owner) {
+        if (getppid() != live_owner) _exit(125);
+        if (ms < 0 || ms > 1000) ms = 1000;
+    }
     if (room(&packets->from_guest) && atomic_exchange(&refused, 0)) unsaid |= 1u << IRQ_VSOCK; // The kernel tries again then.
     if (unsaid) {
         uint32_t *word = atomic_load(&interrupts);
@@ -323,6 +387,11 @@ int wasm2blood_net(void) {
     if (on >= 0) return on;
     on = wanted();
     if (!on) return 0;
+    if (getenv("LINUX_LIVE")) {
+        const char *owner = getenv("LINUX_LIVE_OWNER");
+        if (!owner || (live_owner = (pid_t)strtol(owner, NULL, 10)) <= 0 || live_owner != getppid())
+            fail("live container", "missing session owner");
+    }
     sleeps(&network);
     sleeps(&kernel);
     sleeps(&end);

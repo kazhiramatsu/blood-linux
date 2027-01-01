@@ -70,6 +70,8 @@ fn Tools.build_machine(t: Tools) needs { Machine } fails { Failure } {
     // store. It carries the same guest helper for every container.
     let enter = t.enter_program(t.build(""))?
     atomic(t.image_prefix(), linux.initrd_prefix(read_bytes(t.initramfs())?, enter))?
+    // Older builds can boot images but cannot park a live session.
+    atomic(t.build("live-v1"), [])?
 }
 
 priv fn sha256(bytes: Vec<u8>) -> str {

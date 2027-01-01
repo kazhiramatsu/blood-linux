@@ -213,7 +213,7 @@ priv fn copy_volume_bytes(src: std.os.Fd, mut dst: std.os.Fd, size: u64) needs {
     }
 }
 
-priv fn clone_volume_disk(src: std.os.Fd, path: str, size: u64) -> str needs { Machine, std.os.Libc } fails { Failure } {
+fn clone_volume_disk(src: std.os.Fd, path: str, size: u64) -> str needs { Machine, std.os.Libc } fails { Failure } {
     let flags = std.os.O_RDWR | std.os.o_nofollow()
     let cloned = std.os.clone_file_fd_to_path(src, path) catch { e => fail os_problem(e) }
     if !cloned { flags |= std.os.O_CREAT | std.os.O_EXCL }

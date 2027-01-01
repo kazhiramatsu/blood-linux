@@ -2,6 +2,7 @@ namespace harness
 
 /// Both interfaces produce the same ordered set of guest block devices.
 /// A target is a guest directory. No host path reaches the mount command.
+@derive(std.Json)
 struct VolumeMount {
     name: str
     target: str

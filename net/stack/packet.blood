@@ -26,6 +26,8 @@ pub extern service Host {
     fn words(mut to: [u8]) -> u64 = "wasm2blood_net_host_words"
     /// LINUX_VSOCK.
     fn vsock(mut to: [u8]) -> u64 = "wasm2blood_net_host_vsock"
+    /// A local request on the host socket, never a packet from Linux.
+    fn checkpoint(socket: i32, token: [u8]) = "wasm2blood_net_host_checkpoint"
     /// Ends the machine, as one of them makes no sense.
     fn refuse(why: [u8]) = "wasm2blood_net_host_refuse"
     /// The host's /etc/resolv.conf.

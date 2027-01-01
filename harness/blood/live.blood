@@ -1,0 +1,352 @@
+/// A named container owns one machine and a small session relay. Each
+/// relay exits with its guest. No system service or Docker socket is used.
+namespace harness
+
+@derive(std.Json)
+struct LiveStart {
+    image: str = ""
+    snapshot: str = ""
+    args: Vec<str> = []
+    env: Vec<str> = []
+    workdir: str = ""
+    user: str = ""
+    memory_mib: u64 = 0
+    network: str = ""
+    mounts: Vec<VolumeMount> = []
+}
+
+struct Live { dir: str, name: str }
+
+/// The machine checks its build, opens its disks and binds TCP before
+/// opening the guest session socket. Report a refusal without waiting for
+/// a guest that will never answer or forwarding any kernel output.
+fn Running.await_listener(vm: Running) needs { Machine } fails { Failure } {
+    let status = 0i32
+    let start = std.perf.now_ns()
+    while !exists(vm.guest.socket) {
+        if Kernel.wait_one(vm.child.pid, mut status, 1) == vm.child.pid {
+            let reason = match status >> 8 {
+                5 => "cannot restore this snapshot, check the machine build and disk settings"
+                6 => "cannot open the container disks"
+                7 => "cannot start the network, check that published host ports are free"
+                _ => "machine exited before opening its session socket"
+            }
+            fail bad(reason)
+        }
+        if elapsed_ms(start) > 10000.0 {
+            vm.close()
+            fail bad("timed out starting the container machine")
+        }
+        pause_ms(2)
+    }
+}
+
+fn Store.instances(s: Store) -> str { "${s.root}/instances-v1" }
+
+fn Store.instance(s: Store, name: str) -> Live needs { Machine, std.os.Libc } fails { Failure } {
+    check_name(name)?
+    make_dir(s.root)?
+    private_dir(s.instances(), true)?
+    Live { name: name.clone(), dir: "${s.instances()}/${linux.hash_text(name)}" }
+}
+
+fn Store.named(s: Store, name: str) -> Live needs { Machine, std.os.Libc } fails { Failure } {
+    let c = s.instance(name)?
+    if !exists(c.dir) { fail bad("no such named container: $name") }
+    private_dir(c.dir)?
+    if private_text("${c.dir}/name", 255)? != name { fail bad("container name mismatch") }
+    c
+}
+
+fn Live.info(c: Live) -> LiveInfo needs { Machine } fails { Failure } {
+    std.json.decode(private_text("${c.dir}/info")?) catch { _ => fail bad("invalid live container settings") }
+}
+
+fn Live.socket(c: Live) -> str needs { Machine, std.os.Libc } fails { Failure } {
+    if exists("${c.dir}/exit") || !exists("${c.dir}/pid") { fail bad("container ${c.name} is not running") }
+    let dir = private_text("${c.dir}/socket-dir", 100)?
+    if !dir.starts_with("/tmp/.blood-linux.") || dir[5..dir.len()].contains("/") { fail bad("invalid live machine path") }
+    private_dir(dir)?
+    "$dir/vm"
+}
+
+priv fn Live.main(c: Live, vm: Running, info: LiveInfo, cmd: linux.Command) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+    defer vm.close()
+    let status = 125u8
+    let message = ""
+    let session = cmd.clone()
+    session.terminal = true
+    session.relay = c.dir.clone()
+    try {
+        state_file("${c.dir}/info", std.bytes.of_str(std.json.encode(info)))?
+        status = vm.guest.exec(session)?.status()
+    } catch {
+        linux.Error { message: detail, .. } => message = detail.clone()
+        Failure { message: detail } => message = detail.clone()
+    }
+    if !message.is_empty() && !exists("${c.dir}/pid") {
+        if cmd.resume_pid == 0 { let _ = vm.unmount_volumes(info.mounts) }
+        fail bad(message)
+    }
+    if !vm.unmount_volumes(info.mounts) { return 125 }
+    status
+}
+
+priv fn Tools.run_live(t: Tools, store: Store, c: Live) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+    let dir = c.dir.clone()
+    let request: LiveStart = std.json.decode(private_text("$dir/start")?) catch { _ => fail bad("invalid start request") }
+    remove("$dir/start")?
+    let sockets = temporary()?
+    defer discard(sockets)
+    state_file("$dir/socket-dir", std.bytes.of_str(sockets))?
+    // Keep the same Ethernet device even when no ports are published.
+    // Each restore chooses its own loopback listeners.
+    let r = Resources {
+        live: dir.clone(), live_owner: std.os.current_pid(), memory_mib: request.memory_mib
+        network: if request.network.is_empty() { "inbound" } else { request.network.clone() }
+    }
+    if !request.snapshot.is_empty() {
+        state_file("$dir/restored", std.bytes.of_str(request.snapshot))?
+        let (vm, point) = t.resume_machine(sockets, store, request.snapshot, r)?
+        return c.main(vm, point.info, linux.Command { args: [], resume_pid: point.pid })?
+    }
+    for m in request.mounts { r.add_mount(m.clone())? }
+    let source = store.header(request.image)?
+    let stop = source.image.spec.stop_signal.clone()
+    let cmd = linux.Command {
+        args: request.args.clone(), env: request.env.clone(), dir: request.workdir.clone(), user: request.user.clone()
+        terminal: true, detachable: true
+    }
+    let container = t.image_with(sockets, store, move source, cmd, r)?
+    let enter = container.accounts.enter(cmd) catch { e => {
+        let _ = container.vm.unmount_volumes(r.mounts)
+        container.close()
+        fail runtime_error(e)
+    } }
+    let info = LiveInfo { image: request.image.clone(), mounts: r.mounts.clone(), settings: exec_settings(cmd, container.accounts), stop }
+    c.main(container.vm, info, enter)?
+}
+
+/// The worker is the only owner of the machine. Publish exit only after
+/// the last disk descriptor has closed, including on a failed restore.
+fn Tools.live_worker(t: Tools, name: str) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+    let store = t.store()
+    let c = store.named(name)?
+    let owner = std.os.lock_file("${c.dir}/owner") catch { e => fail os_problem(e) }
+    defer std.os.close_quiet(move owner)
+    if !exists("${c.dir}/start") || exists("${c.dir}/pid") { fail bad("container was already started") }
+    if Kernel.detach() < 0 { fail bad("cannot start a detached session") }
+    let status = t.run_live(store, c) catch { e => {
+        state_file("${c.dir}/failure", std.bytes.of_str(e.message))?
+        125u8
+    } }
+    state_file("${c.dir}/exit", std.bytes.of_str("$status"))?
+    status
+}
+
+fn Tools.start_live(t: Tools, name: str, request: LiveStart) needs { Machine, std.os.Libc } fails { Failure } {
+    let store = t.store()
+    let c = store.instance(name)?
+    let dir = c.dir.clone()
+    if exists(t.machine()) && !exists(t.build("live-v1")) {
+        fail bad("this machine predates live snapshots, run 'blood-linux build' first")
+    }
+    t.ready()?
+    std.os.mkdir(dir, 448) catch { e => {
+        if e.code == std.os.EEXIST { fail bad("container name is already in use: $name") }
+        fail os_problem(e)
+    } }
+    errdefer discard(dir)
+    state_file("$dir/name", std.bytes.of_str(name))?
+    if request.network.starts_with("inbound,") { state_file("$dir/ports", std.bytes.of_str(request.network[8..request.network.len()]))? }
+    state_file("$dir/start", std.bytes.of_str(std.json.encode(request)))?
+    state_file("$dir/log", [])?
+    let p = t.other(["live-worker", name.clone()])?
+    p.isolated = true
+    let child = launch(p, false)?
+    // The session PID is written only after OPEN or ATTACH succeeds.
+    // Never acknowledge a restore just because a machine process started.
+    let status = 0i32
+    while !exists("$dir/pid") {
+        if Kernel.wait_one(child.pid, mut status, 1) == child.pid {
+            if exists("$dir/pid") { break }
+            let reason = private_text("$dir/failure") ?? "machine exited before the session was ready"
+            fail bad(reason)
+        }
+        pause_ms(2)
+    }
+    say(name)
+}
+
+fn Tools.restore_live(t: Tools, words: Vec<str>) needs { Machine, std.os.Libc } fails { Failure } {
+    let (i, name, point) = (1u64, "", "")
+    let r = Resources {}
+    while i < words.len() {
+        let w = next_word(words, mut i)?
+        if (w == "--name" || w.starts_with("--name=")) && name.is_empty() {
+            name = if w == "--name" { next_word(words, mut i)? } else { w[7..w.len()].clone() }
+            check_name(name)?
+            continue
+        }
+        if w == "-d" || w == "--detach" { continue }
+        if w == "-p" || w == "--publish" { r.publish(next_word(words, mut i)?)?; continue }
+        if !w.starts_with("-") && point.is_empty() { point = w.clone(); continue }
+        fail bad("unexpected restore argument: $w")
+    }
+    if name.is_empty() || point.is_empty() { fail bad("restore expects SNAPSHOT --name CONTAINER [-p HOST:GUEST]") }
+    check_name(point)?
+    t.start_live(name, LiveStart { snapshot: point, network: r.network.clone() })?
+}
+
+fn Store.snapshot_command(s: Store, words: Vec<str>) needs { Machine, std.os.Libc } fails { Failure } {
+    if words.len() < 2 { fail bad("snapshot expects create, ls or rm") }
+    if words[1] == "create" && (words.len() == 3 || words.len() == 4) {
+        let c = s.named(words[2])?
+        let name = words[words.len() - 1].clone()
+        let lock = std.os.lock_file("${c.dir}/capture") catch { _ => fail bad("snapshot already in progress") }
+        defer std.os.close_quiet(move lock)
+        let socket = c.socket()?
+        let pid = whole(private_text("${c.dir}/pid", 16)?)?
+        if pid == 0 || pid > 0xffffffff { fail bad("invalid guest PID") }
+        s.capture(c.dir, socket, exists("${c.dir}/restored"), name, pid.to_u32(), c.info()?)?
+        say(name)
+        return
+    }
+    let lock = s.snapshot_lock(words[1] == "ls")?
+    defer std.os.close_quiet(move lock)
+    if words[1] == "ls" && words.len() == 2 {
+        let list: Vec<str> = []
+        for item in names(s.snapshots()) {
+            if linux.valid_digest(item) { list.push(snapshot_in("${s.snapshots()}/$item", item)?.name.clone()) }
+        }
+        list.sort()
+        for name in list { say(name) }
+        return
+    }
+    if words[1] == "rm" && words.len() >= 3 {
+        for i in 2..words.len() {
+            // Even a damaged manifest must be removable. Resolve only
+            // the validated name, never a path from the manifest.
+            let name = words[i]
+            check_name(name)?
+            let dir = s.snapshot_dir(name)
+            if !exists(dir) { fail bad("no such snapshot: $name") }
+            private_dir(dir)?
+            let tomb = std.os.temp_dir(s.snapshots(), "remove") catch { e => fail os_problem(e) }
+            defer discard(tomb)
+            rename(dir, "$tomb/old")?
+            std.os.sync_dir(s.snapshots()) catch { e => fail os_problem(e) }
+            say(name)
+        }
+        return
+    }
+    fail bad("expected snapshot create CONTAINER [SNAPSHOT], snapshot ls or snapshot rm NAME...")
+}
+
+fn Live.execute(c: Live, options: linux.Command) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+    let socket = c.socket()?
+    let (base, accounts) = parse_settings(c.info()?.settings)?
+    let cmd = base.command(options, .None) catch { e => fail runtime_error(e) }
+    let enter = accounts.enter(cmd) catch { e => fail runtime_error(e) }
+    process_status(linux.Machine { socket }, enter)
+}
+
+/// Never use a PID from a file as a host signal target. The live relay
+/// sends signals through the main guest session and owns the wait.
+fn Live.running(c: Live) -> bool needs { Machine, std.os.Libc } fails { Failure } {
+    if exists("${c.dir}/exit") { return false }
+    if !exists("${c.dir}/owner") { return exists("${c.dir}/start") }
+    let file = private_file("${c.dir}/owner")?
+    defer std.os.close_quiet(move file)
+    std.os.flock(file, .SharedNonBlocking) catch { e => {
+        if e.code == std.os.EAGAIN { return true }
+        fail os_problem(e)
+    } }
+    false
+}
+
+priv fn Live.exited(c: Live, ms: u64) -> bool needs { Machine, std.os.Libc } fails { Failure } {
+    let start = std.perf.now_ns()
+    let watch = changes(c.dir, c.dir)
+    defer Changes.close(move watch)
+    while c.running()? {
+        if ms != 0 && (std.perf.now_ns() - start) / 1000000 >= ms { return false }
+        let _ = watch.wait(.Files)
+    }
+    true
+}
+
+priv fn Live.stop(c: Live, requested: str) needs { Machine, std.os.Libc } fails { Failure } {
+    let lock = std.os.lock_file("${c.dir}/capture") catch { _ => fail bad("snapshot or stop already in progress") }
+    defer std.os.close_quiet(move lock)
+    if !c.running()? { return }
+    let signal = if requested.is_empty() { c.info()?.stop.clone() } else { requested.clone() }
+    signal = if signal.is_empty() { "TERM" } else { signal_name(signal)? }
+    state_file("${c.dir}/signal", std.bytes.of_str(signal))?
+    if !c.exited(10000)? {
+        state_file("${c.dir}/signal", std.bytes.of_str("KILL"))?
+        if !c.exited(60000)? { fail bad("container ${c.name} did not release its disks") }
+    }
+}
+
+fn Store.live_command(s: Store, words: Vec<str>) needs { Machine, std.os.Libc } fails { Failure } {
+    let op = words[0].clone()
+    if op == "ps" {
+        if words.len() > 2 || words.len() == 2 && words[1] != "-a" { fail bad("expected ps [-a]") }
+        say("NAME  STATUS  GUEST PID  PORTS")
+        if !exists(s.instances()) { return }
+        private_dir(s.instances())?
+        for key in names(s.instances()) {
+            if !linux.valid_digest(key) { continue }
+            let dir = "${s.instances()}/$key"
+            private_dir(dir)?
+            let name = private_text("$dir/name", 255) ?? ""
+            if name.is_empty() || linux.hash_text(name) != key { continue }
+            let c = s.named(name)?
+            let running = c.running()?
+            if running || words.len() == 2 {
+                let state = if running { "running" } else { "exited" }
+                let pid = private_text("$dir/pid", 16) ?? "-"
+                let ports = private_text("$dir/ports", 1024) ?? "-"
+                say("$name  $state  $pid  $ports")
+            }
+        }
+        return
+    }
+    let (i, signal) = (1u64, "")
+    if op == "stop" && i < words.len() && (words[i] == "-s" || words[i] == "--signal") {
+        i += 1
+        signal = signal_name(next_word(words, mut i)?)?
+    }
+    if i >= words.len() || op == "logs" && words.len() != i + 1 { fail bad("expected $op CONTAINER") }
+    for j in i..words.len() {
+        let c = s.named(words[j])?
+        match op {
+            "logs" => {
+                let log = private_file("${c.dir}/log")?
+                defer std.os.close_quiet(move log)
+                let buf = Vec.zeroed_u8(65536)
+                while true {
+                    let n = log.read(mut buf) catch { e => fail os_problem(e) }
+                    if n == 0 { break }
+                    linux.write_fd(1, buf.view_of()[0..n]) catch { e => fail runtime_error(e) }
+                }
+            }
+            "wait" => {
+                let _ = c.exited(0)?
+                say(private_text("${c.dir}/exit", 4) ?? "125")
+            }
+            "stop" => { c.stop(signal)?; say(c.name) }
+            "rm" => {
+                let lock = std.os.lock_file("${c.dir}/capture") catch { _ => fail bad("snapshot in progress") }
+                defer std.os.close_quiet(move lock)
+                if c.running()? { fail bad("stop ${c.name} before removing it") }
+                let tomb = std.os.temp_dir(s.instances(), "remove") catch { e => fail os_problem(e) }
+                defer discard(tomb)
+                rename(c.dir, "$tomb/old")?
+                say(c.name)
+            }
+            _ => fail bad("unknown command: $op")
+        }
+    }
+}

@@ -1,0 +1,213 @@
+/// Exercise public commands from another process, including the lifetime
+/// of the detached session and the store after the original exits.
+namespace harness
+
+fn live_check(cli: Program, args: Vec<str>, want: str = "") needs { Machine } fails { Failure } {
+    let done = finish(cli.clone().with(args))?
+    if done.ok && done.out.trim() == want { return }
+    let detail = if done.err.starts_with("error: ") && !done.err.contains("PASSWORD") {
+        done.err[0..std.text.floor_char_boundary(done.err, std.num.min(done.err.len(), 150))].trim().clone()
+    } else { "" }
+    fail bad("snapshot test ${args[0]} failed (exit ${done.code ?? 125}) $detail")
+}
+
+fn live_reject(cli: Program, args: Vec<str>, expected: str) needs { Machine } fails { Failure } {
+    let done = finish(cli.clone().with(args))?
+    if done.ok || !done.err.contains(expected) { fail bad("snapshot test expected ${args[0]} to reject $expected") }
+}
+
+fn stop_live_test(cli: Program, name: str) needs { Machine } {
+    let _ = finish(cli.clone().with(["stop", "-s", "KILL", name.clone()])) catch { _ => return() }
+}
+
+/// Keep a real external client open. The same connection must answer
+/// a second request after the snapshot is refused.
+fn busy_client(cli: Program, name: str, p: Program, start: str, end: str) needs { Machine } fails { Failure } {
+    let child = talk(p)?
+    let finished = false
+    defer { if !finished { reap_process(child) } }
+    child.type_in(start)
+    let line = std.bytes.Bytes.new()
+    if !child.hear(mut line, 15000) || text_from(line, 0).trim() != "ready" { fail bad("client failed to connect to $name") }
+    live_reject(cli, ["snapshot", "create", name.clone(), "busy"], "busy, close TCP clients")?
+    live_check(cli, ["snapshot", "ls"])?
+    child.type_in(end)
+    line = std.bytes.Bytes.new()
+    if !child.hear(mut line, 15000) || text_from(line, 0).trim() != "done" { fail bad("client lost its connection to $name") }
+    let status = child.finish(false)?.0
+    finished = true
+    if status != .Code(0) { fail bad("client failed to exit after snapshot refusal") }
+}
+
+/// Drop the controller in the middle of a save. No client can see an
+/// incomplete snapshot and the machine can immediately accept more work.
+priv fn abandon_capture(c: Live) needs { Machine, std.os.Libc } fails { Failure } {
+    let token = "0123456789abcdef"
+    let stage = "${c.dir}/save-$token"
+    std.os.mkdir(stage, 448) catch { e => fail os_problem(e) }
+    defer discard(stage)
+    let socket = hold_machine(c.socket()?, token)?
+    std.os.close_quiet(move socket)
+}
+
+fn Tools.snapshot_tests(t: Tools, postgres: bool, pairs: u64) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready()?
+    let dir = temporary()?
+    defer discard(dir)
+    let store = Store { root: "$dir/live: private" }
+    let cli = t.other([])?.set("BLOOD_IMAGE_STORE", store.root)
+    store.put(t.test_image()?)?
+    counter_tests(cli, store)?
+    live_disks(cli, store)?
+    if postgres { snapshot_postgres(cli, store, pairs)? }
+}
+
+/// The only copy of the current value is in the main shell. Keep an
+/// anonymous state change across each capture, as well as an open FIFO
+/// and a file on the machine's writable root.
+priv const LIVE_COUNTER: str = "set -eu
+test ! -e /test-started || exit 72
+echo $$$$ >/test-started
+value=initial
+trap 'exit 23' TERM
+/bin/busybox mkfifo /dev/shm/ask
+exec 3<>/dev/shm/ask
+echo ready
+while read -r word <&3
+do
+    if test \"$$word\" != read; then value=$$word; fi
+    echo \"$$value\" >/reply
+done
+exit 74"
+
+priv const LIVE_READ: str = "set -eu
+while ! test -p /dev/shm/ask; do sleep 0.01; done
+rm -f /reply
+echo \"$$1\" >/dev/shm/ask
+while ! test -s /reply; do sleep 0.01; done
+cat /reply"
+
+priv fn ask_counter(cli: Program, name: str, command: str, expected: str) needs { Machine } fails { Failure } {
+    live_check(cli, ["exec", "--container", name.clone(), "--timeout-ms", "5000", "sh", "-c", LIVE_READ, "sh", command.clone()], expected)?
+}
+
+priv fn concurrent_restores(cli: Program) needs { Machine } fails { Failure } {
+    let first = talk(cli.clone().with(["restore", "counter", "--name", "one"]))?
+    let finished = false
+    defer { if !finished { reap_process(first) } }
+    live_check(cli, ["restore", "--name", "two", "counter"], "two")?
+    let line = std.bytes.Bytes.new()
+    if !first.hear(mut line, 15000) || text_from(line, 0).trim() != "one" { fail bad("first concurrent restore failed") }
+    let status = first.finish(false)?.0
+    finished = true
+    if status != .Code(0) { fail bad("concurrent restore command failed") }
+}
+
+priv fn counter_tests(cli: Program, store: Store) needs { Machine, std.os.Libc } fails { Failure } {
+    let start: Vec<str> = ["run", "-d", "--name", "counter", "--pull", "never", "-u", "0", "-e", "STATE=original", "blood-test", LIVE_COUNTER]
+    live_reject(cli, ["run", "-d", "--cpus=2", "--name=two", "blood-test"], "one CPU")?
+    live_reject(cli, ["run", "-d", "--rm", "--name", "two", "blood-test"], "after a detached container exits")?
+    live_reject(cli, ["run", "-d", "--name", "two", "--name", "other", "blood-test"], "one container name")?
+    live_reject(cli, ["run", "--name", "one", "blood-test"], "run -d")?
+    live_reject(cli, ["restore", "../bad", "--name=two"], "invalid")?
+    live_check(cli, start, "counter")?
+    errdefer stop_live_test(cli, "counter")
+    errdefer stop_live_test(cli, "one")
+    errdefer stop_live_test(cli, "two")
+    ask_counter(cli, "counter", "seed", "seed")?
+    live_check(cli, ["logs", "counter"], "ready")?
+    live_reject(cli, start, "already in use")?
+    live_reject(cli, ["rm", "counter"], "stop")?
+    live_reject(cli, ["snapshot", "create", "counter", "../escape"], "invalid")?
+    let client = cli.clone().with(["exec", "--container", "counter", "-i", "sh", "-c", "echo ready; read x; echo $$x"])
+    busy_client(cli, "counter", client, "", "done\n")?
+    abandon_capture(store.named("counter")?)?
+    live_check(cli, ["snapshot", "ls"])?
+    ask_counter(cli, "counter", "read", "seed")?
+    say("snapshots: PASS protected active exec sessions and resumed the source after a disconnected controller")
+    live_check(cli, ["snapshot", "create", "counter"], "counter")?
+    live_reject(cli, ["snapshot", "create", "counter"], "already exists")?
+    ask_counter(cli, "counter", "changed", "changed")?
+    concurrent_restores(cli)?
+    ask_counter(cli, "one", "read", "seed")?
+    ask_counter(cli, "one", "independent", "independent")?
+    ask_counter(cli, "two", "read", "seed")?
+    ask_counter(cli, "counter", "read", "changed")?
+    live_check(cli, ["exec", "--container", "one", "sh", "-c", "echo $$STATE:$$PWD"], "original:/work")?
+    live_check(cli, ["exec", "--container", "one", "touch", "/mine"])?
+    live_check(cli, ["exec", "--container", "two", "test", "!", "-e", "/mine"])?
+    live_check(cli, ["exec", "--container", "counter", "test", "!", "-e", "/mine"])?
+    say("snapshots: PASS same running shell, open FIFO, independent memory and private writable roots")
+    live_check(cli, ["snapshot", "create", "one", "child"], "child")?
+    live_check(cli, ["snapshot", "ls"], "child\ncounter")?
+    live_check(cli, ["stop", "one", "two"], "one\ntwo")?
+    live_check(cli, ["wait", "one", "two"], "23\n23")?
+    live_check(cli, ["rm", "one", "two"], "one\ntwo")?
+    live_check(cli, ["restore", "child", "--name", "two"], "two")?
+    // Neither of the remaining machines maps counter's memory.
+    let stale = store.snapshot_dir("counter")
+    state_file("$stale/memory", std.bytes.of_str("replaced"))?
+    live_reject(cli, ["restore", "counter", "--name", "one"], "changed since capture")?
+    state_file("$stale/metadata", [])?
+    live_reject(cli, ["restore", "counter", "--name", "one"], "invalid snapshot metadata")?
+    live_check(cli, ["snapshot", "rm", "counter", "child"], "counter\nchild")?
+    ask_counter(cli, "two", "read", "independent")?
+    live_check(cli, ["exec", "--container", "two", "test", "-f", "/mine"])?
+    live_reject(cli, ["restore", "counter", "--name", "one"], "no such snapshot")?
+    if exists(store.instance("one")?.dir) { fail bad("failed restore retained the requested name") }
+    live_check(cli, ["stop", "counter", "two"], "counter\ntwo")?
+    live_reject(cli, ["snapshot", "create", "two"], "not running")?
+    live_check(cli, ["wait", "counter", "two"], "23\n23")?
+    live_check(cli, ["rm", "counter", "two"], "counter\ntwo")?
+    live_check(cli, ["snapshot", "ls"])?
+    say("snapshots: PASS new capture from a restored machine, guest exit status, name reuse and cleanup")
+}
+
+/// Keep a writer positioned immediately after its last write. A rewind,
+/// an accidental reopen, or a disk in the wrong slot changes the result.
+priv const LIVE_WRITER: str = "set -eu
+trap 'exit 0' TERM
+exec 4>/db/history
+/bin/busybox mkfifo /dev/shm/ask
+exec 3<>/dev/shm/ask
+while read -r word <&3
+do
+    echo \"$$word\" >&4
+    echo \"$$word\" >/reply
+done
+exit 72"
+
+priv fn live_disks(cli: Program, store: Store) needs { Machine, std.os.Libc } fails { Failure } {
+    live_check(cli, ["run", "-u", "0", "-v", "notes:/data", "blood-test", "echo original >/data/message"])?
+    live_check(cli, ["run", "-d", "--name=writer", "-u", "0", "-v", "notes:/notes:ro", "-v", "journal:/db", "blood-test", LIVE_WRITER], "writer")?
+    errdefer stop_live_test(cli, "writer")
+    ask_counter(cli, "writer", "before", "before")?
+    live_check(cli, ["snapshot", "create", "writer", "multi"], "multi")?
+    live_reject(cli, ["volume", "rm", "journal"], "in use")?
+    ask_counter(cli, "writer", "after", "after")?
+    live_check(cli, ["stop", "writer"], "writer")?
+    live_check(cli, ["wait", "writer"], "0")?
+    live_check(cli, ["rm", "writer"], "writer")?
+    store.check_ext4("journal")?
+    live_check(cli, ["run", "-u", "0", "-v", "notes:/data", "-v", "journal:/db:ro", "blood-test",
+        "echo changed >/data/message; cat /db/history"], "before\nafter")?
+    live_check(cli, ["restore", "multi", "--name=writer"], "writer")?
+    ask_counter(cli, "writer", "copy", "copy")?
+    live_check(cli, ["exec", "--container", "writer", "sh", "-ec",
+        "if touch /notes/forbidden 2>/dev/null; then exit 73; fi; cat /notes/message /db/history"], "original\nbefore\ncopy")?
+    live_check(cli, ["volume", "rm", "journal", "notes"], "journal\nnotes")?
+    live_check(cli, ["stop", "writer"], "writer")?
+    live_check(cli, ["wait", "writer"], "0")?
+    store.check_live_disk("writer", 0)?
+    store.check_live_disk("writer", 1)?
+    live_check(cli, ["rm", "writer"], "writer")?
+    {
+        let file = private_file("${store.snapshot_dir("multi")}/disk-1", true)?
+        defer std.os.close_quiet(move file)
+        let _ = file.pwrite(std.bytes.of_str("changed"), 0) catch { e => fail os_problem(e) }
+    }
+    live_reject(cli, ["restore", "multi", "--name", "writer"], "changed since capture")?
+    if exists(store.instance("writer")?.dir) { fail bad("partial restore retained private disks") }
+    live_check(cli, ["snapshot", "rm", "multi"], "multi")?
+    say("snapshots: PASS open ext4 writer, read-only mount, original volume changes and damaged file rejection")
+}

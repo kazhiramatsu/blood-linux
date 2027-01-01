@@ -1,0 +1,277 @@
+/// Local machine checkpoints contain executable translations, account
+/// settings and application memory. Never put them in an image or archive.
+namespace harness
+
+@derive(std.Json)
+struct LiveInfo {
+    image: str
+    mounts: Vec<VolumeMount>
+    settings: str
+    stop: str
+}
+
+@derive(std.Json)
+struct Snapshot {
+    name: str
+    pid: u32
+    info: LiveInfo
+    /// Identity of memory followed by each private disk in device order.
+    files: Vec<str>
+}
+
+fn Store.snapshots(s: Store) -> str { "${s.root}/snapshots-v1" }
+
+fn Store.snapshot_dir(s: Store, name: str) -> str { "${s.snapshots()}/${linux.hash_text(name)}" }
+
+fn private_dir(path: str, create: bool = false) needs { std.os.Libc } fails { Failure } {
+    if create {
+        std.os.mkdir(path, 448) catch { e => { if e.code != std.os.EEXIST { fail os_problem(e) } } }
+    }
+    let st = std.os.lstat(path) catch { e => fail os_problem(e) }
+    let meta = std.sys.stat_meta(st)
+    if meta.kind != .Dir || meta.mode & 63 != 0 || std.os.current_euid() != .Some(std.sys.stat_uid(st)) {
+        fail bad("expected a private directory at $path")
+    }
+}
+
+/// The descriptor, rather than another open by path, goes to the machine
+/// or the volume copier. Ordinary console snapshots have a separate format.
+fn private_file(path: str, writable: bool = false) -> std.os.Fd needs { std.os.Libc } fails { Failure } {
+    let mode = if writable { std.os.O_RDWR } else { std.os.O_RDONLY }
+    let fd = std.os.open(path, mode | std.os.o_nofollow() | std.os.O_NONBLOCK, 0) catch { e => fail os_problem(e) }
+    errdefer std.os.close_quiet(move fd)
+    let st = fd.fstat() catch { e => fail os_problem(e) }
+    let meta = std.sys.stat_meta(st)
+    if meta.kind != .File || meta.nlink != 1 || meta.mode & 63 != 0 || std.os.current_euid() != .Some(std.sys.stat_uid(st)) {
+        fail bad("expected a private regular file")
+    }
+    move fd
+}
+
+/// The store is trusted. Refuse replaced files, truncation and in-place
+/// edits before exposing a saved machine to a different set of disk bytes.
+priv fn file_stamp(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { Failure } {
+    let st = std.sys.Fs.stat_fd(fd) catch { e => fail problem(e) }
+    "${st.dev}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}"
+}
+
+priv fn checked_file(path: str, stamp: str) -> std.os.Fd needs { Machine, std.os.Libc } fails { Failure } {
+    let fd = private_file(path)?
+    errdefer std.os.close_quiet(move fd)
+    if file_stamp(fd)? != stamp { fail bad("snapshot file changed since capture") }
+    move fd
+}
+
+fn Store.snapshot_lock(s: Store, shared: bool = false) -> std.os.Fd needs { Machine, std.os.Libc } fails { Failure } {
+    make_dir(s.root)?
+    private_dir(s.snapshots(), true)?
+    let path = "${s.snapshots()}/.lock"
+    if shared && exists(path) {
+        let file = private_file(path)?
+        errdefer std.os.close_quiet(move file)
+        std.os.flock(file, .Shared) catch { e => fail os_problem(e) }
+        return move file
+    }
+    std.os.lock_file_blocking(path) catch { e => fail os_problem(e) }
+}
+
+fn private_text(path: str, limit: u64 = 8388608) -> str needs { std.sys.Fs } fails { Failure } {
+    std.text.from_utf8(bounded(path, limit)?) catch { _ => fail bad("invalid saved text") }
+}
+
+fn snapshot_in(dir: str, key: str) -> Snapshot needs { Machine, std.os.Libc } fails { Failure } {
+    private_dir(dir)?
+    let metadata = private_file("$dir/metadata")?
+    defer std.os.close_quiet(move metadata)
+    let size = std.sys.Fs.size(metadata) catch { e => fail problem(e) }
+    if size > 8388608 { fail bad("snapshot metadata is too large") }
+    let raw = std.sys.Fs.read_exact_at(metadata, 0, size) catch { e => fail problem(e) }
+    let text = std.text.from_utf8(raw) catch { _ => fail bad("invalid snapshot metadata") }
+    let point: Snapshot = std.json.decode(text) catch { _ => fail bad("invalid snapshot metadata") }
+    check_name(point.name)?
+    if linux.hash_text(point.name) != key || !linux.valid_digest(point.info.image) || point.pid == 0 || point.files.len() != point.info.mounts.len() + 1 {
+        fail bad("inconsistent snapshot metadata")
+    }
+    let r = Resources {}
+    for m in point.info.mounts { r.add_mount(m.clone())? }
+    let _ = parse_settings(point.info.settings)?
+    point
+}
+
+fn Store.snapshot(s: Store, name: str) -> Snapshot needs { Machine, std.os.Libc } fails { Failure } {
+    check_name(name)?
+    let dir = s.snapshot_dir(name)
+    if !exists(dir) { fail bad("no such snapshot: $name") }
+    let point = snapshot_in(dir, linux.hash_text(name))?
+    if point.name != name { fail bad("snapshot name mismatch") }
+    point
+}
+
+/// The local SAVE exchange stays entirely outside the guest. The VM
+/// resumes on a disconnect, a timeout or a failed disk copy.
+priv fn take_reply(fd: std.os.Fd, mut buf: [u8]) needs { Kernel, std.os.Libc } fails { Failure } {
+    let at = 0u64
+    let end = buf.len()
+    while at < end {
+        let p = Awaited { fd: fd.borrow().raw_fd(), events: READABLE, happened: 0 }
+        if Kernel.poll(mut p, 1, 120000) <= 0 { fail bad("snapshot request timed out") }
+        let n = std.os.recv(fd, mut buf[at..end]) catch { e => fail os_problem(e) }
+        if n == 0 { fail bad("machine closed the snapshot request") }
+        at += n
+    }
+}
+
+fn hold_machine(socket: str, token: str) -> std.os.Fd needs { Kernel, std.os.Libc } fails { Failure } {
+    let start = std.perf.now_ns()
+    while std.perf.now_ns() - start < 2000000000 {
+        let fd = std.os.unix_connect(socket) catch { _ => fail bad("container is not running") }
+        errdefer std.os.close_quiet(move fd)
+        std.os.send_all(fd, std.bytes.of_str("SAVE $token\n")) catch { e => fail os_problem(e) }
+        let answer = [0u8]
+        take_reply(fd, mut answer)?
+        if answer[0] == 'H' { return move fd }
+        if answer[0] == 'B' { std.os.close_quiet(move fd); pause_ms(25); continue }
+        if answer[0] == 'P' { fail bad("a guest task could not park for a snapshot") }
+        if answer[0] == 'T' { fail bad("the guest did not park in time") }
+        fail bad("cannot save machine memory")
+    }
+    fail bad("container is busy, close TCP clients and exec sessions before taking a snapshot")
+}
+
+/// Disk I/O is synchronous. Once the guest is parked no guest write can
+/// race the copy. Check the identity supplied by the machine for every
+/// descriptor, including read-only mounts and disks of a restored guest.
+priv fn Store.copy_parked(s: Store, dir: str, source: str, restored: bool, info: LiveInfo, fd: std.os.Fd) needs { Machine, std.os.Libc } fails { Failure } {
+    let identities = Vec.zeroed_u8(16 * 16)
+    take_reply(fd, mut identities)?
+    for i in 0..16 {
+        let dev = std.bytes.load_u64_le(identities, i * 16)
+        let inode = std.bytes.load_u64_le(identities, i * 16 + 8)
+        if i >= info.mounts.len() {
+            if dev != 0 || inode != 0 { fail bad("unexpected disk at the snapshot point") }
+            continue
+        }
+        let m = info.mounts[i]
+        check_volume_name(m.name)?
+        let path = if restored { "$source/disk-$i" } else { "${s.volume_dir(m.name)}/disk" }
+        let original = private_file(path)?
+        defer std.os.close_quiet(move original)
+        let st = std.sys.Fs.stat_fd(original) catch { e => fail problem(e) }
+        if inode == 0 || dev != st.dev || inode != st.inode { fail bad("the mounted disk changed before capture") }
+        let _ = clone_volume_disk(original, "$dir/disk-$i", st.len)?
+    }
+    std.os.send_all(fd, std.bytes.of_str("D")) catch { e => fail os_problem(e) }
+    let released = [0u8]
+    take_reply(fd, mut released)?
+    if released[0] != 'K' { fail bad("machine did not confirm the disk copies") }
+}
+
+fn Store.capture(s: Store, source: str, socket: str, restored: bool, name: str, pid: u32, info: LiveInfo) needs { Machine, std.os.Libc } fails { Failure } {
+    check_name(name)?
+    {
+        let lock = s.snapshot_lock()?
+        defer std.os.close_quiet(move lock)
+        if exists(s.snapshot_dir(name)) { fail bad("snapshot already exists: $name") }
+    }
+    let token = linux.hash_text("$source-${std.os.current_pid()}-${std.perf.now_ns()}")[7..23].clone()
+    let dir = "$source/save-$token"
+    std.os.mkdir(dir, 448) catch { e => fail os_problem(e) }
+    errdefer discard(dir)
+    {
+        let fd = hold_machine(socket, token)?
+        defer std.os.close_quiet(move fd)
+        s.copy_parked(dir, source, restored, info, fd)?
+    }
+    let files: Vec<str> = []
+    for i in 0..info.mounts.len() + 1 {
+        let leaf = if i == 0 { "memory" } else { "disk-${i - 1}" }
+        let f = private_file("$dir/$leaf")?
+        defer std.os.close_quiet(move f)
+        files.push(file_stamp(f)?)
+    }
+    let point = Snapshot { name: name.clone(), pid, info: info.clone(), files }
+    std.os.replace_file("$dir/metadata", std.bytes.of_str(std.json.encode(point)), .Synced) catch { e => fail os_problem(e) }
+    let _ = snapshot_in(dir, linux.hash_text(name))?
+    let lock = s.snapshot_lock()?
+    defer std.os.close_quiet(move lock)
+    if exists(s.snapshot_dir(name)) { fail bad("snapshot already exists: $name") }
+    rename(dir, s.snapshot_dir(name))?
+    std.os.sync_dir(s.snapshots()) catch { e => fail os_problem(e) }
+}
+
+/// Restore never boots, mounts, or replays an entrypoint. The original
+/// filesystem is already mounted in saved RAM. Give it only fresh copies
+/// of the corresponding backing files, in exactly the same order.
+fn Tools.resume_machine(t: Tools, socket_dir: str, store: Store, name: str, limits: Resources) -> (Running, Snapshot) needs { Machine, std.os.Libc } fails { Failure } {
+    let lock = store.snapshot_lock(true)?
+    defer std.os.close_quiet(move lock)
+    let point = store.snapshot(name)?
+    let src = store.snapshot_dir(name)
+    let memory = checked_file("$src/memory", point.files[0])?
+    defer std.os.close_quiet(move memory)
+    let files = Vec.new_linear<std.os.Fd>()
+    defer Vec.drain_with(move files) { move fd => std.os.close_quiet(move fd) }
+    let disks: Vec<i32> = []
+    for i in 0..point.info.mounts.len() {
+        let master = checked_file("$src/disk-$i", point.files[i + 1])?
+        defer std.os.close_quiet(move master)
+        let path = "${limits.live}/disk-$i"
+        let size = std.sys.Fs.size(master) catch { e => fail problem(e) }
+        let _ = clone_volume_disk(master, path, size)?
+        let disk = private_file(path, !point.info.mounts[i].read_only)?
+        std.os.flock(disk, .ExclusiveNonBlocking) catch { e => { std.os.close_quiet(move disk); fail os_problem(e) } }
+        disks.push(disk.borrow().raw_fd())
+        files.push_linear(move disk)
+    }
+    let r = limits.clone()
+    r.restoring = true
+    let vm = t.start_with(socket_dir, "", r, memory.borrow().raw_fd(), 0, disks)?
+    (vm, point)
+}
+
+test "snapshot files must stay private, singly linked and unchanged" {
+    provide { Machine, std.os.Libc } {
+        let root = temporary()?
+        defer discard(root)
+        let path = "$root/memory"
+        state_file(path, std.bytes.of_str("original"))?
+        let f = private_file(path)?
+        defer std.os.close_quiet(move f)
+        let stamp = file_stamp(f)?
+        let good = checked_file(path, stamp)?
+        std.os.close_quiet(move good)
+        std.os.fchmod(f.borrow().raw_fd(), 420)?
+        let exposed = try { let fd = private_file(path)?; std.os.close_quiet(move fd); false } catch { _ => true }
+        assert exposed
+        std.os.fchmod(f.borrow().raw_fd(), 384)?
+        std.os.link(path, "$root/alias")?
+        let linked = try { let fd = private_file(path)?; std.os.close_quiet(move fd); false } catch { _ => true }
+        assert linked
+        std.os.unlink("$root/alias")?
+        rename(path, "$root/target")?
+        std.os.symlink("$root/target", path)?
+        let redirected = try { let fd = private_file(path)?; std.os.close_quiet(move fd); false } catch { _ => true }
+        assert redirected
+        std.os.unlink(path)?
+        state_file(path, std.bytes.of_str("replaced"))?
+        let changed = try { let fd = checked_file(path, stamp)?; std.os.close_quiet(move fd); false } catch { _ => true }
+        assert changed
+    }
+}
+
+test "two restores may read a snapshot at once and exclude deletion" {
+    provide { Machine, std.os.Libc } {
+        let root = temporary()?
+        defer discard(root)
+        let store = Store { root: root.clone() }
+        let init = store.snapshot_lock()?
+        std.os.close_quiet(move init)
+        let first = store.snapshot_lock(true)?
+        defer std.os.close_quiet(move first)
+        let second = private_file("${store.snapshots()}/.lock")?
+        defer std.os.close_quiet(move second)
+        std.os.flock(second, .SharedNonBlocking)?
+        let blocked = try { std.os.flock(second, .ExclusiveNonBlocking)?; false } catch { e => e.code == std.os.EAGAIN }
+        assert blocked
+    }
+}
