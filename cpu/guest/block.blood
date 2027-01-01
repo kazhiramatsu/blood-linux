@@ -502,13 +502,35 @@ fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     ENDED
 }
 
+/// Continue through a loop header that branches over the body.
+/// A taken exit leaves through a refund. The back edge and every
+/// external entry go through the normal budget and interrupt checks.
+fn leaves_loop(m: [u8], page: u64, b: Block, to: u64) -> bool {
+    if b.host & SHARED == 0 || to <= b.pc + 4 || to >> 12 != b.pc >> 12 { return false }
+    // Keep bit-test exits in range. Count the budget, poll and at
+    // most four additional exits. The loop body must fit this block.
+    if b.parts - b.first_part >= 6 || (to - b.pc) / 4 > (MOST_IN_BLOCK - b.done).to_u64() { return false }
+    // This is only a layout hint in the CPU's private instruction page.
+    // Every instruction actually translated still passes through read.
+    let end = to - 4
+    let w = std.bytes.load_u32_le(m, page + (end & 4095))
+    if w >> 26 != 5 { return false }
+    let back = (end.to_i64() + signed(w, 0, 26) * 4).to_u64()
+    back <= b.pc && back >= b.pc - b.done.to_u64() * 4
+}
+
 /// The branch just made goes to `to` if it is taken.
-fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
-    if to >> 12 == b.pc >> 12 {
-        let there = start_of(p, b, to)
-        if there != 0 && aim(mut c, b.o.at - 1, there.to_u64()) { return }
+fn taken(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
+    if leaves_loop(m, page, b, to) {
+        part(mut p, mut b, GO, to, b.done + 1, 0, 0)
+        return ON
     }
-    part(mut p, mut b, GO, to, b.done, 0, 0)
+    b.done += 1
+    let there = if to >> 12 == b.pc >> 12 { start_of(p, b, to) } else { 0 }
+    if there == 0 || !aim(mut c, b.o.at - 1, there.to_u64()) {
+        part(mut p, mut b, GO, to, b.done, 0, 0)
+    }
+    go(mut c, mut p, mut b, b.pc + 4)
 }
 
 /// Finds the page of the guest's address in `va`: T2 is then what to add to it. T1 is lost.
@@ -1008,7 +1030,7 @@ fn modify(mut c: [u32], mut p: [u32], mut b: Block, w: u32, scale: u32, swaps: b
 }
 
 /// Branches, and what else is in their part of the instructions.
-fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
+fn control(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     let top = w >> 24
     let next = b.pc + 4
     if top & 0x7c == 0x14 {
@@ -1021,23 +1043,17 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     if top == 0x54 {
         if bits(w, 4, 1) == 1 { return NOT_DONE }
         put(mut c, mut b.o, 0x54000000 | w & 15)
-        b.done += 1
-        taken(mut c, mut p, mut b, near)
-        return go(mut c, mut p, mut b, next)
+        return taken(m, page, mut c, mut p, mut b, near)
     }
     if top & 0x7e == 0x34 {
         let from = value(mut c, mut b.o, bits(w, 0, 5), T0)
         put(mut c, mut b.o, w & 0xff000000 | from)
-        b.done += 1
-        taken(mut c, mut p, mut b, near)
-        return go(mut c, mut p, mut b, next)
+        return taken(m, page, mut c, mut p, mut b, near)
     }
     if top & 0x7e == 0x36 {
         let from = value(mut c, mut b.o, bits(w, 0, 5), T0)
         put(mut c, mut b.o, w & 0xfff80000 | from)
-        b.done += 1
-        taken(mut c, mut p, mut b, (b.pc.to_i64() + signed(w, 5, 14) * 4).to_u64())
-        return go(mut c, mut p, mut b, next)
+        return taken(m, page, mut c, mut p, mut b, (b.pc.to_i64() + signed(w, 5, 14) * 4).to_u64())
     }
     if w & 0xff9ffc1f == 0xd61f0000 && bits(w, 21, 2) != 3 {
         let from = value(mut c, mut b.o, bits(w, 5, 5), T0)
@@ -1155,7 +1171,7 @@ fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) ->
     if how != 0 { return copy(mut c, mut p, mut b, w, how) }
     let group = bits(w, 25, 4)
     if group & 5 == 4 { return memory(m, page, mut c, mut p, mut b, w) }
-    if group & 14 == 10 { return control(mut c, mut p, mut b, w) }
+    if group & 14 == 10 { return control(m, page, mut c, mut p, mut b, w) }
     if bits(w, 24, 5) == 16 {
         let rd = bits(w, 0, 5)
         let n = signed(w, 5, 19) * 4 + bits(w, 29, 2).to_i64()
@@ -1242,7 +1258,7 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         if how != FOLLOW { break }
         // TBZ and TBNZ have a signed 14-bit displacement. Stop following
         // at half the forward range to leave room for a final block of
-        // 64 instructions and up to two short exits per block
+        // 64 instructions and up to six short exits per block
         // plus the final cross-page branch.
         if blocks >= MOST_BLOCKS || b.parts > 1200 || b.o.at - start >= 4096 {
             put(mut c, mut b.o, 0x14000000)
@@ -1290,6 +1306,14 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         put(mut c, mut b.o, p[at + PART_LOW])
         put(mut c, mut b.o, p[at + PART_HIGH])
         return
+    }
+    if why == GO && left != 0 {
+        // The taken path has not run the remaining instructions.
+        // Patch only the jump after the refund on subsequent visits.
+        let _near = aim(mut c, from, b.o.at)
+        add_number(mut c, mut b.o, LEFT, LEFT, left.to_i64())
+        from = b.o.at
+        put(mut c, mut b.o, 0x14000000)
     }
     if why == GO && pc >> 12 == b.pc >> 12 {
         let there = start_of(p, b, pc)
