@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, ubuntu-24.04]
+        os: [ubuntu-24.04]
     timeout-minutes: 90
     env:
       BEFORE: 77c5c17b03665681ff921e0f71fd5b9ca2df0815
