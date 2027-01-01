@@ -571,11 +571,6 @@ priv fn walk_tables(mut c: [u32], mut o: guest.Out, writes: bool, shared: bool) 
     forget_upper_halves(mut c, mut o)
     let there = jump(mut c, mut o, 0)
     aim(mut c, absent, o.at)
-    // fill() protects writable aliases of shared instruction pages.
-    if shared {
-        outs[n] = jump(mut c, mut o, 0)
-        n += 1
-    }
     // What is in the first place moves, if there is something.
     ins(mut c, mut o, MOV, true, T0, state_by(first, 0, guest.TLB))
     with_number(mut c, mut o, SUB, true, reg(T0), 1)
@@ -614,6 +609,26 @@ priv fn walk_tables(mut c: [u32], mut o: guest.Out, writes: bool, shared: bool) 
         ins(mut c, mut o, CMP, true, T0, state(guest.LIMIT))
         outs[n] = jump_if(mut c, mut o, NOT_BELOW, 0)
         n += 1
+        if shared && level == 3 {
+            // T0 is a checked frame number. Note any new writable
+            // mapping before exposing it, even on a read miss. Code
+            // aliases take the checked path in fill().
+            let skip = 0u64
+            if !writes {
+                ins(mut c, mut o, TEST, false, T2, reg(T2))
+                skip = jump_if(mut c, mut o, NOT_ZERO, 0)
+            }
+            load(mut c, mut o, T1, guest.FRAME_TABLE)
+            load(mut c, mut o, va, guest.FRAME_ROUND * 8)
+            with_number(mut c, mut o, ADD, false, reg(va), 2)
+            ins(mut c, mut o, 0x3a | BYTE, false, va, sum(T1, T0, 0, 0))
+            outs[n] = jump_if(mut c, mut o, ZERO, 0)
+            n += 1
+            with_number(mut c, mut o, SUB, false, reg(va), 1)
+            ins(mut c, mut o, 0x88 | BYTE, false, va, sum(T1, T0, 0, 0))
+            load(mut c, mut o, va, guest.ADDRESS)
+            if !writes { aim(mut c, skip, o.at) }
+        }
         shift(mut c, mut o, SHL, true, reg(T0), 12)
         ins(mut c, mut o, ADD, true, T0, state(guest.PHYSICAL))
     }

@@ -1510,9 +1510,9 @@ static int kept_guard(const char *save, const char *load) {
 }
 // No kernel or guest binaries are needed to exercise shared dispatch.
 // These offsets provide two CPU headers and independent register files.
-static int run_root(int i, regs_t *r, u64 budget, u64 root) {
+static int run_space(int i, regs_t *r, u64 budget, u64 physical, u64 root) {
     u64 cpu = CPU + i * 16384, regs = REGS + i * 16384;
-    *q(cpu) = 0;
+    *q(cpu) = physical;
     *q(cpu + 8) = root;
     *q(cpu + 16) = IRQ_AT + 4 * i;
     *q(cpu + 24) = budget;
@@ -1524,7 +1524,7 @@ static int run_root(int i, regs_t *r, u64 budget, u64 root) {
     return result;
 }
 
-static int run_shared(int i, regs_t *r, u64 budget) { return run_root(i, r, budget, PGD); }
+static int run_shared(int i, regs_t *r, u64 budget) { return run_space(i, r, budget, 0, PGD); }
 
 typedef struct { int index, event; regs_t regs; } runner;
 static void *on_cpu(void *ptr) {
@@ -1755,10 +1755,43 @@ static int shared_jit(void) {
     for (unsigned n = 0; n < 260; ++n) {
         unsigned task = n & 1;
         r = (regs_t){.pc = GUEST, .sp = STACK, .x = {0, BOTH_DATA}};
-        REQUIRE(run_root(0, &r, 10, task ? other : PGD) == 1);
+        REQUIRE(run_space(0, &r, 10, 0, task ? other : PGD) == 1);
         REQUIRE(r.x[0] == 42 + task && r.x[3] == 101 + task && r.pc == GUEST + 12);
     }
-    puts("SMP JIT: parallel blocks, polls, code changes, permissions, exclusives, ordered access, slow steps, aliases and task switches passed");
+    // A load can grant both read and write access. Test it before
+    // fetching an alias as code, then again afterwards. Frame indices
+    // in the page tables are relative to the start of physical memory.
+    map_page(target, DATA, 0x5b);
+    memcpy(m + IMAGE + PGD, m + PGD, tables_at - PGD);
+    u32 *ops = (u32 *)(m + IMAGE + CODE), *func = (u32 *)(m + IMAGE + DATA);
+    ops[0] = 0xb9400023; // ldr w3,[x1]
+    ops[1] = svc;
+    ops[2] = 0xb9000020; // str w0,[x1]
+    ops[3] = svc;
+    func[0] = 0xd2800020;
+    func[1] = svc;
+    r = (regs_t){.pc = GUEST, .sp = STACK, .x = {0, BOTH_DATA}};
+    REQUIRE(run_space(0, &r, 10, IMAGE, PGD) == 1 && r.x[3] == func[0]);
+    r.pc = target;
+    REQUIRE(run_space(0, &r, 10, IMAGE, PGD) == 1 && r.x[0] == 1);
+    r.pc = GUEST;
+    r.x[3] = 0;
+    REQUIRE(run_space(0, &r, 10, IMAGE, PGD) == 1 && r.x[3] == func[0]);
+    r.pc = GUEST + 8;
+    REQUIRE(run_space(0, &r, 10, IMAGE, PGD) == 8 && r.pc == GUEST + 8 && func[0] == 0xd2800020);
+
+    // Check the last valid frame and the first invalid one before
+    // forming either the host address or a pointer to a tracking byte.
+    for (unsigned i = 0; i < 2; ++i) {
+        map_page(BOTH_DATA, SIZE - IMAGE - 4096 + i * 4096, 0xd7);
+        memcpy(m + IMAGE + PGD, m + PGD, tables_at - PGD);
+        wasm2blood_guest_invalidate(0, BOTH_DATA, BOTH_DATA + 4096);
+        r = (regs_t){.pc = GUEST + 8, .sp = STACK, .x = {88 + i, BOTH_DATA}};
+        REQUIRE(run_space(0, &r, 10, IMAGE, PGD) == (i ? 2 : 1));
+        REQUIRE(*q(SIZE - 4096) == 88);
+        if (i) REQUIRE(r.pc == GUEST + 8 && *q(CPU + 48) == BOTH_DATA);
+    }
+    puts("SMP JIT: parallel blocks, polls, code changes, permissions, exclusives, ordered access, slow steps, aliases, task switches and frame bounds passed");
     return 0;
 }
 #undef REQUIRE
