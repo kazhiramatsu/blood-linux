@@ -12,6 +12,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <time.h>
+#if defined(__linux__) && defined(__aarch64__)
+#include <sys/auxv.h>
+#endif
 #if defined(__APPLE__)
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
@@ -129,6 +132,14 @@ void wasm2blood_guest_invalidate(u64, int64_t, int64_t);
 static int run_shared(int i, regs_t *r, u64 budget);
 static int shared_cases;
 static unsigned next_case;
+
+static int native_lse(void) {
+#if defined(__linux__) && defined(__aarch64__)
+    return (getauxval(AT_HWCAP) & (1ul << 8)) != 0;
+#else
+    return 1;
+#endif
+}
 
 // The differential tests can send alternate inputs to separate shared
 // dispatchers. Each one must see the same code and permission changes.
@@ -332,7 +343,8 @@ static int memory(int pages, u32 host) {
         if (scale < 2 && op >= 4 && op < 8) continue; // The largest and the smallest of these sizes are left to it on some hosts.
         u32 *code = (u32 *)(m + CODE); code[0] = w; code[1] = 0xd4000001; change_pages(GUEST, GUEST + 4096);
         regs_t r; memset(&r, 0, sizeof r); r.pc = GUEST; r.sp = STACK; r.x[1] = va; guest_run(&r, 10);
-        if (r.pc != GUEST + (shared_cases ? 0 : 4)) { printf("memory: unexpected dispatch for atomic %08x\n", w); bad++; }
+        int translated = native_lse() && (!shared_cases || op == 0 || op == 8);
+        if (r.pc != GUEST + (translated ? 4 : 0)) { printf("memory: unexpected dispatch for atomic %08x\n", w); bad++; }
     }
     for (int i = 0; i < 4; i++) map_page(va + i * 4096, DATA + i * 4096, 0xd7);
     change_pages(0, ~0ull);
@@ -1704,10 +1716,35 @@ static int shared_jit(void) {
         }
     }
 
+    // The returned value is zero-extended. A failed CAS must return
+    // the old memory contents and leave all bytes untouched.
+    for (u32 size = 0; size < 4; ++size) for (u32 order = 0; order < 4; ++order) {
+        const u64 mask = ~0ull >> (64 - (8 << size));
+        const u64 old = 0x87fedcba89abcdefull, fresh = 0x1234567876543298ull;
+        for (unsigned op = 0; op < 4; ++op) {
+            if (op < 2) { // cas x0,x2,[x1]
+                code[0] = 0x08a07c22 | size << 30 | (order & 1) << 22 | (order >> 1) << 15;
+            } else { // ldadd or swp x0,x2,[x1]
+                code[0] = 0x38200022 | size << 30 | order << 22 | (op == 3 ? 0x8000 : 0);
+            }
+            code[1] = svc;
+            wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
+            *q(DATA) = old;
+            u64 arg = op < 2 ? (old + op) : fresh;
+            r = (regs_t){.pc = GUEST, .sp = STACK, .x = {arg, BOTH_DATA, fresh}, .nzcv = 0x90000000};
+            int event = run_shared(0, &r, 10);
+            if (!native_lse()) { REQUIRE(event == 8 && r.pc == GUEST && *q(DATA) == old); continue; }
+            REQUIRE(event == 1 && r.pc == GUEST + 8 && r.nzcv == 0x90000000);
+            REQUIRE(r.x[0] == (op < 2 ? old & mask : arg) && r.x[2] == (op < 2 ? fresh : old & mask));
+            u64 result = op == 1 ? old : op == 2 ? old + fresh : fresh;
+            REQUIRE(*q(DATA) == ((old & ~mask) | (result & mask)));
+        }
+    }
+
     // Keep unsupported operations on the SMP emulator.
     *q(DATA) = 1;
     code[0] = 0xd2800540;
-    const u32 slow[] = {0xc8a07c22, 0xf8200022,
+    const u32 slow[] = {0xf8201022, 0xf8203022,
                         0xd5033bbf, 0xd5033f9f, 0xd5033fdf, 0xd50b7521};
     for (unsigned i = 0; i < sizeof slow / sizeof *slow; i++) {
         code[1] = slow[i];
@@ -1804,7 +1841,7 @@ static int shared_jit(void) {
         REQUIRE(*q(SIZE - 4096) == 88);
         if (i) REQUIRE(r.pc == GUEST + 8 && *q(CPU + 48) == BOTH_DATA);
     }
-    puts("SMP JIT: parallel blocks, polls, code changes, permissions, exclusives, ordered access, slow steps, aliases, task switches and frame bounds passed");
+    puts("SMP JIT: parallel blocks, polls, code changes, permissions, exclusives, ordered access, LSE, slow steps, aliases, task switches and frame bounds passed");
     return 0;
 }
 #undef REQUIRE

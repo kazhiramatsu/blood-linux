@@ -752,6 +752,7 @@ fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc 
             CpuProbe { label: "pinned arithmetic", flag: "w" }
             CpuProbe { label: "atomics and migration" }
             CpuProbe { label: "release and acquire", flag: "m" }
+            CpuProbe { label: "LSE add and compare", flag: "l" }
         ]
         // One warmup followed by seven pairs in alternating order.
         for i in 0..8 {

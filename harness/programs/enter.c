@@ -153,6 +153,28 @@ static void messages(unsigned *slot, unsigned reader) {
     if (bad) end(115);
 }
 
+// Force the guest's LSE instructions even when the compiler would
+// normally emit a load-exclusive loop. Check both the updates and
+// the sum of all old values returned to callers.
+static void lse(unsigned *words, unsigned id) {
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 1024; ++i) {
+        unsigned prior;
+        __asm__ volatile(".arch_extension lse\nldaddal %w[one], %w[prior], [%[addr]]"
+                         : [prior] "=&r"(prior) : [one] "r"(1u), [addr] "r"(words + 2) : "memory");
+        sum += prior;
+        unsigned expected = __atomic_load_n(words + 3, __ATOMIC_RELAXED);
+        for (;;) {
+            unsigned old = expected;
+            __asm__ volatile(".arch_extension lse\ncasal %w[old], %w[next], [%[addr]]"
+                             : [old] "+&r"(old) : [next] "r"(expected + 1), [addr] "r"(words + 3) : "memory");
+            if (old == expected) break;
+            expected = old;
+        }
+    }
+    words[4 + id] = sum;
+}
+
 // The first word is a futex barrier. The second must retain every
 // increment by all children, even when they run on different CPUs.
 static void shared_counter(unsigned cpus, int work) {
@@ -173,6 +195,7 @@ static void shared_counter(unsigned cpus, int work) {
             if (result < 0 && result != -11 && result != -4) end(120);
         }
         if (work == 1) compute(i);
+        if (work == 3) lse(words, i);
         if (work == 2) messages(words + 16 * (1 + i / 2), i % 2);
         for (unsigned j = 0; j < (work ? 1 : 1024); ++j) __atomic_fetch_add(words + 1, 1, __ATOMIC_RELAXED);
         end(0);
@@ -183,6 +206,11 @@ static void shared_counter(unsigned cpus, int work) {
         if (status != 0) end(121);
     }
     if (__atomic_load_n(words + 1, __ATOMIC_ACQUIRE) != cpus * (work ? 1 : 1024)) end(122);
+    if (work == 3) {
+        unsigned total = cpus * 1024, sum = 0;
+        for (unsigned i = 0; i < cpus; ++i) sum += words[4 + i];
+        if (words[2] != total || words[3] != total || sum != total * (total - 1) / 2) end(114);
+    }
     if (work) end(0);
 
     // Force the same task to resume on every CPU. Its syscall results,
@@ -209,6 +237,7 @@ __attribute__((used)) static void run(word *stack) {
     if (count == 3 && a[1][0] && !a[1][1]) {
         if (a[1][0] == 'w') work = 1;
         if (a[1][0] == 'm') work = 2;
+        if (a[1][0] == 'l') work = 3;
     }
     unsigned cpu = number(a[work ? 2 : 1]);
     if (count == 2 || work) {

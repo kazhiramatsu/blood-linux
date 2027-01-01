@@ -566,6 +566,14 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
     guest.ON
 }
 
+/// Atomic access at the checked pointer in T2. XCHG with memory
+/// is implicitly locked. CMPXCHG and XADD require the LOCK prefix.
+priv fn atomic_word(mut c: [u32], mut o: guest.Out, op: u32, scale: u32, data: u32) {
+    if op != 0x87 { bytes(mut c, mut o, 0xf0, 1) }
+    let form: u32 = match scale { 0 => (op - 1) | BYTE, 1 => op | O66, _ => op }
+    ins(mut c, mut o, form, scale == 3, data, near(T2, 0))
+}
+
 /// Load and store exclusive, and loads and stores with an order.
 /// Shared stores use LOCK CMPXCHG against the load's observed value.
 priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
@@ -583,6 +591,14 @@ priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32
         let from = base(mut c, mut b, rn, T0)
         check_aligned(mut c, mut p, mut b, from, scale)
         check(mut c, mut p, mut b, T2, from, 0, size, true)
+        if b.host & guest.SHARED != 0 {
+            let expected = value(mut c, mut b, rs, T0)
+            cut(mut c, mut b, scale, T0, expected)
+            let stored = value(mut c, mut b, rt, T1)
+            atomic_word(mut c, mut b.o, 0x1b1, scale, stored)
+            if rs != 31 { ins(mut c, mut b.o, MOV_TO, true, T0, home(rs)) }
+            return guest.ON
+        }
         load_to(mut c, mut b, scale, T1, near(T2, 0))
         let wanted = value(mut c, mut b, rs, T0)
         cut(mut c, mut b, scale, T0, wanted)
@@ -605,8 +621,7 @@ priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32
             // XCHG with memory is implicitly locked and leaves flags alone.
             let data = value(mut c, mut b, rt, T1)
             copy_to(mut c, mut b.o, T1, data)
-            let op: u32 = match scale { 0 => 0x86 | BYTE, 1 => 0x87 | O66, _ => 0x87 }
-            ins(mut c, mut b.o, op, scale == 3, T1, near(T2, 0))
+            atomic_word(mut c, mut b.o, 0x87, scale, T1)
         } else { transfer(mut c, mut b, scale, if loads { 1 } else { 0 }, rt, near(T2, 0)) }
         return guest.ON
     }
@@ -633,9 +648,7 @@ priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32
         let different = skip_if(mut c, mut b.o, NOT_ZERO)
         load(mut c, mut b.o, T0, guest.MONITORED)
         let stored = value(mut c, mut b, rt, T1)
-        let op: u32 = match scale { 0 => 0x1b0 | BYTE, 1 => 0x1b1 | O66, _ => 0x1b1 }
-        bytes(mut c, mut b.o, 0xf0, 1)
-        ins(mut c, mut b.o, op, scale == 3, stored, near(T2, 0))
+        atomic_word(mut c, mut b.o, 0x1b1, scale, stored)
         land(mut c, b.o, different)
     } else {
         load_to(mut c, mut b, scale, T1, near(T2, 0))
@@ -669,10 +682,21 @@ priv fn atomic(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
     let rs = guest.bits(w, 16, 5)
     let rt = guest.bits(w, 0, 5)
     let loads = code == 12
+    if b.host & guest.SHARED != 0 && code != 0 && code != 8 { return guest.NOT_DONE }
     if loads && (rs != 31 || guest.bits(w, 22, 2) != 2) || !loads && (code > 8 || code >= 4 && code <= 7 && scale < 2) { return guest.NOT_DONE }
     let from = base(mut c, mut b, guest.bits(w, 5, 5), T0)
     check_aligned(mut c, mut p, mut b, from, scale)
     check(mut c, mut p, mut b, T2, from, 0, 1u32 << scale, !loads)
+    if b.host & guest.SHARED != 0 {
+        let data = value(mut c, mut b, rs, T1)
+        copy_to(mut c, mut b.o, T1, data)
+        atomic_word(mut c, mut b.o, if code == 0 { 0x1c1 } else { 0x87 }, scale, T1)
+        if rt != 31 {
+            cut(mut c, mut b, scale, target(rt, T0), T1)
+            keep(mut c, mut b, rt, T0)
+        }
+        return guest.ON
+    }
     if loads {
         transfer(mut c, mut b, scale, 1, rt, near(T2, 0))
         return guest.ON
