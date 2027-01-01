@@ -9,11 +9,35 @@ fn temporary() -> str needs { std.os.Libc } fails { Failure } {
 
 fn discard(dir: str) needs { std.os.Libc } { std.os.remove_all(dir) catch { _ => () } }
 
+/// Ordinary launches allow interpreter fallback. A profile naming an
+/// engine must get that engine even when executable memory is denied.
+@derive(Copy)
+enum Dispatch { Auto, Interpreter, Jit }
+
+fn profile_dispatch(interpret: bool) -> Dispatch {
+    if interpret { .Interpreter } else { .Jit }
+}
+
+fn Program.dispatch(move p: Program, mode: Dispatch) -> Program {
+    match mode {
+        .Auto => move p
+        .Interpreter => p.set("LINUX_JIT", "0")
+        .Jit => p.set("LINUX_JIT", "required")
+    }
+}
+
 struct Resources {
-    cpus: u64 = 1, interpret: bool = false, memory_mib: u64 = 0
+    cpus: u64 = 1, dispatch: Dispatch = .Auto, memory_mib: u64 = 0
     network: str = "", boot_code: str = "", mounts: Vec<VolumeMount> = []
     /// Only a named, detachable machine accepts live checkpoint requests.
     live: str = "", live_owner: u32 = 0, owner_fd: i32 = -1, restoring: bool = false
+}
+
+test "only profiles pin the dispatch engine" {
+    let machine = program("machine", [])
+    assert machine.clone().dispatch(.Auto).environment.is_empty()
+    assert machine.clone().dispatch(profile_dispatch(true)).environment == ["LINUX_JIT=0"]
+    assert machine.dispatch(profile_dispatch(false)).environment == ["LINUX_JIT=required"]
 }
 
 fn cpu_count(value: str) -> u64 fails { Failure } {
@@ -75,7 +99,7 @@ fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image
         for i in 0..disks.len() { numbers.push("${first + i.to_i32()}") }
         p = p.set("LINUX_DISK_FDS", std.text.join(numbers, ":"))
     }
-    if resources.interpret { p = p.set("LINUX_JIT", "0") }
+    p = p.dispatch(resources.dispatch)
     if resources.cpus == 1 && !resources.boot_code.is_empty() { p = p.set("LINUX_BOOT_CODE", resources.boot_code) }
     p.isolated = true
     let vm = Running { child: launch(p, false)?, guest: linux.Machine { socket, connect_ms: if resources.cpus == 1 { 10000 } else { 120000 } } }

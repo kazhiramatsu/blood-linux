@@ -14,7 +14,7 @@ jobs:
         os: [ubuntu-24.04-arm, ubuntu-24.04]
     timeout-minutes: 90
     env:
-      BEFORE: 362b2d0b596f7fe9ebf5bf676fc79385a8806423
+      BEFORE: 2633304736b8c262cc40bc9be32d6c4ead069009
       BLOOD_THREADS: '2'
       BLOOD_JOBS: '1'
     steps:
@@ -81,4 +81,14 @@ jobs:
           result=0
           ./blood-linux profile smp-jit > "$RUNNER_TEMP/smp-jit.log" 2>&1 || result=$?
           grep -aE '^(smp|container|error|failed):' "$RUNNER_TEMP/smp-jit.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          exit "$result"
+      - uses: ./.github/actions/postgres
+        if: steps.counters.outputs.available == 'yes'
+      - name: Compare two CPU databases through teardown
+        if: steps.counters.outputs.available == 'yes'
+        run: |
+          log="$RUNNER_TEMP/smp-db-pairs.log"
+          result=0
+          ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-db-pairs > "$log" 2>&1 || result=$?
+          grep -aE '^(smp|container|error|failed):' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
           exit "$result"
