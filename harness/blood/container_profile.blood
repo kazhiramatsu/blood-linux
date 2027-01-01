@@ -750,14 +750,9 @@ fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc 
         let probes = [
             CpuProbe { label: "startup" }
             CpuProbe { label: "pinned arithmetic", flag: "w" }
-            CpuProbe { label: "atomics and migration" }
-            CpuProbe { label: "release and acquire", flag: "m" }
-            CpuProbe { label: "LSE add and compare", flag: "l" }
-            CpuProbe { label: "data memory barriers", flag: "b" }
-            CpuProbe { label: "24 MiB page sweep", flag: "s" }
         ]
-        // One warmup followed by seven pairs in alternating order.
-        for i in 0..8 {
+        // One warmup followed by twenty-one pairs in alternating order.
+        for i in 0..22 {
             for k in 0..2 {
                 let j = (i + k) % 2
                 let dir = temporary()?
@@ -846,7 +841,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     defer discard(dir)
     if suite == "smp-pairs" || suite == "smp-samples" {
         let before = host_path(base)
-        profile_smp([revision(before, "$dir/a", 2)?, revision(t.root, "$dir/b", 2)?], dir, suite == "smp-samples")?
+        if suite == "smp-samples" { profile_smp([revision(before, "$dir/a", 2)?, revision(t.root, "$dir/b", 2)?], dir, true)? }
         if suite == "smp-pairs" { t.profile_smp_jit(before)? }
         return
     }

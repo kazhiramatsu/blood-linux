@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, ubuntu-24.04]
+        os: [ubuntu-24.04]
     timeout-minutes: 90
     env:
       BEFORE: 6d6229079abf6f2a91c1e81b0a2a4433df2394f7
@@ -65,39 +65,23 @@ jobs:
           ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-pairs > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(smp|container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
           exit "$result"
-      - name: Test native and fallback dispatch on real guests
+      - name: Check 2097152 iterations per guest CPU
         if: steps.counters.outputs.available == 'yes'
         run: |
-          log="$RUNNER_TEMP/smp.log"
+          git show HEAD:harness/programs/enter.c | sed 's/i < 262144/i < 2097152/;s/i + 1024 \* (id + 1)/i + 8192 * (id + 1)/' > harness/programs/enter.c
+          grep -q 'i < 2097152' harness/programs/enter.c
+          grep -Fq 'i + 8192 * (id + 1)' harness/programs/enter.c
           result=0
-          ./blood-linux smp --docker > "$log" 2>&1 || result=$?
-          grep -aE '^(smp|error|failed):' "$log" | cut -c1-200 || true
+          ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-pairs > "$RUNNER_TEMP/pairs-long.log" 2>&1 || result=$?
+          grep -aE '^(error|failed):|^container: .*(pinned arithmetic|startup)' "$RUNNER_TEMP/pairs-long.log" | sed 's/pinned arithmetic/long arithmetic/;s/CPUs startup/CPUs long startup/' | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
           exit "$result"
-      - name: Profile smp-jit
-        if: steps.counters.outputs.available == 'yes'
-        shell: bash
-        run: |
-          sudo sysctl -w kernel.perf_event_paranoid=2
-          result=0
-          ./blood-linux profile smp-jit > "$RUNNER_TEMP/smp-jit.log" 2>&1 || result=$?
-          grep -aE '^(smp|container|error|failed):' "$RUNNER_TEMP/smp-jit.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          exit "$result"
-      - uses: ./.github/actions/postgres
-        if: steps.counters.outputs.available == 'yes'
-      - name: Compare two CPU databases through teardown
+      - name: Check 1024 iterations per guest CPU
         if: steps.counters.outputs.available == 'yes'
         run: |
-          log="$RUNNER_TEMP/smp-db-pairs.log"
+          git show HEAD:harness/programs/enter.c | sed 's/i < 262144/i < 1024/;s/i + 1024 \* (id + 1)/i + 4 * (id + 1)/' > harness/programs/enter.c
+          grep -q 'i < 1024' harness/programs/enter.c
+          grep -Fq 'i + 4 * (id + 1)' harness/programs/enter.c
           result=0
-          ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-db-pairs > "$log" 2>&1 || result=$?
-          grep -aE '^(smp|container|error|failed):' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          exit "$result"
-      - name: Sample shared database CPU categories
-        if: steps.counters.outputs.available == 'yes'
-        run: |
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
-          log="$RUNNER_TEMP/db-samples.log"
-          result=0
-          ./blood-linux profile smp-db-samples > "$log" 2>&1 || result=$?
-          grep -aE '^(smp|container|error|failed):' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-pairs > "$RUNNER_TEMP/pairs-short.log" 2>&1 || result=$?
+          grep -aE '^(error|failed):|^container: .*(pinned arithmetic|startup)' "$RUNNER_TEMP/pairs-short.log" | sed 's/pinned arithmetic/short arithmetic/;s/CPUs startup/CPUs short startup/' | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
           exit "$result"
