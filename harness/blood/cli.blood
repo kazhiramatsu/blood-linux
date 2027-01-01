@@ -55,7 +55,7 @@ Without an image, boot the built-in console. Foreground runs discard their machi
   -v NAME:/directory[:ro]        attach a named volume
   --mount SPEC                   attach a volume using type=volume,src=NAME,dst=/directory
   -m MEMORY                      set total guest RAM (the minimum rises above 10 CPUs)
-  --cpus N                       give Linux 1 to $MAX_CPUS CPUs (default 1, SMP uses the interpreter)
+  --cpus N                       give Linux 1 to $MAX_CPUS CPUs (default 1, JIT on supported hosts)
   --platform linux/arm64         select the guest architecture
   --pull always|missing|never    choose when to fetch the image
   --rm                           accepted for foreground runs
@@ -111,6 +111,9 @@ const HARNESS_USAGE: str = "usage: blood-linux COMMAND
   profile database                 sample initdb and fresh psql connections with perf
   profile smp-containers           compare two and four CPUs with go-linux and native Docker
   profile smp-databases            compare fresh two-CPU PostgreSQL servers through both interfaces
+  profile smp-db-samples           sample two-CPU PostgreSQL startup and reconnects with perf
+  profile smp-jit                  compare shared JIT and interpreter on two and four CPUs
+  profile smp-initdb               compare PostgreSQL startup on one and two CPUs with and without JIT
   profile smp-layout               compare two jobs in one or two guests with and without JIT
   profile smp-postgres             verify clients and a database volume on two and three CPUs
   profile starts|order|WORKLOAD    where the time goes (Linux with `perf`)
@@ -139,7 +142,7 @@ priv fn usage(topic: str) -> str {
         "docker" => "usage: blood-linux docker COMMAND\n$IMAGE_COMMANDS\n\n$RUN_USAGE"
         "setup" => "usage: blood-linux setup\nDownload the pinned tools before the first build."
         "build" => "usage: blood-linux build [--cpus N] [-t NAME] [-f FILE] [--build-arg KEY=VALUE] [--target STAGE] DIR\n       blood-linux build [--cpus N]\nGive each RUN 1 to $MAX_CPUS CPUs. Omit DIR to build the machine itself."
-        "exec" => "usage: blood-linux exec [--container NAME | --cpus N] [-it] [-e KEY=VALUE] [-w DIR] [-u USER] PROGRAM [ARG...]\nWith --container, inherit the running container's environment, directory and user.\nOtherwise start BusyBox with 1 to $MAX_CPUS CPUs (default 1). SMP uses the interpreter."
+        "exec" => "usage: blood-linux exec [--container NAME | --cpus N] [-it] [-e KEY=VALUE] [-w DIR] [-u USER] PROGRAM [ARG...]\nWith --container, inherit the running container's environment, directory and user.\nOtherwise start BusyBox with 1 to $MAX_CPUS CPUs (default 1). Each CPU can translate guest instructions on supported hosts."
         "snapshot" => SNAPSHOT_USAGE
         "restore" => RESTORE_USAGE
         "ps" => "usage: blood-linux ps [-a]\nShow running containers in this store. Include exited containers with -a."
@@ -189,6 +192,6 @@ test "help describes the public commands and leaves guest arguments alone" {
     }
     assert usage("run").contains("-d --name") && usage("exec").contains("--container NAME")
     for topic in ["run", "build", "exec"] { assert usage(topic).contains("--cpus N") }
-    for task in ["smp-layout", "smp-postgres", "smp-containers", "smp-databases"] { assert usage("harness").contains("profile $task") }
+    for task in ["smp-jit", "smp-initdb", "smp-layout", "smp-postgres", "smp-containers", "smp-databases", "smp-db-samples"] { assert usage("harness").contains("profile $task") }
     assert usage("missing").is_empty()
 }

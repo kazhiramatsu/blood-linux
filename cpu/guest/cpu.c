@@ -1,7 +1,9 @@
 // The guest's processor: memory for translated code, and the ways into it and back.
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +29,9 @@ enum { UNIT = 1 };
 enum { STATE_WORDS = 61440, CODE_WORDS = 16 << 20, PAGES = 4096, TABLE_WORDS = 327680 + PAGES * 1024 };
 // Words 46 to 49 hold stack mappings within reach of LDP. The build metadata follows the slots.
 enum { MEMORY = 4064, CODE = 4065, HOST = 4066, NEXT_WORD = 4067, NEXT_PAGE = 50, ROUND = 51, WALKS = 53254, FINDS = 53255, CODE_ADDRESS = 54, ITSELF = 61, TABLES = 62, NOBODYS = 63, COUNTS = 53248, NEXT_SLOT = COUNTS + 9, SLOTS_READY = COUNTS + 11 };
+// The shared machine reserves the gap before the TLB for the bounds
+// and the three words polled on every edge into a native block.
+enum { SHARED = 1024, RAM_SIZE = 4068, IRQ = 4069, CLOSED = 4070, EPOCH = 4071, SEEN = 4072, FRAME_TABLE = 4076, STALE = 54416 };
 enum { GUARDS_AT = 303104, STARTS_AT = 327680 }; // Of the tables, as in block.blood. All that is before it has the same size however many pages there are.
 
 void wasm2blood_cpu_slots(uint64_t *s, size_t sn, uint64_t count);
@@ -272,6 +277,25 @@ static uint64_t features(void) {
 static uint64_t features(void) { return 0; }
 #endif
 
+static void init_state(uint64_t *s, uint32_t *c, uint32_t *p, uint8_t *m, uint64_t host) {
+    s[HOST] = host;
+    s[MEMORY] = (uintptr_t)m;
+    s[CODE_ADDRESS] = (uintptr_t)c;
+    s[ITSELF] = (uintptr_t)s;
+    s[TABLES] = (uintptr_t)p;
+    static uint8_t nobodys[4096] __attribute__((aligned(4096)));
+    s[NOBODYS] = (uintptr_t)nobodys - EMPTY;
+    wasm2blood_cpu_empty(s, STATE_WORDS);
+}
+
+// A profile must never report interpreter fallback as a JIT result.
+static void fallback(const char *wanted, const char *reason) {
+    if (wanted && !strcmp(wanted, "required")) {
+        fprintf(stderr, "error: guest JIT unavailable (%s)\n", reason);
+        exit(1);
+    }
+}
+
 /// Before the first program runs, in the memory `m`.
 void wasm2blood_guest_begin(uint8_t *m) {
     if (ready) return;
@@ -284,22 +308,17 @@ void wasm2blood_guest_begin(uint8_t *m) {
     ready = -1;
 #if defined(__aarch64__) || defined(__x86_64__)
     if (wanted && *wanted == '0') return;
-    if (!features()) return;
+    if (!features()) { fallback(wanted, "host CPU features"); return; }
     void *at[4];
     uint64_t size[4];
     wasm2blood_guest_memory(at, size);
-    state[HOST] = features();
-    state[MEMORY] = (uint64_t)m;
-    state[CODE_ADDRESS] = (uint64_t)code;
-    state[ITSELF] = (uint64_t)state;
-    state[TABLES] = (uint64_t)tables;
-    static uint8_t nobodys[4096] __attribute__((aligned(4096)));
-    state[NOBODYS] = (uint64_t)nobodys - EMPTY; // As the other pages of the TLB have it.
-    wasm2blood_cpu_empty(state, STATE_WORDS);
+    init_state(state, code, tables, m, features());
     if (loaded) take_loaded(); else wasm2blood_cpu_begin(state, STATE_WORDS, code, CODE_WORDS, tables, TABLE_WORDS);
     large_code();
     ready = 1;
     if (getenv("LINUX_COUNTS")) { counting = 1; atexit(counts); signal(SIGTERM, on_end); }
+#else
+    fallback(wanted, "host architecture");
 #endif
 }
 
@@ -320,7 +339,7 @@ void wasm2blood_cpu_close(uint32_t *c, size_t cn, uint64_t from, uint64_t to) {
 
 void wasm2blood_cpu_enter(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint64_t at, uint64_t then) {
     ((void (*)(uint64_t *, char *, char *))c)(s, (char *)c + at * UNIT, (char *)c + then * UNIT);
-    note(s[35], s[32], at);
+    if (!(s[HOST] & SHARED)) note(s[35], s[32], at);
 }
 
 // What the emulator was needed for: instructions, by the bits that say which one it is, and what happened then.
@@ -467,9 +486,8 @@ uint32_t wasm2blood_guest_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint
 
 /// The kernel changed what is mapped from `from` to `to`. It often says so for hundreds of pages between two runs of the guest,
 /// and all that matters is that the translator knows before the next one. Returns 0 if it does not run at all.
-int wasm2blood_guest_flush(uint64_t from, uint64_t to) {
+static int record_flush(uint64_t *state, uint64_t from, uint64_t to) {
     enum { CHANGED = COUNTS + 12, CHANGES = 54288, MOST = 64 }; // As in cpu.blood.
-    if (ready <= 0) return 0;
     uint64_t n = state[CHANGED], *change = state + CHANGES + 2 * n;
     if (n > MOST) return 1;
     if (to >> 48) state[CHANGED] = MOST + 1;
@@ -477,4 +495,166 @@ int wasm2blood_guest_flush(uint64_t from, uint64_t to) {
     else if (n == MOST) state[CHANGED] = MOST + 1;
     else { change[0] = from; change[1] = to; state[CHANGED] = n + 1; }
     return 1;
+}
+
+int wasm2blood_guest_flush(uint64_t from, uint64_t to) {
+    return ready > 0 && record_flush(state, from, to);
+}
+
+// One worker per guest CPU. Task migration changes registers, never
+// ownership of this CPU's code, mappings, jump sites or instruction log.
+// 'local' holds only the public CPU fields, registers, a page for the
+// decoder and one tracking byte per physical frame. No mutable slice of
+// the shared address space is lent to the translator.
+enum { REGS_AT = 64, REG_WORDS = 100, VECTORS = 39, LOCAL_BYTES = 8192 };
+typedef struct {
+    uint64_t *state;
+    uint32_t *code, *tables;
+    uint8_t *copies, *local;
+    _Atomic uint64_t retired, translations, interpreted, invalidations;
+} processor;
+static processor *processors;
+static unsigned total;
+static size_t local_bytes;
+static int statistics;
+
+static void report_processors(void) {
+    for (unsigned i = 0; i < total; i++) {
+        processor *p = processors + i;
+        fprintf(stderr, "smp-jit: cpu %u, native %llu, translations %llu, steps %llu, flushes %llu\n",
+                i, (unsigned long long)atomic_load(&p->retired), (unsigned long long)atomic_load(&p->translations),
+                (unsigned long long)atomic_load(&p->interpreted), (unsigned long long)atomic_load(&p->invalidations));
+    }
+}
+
+// Called once, before starting any workers. In particular, macOS uses
+// a single MAP_JIT region with disjoint, page-aligned partitions.
+// Only the owner writes its partition and write protection is per thread.
+void wasm2blood_guest_pool(uint32_t n, uint64_t address, uint64_t len, uint64_t closed, uint64_t epoch) {
+    uint8_t *m = (uint8_t *)address;
+    const char *wanted = getenv("LINUX_JIT");
+    uint64_t host = features();
+    if (wanted && *wanted == '0') return;
+    if (!host) { fallback(wanted, "host CPU features"); return; }
+    if (processors || !n || n > 32 || (len & 4095) || (epoch & 7) || epoch >= len) abort();
+    uint32_t *arena = mmap(NULL, n * (CODE_WORDS * 4ul), PROT_READ | PROT_WRITE | PROT_EXEC,
+                           MAP_PRIVATE | MAP_ANON
+#ifdef __APPLE__
+                           | MAP_JIT
+#endif
+                           , -1, 0);
+    if (arena == MAP_FAILED) { fallback(wanted, "executable memory"); return; }
+    // Optional metadata for the database sampler. Never dump code.
+    const char *range = getenv("LINUX_JIT_RANGE");
+    if (range) {
+        int fd = open(range, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0 || dprintf(fd, "%ld %llu %llu\n", (long)getpid(), (unsigned long long)(uintptr_t)arena,
+                              (unsigned long long)(uintptr_t)(arena + n * (size_t)CODE_WORDS)) < 0 || close(fd)) {
+            perror("recording the guest JIT range");
+            exit(1);
+        }
+    }
+    processors = calloc(n, sizeof *processors);
+    if (!processors) abort();
+    total = n;
+    local_bytes = LOCAL_BYTES + (len >> 12);
+    for (unsigned i = 0; i < n; i++) {
+        processor *p = processors + i;
+        p->code = arena + (size_t)i * CODE_WORDS;
+        size_t bytes = STATE_WORDS * 8ul + TABLE_WORDS * 4ul + PAGES * 4096ul + local_bytes;
+        uint8_t *area = map(bytes, PROT_READ | PROT_WRITE, 0);
+        p->state = (uint64_t *)area;
+        p->tables = (uint32_t *)(area + STATE_WORDS * 8ul);
+        p->copies = (uint8_t *)(p->tables + TABLE_WORDS);
+        p->local = p->copies + PAGES * 4096ul;
+        init_state(p->state, p->code, p->tables, m, host | SHARED);
+        p->state[RAM_SIZE] = len;
+        p->state[CLOSED] = closed;
+        p->state[EPOCH] = (uintptr_t)(m + epoch);
+        p->state[VECTORS] = (uintptr_t)(p->local + REGS_AT + 288);
+        wasm2blood_cpu_begin(p->state, STATE_WORDS, p->code, CODE_WORDS, p->tables, TABLE_WORDS);
+    }
+    statistics = getenv("LINUX_COUNTS") != NULL;
+    if (statistics) atexit(report_processors);
+}
+
+void wasm2blood_guest_invalidate(uint64_t index, int64_t from, int64_t to) {
+    if (index < total) record_flush(processors[index].state, (uint64_t)from, (uint64_t)to);
+}
+
+// Read only naturally aligned words of shared RAM. The caller checks
+// bounds before a walk or before staging a whole instruction page.
+typedef uint64_t lane __attribute__((may_alias));
+uint64_t wasm2blood_cpu_word(uint64_t address) {
+    return __atomic_load_n((lane *)address, __ATOMIC_ACQUIRE);
+}
+
+void wasm2blood_cpu_copy(uint8_t *dest, size_t size, uint64_t address) {
+    for (size_t i = 0; i < size; i += 8) {
+        uint64_t v = __atomic_load_n((lane *)(address + i), __ATOMIC_RELAXED);
+        memcpy(dest + i, &v, 8);
+    }
+}
+
+// Check exactly the 64-byte lines used by this translation. Avoid
+// copying the whole page into the decoder on a cache hit. All access
+// to shared memory stays inside the current worker's RAM slot.
+uint32_t wasm2blood_cpu_matches(const uint8_t *saved, size_t size, uint64_t address, uint64_t lines) {
+    if (size != 4096) abort();
+    while (lines) {
+        size_t start = (size_t)__builtin_ctzll(lines) * 64;
+        uint64_t difference = 0;
+        for (size_t at = start; at < start + 64; at += 8) {
+            uint64_t word;
+            memcpy(&word, saved + at, 8);
+            difference |= word ^ __atomic_load_n((lane *)(address + at), __ATOMIC_RELAXED);
+        }
+        if (difference) return 0;
+        lines &= lines - 1;
+    }
+    return 1;
+}
+
+static void publish(uint8_t *to, const uint8_t *from, size_t size) {
+    for (size_t i = 0; i < size; i += 8) {
+        uint64_t v;
+        memcpy(&v, from + i, 8);
+        __atomic_store_n((lane *)(to + i), v, __ATOMIC_RELAXED);
+    }
+}
+
+// Called only inside an active RAM slot. A poll can return 7 to yield
+// the slot. The SMP emulator handles one step for 8 or the rest of the
+// current budget for 9 (an exclusive sequence).
+int64_t wasm2blood_guest_shared(uint64_t index, uint64_t cpu, uint64_t regs) {
+    if (index >= total) return -1;
+    processor *p = processors + index;
+    uint64_t *s = p->state;
+    uint8_t *mem = (uint8_t *)s[MEMORY], *m = p->local;
+    if ((cpu | regs) & 7 || cpu > s[RAM_SIZE] - REGS_AT || regs > s[RAM_SIZE] - 8 * REG_WORDS) return -1;
+    wasm2blood_cpu_copy(m, REGS_AT, (uintptr_t)(mem + cpu));
+    const lane *fields = (const lane *)m;
+    uint64_t irq = fields[2], budget = fields[3];
+    if (!budget || budget >> 62 || !irq || (irq & 3) || irq > s[RAM_SIZE] - 4 ||
+        (fields[0] | fields[1]) & 4095 || fields[0] >= s[RAM_SIZE] || fields[1] >= s[RAM_SIZE] - fields[0]) return -1;
+    // Page table entries hold frame numbers relative to the start
+    // of physical RAM. Bias the private table by that same amount.
+    s[FRAME_TABLE] = (uintptr_t)(m + LOCAL_BYTES + (fields[0] >> 12));
+    s[IRQ] = (uintptr_t)(mem + irq);
+    uint64_t pending = wasm2blood_cpu_word((uintptr_t)(mem + (irq & ~UINT64_C(7))));
+    if ((uint32_t)(pending >> ((irq & 4) * 8))) return -1;
+    uint64_t epoch = wasm2blood_cpu_word(s[EPOCH]);
+    if (s[SEEN] != epoch) { s[SEEN] = epoch; s[STALE] = 1; }
+    wasm2blood_cpu_copy(m + REGS_AT, 8 * REG_WORDS, (uintptr_t)(mem + regs));
+    uint32_t event = wasm2blood_cpu_run(m, local_bytes, s, STATE_WORDS, p->code, CODE_WORDS, p->tables, TABLE_WORDS,
+                                       p->copies, PAGES * 4096ul, 0, REGS_AT);
+    publish(mem + regs, m + REGS_AT, 8 * REG_WORDS);
+    publish(mem + cpu + 24, m + 24, event >= 7 ? 16 : 40);
+    if (statistics) {
+        atomic_fetch_add(&p->retired, budget - fields[3]);
+        atomic_store(&p->translations, s[COUNTS + 2]);
+        atomic_store(&p->invalidations, s[COUNTS + 4]);
+        if (event == 8) atomic_fetch_add(&p->interpreted, 1);
+    }
+    return event;
 }

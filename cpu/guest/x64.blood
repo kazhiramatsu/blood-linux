@@ -332,7 +332,7 @@ priv const KEPT: [u32; 6] = [3, 5, 12, 13, 14, 15]
 const COMPARED: u64 = 16
 
 /// The code to get in and out. It is the same for all blocks.
-fn common(mut c: [u32]) -> guest.Common {
+fn common(mut c: [u32], shared: bool) -> guest.Common {
     let o = guest.Out { at: 0 }
     let made = guest.Common {}
     // enter(state, where to go, what T2 is there)
@@ -398,9 +398,9 @@ fn common(mut c: [u32]) -> guest.Common {
     bytes(mut c, mut o, 1, 4)
     jump_to(mut c, mut o, reg(T2))
     made.walk_read = o.at
-    made.find_read = walk_tables(mut c, mut o, false)
+    made.find_read = walk_tables(mut c, mut o, false, shared)
     made.walk_write = o.at
-    made.find_write = walk_tables(mut c, mut o, true)
+    made.find_write = walk_tables(mut c, mut o, true, shared)
     made.end = o.at
     made
 }
@@ -536,7 +536,7 @@ priv fn note_entry(mut c: [u32], mut o: guest.Out, r: u32) {
 /// T0 to T2, xmm0 and xmm1 are lost.
 /// Returns where to go instead if the access has a slot, whose offset in the state is in T1. The page may only be another
 /// one than the last time.
-priv fn walk_tables(mut c: [u32], mut o: guest.Out, writes: bool) -> u64 {
+priv fn walk_tables(mut c: [u32], mut o: guest.Out, writes: bool, shared: bool) -> u64 {
     let va: u32 = 6
     let first: u32 = 7
     let outs: [u64; 20] = [0; 20]
@@ -609,6 +609,26 @@ priv fn walk_tables(mut c: [u32], mut o: guest.Out, writes: bool) -> u64 {
         ins(mut c, mut o, CMP, true, T0, state(guest.LIMIT))
         outs[n] = jump_if(mut c, mut o, NOT_BELOW, 0)
         n += 1
+        if shared && level == 3 {
+            // T0 is a checked frame number. Note any new writable
+            // mapping before exposing it, even on a read miss. Code
+            // aliases take the checked path in fill().
+            let skip = 0u64
+            if !writes {
+                ins(mut c, mut o, TEST, false, T2, reg(T2))
+                skip = jump_if(mut c, mut o, NOT_ZERO, 0)
+            }
+            load(mut c, mut o, T1, guest.FRAME_TABLE)
+            load(mut c, mut o, va, guest.FRAME_ROUND * 8)
+            with_number(mut c, mut o, ADD, false, reg(va), 2)
+            ins(mut c, mut o, 0x3a | BYTE, false, va, sum(T1, T0, 0, 0))
+            outs[n] = jump_if(mut c, mut o, ZERO, 0)
+            n += 1
+            with_number(mut c, mut o, SUB, false, reg(va), 1)
+            ins(mut c, mut o, 0x88 | BYTE, false, va, sum(T1, T0, 0, 0))
+            load(mut c, mut o, va, guest.ADDRESS)
+            if !writes { aim(mut c, skip, o.at) }
+        }
         shift(mut c, mut o, SHL, true, reg(T0), 12)
         ins(mut c, mut o, ADD, true, T0, state(guest.PHYSICAL))
     }

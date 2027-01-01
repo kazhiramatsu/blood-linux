@@ -79,9 +79,129 @@ static void pipe_exchanges(unsigned mode, unsigned rounds) {
     end(0);
 }
 
+// A writable mapping on CPU 0 and an executable mapping on CPU 1
+// refer to the same frame. The reader signals from inside the generated
+// function, then spins on a direct branch until the writer replaces it.
+// No guest syscall or context switch is required to see the new code.
+static void shared_code(void) {
+    enum { CLONE = 220, SIGCHLD = 17, MMAP = 222, MPROTECT = 226, WAIT4 = 260 };
+    pin(0);
+    long address = call5(MMAP, 0, 8192, 3, 0x21, -1);
+    check(address);
+    volatile unsigned *code = (volatile unsigned *)address;
+    volatile unsigned *ready = code + 1024;
+    code[0] = 0xb9000001; // str w1,[x0]
+    code[1] = 0x14000000; // b .
+    code[2] = 0xd65f03c0; // ret
+    long pid = call5(CLONE, SIGCHLD, 0, 0, 0, 0);
+    check(pid);
+    if (!pid) {
+        pin(1);
+        check(call(MPROTECT, address, 4096, 5));
+        unsigned (*func)(volatile unsigned *, unsigned) = (void *)address;
+        if (func(ready, 1) != 42) end(116);
+        end(0);
+    }
+    while (!*ready) {
+        int status;
+        if (call5(WAIT4, pid, (long)&status, 1, 0, 0) != 0) end(117);
+    }
+    code[1] = 0x52800540; // mov w0,#42
+    __asm__ volatile("dc cvau,%0\ndsb ish\nic ivau,%0\ndsb ish\nisb" : : "r"(address) : "memory");
+    int status;
+    if (call5(WAIT4, pid, (long)&status, 0, 0, 0) != pid || status != 0) end(118);
+
+    // Remap the local instructions twice at the same virtual address.
+    for (unsigned i = 0; i < 2; ++i) {
+        check(call(MPROTECT, address, 4096, 3));
+        code[0] = 0x52800000 | (i + 1) << 5; // mov w0,#value
+        code[1] = 0xd65f03c0;
+        check(call(MPROTECT, address, 4096, 5));
+        unsigned (*func)(void) = (void *)address;
+        if (func() != i + 1) end(119);
+    }
+    end(0);
+}
+
+// A fixed number of independent load/add/store operations per CPU.
+// Each child verifies its own result before publishing completion.
+static void compute(unsigned id) {
+    volatile unsigned bins[256];
+    for (unsigned i = 0; i < 256; ++i) bins[i] = i;
+    for (unsigned i = 0; i < 262144; ++i) bins[i & 255] += id + 1;
+    for (unsigned i = 0; i < 256; ++i) {
+        if (bins[i] != i + 1024 * (id + 1)) end(125);
+    }
+}
+
+// First fault in a private working set. Traverse more pages than
+// the software TLB holds, then check every cache line we updated.
+static void page_sweep(unsigned id) {
+    enum { MMAP = 222, PAGES = 6144, ROUNDS = 64, STRIDE = 4096 / sizeof(unsigned) };
+    long address = call5(MMAP, 0, PAGES * 4096, 3, 0x22, -1);
+    check(address);
+    volatile unsigned *bins = (volatile unsigned *)address;
+    for (unsigned i = 0; i < PAGES; ++i) bins[i * STRIDE] = i;
+    for (unsigned n = 0; n < ROUNDS; ++n)
+        for (unsigned i = 0; i < PAGES; ++i) bins[i * STRIDE] += 1 + id;
+    for (unsigned i = 0; i < PAGES; ++i)
+        if (bins[i * STRIDE] != i + ROUNDS * (1 + id)) end(125);
+}
+
+// Each pair shares a single slot. Publishing the flag must make the
+// payload visible, and the producer must wait for the reader's reply
+// before reusing it. No system call separates the two memory accesses.
+static void messages(unsigned *slot, unsigned reader, int barriers) {
+    volatile unsigned *payload = slot + 1;
+    int bad = 0;
+    for (unsigned i = 1; i <= 4096; ++i) {
+        if (barriers) {
+            while (__atomic_load_n(slot, __ATOMIC_RELAXED) != reader) {}
+            __asm__ volatile("dmb ishld" : : : "memory");
+        } else {
+            while (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != reader) {}
+        }
+        if (reader) {
+            if (payload[0] != i || payload[1] != ~i) bad = 1;
+        } else {
+            payload[0] = i;
+            payload[1] = ~i;
+        }
+        if (barriers) {
+            __asm__ volatile("dmb ish" : : : "memory");
+            __atomic_store_n(slot, reader ^ 1, __ATOMIC_RELAXED);
+        } else {
+            __atomic_store_n(slot, reader ^ 1, __ATOMIC_RELEASE);
+        }
+    }
+    if (bad) end(115);
+}
+
+// Force the guest's LSE instructions even when the compiler would
+// normally emit a load-exclusive loop. Check both the updates and
+// the sum of all old values returned to callers.
+static void lse(unsigned *words, unsigned id) {
+    unsigned sum = 0;
+    for (unsigned i = 0; i < 1024; ++i) {
+        unsigned prior;
+        __asm__ volatile(".arch_extension lse\nldaddal %w[one], %w[prior], [%[addr]]"
+                         : [prior] "=&r"(prior) : [one] "r"(1u), [addr] "r"(words + 2) : "memory");
+        sum += prior;
+        unsigned expected = __atomic_load_n(words + 3, __ATOMIC_RELAXED);
+        for (;;) {
+            unsigned old = expected;
+            __asm__ volatile(".arch_extension lse\ncasal %w[old], %w[next], [%[addr]]"
+                             : [old] "+&r"(old) : [next] "r"(expected + 1), [addr] "r"(words + 3) : "memory");
+            if (old == expected) break;
+            expected = old;
+        }
+    }
+    words[4 + id] = sum;
+}
+
 // The first word is a futex barrier. The second must retain every
 // increment by all children, even when they run on different CPUs.
-static void shared_counter(unsigned cpus) {
+static void shared_counter(unsigned cpus, int work) {
     enum { FUTEX = 98, WAIT = 0, WAKE = 1, CLONE = 220, SIGCHLD = 17, MMAP = 222, WAIT4 = 260 };
     long addr = call5(MMAP, 0, 4096, 3, 0x21, -1); // read/write, shared and anonymous
     check(addr);
@@ -98,7 +218,11 @@ static void shared_counter(unsigned cpus) {
             long result = call5(FUTEX, addr, WAIT, seen, 0, 0);
             if (result < 0 && result != -11 && result != -4) end(120);
         }
-        for (unsigned j = 0; j < 1024; ++j) __atomic_fetch_add(words + 1, 1, __ATOMIC_RELAXED);
+        if (work == 1) compute(i);
+        if (work == 3) lse(words, i);
+        if (work == 5) page_sweep(i);
+        if (work == 2 || work == 4) messages(words + 16 * (1 + i / 2), i % 2, work == 4);
+        for (unsigned j = 0; j < (work ? 1 : 1024); ++j) __atomic_fetch_add(words + 1, 1, __ATOMIC_RELAXED);
         end(0);
     }
     for (unsigned i = 0; i < cpus; ++i) {
@@ -106,7 +230,13 @@ static void shared_counter(unsigned cpus) {
         check(call5(WAIT4, -1, (long)&status, 0, 0, 0));
         if (status != 0) end(121);
     }
-    if (__atomic_load_n(words + 1, __ATOMIC_ACQUIRE) != cpus * 1024) end(122);
+    if (__atomic_load_n(words + 1, __ATOMIC_ACQUIRE) != cpus * (work ? 1 : 1024)) end(122);
+    if (work == 3) {
+        unsigned total = cpus * 1024, sum = 0;
+        for (unsigned i = 0; i < cpus; ++i) sum += words[4 + i];
+        if (words[2] != total || words[3] != total || sum != total * (total - 1) / 2) end(114);
+    }
+    if (work) end(0);
 
     // Force the same task to resume on every CPU. Its syscall results,
     // stack and the mapping inherited by the children must survive each move.
@@ -125,12 +255,21 @@ static void shared_counter(unsigned cpus) {
 __attribute__((used)) static void run(word *stack) {
     word count = stack[0];
     char **a = (char **)(stack + 1);
+    if (count == 2 && a[1][0] == 'j' && !a[1][1]) shared_code();
     if (count == 4 && a[1][0] == 'p' && !a[1][1]) pipe_exchanges(number(a[2]), number(a[3]));
     if (count < 2) end(126);
-    unsigned cpu = number(a[1]);
-    if (count == 2) {
-        if (cpu < 2 || cpu > sizeof(word) * 8) end(126);
-        shared_counter(cpu);
+    int work = 0;
+    if (count == 3 && a[1][0] && !a[1][1]) {
+        if (a[1][0] == 'w') work = 1;
+        if (a[1][0] == 'm') work = 2;
+        if (a[1][0] == 'l') work = 3;
+        if (a[1][0] == 'b') work = 4;
+        if (a[1][0] == 's') work = 5;
+    }
+    unsigned cpu = number(a[work ? 2 : 1]);
+    if (count == 2 || work) {
+        if (cpu < 2 || cpu > sizeof(word) * 8 || ((work == 2 || work == 4) && cpu % 2)) end(126);
+        shared_counter(cpu, work);
     }
     pin(cpu);
     call(EXECVE, (long)a[2], (long)(a + 2), (long)(a + count + 1));

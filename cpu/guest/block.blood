@@ -915,6 +915,10 @@ fn exclusive(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     check(mut c, mut p, mut b, va, size, !loads)
     if loads {
         store(mut c, mut b.o, va, MONITOR)
+        if b.host & SHARED != 0 {
+            number(mut c, mut b.o, T1, scale.to_u64())
+            store(mut c, mut b.o, T1, MONITOR_SCALE)
+        }
         add(mut c, mut b.o, T0, va, T2, 0)
         let to = if rt == 31 { T1 } else { target(rt, T1) }
         put(mut c, mut b.o, 0x08dffc00 | scale << 30 | T0 << 5 | to)
@@ -927,6 +931,13 @@ fn exclusive(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     sub(mut c, mut b.o, T1, T1, va)
     let other = b.o.at
     put(mut c, mut b.o, 0xb5000000 | T1)
+    let width = 0u64
+    if b.host & SHARED != 0 {
+        load(mut c, mut b.o, T1, MONITOR_SCALE)
+        add_number(mut c, mut b.o, T1, T1, -scale.to_i64())
+        width = b.o.at
+        put(mut c, mut b.o, 0xb5000000 | T1)
+    }
     add(mut c, mut b.o, T0, va, T2, 0)
     let again = b.o.at
     put(mut c, mut b.o, 0x085ffc00 | scale << 30 | T0 << 5 | T1)
@@ -936,11 +947,21 @@ fn exclusive(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     put(mut c, mut b.o, 0xb5000000 | T1)
     let from = value(mut c, mut b.o, rt, T2)
     put(mut c, mut b.o, 0x0800fc00 | scale << 30 | T1 << 16 | T0 << 5 | from)
-    put(mut c, mut b.o, 0x35000000 | T1)
-    let _a = aim(mut c, b.o.at - 1, again)
-    jump(mut c, mut b.o, b.o.at + 2)
+    if b.host & SHARED == 0 {
+        put(mut c, mut b.o, 0x35000000 | T1)
+        let _a = aim(mut c, b.o.at - 1, again)
+    }
+    // A racing writer may make STLXR fail. Return that status to the
+    // guest so retries still pass through the block's interrupt poll.
+    let success = b.o.at
+    put(mut c, mut b.o, 0x14000000)
     let failed = b.o.at
+    if width != 0 {
+        let _width = aim(mut c, width, failed)
+        put(mut c, mut b.o, 0xd5033f5f) // clrex
+    }
     number(mut c, mut b.o, T1, 1)
+    let _ok = aim(mut c, success, b.o.at)
     let _b = aim(mut c, other, failed)
     let _c = aim(mut c, changed, failed)
     put(mut c, mut b.o, 0x92800000 | T2)
@@ -1084,6 +1105,9 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
             return ON
         }
         if code < 4 || code > 6 { return NOT_DONE }
+        // One full-system DMB covers every domain and access kind
+        // even when the host and guest topologies differ.
+        if code == 5 && b.host & SHARED != 0 { put(mut c, mut b.o, 0xd5033fbf) }
         if code != 5 {
             // DSB, which has to follow IC IVAU, and ISB, which has to follow that.
             put(mut c, mut b.o, 0x91400000 | COUNTERS_AT / 4096 << 10 | ST << 5 | T0)
@@ -1106,7 +1130,27 @@ fn zero(mut c: [u32], mut p: [u32], mut b: Block, rt: u32) -> u32 {
     ON
 }
 
+/// Both hosts support a single exclusive register, CLREX, LDAR, STLR,
+/// CAS, LDADD and SWP. The ARM emitter also checks the host's LSE bit.
+fn needs_smp_emulator(w: u32) -> bool {
+    if w & 0x3f000000 == 0x08000000 {
+        if w & 0x00a07c00 == 0x00a07c00 { return false } // CAS
+        if w & 0x00bffc00 == 0x009ffc00 { return false } // LDAR or STLR
+        return w & 0x00a07c00 != 0x7c00 || w & 0x400000 != 0 && bits(w, 16, 5) != 31
+    }
+    if w & 0x3b200c00 == 0x38200000 {
+        let op = bits(w, 12, 4)
+        return op != 0 && op != 8 // LDADD and SWP
+    }
+    if w & 0xfffff01f == 0xd503301f {
+        let op = bits(w, 5, 3)
+        return op != 2 && op != 5 // CLREX and DMB
+    }
+    w & 0xffffffe0 == 0xd50b7520 // IC IVAU
+}
+
 fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
+    if b.host & SHARED != 0 && needs_smp_emulator(w) { return NOT_DONE }
     let how = plan(w, b.host)
     if how != 0 { return copy(mut c, mut p, mut b, w, how) }
     let group = bits(w, 25, 4)
@@ -1135,6 +1179,24 @@ fn leave(mut c: [u32], mut b: Block, pc: u64, why: u64) {
     jump(mut c, mut b.o, b.common.leave)
 }
 
+/// Poll at the entry of every block, including linked targets and
+/// back edges. Preserve the guest's flags. Refund the whole block on
+/// a hit, just as for a budget exit before its first instruction.
+priv fn poll(mut c: [u32], mut p: [u32], mut b: Block) {
+    load(mut c, mut b.o, T0, IRQ)
+    load(mut c, mut b.o, T1, CLOSED)
+    put(mut c, mut b.o, 0xb9400000 | T0 << 5 | T0)
+    put(mut c, mut b.o, 0xb9400000 | T1 << 5 | T1)
+    put(mut c, mut b.o, 0x2a000000 | T1 << 16 | T0 << 5 | T0)
+    load(mut c, mut b.o, T1, EPOCH)
+    load(mut c, mut b.o, T2, SEEN)
+    put(mut c, mut b.o, 0xc8dffc00 | T1 << 5 | T1) // ldar
+    put(mut c, mut b.o, 0xca000000 | T2 << 16 | T1 << 5 | T1)
+    put(mut c, mut b.o, 0xaa000000 | T1 << 16 | T0 << 5 | T0)
+    put(mut c, mut b.o, 0xb5000000 | T0)
+    part(mut p, mut b, POLL, b.pc, 0, 0, 0)
+}
+
 /// Translates the code at `pc`, whose page is at `page` of the memory, and returns where it starts.
 @overflow(wrap)
 fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u64 {
@@ -1154,6 +1216,7 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         put(mut c, mut b.o, 0xd1000000 | LEFT << 5 | LEFT)
         put(mut c, mut b.o, 0xb7f80000 | LEFT)
         part(mut p, mut b, SPENT, first, 0, 0, 0)
+        if b.host & SHARED != 0 { poll(mut c, mut p, mut b) }
         let how = ON
         while how == ON {
             b.at = b.o.at
