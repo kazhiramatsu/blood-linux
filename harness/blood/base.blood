@@ -76,6 +76,9 @@ pub struct Program {
     /// The verified image remains open in the caller until spawn returns.
     image_fd: i32 = -1
     disk_fds: Vec<i32> = []
+    /// Live machines share the relay's lifetime lock, including if the
+    /// relay is killed before it can shut down its child.
+    owner_fd: i32 = -1
 }
 
 fn Program.image_target(p: Program) -> i32 { if p.image_fd == 3 { 4 } else { 3 } }
@@ -83,7 +86,7 @@ fn Program.image_target(p: Program) -> i32 { if p.image_fd == 3 { 4 } else { 3 }
 /// Copy the disks before the image. No destination may overwrite a
 /// descriptor still needed by a later dup2 action.
 fn Program.disk_start(p: Program) -> i32 {
-    let first = std.num.max(5i32, p.image_fd + 1)
+    let first = std.num.max(5i32, std.num.max(p.image_fd, p.owner_fd) + 1)
     for fd in p.disk_fds { first = std.num.max(first, fd + 1) }
     first
 }

@@ -5,10 +5,14 @@ namespace harness
 fn live_check(cli: Program, args: Vec<str>, want: str = "") needs { Machine } fails { Failure } {
     let done = finish(cli.clone().with(args))?
     if done.ok && done.out.trim() == want { return }
-    let detail = if done.err.starts_with("error: ") && !done.err.contains("PASSWORD") {
-        done.err[0..std.text.floor_char_boundary(done.err, std.num.min(done.err.len(), 150))].trim().clone()
-    } else { "" }
-    fail bad("snapshot test ${args[0]} failed (exit ${done.code ?? 125}) $detail")
+    // CI may print this diagnostic. Keep guest output, arguments and
+    // the environment out of it, including on an unexpected failure.
+    let reason = if done.ok { "unexpected output" } else { "exit ${done.code ?? 125}" }
+    for known in ["container is busy", "did not park", "cannot save machine memory", "cannot restore this snapshot",
+                  "cannot start the network", "container is not running", "snapshot file changed", "wrong container socket"] {
+        if done.err.contains(known) { reason.push(", $known"); break }
+    }
+    fail bad("snapshot test ${args[0]} failed ($reason)")
 }
 
 fn live_reject(cli: Program, args: Vec<str>, expected: str) needs { Machine } fails { Failure } {
@@ -51,7 +55,7 @@ priv fn abandon_capture(c: Live) needs { Machine, std.os.Libc } fails { Failure 
     std.os.close_quiet(move socket)
 }
 
-fn Tools.snapshot_tests(t: Tools, postgres: bool, pairs: u64) needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.snapshot_tests(t: Tools, suite: StorageSuite) needs { Machine, std.os.Libc } fails { Failure } {
     t.ready()?
     let dir = temporary()?
     defer discard(dir)
@@ -60,7 +64,8 @@ fn Tools.snapshot_tests(t: Tools, postgres: bool, pairs: u64) needs { Machine, s
     store.put(t.test_image()?)?
     counter_tests(cli, store)?
     live_disks(cli, store)?
-    if postgres { snapshot_postgres(cli, store, pairs)? }
+    t.lost_relay(cli, store)?
+    if suite is .Postgres(pairs) { snapshot_postgres(cli, store, pairs)? }
 }
 
 /// The only copy of the current value is in the main shell. Keep an
@@ -117,6 +122,9 @@ priv fn counter_tests(cli: Program, store: Store) needs { Machine, std.os.Libc }
     errdefer stop_live_test(cli, "two")
     ask_counter(cli, "counter", "seed", "seed")?
     live_check(cli, ["logs", "counter"], "ready")?
+    let pid = private_text("${store.named("counter")?.dir}/pid", 16)?
+    live_check(cli, ["ps"], "NAME  STATUS  GUEST PID  PORTS\ncounter  running  $pid  -")?
+    live_reject(cli, ["exec", "--cpus", "2", "--container", "counter", "id"], "cannot change the CPU count")?
     live_reject(cli, start, "already in use")?
     live_reject(cli, ["rm", "counter"], "stop")?
     live_reject(cli, ["snapshot", "create", "counter", "../escape"], "invalid")?
@@ -135,6 +143,8 @@ priv fn counter_tests(cli: Program, store: Store) needs { Machine, std.os.Libc }
     ask_counter(cli, "two", "read", "seed")?
     ask_counter(cli, "counter", "read", "changed")?
     live_check(cli, ["exec", "--container", "one", "sh", "-c", "echo $$STATE:$$PWD"], "original:/work")?
+    live_check(cli, ["exec", "--container", "one", "id", "-u"], "0")?
+    live_check(cli, ["exec", "--container", "two", "-u", "app", "id", "-u"], "1234")?
     live_check(cli, ["exec", "--container", "one", "touch", "/mine"])?
     live_check(cli, ["exec", "--container", "two", "test", "!", "-e", "/mine"])?
     live_check(cli, ["exec", "--container", "counter", "test", "!", "-e", "/mine"])?
@@ -159,6 +169,7 @@ priv fn counter_tests(cli: Program, store: Store) needs { Machine, std.os.Libc }
     live_check(cli, ["stop", "counter", "two"], "counter\ntwo")?
     live_reject(cli, ["snapshot", "create", "two"], "not running")?
     live_check(cli, ["wait", "counter", "two"], "23\n23")?
+    live_check(cli, ["ps"], "NAME  STATUS  GUEST PID  PORTS")?
     live_check(cli, ["rm", "counter", "two"], "counter\ntwo")?
     live_check(cli, ["snapshot", "ls"])?
     say("snapshots: PASS new capture from a restored machine, guest exit status, name reuse and cleanup")
@@ -183,6 +194,16 @@ priv fn live_disks(cli: Program, store: Store) needs { Machine, std.os.Libc } fa
     live_check(cli, ["run", "-d", "--name=writer", "-u", "0", "-v", "notes:/notes:ro", "-v", "journal:/db", "blood-test", LIVE_WRITER], "writer")?
     errdefer stop_live_test(cli, "writer")
     ask_counter(cli, "writer", "before", "before")?
+    // Substitute a different inode in this disposable store. The machine
+    // still holds its original descriptor. A path-only copy would combine
+    // the running writer with another disk and publish an unusable image.
+    let path = "${store.volume_dir("journal")}/disk"
+    rename(path, "$path.saved")?
+    state_file(path, [])?
+    live_reject(cli, ["snapshot", "create", "writer", "mismatch"], "mounted disk changed")?
+    rename("$path.saved", path)?
+    live_check(cli, ["snapshot", "ls"])?
+    live_check(cli, ["exec", "--container", "writer", "cat", "/db/history"], "before")?
     live_check(cli, ["snapshot", "create", "writer", "multi"], "multi")?
     live_reject(cli, ["volume", "rm", "journal"], "in use")?
     ask_counter(cli, "writer", "after", "after")?
@@ -211,4 +232,32 @@ priv fn live_disks(cli: Program, store: Store) needs { Machine, std.os.Libc } fa
     if exists(store.instance("writer")?.dir) { fail bad("partial restore retained private disks") }
     live_check(cli, ["snapshot", "rm", "multi"], "multi")?
     say("snapshots: PASS open ext4 writer, read-only mount, original volume changes and damaged file rejection")
+}
+
+/// Kill only the child launched by this test. The orphaned machine must
+/// release the volume before wait returns, even without an exit record.
+priv fn Tools.lost_relay(t: Tools, cli: Program, store: Store) needs { Machine, std.os.Libc } fails { Failure } {
+    let .Some(id) = store.resolve("blood-test")? else { fail bad("missing test image") }
+    let child = t.launch_live(store, "lost", LiveStart {
+        image: id, args: ["/bin/sleep", "60"], user: "0", workdir: "/", network: "inbound,26916:8080"
+        mounts: [VolumeMount { name: "locked", target: "/data" }]
+    })?
+    let c = store.named("lost")?
+    let dir = private_text("${c.dir}/socket-dir", 100)?
+    reap_process(child)
+    let waiter = talk(cli.clone().with(["wait", "lost"]))?
+    let result = std.bytes.Bytes.new()
+    if !waiter.hear(mut result, 10000) {
+        reap_process(waiter)
+        fail bad("machine outlived the lost session relay")
+    }
+    if waiter.finish(false)?.0 != .Code(0) || text_from(result, 0).trim() != "125" { fail bad("missing relay exit status") }
+    live_reject(cli, ["exec", "--container", "lost", "id"], "not running")?
+    live_check(cli, ["volume", "rm", "locked"], "locked")?
+    live_check(cli, ["rm", "lost"], "lost")?
+    if exists(dir) { fail bad("orphaned socket directory survived removal") }
+    live_check(cli, ["run", "-d", "--name", "lost", "-p", "26916:8080", "blood-test", "exit 0"], "lost")?
+    live_check(cli, ["wait", "lost"], "0")?
+    live_check(cli, ["rm", "lost"], "lost")?
+    say("snapshots: PASS released disk, socket and name after losing the session relay")
 }

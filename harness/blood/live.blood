@@ -62,12 +62,26 @@ fn Live.info(c: Live) -> LiveInfo needs { Machine } fails { Failure } {
     std.json.decode(private_text("${c.dir}/info")?) catch { _ => fail bad("invalid live container settings") }
 }
 
-fn Live.socket(c: Live) -> str needs { Machine, std.os.Libc } fails { Failure } {
-    if exists("${c.dir}/exit") || !exists("${c.dir}/pid") { fail bad("container ${c.name} is not running") }
+priv fn Live.socket_dir(c: Live) -> str needs { Machine, std.os.Libc } fails { Failure } {
     let dir = private_text("${c.dir}/socket-dir", 100)?
     if !dir.starts_with("/tmp/.blood-linux.") || dir[5..dir.len()].contains("/") { fail bad("invalid live machine path") }
     private_dir(dir)?
-    "$dir/vm"
+    if private_text("$dir/instance", 4096)? != c.dir { fail bad("wrong container socket") }
+    dir
+}
+
+fn Live.socket(c: Live) -> str needs { Machine, std.os.Libc } fails { Failure } {
+    if !exists("${c.dir}/pid") || !c.running()? { fail bad("container ${c.name} is not running") }
+    "${c.socket_dir()?}/vm"
+}
+
+/// SIGKILL bypasses the relay's normal cleanup. Only remove the known
+/// files in its own private socket directory after both processes exit.
+priv fn Live.clean_socket(c: Live) needs { Machine, std.os.Libc } {
+    let dir = c.socket_dir() catch { _ => return() }
+    std.os.unlink("$dir/vm") catch { _ => () }
+    std.os.unlink("$dir/instance") catch { _ => () }
+    std.os.rmdir(dir) catch { _ => () }
 }
 
 priv fn Live.main(c: Live, vm: Running, info: LiveInfo, cmd: linux.Command) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
@@ -92,17 +106,18 @@ priv fn Live.main(c: Live, vm: Running, info: LiveInfo, cmd: linux.Command) -> u
     status
 }
 
-priv fn Tools.run_live(t: Tools, store: Store, c: Live) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
+priv fn Tools.run_live(t: Tools, store: Store, c: Live, owner: std.os.Fd) -> u8 needs { Machine, std.os.Libc } fails { Failure } {
     let dir = c.dir.clone()
     let request: LiveStart = std.json.decode(private_text("$dir/start")?) catch { _ => fail bad("invalid start request") }
     remove("$dir/start")?
     let sockets = temporary()?
     defer discard(sockets)
+    state_file("$sockets/instance", std.bytes.of_str(dir))?
     state_file("$dir/socket-dir", std.bytes.of_str(sockets))?
     // Keep the same Ethernet device even when no ports are published.
     // Each restore chooses its own loopback listeners.
     let r = Resources {
-        live: dir.clone(), live_owner: std.os.current_pid(), memory_mib: request.memory_mib
+        live: dir.clone(), live_owner: std.os.current_pid(), owner_fd: owner.borrow().raw_fd(), memory_mib: request.memory_mib
         network: if request.network.is_empty() { "inbound" } else { request.network.clone() }
     }
     if !request.snapshot.is_empty() {
@@ -136,7 +151,7 @@ fn Tools.live_worker(t: Tools, name: str) -> u8 needs { Machine, std.os.Libc } f
     defer std.os.close_quiet(move owner)
     if !exists("${c.dir}/start") || exists("${c.dir}/pid") { fail bad("container was already started") }
     if Kernel.detach() < 0 { fail bad("cannot start a detached session") }
-    let status = t.run_live(store, c) catch { e => {
+    let status = t.run_live(store, c, owner) catch { e => {
         state_file("${c.dir}/failure", std.bytes.of_str(e.message))?
         125u8
     } }
@@ -145,23 +160,33 @@ fn Tools.live_worker(t: Tools, name: str) -> u8 needs { Machine, std.os.Libc } f
 }
 
 fn Tools.start_live(t: Tools, name: str, request: LiveStart) needs { Machine, std.os.Libc } fails { Failure } {
-    let store = t.store()
+    let _ = t.launch_live(t.store(), name, request)?
+    say(name)
+}
+
+fn Tools.launch_live(t: Tools, store: Store, name: str, request: LiveStart) -> Child needs { Machine, std.os.Libc } fails { Failure } {
     let c = store.instance(name)?
     let dir = c.dir.clone()
     if exists(t.machine()) && !exists(t.build("live-v1")) {
         fail bad("this machine predates live snapshots, run 'blood-linux build' first")
     }
     t.ready()?
-    std.os.mkdir(dir, 448) catch { e => {
-        if e.code == std.os.EEXIST { fail bad("container name is already in use: $name") }
-        fail os_problem(e)
+    // Publish the whole request at once. If the CLI dies before spawn,
+    // the launch lock goes away and the abandoned name can be removed.
+    let stage = std.os.temp_dir(store.instances(), "launch-") catch { e => fail os_problem(e) }
+    errdefer discard(stage)
+    let launching = std.os.lock_file("$stage/launch") catch { e => fail os_problem(e) }
+    defer std.os.close_quiet(move launching)
+    state_file("$stage/name", std.bytes.of_str(name))?
+    if request.network.starts_with("inbound,") { state_file("$stage/ports", std.bytes.of_str(request.network[8..request.network.len()]))? }
+    state_file("$stage/start", std.bytes.of_str(std.json.encode(request)))?
+    state_file("$stage/log", [])?
+    rename(stage, dir) catch { e => {
+        if exists(dir) { fail bad("container name is already in use: $name") }
+        fail e
     } }
     errdefer discard(dir)
-    state_file("$dir/name", std.bytes.of_str(name))?
-    if request.network.starts_with("inbound,") { state_file("$dir/ports", std.bytes.of_str(request.network[8..request.network.len()]))? }
-    state_file("$dir/start", std.bytes.of_str(std.json.encode(request)))?
-    state_file("$dir/log", [])?
-    let p = t.other(["live-worker", name.clone()])?
+    let p = t.other(["live-worker", name.clone()])?.set("BLOOD_IMAGE_STORE", store.root)
     p.isolated = true
     let child = launch(p, false)?
     // The session PID is written only after OPEN or ATTACH succeeds.
@@ -175,7 +200,7 @@ fn Tools.start_live(t: Tools, name: str, request: LiveStart) needs { Machine, st
         }
         pause_ms(2)
     }
-    say(name)
+    child
 }
 
 fn Tools.restore_live(t: Tools, words: Vec<str>) needs { Machine, std.os.Libc } fails { Failure } {
@@ -260,14 +285,41 @@ fn Live.execute(c: Live, options: linux.Command) -> u8 needs { Machine, std.os.L
 /// sends signals through the main guest session and owns the wait.
 fn Live.running(c: Live) -> bool needs { Machine, std.os.Libc } fails { Failure } {
     if exists("${c.dir}/exit") { return false }
-    if !exists("${c.dir}/owner") { return exists("${c.dir}/start") }
-    let file = private_file("${c.dir}/owner")?
+    if exists("${c.dir}/start") && c.held("launch")? { return true }
+    c.held("owner")?
+}
+
+priv fn Live.held(c: Live, lock: str) -> bool needs { Machine, std.os.Libc } fails { Failure } {
+    if !exists("${c.dir}/$lock") { return false }
+    let file = private_file("${c.dir}/$lock")?
     defer std.os.close_quiet(move file)
     std.os.flock(file, .SharedNonBlocking) catch { e => {
         if e.code == std.os.EAGAIN { return true }
         fail os_problem(e)
     } }
     false
+}
+
+test "a start request alone cannot keep an abandoned instance running" {
+    provide { Machine, std.os.Libc } {
+        let dir = temporary()?
+        defer discard(dir)
+        let c = Live { dir: dir.clone(), name: "abandoned" }
+        state_file("$dir/start", [])?
+        {
+            let launch = std.os.lock_file("$dir/launch")?
+            defer std.os.close_quiet(move launch)
+            assert c.running()?
+        }
+        assert !c.running()?
+        {
+            let owner = std.os.lock_file("$dir/owner")?
+            defer std.os.close_quiet(move owner)
+            remove("$dir/start")?
+            assert c.running()?
+        }
+        assert !c.running()?
+    }
 }
 
 priv fn Live.exited(c: Live, ms: u64) -> bool needs { Machine, std.os.Libc } fails { Failure } {
@@ -346,6 +398,7 @@ fn Store.live_command(s: Store, words: Vec<str>) needs { Machine, std.os.Libc } 
                 let lock = std.os.lock_file("${c.dir}/capture") catch { _ => fail bad("snapshot in progress") }
                 defer std.os.close_quiet(move lock)
                 if c.running()? { fail bad("stop ${c.name} before removing it") }
+                if !exists("${c.dir}/exit") { c.clean_socket() }
                 let tomb = std.os.temp_dir(s.instances(), "remove") catch { e => fail os_problem(e) }
                 defer discard(tomb)
                 rename(c.dir, "$tomb/old")?

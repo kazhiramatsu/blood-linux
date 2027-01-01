@@ -132,9 +132,37 @@ priv fn Tools.socket_volume_tests(t: Tools, dir: str, store: Store, cli: Program
 }
 
 @derive(Copy, Eq)
-enum VolumeSuite { Direct, Docker, Postgres { pairs: u64 } }
+enum StorageSuite { Direct, Docker, Postgres { pairs: u64 } }
 
-fn Tools.volume_tests(t: Tools, suite: VolumeSuite) needs { Machine, std.os.Libc } fails { Failure } {
+fn storage_suite(words: Vec<str>) -> StorageSuite fails { Failure } {
+    if words.len() == 1 { return .Direct }
+    if words.len() == 2 && words[1] == "--postgres" { return .Postgres(0) }
+    if words.len() == 4 && words[1] == "--postgres" && words[2] == "--repeat" {
+        let pairs = whole(words[3])?
+        if pairs == 0 { fail bad("expected a positive number of pairs") }
+        return .Postgres(pairs)
+    }
+    if words[0] == "volume-tests" {
+        if words.len() == 2 && words[1] == "--docker" { return .Docker }
+        fail bad("expected volume-tests [--docker|--postgres [--repeat N]]")
+    }
+    fail bad("expected snapshot-tests [--postgres [--repeat N]]")
+}
+
+test "storage trials require a database and leave the Docker client optional for volumes" {
+    for command in ["snapshot-tests", "volume-tests"] {
+        assert storage_suite([command.clone()])? == .Direct
+        assert storage_suite([command.clone(), "--postgres"])? == .Postgres(0)
+        assert storage_suite([command.clone(), "--postgres", "--repeat", "5"])? == .Postgres(5)
+        let zero = try { let _ = storage_suite([command.clone(), "--postgres", "--repeat", "0"])?; false } catch { _ => true }
+        assert zero
+    }
+    assert storage_suite(["volume-tests", "--docker"])? == .Docker
+    let refused = try { let _ = storage_suite(["snapshot-tests", "--docker"])?; false } catch { _ => true }
+    assert refused
+}
+
+fn Tools.volume_tests(t: Tools, suite: StorageSuite) needs { Machine, std.os.Libc } fails { Failure } {
     t.ready()?
     let dir = temporary()?
     defer discard(dir)

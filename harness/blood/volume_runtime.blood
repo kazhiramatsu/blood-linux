@@ -24,6 +24,8 @@ test "inherited disks cannot overwrite the prepared image or a later source" {
     p.image_fd = 3
     p.disk_fds = [8, 14, 4]
     assert p.disk_start() == 15
+    p.owner_fd = 15
+    assert p.disk_start() == 16
 }
 
 /// The commands run in the guest initramfs before entering the image.

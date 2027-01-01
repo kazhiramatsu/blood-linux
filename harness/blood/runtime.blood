@@ -13,7 +13,7 @@ struct Resources {
     cpus: u64 = 1, interpret: bool = false, memory_mib: u64 = 0
     network: str = "", boot_code: str = "", mounts: Vec<VolumeMount> = []
     /// Only a named, detachable machine accepts live checkpoint requests.
-    live: str = "", live_owner: u32 = 0, restoring: bool = false
+    live: str = "", live_owner: u32 = 0, owner_fd: i32 = -1, restoring: bool = false
 }
 
 fn cpu_count(value: str) -> u64 fails { Failure } {
@@ -60,6 +60,7 @@ fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image
     if !resources.network.is_empty() { p = p.set("LINUX_NET", resources.network) }
     if !resources.live.is_empty() {
         p = p.set("LINUX_LIVE", resources.live).set("LINUX_LIVE_OWNER", "${resources.live_owner}")
+        p.owner_fd = resources.owner_fd
     }
     if image_fd >= 0 {
         p.image_fd = image_fd

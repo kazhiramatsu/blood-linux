@@ -96,6 +96,10 @@ fn launch(p: Program, on_terminal: bool) -> Child needs { std.sys.Env, Kernel } 
                     fail bad("cannot pass a volume to the machine")
                 }
             }
+            if p.owner_fd >= 0 && Kernel.copy(mut actions, p.owner_fd, first + p.disk_fds.len().to_i32()) != 0 {
+                let _ = Kernel.end(mut actions)
+                fail bad("cannot pass the container lifetime lock")
+            }
             if p.image_fd >= 0 && Kernel.copy(mut actions, p.image_fd, p.image_target()) != 0 {
                 let _ = Kernel.end(mut actions)
                 fail Failure { message: "cannot pass the prepared image to the machine" }
