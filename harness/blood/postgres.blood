@@ -64,6 +64,7 @@ fn host_query(password: str, port: u64, statement: str) -> str needs { Machine }
 const RECONNECTS: u64 = 5
 
 struct PgTimes {
+    begins: Vec<u64> = [], ends: Vec<u64> = []
     mounted: Vec<f64> = [], ready: Vec<f64> = [], sql: Vec<f64> = [], init: Vec<f64> = []
     connect: Vec<f64> = [], reconnect: Vec<f64> = []
     bootstrap: Vec<f64> = [], post_bootstrap: Vec<f64> = []
@@ -90,6 +91,8 @@ fn first_sql(dir: str, port: u64, password: str, began: u64, mut times: PgTimes)
     verify_identity(password, port)?
     times.connect.push(elapsed_ms(connected))
     times.sql.push(elapsed_ms(began))
+    times.begins.push(connected)
+    times.ends.push(std.perf.now_ns())
 }
 
 fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine } fails { Failure } {
@@ -100,6 +103,8 @@ fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgT
         let began_again = std.perf.now_ns()
         verify_identity(password, port)?
         times.reconnect.push(elapsed_ms(began_again))
+        times.begins.push(began_again)
+        times.ends.push(std.perf.now_ns())
     }
     // A local relay must not silently bypass password authentication.
     let accepted = try { let _ = host_query("wrong-$password", port, "SELECT 1")?; true } catch {
@@ -198,6 +203,7 @@ fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: 
     let resources = Resources { memory_mib: 1024, cpus }
     if mode is .CpuProfile(interpret) { resources.dispatch = profile_dispatch(interpret) }
     if mode is .Sample(file) && !file.is_empty() { resources.dispatch = .ProfileJit(file.clone()) }
+    if mode is .Timed { resources.dispatch = .ProfileJit("$dir/arena") }
     resources.publish("127.0.0.1:$port:5432")?
     let c = t.image_with(dir, store, move source, cmd, resources)?
     defer c.close()
@@ -218,6 +224,42 @@ fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: 
             say("window bootstrap ${marks[0]} ${marks[1]}")
             say("window post-bootstrap ${marks[1]} ${marks[2]}")
             return
+        }
+        if mode is .Timed {
+            let records = read_text("$dir/arena.turns")?
+            let count = 0u64
+            let last: [u64; 8] = [0; 8]
+            let base = times.begins.len() - 6
+            for line in records.lines() {
+                let f = line.split(" ")
+                if f.len() != 9 { fail bad("invalid round counters") }
+                let a: [u64; 8] = [0; 8]
+                for i in 0..8 { a[i] = whole(f[1+i])? }
+                for j in 0..6 {
+                    let begin = times.begins[base+j]
+                    let end = times.ends[base+j]
+                    if a[0] < begin || a[0] > end { continue }
+                    let where = whole(f[0])?
+                    if where != count % 9 || j != count / 9 { fail bad("out of order reply") }
+                    count += 1
+                    if j <= 1 || j == 5 {
+                        if where == 0 {
+                            say("smp: client ${port - 27632} $j ${(a[0]-begin)/1000} ${(end-begin)/1000}")
+                        } else {
+                            let delta = ""
+                            for i in 0..8 {
+                                if a[i] < last[i] { fail bad("non-monotonic turn counter") }
+                                let div = if i < 2 { 1000u64 } else { 1 }
+                                delta.push(" ${(a[i]-last[i])/div}")
+                            }
+                            say("smp: slice $where$delta")
+                            if where == 8 { say("smp: tail ${(end-a[0])/1000}") }
+                        }
+                        last = a
+                    }
+                }
+            }
+            if count != 54 { fail bad("expected four exchanges for each psql, observed $count marks") }
         }
         let (bootstrap, post) = initdb_intervals(frames, stamps)?
         times.bootstrap.push(bootstrap)

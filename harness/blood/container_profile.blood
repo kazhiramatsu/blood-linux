@@ -850,10 +850,11 @@ fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc 
             CpuProbe { label: "LSE add and compare", flag: "l" }
             CpuProbe { label: "data memory barriers", flag: "b" }
             CpuProbe { label: "24 MiB page sweep", flag: "s" }
+            // Four workers and the same total work at both CPU counts.
             CpuProbe { label: "fixed work", flag: "f" }
         ]
-        // One warmup followed by 24 pairs in alternating order.
-        for i in 0..25 {
+        // One warmup followed by seven pairs in alternating order.
+        for i in 0..8 {
             for k in 0..2 {
                 let j = (i + k) % 2
                 let dir = temporary()?
@@ -984,7 +985,7 @@ test "$(grep -c '^processor' /proc/cpuinfo)" = "$1"
             }
             let samples = [ImageTimes {}, ImageTimes {}]
             // Warm the host's file cache once per revision.
-            for i in 0..25 {
+            for i in 0..8 {
                 for k in 0..2 {
                     let j = (i + k) % 2
                     let p = revs[j].command().with(cmd)
@@ -1043,7 +1044,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         for rev in revs { rev.store.put(pg)? }
     }
     if initdb {
-        let pairs: u64 = match suite { "initdb-long" => 25, "smp-db-pairs" => 18, _ => 11 }
+        let pairs: u64 = match suite { "initdb-long" => 25, "smp-db-pairs" => 20, _ => 11 }
         return profile_initdb(t, base, revs, pairs, cpus)?
     }
     if suite == "preparation" { profile_large(revs, true)? }
