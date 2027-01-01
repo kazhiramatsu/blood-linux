@@ -108,10 +108,10 @@ const HARNESS_USAGE: str = "usage: blood-linux COMMAND
   definitions                      print what each KPI means
   blood [--update]                 is there a newer release of Blood? --update pins it
   profile containers --baseline DIR  pair two prepared worktrees in one Actions job
-  profile database                 sample initdb and fresh psql connections with perf
+  profile database                 sample initdb, first login and reconnects with perf
   profile smp-containers           compare two and four CPUs with go-linux and native Docker
   profile smp-databases            compare fresh two-CPU PostgreSQL servers through both interfaces
-  profile smp-db-samples           sample two-CPU PostgreSQL startup and reconnects with perf
+  profile smp-db-samples           sample two-CPU startup, first login and reconnects with perf
   profile smp-jit                  compare shared JIT and interpreter on two and four CPUs
   profile smp-initdb               compare PostgreSQL startup on one and two CPUs with and without JIT
   profile smp-layout               compare two jobs in one or two guests with and without JIT

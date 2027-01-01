@@ -520,7 +520,7 @@ test "shared profiles keep only counts from the machine executable" {
     assert samples.counts.lookup("other machine code") == .Some(1)
 }
 
-priv const STAGES: [str; 3] = ["bootstrap", "post-bootstrap", "reconnect"]
+priv const STAGES: [str; 4] = ["bootstrap", "post-bootstrap", "first-login", "reconnect"]
 
 /// perf script --ns emits seconds and exactly nine fractional digits.
 priv fn sample_ns(clock: str) -> Option<u64> {
@@ -566,8 +566,8 @@ priv fn jit_range(line: str) -> JitRange fails { Failure } {
     JitRange { pid: f[0].clone(), first, end }
 }
 
-priv fn collect_samples(windows: [Window], lines: str, ranges: [JitRange] = []) -> [Samples; 3] fails { Failure } {
-    let groups = [Samples {}, Samples {}, Samples {}]
+priv fn collect_samples(windows: [Window], lines: str, ranges: [JitRange] = []) -> [Samples; 4] fails { Failure } {
+    let groups = [Samples {}, Samples {}, Samples {}, Samples {}]
     let seen = Vec.filled(windows.len(), false)
     // The shared profile requests an extra PID field after comm.
     let shared = !ranges.is_empty()
@@ -601,7 +601,7 @@ priv fn collect_samples(windows: [Window], lines: str, ranges: [JitRange] = []) 
 
 priv fn sample_windows(output: str) -> Vec<Window> fails { Failure } {
     let windows: Vec<Window> = []
-    let seen: [u64; 3] = [0; 3]
+    let seen: [u64; 4] = [0; 4]
     for line in output.lines() {
         if !line.starts_with("window ") { continue }
         let f = words(line)
@@ -617,7 +617,7 @@ priv fn sample_windows(output: str) -> Vec<Window> fails { Failure } {
         }
         windows.push(w)
     }
-    if seen != [3u64, 3, 3] { fail bad("incomplete database profile") }
+    if seen != [3u64; 4] { fail bad("incomplete database profile") }
     windows
 }
 
@@ -641,7 +641,7 @@ fn Tools.profile_database(t: Tools, shared: bool = false) needs { Machine, std.o
     if !script.ok { fail bad("could not decode the database samples") }
     let groups = collect_samples(windows, script.out, ranges)?
     let prefix = if shared { "smp" } else { "database" }
-    say("$prefix: user CPU samples from three fresh servers and 303 separate psql logins")
+    say("$prefix: user CPU samples from three fresh servers, three first psql logins and 303 reconnects")
     for i in 0..STAGES.len() {
         groups[i].report("$prefix: ${STAGES[i]}")
     }
@@ -680,13 +680,35 @@ test "attribute samples to disjoint server and client windows without exposing s
     assert missing
 }
 
-test "a database profile needs all nine separate intervals" {
+test "the first authenticated client has a separate half-open window" {
+    let windows = [
+        Window { stage: 2, start: 1000000000, end: 2000000000 }
+        Window { stage: 3, start: 2000000000, end: 3000000000 }
+    ]
+    let lines = "pg_isready 0.999999999: 1000 end\npsql 1.000000000: 1000 client\n"
+    lines.push("blood-linux 1.999999999: 1000 guest_guest_translate\npsql 2.000000000: 1000 client\n")
+    lines.push("psql 3.000000000: 1000 later\n")
+    let groups = collect_samples(windows, lines)?
+    assert groups[2].total == 2 && groups[2].counts.lookup("translator") == .Some(1)
+    assert groups[2].counts.lookup("psql") == .Some(1)
+    assert groups[3].total == 1 && groups[3].counts.lookup("psql") == .Some(1)
+    let missing = try { let _ = collect_samples(windows, "psql 2.000000000: 1000 client\n")?; false } catch { _ => true }
+    assert missing
+}
+
+test "a database profile needs all twelve separate intervals" {
     let lines = ""
     for i in 0..3 {
+        lines.push("window first-login ${10*i + 3} ${10*i + 4}\n")
         lines.push("window reconnect ${10*i + 4} ${10*i + 5}\n")
         lines.push("window bootstrap ${10*i} ${10*i + 2}\nwindow post-bootstrap ${10*i + 2} ${10*i + 3}\n")
     }
-    assert sample_windows(lines)?.len() == 9
+    let windows = sample_windows(lines)?
+    assert windows.len() == 12 && STAGES[windows[0].stage] == "first-login"
+    for changed in [lines.replace("first-login", "reconnect"), lines.replace("window first-login 3 4", "window first-login 2 4")] {
+        let refused = try { let _ = sample_windows(changed)?; false } catch { _ => true }
+        assert refused
+    }
     for wrong in ["window bootstrap 1 2\n", "window reconnect 1 1\n", "window extra 5 6\n", "window bootstrap 3 4\nwindow reconnect 3 6\n"] {
         let refused = try { let _ = sample_windows(wrong)?; false } catch { _ => true }
         assert refused

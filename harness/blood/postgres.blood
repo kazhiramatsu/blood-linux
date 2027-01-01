@@ -76,7 +76,7 @@ fn verify_identity(password: str, port: u64) needs { Machine } fails { Failure }
     if result != "postgres|postgres|16|5432" { fail bad("unexpected PostgreSQL server identity") }
 }
 
-fn first_sql(dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine } fails { Failure } {
+fn first_sql(dir: str, port: u64, password: str, began: u64, mut times: PgTimes, sample: bool = false) needs { Machine } fails { Failure } {
     let ready = program("pg_isready", ["-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres", "-t", "1"])
     let start = std.perf.now_ns()
     while !finish(ready)?.ok {
@@ -88,12 +88,16 @@ fn first_sql(dir: str, port: u64, password: str, began: u64, mut times: PgTimes)
     times.init.push(elapsed_ms(start))
     let connected = std.perf.now_ns()
     verify_identity(password, port)?
-    times.connect.push(elapsed_ms(connected))
+    let end = std.perf.now_ns()
+    times.connect.push((end - connected).to_f64() / 1e6)
     times.sql.push(elapsed_ms(began))
+    // Finish both clocks before reporting. Keep the exact authenticated
+    // client and identity query used by the ordinary timing profile.
+    if sample { say("window first-login $connected $end") }
 }
 
-fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine } fails { Failure } {
-    first_sql(dir, port, password, began, mut times)?
+fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgTimes, sample: bool = false) needs { Machine } fails { Failure } {
+    first_sql(dir, port, password, began, mut times, sample)?
     // Keep the first authenticated session above. Measure separate
     // clients against the same running database without pooling.
     for _ in 0..RECONNECTS {
@@ -112,7 +116,7 @@ fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgT
 }
 
 priv fn query_database(c: Container, dir: str, port: u64, password: str, began: u64, mut times: PgTimes, mode: DatabaseMode, cpus: u64) needs { Machine, std.os.Libc } fails { Failure } {
-    probe_database(dir, port, password, began, mut times)?
+    probe_database(dir, port, password, began, mut times, mode is .Sample(_))?
     if cpus > 1 || mode is .CpuProfile(_) { check_layout(c.vm, cpus)? }
     if mode is .Sample(_) {
         let from = std.perf.now_ns()
