@@ -83,13 +83,15 @@ fn Tools.build_shared(t: Tools, rebuild: bool = true) needs { Machine, std.os.Li
         rename("$lib.new", lib)?
         write_text(stamp, now)?
     }
+    let guest = "$root/libguest.a"
+    run(t.blood(["build", "plug", "--release", "--symbols", "--emit", "staticlib", "--rt-prefix", "guest", "-o", guest.clone()]).in_dir(t.at("cpu/plug")))?
     let net = "$root/libnet.a"
     run(t.blood(["build", "net", "--release", "--emit", "staticlib", "--rt-prefix", "net", "-o", net.clone()]).in_dir(t.at("net/stack")))?
     let host = t.at("machine")
     let output = t.machine(2)
     let link = program("clang", [
         "-DBLOOD_SHARED", "-O2", "-Wall", "-fno-stack-protector", "-ffunction-sections", "-fdata-sections"
-        "$host/main.c", "$host/tasks.c", "$host/host.c", "$host/shared.c", "$host/ram.c", "$host/disk.c", "$host/net.c", lib, net, "-pthread", "-lm", "-o", "$output.new"
+        "$host/main.c", "$host/tasks.c", "$host/host.c", "$host/shared.c", "$host/ram.c", "$host/disk.c", "$host/net.c", lib, guest, net, "-pthread", "-lm", "-o", "$output.new"
     ]).in_dir(root)
     warn("smp: linking the machine")
     run(if std.os.linux() { link.with(["-Wl,--gc-sections", "-fuse-ld=lld"]) } else { link })?
@@ -98,6 +100,7 @@ fn Tools.build_shared(t: Tools, rebuild: bool = true) needs { Machine, std.os.Li
     atomic(t.image_prefix(2), linux.initrd_prefix(read_bytes("$root/initrd.new")?, helper))?
     rename("$root/initrd.new", t.initramfs(2))?
     rename("$output.new", output)?
+    atomic("$root/jit-v1", [])?
 }
 
 fn Tools.cpu_test_archive(t: Tools, root: str, cpus: u64) -> str needs { Machine } fails { Failure } {
@@ -163,12 +166,13 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
 "#
     let path = "$root/commands"
     write_text(path, "$lines$POWER_OFF_FAST")?
-    let vm = t.guest_program(2, archive).set("LINUX_MEMORY_MIB", "256").reading(path)
+    let vm = t.guest_program(2, archive).set("LINUX_MEMORY_MIB", "256").set("LINUX_COUNTS", "1").reading(path)
     vm.isolated = true
     for i in 1..4 {
         let c = vm.command()
         c.timeout_ns = 180000000000
         let done = finished(std.sys.Process.run_status(c) catch { e => fail problem(e) })
+        for line in done.err.lines() { if line.starts_with("smp-jit: ") { say("smp: $line") } }
         let online = done.out.contains("online:two")
         let processors = done.out.contains("processors:two")
         let helper = done.out.contains("pin:available")

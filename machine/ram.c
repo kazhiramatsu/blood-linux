@@ -190,3 +190,24 @@ int64_t wasm2blood_update_ram(uint64_t at, uint64_t size, int64_t (*change)(uint
         }
     }
 }
+
+#ifdef BLOOD_SHARED
+void wasm2blood_guest_pool(unsigned, uint8_t *, size_t, const _Atomic unsigned *, uint64_t);
+int64_t wasm2blood_guest_shared(uint64_t, uint64_t, uint64_t);
+
+void wasm2blood_init_jit(unsigned cpus, uint64_t epoch) {
+    wasm2blood_guest_pool(cpus, memory, length, &closed, epoch);
+}
+
+// Generated blocks use this same admission protocol. A check at every
+// block entry bounds the wait of an exclusive operation even for native
+// loops that never miss in the TLB or return to the kernel.
+int64_t wasm2blood_run_user(uint64_t index, int64_t cpu, int64_t regs) {
+    if (!in_guest) abort();
+    if (!admitted(0, 8) && !admit(0, 8)) {
+        release_all();
+        return -1;
+    }
+    return wasm2blood_guest_shared(index, (uint64_t)cpu, (uint64_t)regs);
+}
+#endif
