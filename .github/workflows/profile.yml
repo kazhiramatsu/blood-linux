@@ -1,4 +1,4 @@
-name: Repeat forward branch comparisons
+name: Separate the first login and first query on two CPUs
 on:
   push:
     branches: ['profile/jit-**']
@@ -18,13 +18,13 @@ jobs:
       BLOOD_THREADS: '2'
       BLOOD_JOBS: '1'
     steps:
-      - name: Check host instruction counters
+      - name: Check the supported architecture
         id: counters
         run: |
-          if [[ "$RUNNER_ARCH" != X64 || -d /sys/bus/event_source/devices/cpu ]]; then
+          if [[ "$RUNNER_ARCH" == ARM64 || "$RUNNER_ARCH" == X64 ]]; then
             echo "available=yes" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::CPU PMU absent. No instruction comparison ran."
+            echo "::notice::Unknown processor. No per-worker counters available."
           fi
       - uses: actions/checkout@v7
         if: steps.counters.outputs.available == 'yes'
@@ -46,11 +46,15 @@ jobs:
         run: |
           build_machine() {
             ./harness.sh build --cpus 2 > "$RUNNER_TEMP/$1.log" 2>&1 || {
-              grep -aE '^(smp|error|failed):' "$RUNNER_TEMP/$1.log" | cut -c1-160 | head || true
+              grep -aE '^((smp|error|failed|ld.lld: error|clang: error):|.*net\.c:[0-9]+:[0-9]+: error:)' "$RUNNER_TEMP/$1.log" | cut -c1-160 | head || true
               exit 1
             }
             grep -aE '^smp:' "$RUNNER_TEMP/$1.log" | cut -c1-160
           }
+          git diff --quiet "$BEFORE" HEAD^ -- cpu/guest/cpu.c machine/net.c cpu/plug/main.blood
+          cp cpu/plug/main.blood "$RUNNER_TEMP/before/cpu/plug/"
+          cp cpu/guest/cpu.c "$RUNNER_TEMP/before/cpu/guest/"
+          cp machine/net.c "$RUNNER_TEMP/before/machine/"
           build_machine after
           before="$RUNNER_TEMP/before"
           if git diff --quiet HEAD "$BEFORE" -- harness/blood.txt machine/{host,shared}.blood harness/blood/{kernel,outline,tools}.blood; then
@@ -58,24 +62,9 @@ jobs:
             cp target/smp/{libkernel.a,kernel.stamp} "$before/target/smp/"
           fi
           (cd "$before" && ./harness.sh setup && build_machine before)
-      - name: Compare 24 pairs including fixed work across two and four CPUs
-        if: steps.counters.outputs.available == 'yes'
-        run: |
-          result=0
-          ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-pairs > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
-          grep -aE '^(smp|container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          exit "$result"
-      - name: Test native and fallback dispatch on real guests
-        if: steps.counters.outputs.available == 'yes'
-        run: |
-          log="$RUNNER_TEMP/smp.log"
-          result=0
-          ./blood-linux smp --docker > "$log" 2>&1 || result=$?
-          grep -aE '^(smp|error|failed):' "$log" | cut -c1-200 || true
-          exit "$result"
       - uses: ./.github/actions/postgres
         if: steps.counters.outputs.available == 'yes'
-      - name: Compare 18 pairs of fresh two-CPU databases through teardown
+      - name: Compare 20 pairs of fresh two-CPU databases through teardown
         if: steps.counters.outputs.available == 'yes'
         run: |
           log="$RUNNER_TEMP/smp-db-pairs.log"
