@@ -850,6 +850,8 @@ fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc 
             CpuProbe { label: "LSE add and compare", flag: "l" }
             CpuProbe { label: "data memory barriers", flag: "b" }
             CpuProbe { label: "24 MiB page sweep", flag: "s" }
+            // Four workers and the same total work at both CPU counts.
+            CpuProbe { label: "fixed work", flag: "f" }
         ]
         // One warmup followed by seven pairs in alternating order.
         for i in 0..8 {
