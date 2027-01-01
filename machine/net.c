@@ -289,18 +289,55 @@ int32_t wasm2blood_net_host_outcome(int32_t f) {
     return error ? why(error) : 0;
 }
 
+// Private two-CPU diagnostic. Observe direction changes on the
+// forwarded socket without seeing the input or output buffer.
+uint64_t wasm2blood_plug_turn(uint32_t);
+static int listener = -1, observed = -1, turns_fd = -1, position;
+static uint64_t marks[9][8];
+static void mark_turn(int f, int direction) {
+    if (f != observed || f < 0 || position >= 9 || (position & 1) != direction) return;
+    struct timespec t;
+    uint64_t *v = marks[position++];
+    v[0] = wasm2blood_net_host_now();
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    v[1] = t.tv_sec * UINT64_C(1000000000) + t.tv_nsec;
+    for (unsigned k = 0; k < 6; ++k) v[2 + k] = wasm2blood_plug_turn(k);
+    if (position == 9) {
+        for (int i = 0; i < 9; i++) {
+            uint64_t *a = marks[i];
+            if (dprintf(turns_fd, "%d %llu %llu %llu %llu %llu %llu %llu %llu\n", i,
+                (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
+                (unsigned long long)a[3], (unsigned long long)a[4], (unsigned long long)a[5],
+                (unsigned long long)a[6], (unsigned long long)a[7]) < 0) abort();
+        }
+    }
+}
+
 int32_t wasm2blood_net_host_listen(uint32_t port) {
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     int f = socket(AF_INET, SOCK_STREAM, 0), yes = 1;
     if (f < 0) return REFUSED;
     quiet(f);
     if (setsockopt(f, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes) || bind(f, (struct sockaddr *)&a, sizeof a) || listen(f, 64)) { close(f); return REFUSED; }
+    const char *range = getenv("LINUX_JIT_RANGE");
+    if (range && turns_fd < 0) {
+        char path[4096];
+        if (snprintf(path, sizeof path, "%s.turns", range) >= (int)sizeof path) abort();
+        turns_fd = open(path, O_CREAT | O_WRONLY | O_EXCL, 0600);
+        if (turns_fd < 0) abort();
+        listener = f;
+    }
     return f;
 }
 
 int32_t wasm2blood_net_host_accept(int32_t f) {
     int one = accept(f, NULL, NULL);
     if (one >= 0) prepare(one);
+    if (one >= 0 && f == listener) {
+        position = 0;
+        observed = one;
+        mark_turn(one, 0);
+    }
     return one;
 }
 
@@ -344,13 +381,19 @@ int32_t wasm2blood_net_host_listen_at(const uint8_t *path, size_t size) {
 static int64_t moved(ssize_t n) { return n >= 0 ? n : errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? LATER : GONE; }
 int64_t wasm2blood_net_host_send(int32_t f, const uint8_t *from, size_t size) {
     ssize_t n = send(f, from, size, MSG_NOSIGNAL);
+    if (n > 0) mark_turn(f, 0);
     if (n > 0) atomic_fetch_add_explicit(&passed, (uint64_t)n, memory_order_relaxed);
     return n < 0 && (errno == EMSGSIZE || errno == ENOBUFS) ? LATER : moved(n); // The host cannot send it, but nothing has ended.
 }
-int64_t wasm2blood_net_host_recv(int32_t f, uint8_t *to, size_t size) { return moved(recv(f, to, size, 0)); }
+int64_t wasm2blood_net_host_recv(int32_t f, uint8_t *to, size_t size) {
+    ssize_t n = recv(f, to, size, 0);
+    if (n > 0) mark_turn(f, 1);
+    return moved(n);
+}
 void wasm2blood_net_host_finish(int32_t f) { shutdown(f, SHUT_WR); }
 // `at_once`: the other end learns that this was not the regular end.
 void wasm2blood_net_host_close(int32_t f, bool at_once) {
+    if (f == observed) observed = -1;
     struct linger now = {1, 0};
     if (at_once) setsockopt(f, SOL_SOCKET, SO_LINGER, &now, sizeof now);
     close(f);

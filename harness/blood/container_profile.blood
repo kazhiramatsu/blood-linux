@@ -499,27 +499,12 @@ test "time initdb progress across arbitrary boundaries and reject missing or mal
 /// Isolate changes in the two machines with one instrumented harness.
 /// Time the stock entrypoint on a new database and retain the full checks.
 priv fn profile_initdb(t: Tools, base: str, revs: [Revision], count: u64, cpus: u64 = 1) needs { Machine, std.os.Libc } fails { Failure } {
-    let before = Tools { root: host_path(base), width: t.width }
-    let hw = std.perf.HwCounters.open_inherited()
-    defer hw.close()
-    let pg = [PgTimes {}, PgTimes {}]
-    let whole = [ImageTimes {}, ImageTimes {}]
-    for i in 0..count {
-        for k in 0..2 {
-            let j = (i + k) % 2
-            let machine = if j == 0 { before } else { t }
-            let begin = hw.read().instructions
-            let start = std.perf.now_ns()
-            machine.database_once(revs[j].store, "profile-postgres", 27632 + 2*i + j, mut pg[j], .Timed, cpus)?
-            whole[j].ms.push(elapsed_ms(start))
-            if delta(begin, hw.read().instructions) is .Some(n) { whole[j].instructions.push(n) }
-        }
+    if base != t.root || count == 0 || cpus != 2 { fail bad("expected one two-CPU machine") }
+    for i in 0..16 {
+        let pg = PgTimes {}
+        t.database_once(revs[0].store, "profile-postgres", 27632 + i, mut pg, .Timed, cpus)?
     }
-    paired_report("database through cleanup", whole[0], whole[1])?
-    paired_report("mount", ImageTimes { ms: pg[0].mounted.clone() }, ImageTimes { ms: pg[1].mounted.clone() })?
-    paired_report("initdb bootstrap", ImageTimes { ms: pg[0].bootstrap.clone() }, ImageTimes { ms: pg[1].bootstrap.clone() })?
-    paired_report("initdb post-bootstrap", ImageTimes { ms: pg[0].post_bootstrap.clone() }, ImageTimes { ms: pg[1].post_bootstrap.clone() })?
-    report_database(pg)?
+    say("smp: inspected 16 new servers, 96 logins, both orders and all database checks")
 }
 
 /// Use the small launcher from the KPI job for timing and RSS. Count

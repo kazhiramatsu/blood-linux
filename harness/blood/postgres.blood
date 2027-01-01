@@ -46,8 +46,8 @@ priv fn pg_diagnostics(dir: str) needs { Machine } {
     }
 }
 
-fn psql_session(password: str, port: u64, connect_seconds: u64 = 5) -> Program {
-    program("psql", ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres"])
+fn psql_session(password: str, port: u64, connect_seconds: u64 = 5, database: str = "postgres") -> Program {
+    program("psql", ["-XqAtw", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", database.clone()])
         .set("PGPASSWORD", password).set("PGCONNECT_TIMEOUT", "$connect_seconds").set("PGSSLMODE", "disable")
 }
 
@@ -64,6 +64,7 @@ fn host_query(password: str, port: u64, statement: str) -> str needs { Machine }
 const RECONNECTS: u64 = 5
 
 struct PgTimes {
+    begins: Vec<u64> = [], ends: Vec<u64> = []
     mounted: Vec<f64> = [], ready: Vec<f64> = [], sql: Vec<f64> = [], init: Vec<f64> = []
     connect: Vec<f64> = [], reconnect: Vec<f64> = []
     bootstrap: Vec<f64> = [], post_bootstrap: Vec<f64> = []
@@ -76,7 +77,7 @@ fn verify_identity(password: str, port: u64) needs { Machine } fails { Failure }
     if result != "postgres|postgres|16|5432" { fail bad("unexpected PostgreSQL server identity") }
 }
 
-fn first_sql(dir: str, port: u64, password: str, began: u64, mut times: PgTimes, sample: bool = false) needs { Machine } fails { Failure } {
+fn first_sql(dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine } fails { Failure } {
     let ready = program("pg_isready", ["-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres", "-t", "1"])
     let start = std.perf.now_ns()
     while !finish(ready)?.ok {
@@ -88,22 +89,22 @@ fn first_sql(dir: str, port: u64, password: str, began: u64, mut times: PgTimes,
     times.init.push(elapsed_ms(start))
     let connected = std.perf.now_ns()
     verify_identity(password, port)?
-    let end = std.perf.now_ns()
-    times.connect.push((end - connected).to_f64() / 1e6)
+    times.connect.push(elapsed_ms(connected))
     times.sql.push(elapsed_ms(began))
-    // Finish both clocks before reporting. Keep the exact authenticated
-    // client and identity query used by the ordinary timing profile.
-    if sample { say("window first-login $connected $end") }
+    times.begins.push(connected)
+    times.ends.push(std.perf.now_ns())
 }
 
-fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgTimes, sample: bool = false) needs { Machine } fails { Failure } {
-    first_sql(dir, port, password, began, mut times, sample)?
+fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgTimes) needs { Machine } fails { Failure } {
+    first_sql(dir, port, password, began, mut times)?
     // Keep the first authenticated session above. Measure separate
     // clients against the same running database without pooling.
     for _ in 0..RECONNECTS {
         let began_again = std.perf.now_ns()
         verify_identity(password, port)?
         times.reconnect.push(elapsed_ms(began_again))
+        times.begins.push(began_again)
+        times.ends.push(std.perf.now_ns())
     }
     // A local relay must not silently bypass password authentication.
     let accepted = try { let _ = host_query("wrong-$password", port, "SELECT 1")?; true } catch {
@@ -115,8 +116,60 @@ fn probe_database(dir: str, port: u64, password: str, began: u64, mut times: PgT
     if accepted { fail bad("PostgreSQL accepted a wrong password") }
 }
 
+// Keep these observations separate from the timing harness. Read only
+// whether the standard PostgreSQL 16 relation cache files are nonempty.
+priv fn cache_files(c: Container) -> u64 needs { Machine, std.os.Libc } fails { Failure } {
+    let check = c.exec(linux.Command {
+        args: ["/bin/sh", "-ec", r#"m=0
+if test -s global/pg_internal.init; then m=$((m + 1)); fi
+if test -s base/5/pg_internal.init; then m=$((m + 2)); fi
+if test -s base/1/pg_internal.init; then m=$((m + 4)); fi
+echo "$m""#]
+        user: "postgres", dir: "/var/lib/postgresql/data", timeout_ms: 15000
+    })?
+    if check.status() != 0 { fail bad("could not inspect the database metadata cache") }
+    let value = whole(std.text.from_utf8_lossy(check.stdout).trim())?
+    if value > 7 { fail bad("invalid metadata state") }
+    value
+}
+
+// Start with either database. No changes to the data directory, the
+// authentication method, or the application server between the clients.
+priv fn cross_database(c: Container, dir: str, port: u64, password: str, mut times: PgTimes) needs { Machine, std.os.Libc } fails { Failure } {
+    let ready = program("pg_isready", ["-h", "127.0.0.1", "-p", "$port", "-U", "postgres", "-d", "postgres", "-t", "1"])
+    let start = std.perf.now_ns()
+    while !finish(ready)?.ok {
+        if !dir.is_empty() && exists("$dir/exit") { fail bad("PostgreSQL exited during initialization (status ${read_text("$dir/exit")?})") }
+        if std.perf.now_ns() - start > 180000000000 { fail bad("PostgreSQL did not accept TCP connections within 180 seconds") }
+        pause_ms(20)
+    }
+    let index = port - 27632
+    let state = cache_files(c)?
+    say("smp: catalog $index 0 $state")
+    let slot = 0u64
+    for db in [0u64, 0, 1, 1, 0, 1] {
+        let name = if (db + index) % 2 == 0 { "postgres" } else { "template1" }
+        let before = std.perf.now_ns()
+        let client = psql_session(password, port, 5, name).with(["-c", "SELECT current_database(), current_user, current_setting('server_version_num')::int / 10000, inet_server_port();"])
+        let result = finish(client)?
+        let after = std.perf.now_ns()
+        if !result.ok || result.out.trim() != "$name|postgres|16|5432" { fail bad("unexpected client result") }
+        times.begins.push(before)
+        times.ends.push(after)
+        slot += 1
+        state = cache_files(c)?
+        say("smp: catalog $index $slot $state")
+    }
+    let ids = host_query(password, port, "SELECT oid FROM pg_database WHERE datname IN ('postgres','template1') ORDER BY datname;")?
+    if ids != "5\n1" { fail bad("unexpected database identifiers") }
+}
+
 priv fn query_database(c: Container, dir: str, port: u64, password: str, began: u64, mut times: PgTimes, mode: DatabaseMode, cpus: u64) needs { Machine, std.os.Libc } fails { Failure } {
-    probe_database(dir, port, password, began, mut times, mode is .Sample(_))?
+    if mode is .Timed {
+        cross_database(c, dir, port, password, mut times)?
+        let checks = PgTimes {}
+        probe_database(dir, port, password, began, mut checks)?
+    } else { probe_database(dir, port, password, began, mut times)? }
     if cpus > 1 || mode is .CpuProfile(_) { check_layout(c.vm, cpus)? }
     if mode is .Sample(_) {
         let from = std.perf.now_ns()
@@ -202,6 +255,7 @@ fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: 
     let resources = Resources { memory_mib: 1024, cpus }
     if mode is .CpuProfile(interpret) { resources.dispatch = profile_dispatch(interpret) }
     if mode is .Sample(file) && !file.is_empty() { resources.dispatch = .ProfileJit(file.clone()) }
+    if mode is .Timed { resources.dispatch = .ProfileJit("$dir/arena") }
     resources.publish("127.0.0.1:$port:5432")?
     let c = t.image_with(dir, store, move source, cmd, resources)?
     defer c.close()
@@ -222,6 +276,42 @@ fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: 
             say("window bootstrap ${marks[0]} ${marks[1]}")
             say("window post-bootstrap ${marks[1]} ${marks[2]}")
             return
+        }
+        if mode is .Timed {
+            let records = read_text("$dir/arena.turns")?
+            let count = 0u64
+            let last: [u64; 8] = [0; 8]
+            let base = times.begins.len() - 6
+            for line in records.trim().lines() {
+                let f = line.split(" ")
+                if f.len() != 9 { fail bad("invalid round counters") }
+                let a: [u64; 8] = [0; 8]
+                for i in 0..8 { a[i] = whole(f[1+i])? }
+                for j in 0..6 {
+                    let begin = times.begins[base+j]
+                    let end = times.ends[base+j]
+                    if a[0] < begin || a[0] > end { continue }
+                    let where = whole(f[0])?
+                    if where != count % 9 || j != count / 9 { fail bad("out of order reply") }
+                    count += 1
+                    if j < 6 {
+                        if where == 0 {
+                            say("smp: client ${port - 27632} $j ${(a[0]-begin)/1000} ${(end-begin)/1000}")
+                        } else {
+                            let delta = ""
+                            for i in 0..8 {
+                                if a[i] < last[i] { fail bad("non-monotonic turn counter") }
+                                let div = if i < 2 { 1000u64 } else { 1 }
+                                delta.push(" ${(a[i]-last[i])/div}")
+                            }
+                            say("smp: slice $where$delta")
+                            if where == 8 { say("smp: tail ${(end-a[0])/1000}") }
+                        }
+                        last = a
+                    }
+                }
+            }
+            if count != 54 { fail bad("expected four exchanges for each psql, observed $count marks") }
         }
         let (bootstrap, post) = initdb_intervals(frames, stamps)?
         times.bootstrap.push(bootstrap)

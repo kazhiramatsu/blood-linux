@@ -2,6 +2,7 @@
 namespace plug
 
 extern service Kernel {
+    fn turn(index: u32) -> u64 = "wasm2blood_guest_turn"
     fn pool(cpus: u32, address: u64, bytes: u64, closed: u64, epoch: u64) = "wasm2blood_guest_pool"
     fn run_shared(index: u64, cpu: u64, regs: u64) -> i64 = "wasm2blood_guest_shared"
     fn invalidate(index: u64, first: i64, after: i64) = "wasm2blood_guest_invalidate"
@@ -27,4 +28,8 @@ extern service Kernel {
 
 @export("wasm2blood_invalidate") pub fn invalidate(index: u64, first: i64, after: i64) {
     provide { Kernel } { Kernel.invalidate(index, first, after) }
+}
+
+@export("wasm2blood_plug_turn") pub fn turn(index: u32) -> u64 {
+    provide { Kernel } { Kernel.turn(index) }
 }
