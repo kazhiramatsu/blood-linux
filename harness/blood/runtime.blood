@@ -75,7 +75,7 @@ fn Tools.start_with(t: Tools, dir: str, initrd: str, resources: Resources, image
         for i in 0..disks.len() { numbers.push("${first + i.to_i32()}") }
         p = p.set("LINUX_DISK_FDS", std.text.join(numbers, ":"))
     }
-    if resources.cpus == 1 && resources.interpret { p = p.set("LINUX_JIT", "0") }
+    if resources.interpret { p = p.set("LINUX_JIT", "0") }
     if resources.cpus == 1 && !resources.boot_code.is_empty() { p = p.set("LINUX_BOOT_CODE", resources.boot_code) }
     p.isolated = true
     let vm = Running { child: launch(p, false)?, guest: linux.Machine { socket, connect_ms: if resources.cpus == 1 { 10000 } else { 120000 } } }
@@ -92,7 +92,7 @@ fn Running.close(vm: Running) needs { Machine } {
 }
 
 fn Tools.shared_ready(t: Tools) -> bool needs { std.sys.Fs } {
-    exists(t.machine(2)) && exists(t.initramfs(2)) && exists(t.image_prefix(2))
+    exists(t.at("target/smp/jit-v1")) && exists(t.machine(2)) && exists(t.initramfs(2)) && exists(t.image_prefix(2))
 }
 
 fn Tools.ready(t: Tools, cpus: u64 = 1) needs { Machine, std.os.Libc } fails { Failure } {

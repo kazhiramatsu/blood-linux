@@ -1,0 +1,109 @@
+namespace harness
+
+// The pinned SMP build inlines kw_run into user_mode_loop. Restore the
+// call boundary in the runner's private module before conversion. The
+// digest covers the locals, both boundaries, all branches and the data
+// references (including the shared instruction-cache epoch). Never try
+// these offsets on another version of the function.
+priv const USER_LOOP: str = "64f45ac718283018536e61ed2c3227ba417377e137de93f533210d243c5c0102"
+
+/// Split an empty-stack interval with two inputs and one live result.
+/// Appending the function preserves every existing Wasm function index.
+priv fn split_loop(body: Vec<u8>, first: u64, after: u64, index: u64) -> (Vec<u8>, Vec<u8>) fails { Failure } {
+    let locals = Reader { bytes: body.clone(), at: 0 }
+    if locals.number()? != 2 { fail bad("unexpected user loop locals") }
+    let wide = locals.number()?
+    if wide < 3 || locals.byte()? != 0x7e { fail bad("missing user loop registers") }
+    let narrow = locals.number()?
+    if wide >= 60 || wide + narrow < 60 || locals.byte()? != 0x7f || first < locals.at || first >= after || after >= body.len() {
+        fail bad("unexpected user loop result or boundaries")
+    }
+    // local.get cpu, local.get regs, call, local.set event
+    let outer = body.view_of()[0..first].to_vec()
+    outer.push_bytes([0x20, 3, 0x20, 0, 0x10])
+    push_number(mut outer, index)
+    outer.push_bytes([0x21, 60])
+    outer.push_bytes(body.view_of()[after..body.len()])
+
+    // With two parameters instead of one, declare one fewer i64 local.
+    // Re-establish locals 3 and 0 and zero the scratch local now used
+    // for the second parameter. All other local numbers stay unchanged.
+    let inner: Vec<u8> = [2]
+    push_number(mut inner, wide - 1)
+    inner.push(0x7e)
+    push_number(mut inner, narrow)
+    inner.push(0x7f)
+    inner.push_bytes([0x20, 0, 0x21, 3, 0x20, 1, 0x21, 0, 0x42, 0, 0x21, 1])
+    inner.push_bytes(body.view_of()[first..after])
+    inner.push_bytes([0x20, 60, 0x0b])
+    (outer, inner)
+}
+
+fn outline_emulator(mut parts: Parts) fails { Failure } {
+    let target = parts.index("user_mode_loop")?
+    let input = Reader { bytes: parts.wasm.clone(), at: 0 }
+    let output = input.take(8)?
+    let functions = 0u64
+    let added = false
+    while input.at < input.bytes.len() {
+        let id = input.byte()?
+        let size = input.number()?
+        let body = input.take(size)?
+        if id != 3 && id != 10 { section(mut output, id, body); continue }
+        let r = Reader { bytes: body.clone(), at: 0 }
+        let count = r.number()?
+        let changed: Vec<u8> = []
+        push_number(mut changed, count + 1)
+        if id == 3 {
+            if functions != 0 || target < parts.imported || target >= parts.imported + count { fail bad("missing shared user loop") }
+            functions = count
+            changed.push_bytes(body.view_of()[r.at..body.len()])
+            // Type 1 of the pinned module is (i64, i64) -> i32.
+            push_number(mut changed, 1)
+        } else {
+            if added || functions == 0 || functions != count { fail bad("unexpected shared code section") }
+            let index = parts.imported + count
+            let before = r.at
+            for _ in parts.imported..target {
+                let bytes = r.number()?
+                if bytes > body.len() - r.at { fail bad("truncated shared code") }
+                r.at += bytes
+            }
+            changed.push_bytes(body.view_of()[before..r.at])
+            let bytes = r.number()?
+            let loop_body = r.take(bytes)?
+            if sha256(loop_body) != USER_LOOP { fail bad("unrecognized shared user loop. Check the pinned SDK and JIT boundary.") }
+            let (outer, inner) = split_loop(loop_body, 599, 35921, index)?
+            push_number(mut changed, outer.len())
+            changed.push_bytes(outer)
+            changed.push_bytes(body.view_of()[r.at..body.len()])
+            push_number(mut changed, inner.len())
+            changed.push_bytes(inner)
+            parts.functions.push(Function { name: "kw_run", index })
+            added = true
+        }
+        section(mut output, id, changed)
+    }
+    if !added { fail bad("no shared code to connect to the guest translator") }
+    parts.wasm = output
+}
+
+test "outlining preserves the local numbering and a multi-byte call index" {
+    // Synthetic function with a single assignment between two nops.
+    let source: Vec<u8> = [2, 4, 0x7e, 60, 0x7f, 1, 0x41, 2, 0x21, 60, 1, 0x0b]
+    let (outside, inside) = split_loop(source, 6, 10, 16385)?
+    assert outside == [2, 4, 0x7e, 60, 0x7f, 1, 0x20, 3, 0x20, 0, 0x10, 0x81, 0x80, 1, 0x21, 60, 1, 0x0b]
+    assert inside == [2, 3, 0x7e, 60, 0x7f, 0x20, 0, 0x21, 3, 0x20, 1, 0x21, 0, 0x42, 0, 0x21, 1, 0x41, 2, 0x21, 60, 0x20, 60, 0x0b]
+    for (a, b) in [(4u64, 10u64), (6, 6), (7, 6), (6, 12)] {
+        let refused = try { let _ = split_loop(source, a, b, 5)?; false } catch { _ => true }
+        assert refused
+    }
+}
+
+test "a changed shared user loop never gets the pinned offsets" {
+    let parts = Parts { wasm: [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 3, 2, 1, 0, 10, 4, 1, 2, 0, 0x0b], extras: []
+        functions: [Function { name: "user_mode_loop", index: 0 }] }
+    let rejected = try { outline_emulator(mut parts)?; false } catch { _ => true }
+    assert rejected
+    assert parts.functions.len() == 1
+}

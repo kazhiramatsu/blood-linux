@@ -2,6 +2,9 @@
 namespace plug
 
 extern service Kernel {
+    fn pool(cpus: u32, address: u64, bytes: u64, closed: u64, epoch: u64) = "wasm2blood_guest_pool"
+    fn run_shared(index: u64, cpu: u64, regs: u64) -> i64 = "wasm2blood_guest_shared"
+    fn invalidate(index: u64, first: i64, after: i64) = "wasm2blood_guest_invalidate"
     fn use_kernel(mut m: [u8], cpu: u64, regs: u64) -> u32 = "wasm2blood_plug_run"
 }
 
@@ -10,4 +13,18 @@ extern service Kernel {
 /// The kernel runs a program. A number of 0 bytes of memory: `cpu` is the address of the kernel's own emulator.
 @export("wasm2blood_plug_go") pub fn go(mut m: [u8], cpu: u64, regs: u64) -> u32 {
     provide { Kernel } { Kernel.use_kernel(mut m, cpu, regs) }
+}
+
+/// The shared machine fixes the RAM allocation and the admission word
+/// before starting its workers. Both outlive the whole processor pool.
+@export("wasm2blood_plug_pool") pub fn pool(cpus: u32, address: u64, bytes: u64, closed: u64, epoch: u64) {
+    provide { Kernel } { Kernel.pool(cpus, address, bytes, closed, epoch) }
+}
+
+@export("wasm2blood_plug_shared") pub fn run_shared(index: u64, cpu: u64, regs: u64) -> i64 {
+    provide { Kernel } { Kernel.run_shared(index, cpu, regs) }
+}
+
+@export("wasm2blood_invalidate") pub fn invalidate(index: u64, first: i64, after: i64) {
+    provide { Kernel } { Kernel.invalidate(index, first, after) }
 }

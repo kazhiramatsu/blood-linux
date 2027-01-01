@@ -83,13 +83,15 @@ fn Tools.build_shared(t: Tools, rebuild: bool = true) needs { Machine, std.os.Li
         rename("$lib.new", lib)?
         write_text(stamp, now)?
     }
+    let guest = "$root/libguest.a"
+    run(t.blood(["build", "plug", "--release", "--symbols", "--emit", "staticlib", "--rt-prefix", "guest", "-o", guest.clone()]).in_dir(t.at("cpu/plug")))?
     let net = "$root/libnet.a"
     run(t.blood(["build", "net", "--release", "--emit", "staticlib", "--rt-prefix", "net", "-o", net.clone()]).in_dir(t.at("net/stack")))?
     let host = t.at("machine")
     let output = t.machine(2)
     let link = program("clang", [
         "-DBLOOD_SHARED", "-O2", "-Wall", "-fno-stack-protector", "-ffunction-sections", "-fdata-sections"
-        "$host/main.c", "$host/tasks.c", "$host/host.c", "$host/shared.c", "$host/ram.c", "$host/disk.c", "$host/net.c", lib, net, "-pthread", "-lm", "-o", "$output.new"
+        "$host/main.c", "$host/tasks.c", "$host/host.c", "$host/shared.c", "$host/ram.c", "$host/disk.c", "$host/net.c", lib, guest, net, "-pthread", "-lm", "-o", "$output.new"
     ]).in_dir(root)
     warn("smp: linking the machine")
     run(if std.os.linux() { link.with(["-Wl,--gc-sections", "-fuse-ld=lld"]) } else { link })?
@@ -98,6 +100,7 @@ fn Tools.build_shared(t: Tools, rebuild: bool = true) needs { Machine, std.os.Li
     atomic(t.image_prefix(2), linux.initrd_prefix(read_bytes("$root/initrd.new")?, helper))?
     rename("$root/initrd.new", t.initramfs(2))?
     rename("$output.new", output)?
+    atomic("$root/jit-v1", [])?
 }
 
 fn Tools.cpu_test_archive(t: Tools, root: str, cpus: u64) -> str needs { Machine } fails { Failure } {
@@ -163,12 +166,19 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
 "#
     let path = "$root/commands"
     write_text(path, "$lines$POWER_OFF_FAST")?
-    let vm = t.guest_program(2, archive).set("LINUX_MEMORY_MIB", "256").reading(path)
+    let vm = t.guest_program(2, archive).set("LINUX_MEMORY_MIB", "256").set("LINUX_COUNTS", "1").reading(path)
     vm.isolated = true
     for i in 1..4 {
-        let c = vm.command()
+        // The same guest must boot with native translation disabled.
+        let native = i != 3
+        let c = if native { vm.command() } else { vm.clone().set("LINUX_JIT", "0").command() }
         c.timeout_ns = 180000000000
         let done = finished(std.sys.Process.run_status(c) catch { e => fail problem(e) })
+        for index in 0u64..2 {
+            let ran = native_cpu(done.err, index)
+            if ran != native { fail bad("CPU $index used native code: $ran, expected $native") }
+        }
+        for line in done.err.lines() { if line.starts_with("smp-jit: ") { say("smp: $line") } }
         let online = done.out.contains("online:two")
         let processors = done.out.contains("processors:two")
         let helper = done.out.contains("pin:available")
@@ -180,10 +190,31 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
         let second = done.out.contains("cpu1:done")
         let shared = done.out.contains("shared:visible")
         let panic = done.out.contains("Kernel panic") || done.err.contains("Kernel panic")
-        say("smp: boot $i online $online, processors $processors, helper $helper, status $status, CPU0 $first, CPU1 $second, files $shared, shutdown ${done.ok}, timeout ${done.late}, panic $panic")
+        say("smp: boot $i JIT $native, online $online, processors $processors, helper $helper, status $status, CPU0 $first, CPU1 $second, files $shared, shutdown ${done.ok}, timeout ${done.late}, panic $panic")
         if !online || !processors || !done.ok || done.late || panic { fail bad("shared guest failed the two-CPU boot check") }
         if !helper || !first || !second || !shared { fail bad("shared guest failed the CPU affinity check") }
     }
+}
+
+/// A host counter for each worker, independent of the guest transcript.
+/// Empty caches, an idle worker or a silent interpreter fallback must
+/// not count as running the JIT.
+priv fn native_cpu(log: str, index: u64) -> bool {
+    for line in log.lines() {
+        if cut(line, "smp-jit: cpu $index, native ") is .Some(("", values)) &&
+            cut(values, ", translations ") is .Some((instructions, rest)) &&
+            cut(rest, ", steps ") is .Some((blocks, _)) &&
+            (whole(instructions) ?? 0) != 0 && (whole(blocks) ?? 0) != 0 { return true }
+    }
+    false
+}
+
+test "SMP coverage requires native instructions and translations from the requested CPU" {
+    let line = "smp-jit: cpu 0, native 3, translations 2, steps 0, flushes 1"
+    assert native_cpu(line, 0) && !native_cpu(line, 1)
+    assert !native_cpu(line.replace("native 3", "native 0"), 0)
+    assert !native_cpu(line.replace("translations 2", "translations 0"), 0)
+    assert !native_cpu("unexpected $line", 0)
 }
 
 priv fn Tools.smp_session(t: Tools, root: str, archive: str) needs { Machine, std.os.Libc } fails { Failure } {
@@ -193,6 +224,7 @@ priv fn Tools.smp_session(t: Tools, root: str, archive: str) needs { Machine, st
 test "$(cat /sys/devices/system/cpu/online)" = 0-3
 test "$(grep -c '^processor' /proc/cpuinfo)" = 4
 /blood-enter 4
+/blood-enter w 4
 for mode in 0 1 2; do /blood-enter p "$mode" 8; done
 echo counted"#
     let cmd = linux.Command { args: ["/bin/sh", "-c", script], timeout_ms: 120000 }
@@ -200,7 +232,11 @@ echo counted"#
     if result.status() != 0 || result.stdout != std.bytes.of_str("counted\n") {
         fail bad("shared counter, topology, task migration or pipe exchange failed (exit ${result.status()})")
     }
-    say("smp: PASS four online CPUs, futex barrier, 4096 shared atomic increments, 16 task migrations and pipe exchanges")
+    say("smp: PASS four pinned computations, futex barrier, 4096 shared atomic increments, 16 task migrations and pipe exchanges")
+    let coherence = linux.Command { args: ["/blood-enter", "j"], timeout_ms: 30000 }
+    let ran = vm.guest.exec(coherence) catch { e => fail runtime_error(e) }
+    if ran.status() != 0 { fail bad("shared instruction update failed (exit ${ran.status()})") }
+    say("smp: PASS cross-CPU instruction cache invalidation and local permission changes")
     // Let the guest return to idle. Only a new device interrupt can
     // deliver the next command, including while the first CPU is asleep.
     pause_ms(100)
