@@ -269,17 +269,27 @@ static uint64_t put_memory(int f, const uint8_t *m, size_t len, const void *g, c
     wasm2blood_net_known(h->network);
     h->clock = now() - wasm2blood_start;
     memcpy(h->globals, g, GLOBALS);
+    // Adjacent retained parts can share one write. Flush at a hole or
+    // a mixed part before advancing the file offset past it.
+    size_t pending = 0;
     for (uint64_t i = 0; i < parts; i++) {
-        const uint8_t *part = saved_part(m + i * PART, i * (PART / PAGE), map, bits);
+        const uint8_t *data = m + i * PART;
+        const uint8_t *part = saved_part(data, i * (PART / PAGE), map, bits);
+        if (pending && (pending >= 1048576 || part != data)) {
+            if (!write_at(f, data - pending, pending, at - pending)) return 0;
+            pending = 0;
+        }
         if (!part) continue;
         run *r = h->runs ? &h->run[h->runs - 1] : NULL;
         // A small hole is cheaper than another mapping.
         if (r && (i - last <= NEAR || h->runs == RUNS)) { at += (i - last - 1) * PART; r->size = (i + 1) * PART - r->at; }
         else { r = &h->run[h->runs++]; r->at = i * PART; r->size = PART; r->from = at; }
-        if (!write_at(f, part, PART, at)) return 0;
+        if (part == data) pending += PART;
+        else if (!write_at(f, part, PART, at)) return 0;
         at += PART;
         last = i;
     }
+    if (pending && !write_at(f, m + parts * PART - pending, pending, at - pending)) return 0;
     return at;
 }
 
