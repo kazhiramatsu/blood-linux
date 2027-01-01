@@ -1817,6 +1817,37 @@ static int shared_jit(void) {
     *(u32 *)(m + DATA) = r.x[0]; // The intercepted store.
     r.pc = target;
     REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 2);
+    // A split store can change code in either frame. Execute the
+    // target, let the emulator write the pair and re-enter the target
+    // with no additional notification from the kernel.
+    for (int second = 0; second < 2; ++second) {
+        map_page(BOTH_DATA, DATA + (second ? 4096 : 0), 0xd7);
+        map_page(BOTH_DATA + 4096, DATA + (second ? 0 : 4096), 0xd7);
+        code[0] = 0xa9000820; // stp x0,x2,[x1]
+        code[1] = svc;
+        code[2] = 0xa9400820; // ldp x0,x2,[x1]
+        code[3] = svc;
+        u64 offset = second ? 0 : 4088, pc = target + offset;
+        const u64 before = (u64)svc << 32 | 0xd2800020;
+        const u64 after = (u64)svc << 32 | 0xd2800040;
+        *q(DATA + offset) = before;
+        wasm2blood_guest_invalidate(0, 0, -1);
+        r = (regs_t){.pc = pc, .sp = STACK};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 1);
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {after, BOTH_DATA + 4088, after}};
+        REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == GUEST && *q(CPU + 24) == 10);
+        REQUIRE(*q(DATA + offset) == before);
+        *q(DATA + offset) = after;
+        r.pc = pc;
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 2);
+        r.pc = GUEST + 8;
+        REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == GUEST + 8 && r.x[0] == 2);
+        *q(DATA + offset) = before;
+        __atomic_add_fetch(q(EPOCH_AT), 1, __ATOMIC_RELEASE);
+        r.pc = pc;
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 1);
+    }
+
     // The entry and exit are in the first and last lines. After a
     // cache hit, change only the final line and invalidate globally.
     code[0] = 0x140003fe; // b .+4088
