@@ -199,6 +199,56 @@ static const u64 GUEST = 0x400000;
 static int field(u32 w, int at) { return w >> at & 31; }
 static int free_register(u32 w) { for (int r = 2; ; r++) if (r != 18 && r != field(w, 0) && r != field(w, 5) && r != field(w, 10) && r != field(w, 16)) return r; }
 
+// The x86-64 translator replicates one byte across a register for
+// immediates, table limits and shifts. Check every byte and shift for
+// both vector widths, then enter the same translations with new data.
+static int vector_bytes(void) {
+    // SSHR, USHR, SHL, SQSHLU, SQSHL and UQSHL on byte lanes.
+    static const u32 shifts[] = {0x0f080483, 0x2f080483, 0x0f085483,
+                                 0x2f086483, 0x0f087483, 0x2f087483};
+    enum { SHIFT_KINDS = sizeof shifts / sizeof shifts[0], CASES = 256 + 4 + 8 * SHIFT_KINDS };
+    _Static_assert(2 * CASES <= 1024, "the instructions and their syscalls must fit one page");
+    u32 *code = (u32 *)(m + CODE);
+    int done = 0;
+    for (u32 qbit = 0; qbit < 2; ++qbit) {
+        u32 high = qbit << 30, words[CASES], count = 0;
+        // MOVI with the high three and low five bits of the immediate.
+        for (u32 j = 0; j < 256; ++j)
+            words[count++] = high | 0x0f00e403 | ((j >> 5) << 16) | ((j & 31) << 5);
+        // TBX with one to four source registers.
+        for (u32 j = 0; j < 4; ++j) words[count++] = high | 0x0e051083 | (j << 13);
+        for (u32 j = 0; j < SHIFT_KINDS; ++j)
+            for (u32 n = 0; n < 8; ++n) words[count++] = high | shifts[j] | (n << 16);
+        for (u32 i = 0; i < count; ++i) {
+            code[2 * i] = words[i];
+            code[2 * i + 1] = 0xd4000001;
+        }
+        change_pages(GUEST, GUEST + 4096);
+        for (int pass = 0; pass < 2; ++pass) for (u32 i = 0; i < count; ++i) {
+            regs_t guest;
+            randomise(&guest);
+            guest.pc = GUEST + i * 8;
+            guest.x[18] = 0;
+            // Indices just inside and outside each table.
+            guest.v[5][0] = 0x403f302f201f100full;
+            regs_t reference = guest;
+            if (native_known(&reference, words + i, 1)) {
+                printf("vector byte: hardware rejected %08x\n", words[i]);
+                return 1;
+            }
+            reference.pc += 4;
+            int event = guest_run(&guest, 16);
+            if (event != 1 || differ(&guest, &reference, "vector byte", words[i])) {
+                printf("vector byte: failed at %u with event %d, instruction 0x%08x\n", i, event, words[i]);
+                return 1;
+            }
+            done++;
+        }
+    }
+    printf("vector byte: %d cases agree with the processor\n", done);
+    return 0;
+}
+
 // Instructions on registers. Two per slot: the instruction and SVC.
 static int registers(int pages, u32 host) {
     static const int classes[] = {8, 9, 5, 13, 7, 15, 7, 15}; int bad = 0; long done = 0, undefined = 0, left = 0;
@@ -2046,6 +2096,7 @@ int wasm2blood_test_all(void) {
         bad += memory(pages, host);
         bad += sequences(pages);
         bad += flags(pages);
+        bad += vector_bytes();
     }
     if (only && *only == 'b') return long_budget();
     if (only && *only == 'g') return kept_guard(getenv("KEEP"), getenv("TAKE"));
@@ -2055,7 +2106,10 @@ int wasm2blood_test_all(void) {
         int e = run_program(argv);
         if (getenv("KEEP")) { int f = open(getenv("KEEP"), O_RDWR | O_CREAT | O_TRUNC, 0600); if (f < 0 || !wasm2blood_guest_save(f, 0) || close(f)) { perror("KEEP"); return 1; } }
         fprintf(stderr, "exit %d after %.1f ms, %llu left to the emulator, %.1f million instructions\n", e, now() - t0, (unsigned long long)handed, (double)*q(CPU + 32) / 1e6); return e; }
-    if (!only || *only == 'r') bad += registers(pages, host);
+    if (!only || *only == 'r') {
+        bad += registers(pages, host);
+        bad += vector_bytes();
+    }
     if (only && *only == 'u') bad += unplanned(pages * 512, host);
     if (!only || *only == 'n') bad += nowhere();
     if (!only || *only == 'c') bad += fixed_branches() + pc_access();

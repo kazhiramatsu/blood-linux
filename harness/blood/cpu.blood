@@ -68,7 +68,7 @@ fn Tools.check(t: Tools, notes: str) -> Vec<str> needs { Machine } fails { Failu
         say("== blood check, in $package")
         if !watch(t.blood(["check", "."]).in_dir(t.at(package)))? { failed.push("check of $package") }
     }
-    for package in ["harness", "harness/linux"] {
+    for package in ["harness", "harness/linux", "cpu/guest", "cpu/plug", "cpu/test"] {
         say("== blood lint, in $package")
         if !watch(t.blood(["lint", "."]).in_dir(t.at(package)))? { failed.push("lint of $package") }
     }

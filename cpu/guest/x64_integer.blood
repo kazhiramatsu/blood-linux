@@ -179,7 +179,6 @@ fn insert_right(mut c: [u32], mut b: guest.Block, size: u32, rd: u32, d: u32, a:
 
 /// SQSHL, UQSHL and SQSHLU by a number: what does not fit becomes the largest or the smallest number. X2 to X5 are lost.
 fn shift_left_saturated(mut c: [u32], mut b: guest.Block, size: u32, code: u32, unsigned: bool, quad: bool, d: u32, a: u32, n: u32) {
-    let bits = 8u32 << size
     let to_unsigned = unsigned || code == 12
     // What comes back when it is shifted back is what fits.
     if n == 0 { move_vector(mut c, mut b, X5, reg(a)) } else { shift_left(mut c, mut b, size, X5, a, n) }

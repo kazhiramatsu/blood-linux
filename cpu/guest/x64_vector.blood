@@ -938,7 +938,7 @@ priv fn rearrange(mut c: [u32], mut b: guest.Block, w: u32, quad: bool, size: u3
         }
         if guest.bits(w, 12, 1) == 1 {
             // Those with a number too large, which has become less by as much as the table holds.
-            splat(mut c, mut b, X3, (256 - count * 16).to_u64() * 0x0101010101010101)
+            splat(mut c, mut b, X3, each(0, (256 - count * 16).to_u64()))
             op3(mut c, mut b, EXTREME[3], X4, X1, reg(X3))
             op3(mut c, mut b, PCMPEQ[0], X4, X4, reg(X1))
             op3(mut c, mut b, PANDN, X4, X4, vector_home(rd))
@@ -1046,7 +1046,7 @@ fn vector_number(w: u32) -> u64 {
     if mode == 12 { return (n << 8 | 0xff) * 0x0000000100000001 }
     if mode == 13 { return (n << 16 | 0xffff) * 0x0000000100000001 }
     if mode == 14 {
-        if upper == 0 { return n * 0x0101010101010101 }
+        if upper == 0 { return each(0, n) }
         let all: u64 = 0
         for i in 0u64..8u64 { if n >> i & 1 == 1 { all = all | 0xffu64 << (i * 8) } }
         return all
@@ -1171,10 +1171,10 @@ fn shift_right(mut c: [u32], mut b: guest.Block, size: u32, signed: bool, d: u32
         op3(mut c, mut b, PCMPGT[0], d, X4, reg(a))
     } else if size == 0 {
         shift_lanes(mut c, mut b, SHIFT_RIGHT, 1, d, a, n)
-        splat(mut c, mut b, X4, (0xffu64 >> n.to_u64()) * 0x0101010101010101)
+        splat(mut c, mut b, X4, each(0, 0xffu64 >> n.to_u64()))
         op3(mut c, mut b, PAND, d, d, reg(X4))
         if signed {
-            splat(mut c, mut b, X4, (0x80u64 >> n.to_u64()) * 0x0101010101010101)
+            splat(mut c, mut b, X4, each(0, 0x80u64 >> n.to_u64()))
             op3(mut c, mut b, PXOR, d, d, reg(X4))
             op3(mut c, mut b, PSUB[0], d, d, reg(X4))
         }
@@ -1190,7 +1190,7 @@ fn shift_right(mut c: [u32], mut b: guest.Block, size: u32, signed: bool, d: u32
 fn shift_left(mut c: [u32], mut b: guest.Block, size: u32, d: u32, a: u32, n: u32) {
     if size != 0 { return shift_lanes(mut c, mut b, SHIFT_LEFT, size, d, a, n) }
     shift_lanes(mut c, mut b, SHIFT_LEFT, 1, d, a, n)
-    splat(mut c, mut b, X4, (0xffu64 << n.to_u64() & 0xff) * 0x0101010101010101)
+    splat(mut c, mut b, X4, each(0, 0xffu64 << n.to_u64()))
     op3(mut c, mut b, PAND, d, d, reg(X4))
 }
 
