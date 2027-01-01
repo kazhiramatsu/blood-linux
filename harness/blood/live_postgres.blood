@@ -50,9 +50,8 @@ fn snapshot_postgres(cli: Program, store: Store, pairs: u64) needs { Machine, st
     if id.split("|").len() != 3 { fail bad("missing PostgreSQL process identity") }
     busy_client(cli, "source", psql_session(password, seed), "SELECT 'ready';\n", "SELECT 'done';\n\\q\n")?
     say("snapshots: PASS refused capture with an open TCP session and kept the same client connected")
-    let began = std.perf.now_ns()
-    live_check(cli, ["snapshot", "create", "source", "ready"], "ready")?
-    let saved_ms = elapsed_ms(began)
+    let saved = finish(cli.clone().with(["snapshot", "create", "--verbose", "source", "ready"]))?
+    if !saved.ok || !saved.out.starts_with("ready (quiesce and copy ") { fail bad("could not capture the live server") }
     pg_live_check(password, seed, id, "seed")?
     say("snapshots: PASS saved a running PostgreSQL 16 server and kept its original connection endpoint")
     live_reject(cli, ["restore", "ready", "--name", "left", "-p", "$seed:5432"], "published host ports")?
@@ -67,7 +66,7 @@ fn snapshot_postgres(cli: Program, store: Store, pairs: u64) needs { Machine, st
         live_check(cli, ["exec", "--container", name.clone(), "-u", "postgres", "psql", "-XqAtw", "-d", "postgres", "-c", "SELECT value FROM live_check"], "seed")?
     }
     say("snapshots: PASS same postmaster PID, start time, system identifier and row, new TCP clients and guest sockets")
-    if std.os.linux() { say("snapshots: one live PostgreSQL capture including disk and sync ${fixed(saved_ms, 1)} ms") }
+    if std.os.linux() { say("snapshots: one live PostgreSQL capture ${saved.out.trim()}") }
     let _ = host_query(password, left, "UPDATE live_check SET value = 'left'")?
     pg_live_check(password, right, id, "seed")?
     let _ = host_query(password, right, "UPDATE live_check SET value = 'right'")?

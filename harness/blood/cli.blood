@@ -65,13 +65,14 @@ Without an image, boot the built-in console. Foreground runs discard their machi
 Use 'blood-linux exec --container NAME PROGRAM' to run another command.
 Detached runs keep logs until rm and exclude -i, --timeout-ms and --max-output."
 
-const SNAPSHOT_USAGE: str = "usage: blood-linux snapshot create CONTAINER [SNAPSHOT]
+const SNAPSHOT_USAGE: str = "usage: blood-linux snapshot create [--verbose] CONTAINER [SNAPSHOT]
        blood-linux snapshot ls
        blood-linux snapshot rm SNAPSHOT...
 
 Start with 'blood-linux run -d --name NAME IMAGE ...'. Close TCP clients
 and exec sessions first. Saving pauses the guest while copying memory and
 all disks, then resumes it. The snapshot name defaults to the container name.
+Use --verbose for the time through guest release and through publication.
 
 Keep snapshots private. They include credentials, memory and executable
 code tied to this machine build. Restore as many independent copies as needed.

@@ -141,7 +141,7 @@ fn hold_machine(socket: str, token: str) -> std.os.Fd needs { Kernel, std.os.Lib
 /// Disk I/O is synchronous. Once the guest is parked no guest write can
 /// race the copy. Check the identity supplied by the machine for every
 /// descriptor, including read-only mounts and disks of a restored guest.
-priv fn Store.copy_parked(s: Store, dir: str, source: str, restored: bool, info: LiveInfo, fd: std.os.Fd) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn Store.copy_parked(s: Store, dir: str, source: str, restored: bool, info: LiveInfo, fd: std.os.Fd, began: u64) -> f64 needs { Machine, std.os.Libc } fails { Failure } {
     let identities = Vec.zeroed_u8(16 * 16)
     take_reply(fd, mut identities)?
     for i in 0..16 {
@@ -164,9 +164,10 @@ priv fn Store.copy_parked(s: Store, dir: str, source: str, restored: bool, info:
     let released = [0u8]
     take_reply(fd, mut released)?
     if released[0] != 'K' { fail bad("machine did not confirm the disk copies") }
+    elapsed_ms(began)
 }
 
-fn Store.capture(s: Store, source: str, socket: str, restored: bool, name: str, pid: u32, info: LiveInfo) needs { Machine, std.os.Libc } fails { Failure } {
+fn Store.capture(s: Store, source: str, socket: str, restored: bool, name: str, pid: u32, info: LiveInfo) -> f64 needs { Machine, std.os.Libc } fails { Failure } {
     check_name(name)?
     {
         let lock = s.snapshot_lock()?
@@ -177,10 +178,11 @@ fn Store.capture(s: Store, source: str, socket: str, restored: bool, name: str, 
     let dir = "$source/save-$token"
     std.os.mkdir(dir, 448) catch { e => fail os_problem(e) }
     errdefer discard(dir)
-    {
+    let paused = {
+        let began = std.perf.now_ns()
         let fd = hold_machine(socket, token)?
         defer std.os.close_quiet(move fd)
-        s.copy_parked(dir, source, restored, info, fd)?
+        s.copy_parked(dir, source, restored, info, fd, began)?
     }
     let files: Vec<str> = []
     for i in 0..info.mounts.len() + 1 {
@@ -197,6 +199,7 @@ fn Store.capture(s: Store, source: str, socket: str, restored: bool, name: str, 
     if exists(s.snapshot_dir(name)) { fail bad("snapshot already exists: $name") }
     rename(dir, s.snapshot_dir(name))?
     std.os.sync_dir(s.snapshots()) catch { e => fail os_problem(e) }
+    paused
 }
 
 /// Restore never boots, mounts, or replays an entrypoint. The original

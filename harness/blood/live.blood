@@ -200,16 +200,21 @@ fn Tools.restore_live(t: Tools, words: Vec<str>) needs { Machine, std.os.Libc } 
 
 fn Store.snapshot_command(s: Store, words: Vec<str>) needs { Machine, std.os.Libc } fails { Failure } {
     if words.len() < 2 { fail bad("snapshot expects create, ls or rm") }
-    if words[1] == "create" && (words.len() == 3 || words.len() == 4) {
-        let c = s.named(words[2])?
+    if words[1] == "create" {
+        let began = std.perf.now_ns()
+        let verbose = words.len() >= 3 && words[2] == "--verbose"
+        let at = if verbose { 3u64 } else { 2u64 }
+        if words.len() != at + 1 && words.len() != at + 2 { fail bad("expected snapshot create [--verbose] CONTAINER [SNAPSHOT]") }
+        let c = s.named(words[at])?
         let name = words[words.len() - 1].clone()
         let lock = std.os.lock_file("${c.dir}/capture") catch { _ => fail bad("snapshot already in progress") }
         defer std.os.close_quiet(move lock)
         let socket = c.socket()?
         let pid = whole(private_text("${c.dir}/pid", 16)?)?
         if pid == 0 || pid > 0xffffffff { fail bad("invalid guest PID") }
-        s.capture(c.dir, socket, exists("${c.dir}/restored"), name, pid.to_u32(), c.info()?)?
-        say(name)
+        let paused = s.capture(c.dir, socket, exists("${c.dir}/restored"), name, pid.to_u32(), c.info()?)?
+        if verbose { say("$name (quiesce and copy ${fixed(paused, 1)} ms, total ${fixed(elapsed_ms(began), 1)} ms)") }
+        else { say(name) }
         return
     }
     let lock = s.snapshot_lock(words[1] == "ls")?
