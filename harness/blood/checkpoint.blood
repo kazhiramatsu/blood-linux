@@ -187,12 +187,29 @@ priv fn Store.copy_parked(s: Store, dir: str, source: str, restored: bool, info:
     paused
 }
 
+priv fn capture_stage(leaf: str) -> bool {
+    if leaf.len() != 21 || !leaf.starts_with("save-") { return false }
+    for i in 5..21 {
+        let b = leaf.byte(i)
+        if (b < '0' || b > '9') && (b < 'a' || b > 'f') { return false }
+    }
+    true
+}
+
+/// The caller holds this instance's exclusive capture lock. A controller
+/// that was killed cannot run its error handler. Reclaim only its private
+/// staging directories before allocating a new memory file.
 fn Store.capture(s: Store, source: str, socket: str, restored: bool, name: str, pid: u32, info: LiveInfo) -> f64 needs { Machine, std.os.Libc } fails { Failure } {
     check_name(name)?
     {
         let lock = s.snapshot_lock()?
         defer std.os.close_quiet(move lock)
         if exists(s.snapshot_dir(name)) { fail bad("snapshot already exists: $name") }
+    }
+    for leaf in names(source) {
+        if !capture_stage(leaf) { continue }
+        private_dir("$source/$leaf")?
+        remove("$source/$leaf")?
     }
     let token = linux.hash_text("$source-${std.os.current_pid()}-${std.perf.now_ns()}")[7..23].clone()
     let dir = "$source/save-$token"
@@ -275,6 +292,13 @@ fn Tools.resume_machine(t: Tools, socket_dir: str, store: Store, name: str, limi
     r.restoring = true
     let vm = t.start_with(socket_dir, "", r, memory.borrow().raw_fd(), 0, disks)?
     (vm, point)
+}
+
+test "identify only the staging names generated for a snapshot" {
+    assert capture_stage("save-0123456789abcdef")
+    for leaf in ["save", "save-", "save-0123456789abcde", "save-0123456789abcdef0", "save-0123456789abcde.", "save-0123456789abcdeG", "disk-0123456789abcdef"] {
+        assert !capture_stage(leaf)
+    }
 }
 
 test "snapshot files must stay private, singly linked and unchanged" {

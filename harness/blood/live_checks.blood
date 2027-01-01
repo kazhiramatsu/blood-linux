@@ -45,14 +45,15 @@ fn busy_client(cli: Program, name: str, p: Program, start: str, end: str) needs 
 
 /// Drop the controller in the middle of a save. No client can see an
 /// incomplete snapshot and the machine can immediately accept more work.
-priv fn abandon_capture(c: Live) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn abandon_capture(c: Live) -> str needs { Machine, std.os.Libc } fails { Failure } {
     let token = "0123456789abcdef"
     let stage = "${c.dir}/save-$token"
     std.os.mkdir(stage, 448) catch { e => fail os_problem(e) }
-    defer discard(stage)
+    errdefer discard(stage)
     state_file("$stage/memory", [])?
     let socket = hold_machine(c.socket()?, token)?
     std.os.close_quiet(move socket)
+    stage
 }
 
 fn Tools.snapshot_tests(t: Tools, suite: StorageSuite) needs { Machine, std.os.Libc } fails { Failure } {
@@ -130,11 +131,12 @@ priv fn counter_tests(cli: Program, store: Store) needs { Machine, std.os.Libc }
     live_reject(cli, ["snapshot", "create", "counter", "../escape"], "invalid")?
     let client = cli.clone().with(["exec", "--container", "counter", "-i", "sh", "-c", "echo ready; read x; echo $$x"])
     busy_client(cli, "counter", client, "", "done\n")?
-    abandon_capture(store.named("counter")?)?
+    let abandoned = abandon_capture(store.named("counter")?)?
     live_check(cli, ["snapshot", "ls"])?
     ask_counter(cli, "counter", "read", "seed")?
     say("snapshots: PASS protected active exec sessions and resumed the source after a disconnected controller")
     live_check(cli, ["snapshot", "create", "counter"], "counter")?
+    if exists(abandoned) { fail bad("interrupted capture still occupies storage") }
     live_reject(cli, ["snapshot", "create", "counter"], "already exists")?
     ask_counter(cli, "counter", "changed", "changed")?
     concurrent_restores(cli)?
