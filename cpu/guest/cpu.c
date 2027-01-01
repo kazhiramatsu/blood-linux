@@ -287,6 +287,14 @@ static void init_state(uint64_t *s, uint32_t *c, uint32_t *p, uint8_t *m, uint64
     wasm2blood_cpu_empty(s, STATE_WORDS);
 }
 
+// A profile must never report interpreter fallback as a JIT result.
+static void fallback(const char *wanted, const char *reason) {
+    if (wanted && !strcmp(wanted, "required")) {
+        fprintf(stderr, "error: guest JIT unavailable (%s)\n", reason);
+        exit(1);
+    }
+}
+
 /// Before the first program runs, in the memory `m`.
 void wasm2blood_guest_begin(uint8_t *m) {
     if (ready) return;
@@ -299,7 +307,7 @@ void wasm2blood_guest_begin(uint8_t *m) {
     ready = -1;
 #if defined(__aarch64__) || defined(__x86_64__)
     if (wanted && *wanted == '0') return;
-    if (!features()) return;
+    if (!features()) { fallback(wanted, "host CPU features"); return; }
     void *at[4];
     uint64_t size[4];
     wasm2blood_guest_memory(at, size);
@@ -308,6 +316,8 @@ void wasm2blood_guest_begin(uint8_t *m) {
     large_code();
     ready = 1;
     if (getenv("LINUX_COUNTS")) { counting = 1; atexit(counts); signal(SIGTERM, on_end); }
+#else
+    fallback(wanted, "host architecture");
 #endif
 }
 
@@ -523,7 +533,8 @@ void wasm2blood_guest_pool(uint32_t n, uint64_t address, uint64_t len, uint64_t 
     uint8_t *m = (uint8_t *)address;
     const char *wanted = getenv("LINUX_JIT");
     uint64_t host = features();
-    if ((wanted && *wanted == '0') || !host) return;
+    if (wanted && *wanted == '0') return;
+    if (!host) { fallback(wanted, "host CPU features"); return; }
     if (processors || !n || n > 32 || (len & 4095) || (epoch & 7) || epoch >= len) abort();
     uint32_t *arena = mmap(NULL, n * (CODE_WORDS * 4ul), PROT_READ | PROT_WRITE | PROT_EXEC,
                            MAP_PRIVATE | MAP_ANON
@@ -531,7 +542,7 @@ void wasm2blood_guest_pool(uint32_t n, uint64_t address, uint64_t len, uint64_t 
                            | MAP_JIT
 #endif
                            , -1, 0);
-    if (arena == MAP_FAILED) return; // The host can forbid executable mappings.
+    if (arena == MAP_FAILED) { fallback(wanted, "executable memory"); return; }
     processors = calloc(n, sizeof *processors);
     if (!processors) abort();
     total = n;
@@ -583,7 +594,8 @@ static void publish(uint8_t *to, const uint8_t *from, size_t size) {
 }
 
 // Called only inside an active RAM slot. A poll can return 7 to yield
-// the slot, or 8 to request a single step in the kernel's SMP emulator.
+// the slot. The SMP emulator handles one step for 8 or the rest of the
+// current budget for 9 (an exclusive sequence).
 int64_t wasm2blood_guest_shared(uint64_t index, uint64_t cpu, uint64_t regs) {
     if (index >= total) return -1;
     processor *p = processors + index;
@@ -591,12 +603,13 @@ int64_t wasm2blood_guest_shared(uint64_t index, uint64_t cpu, uint64_t regs) {
     uint8_t *mem = (uint8_t *)s[MEMORY], *m = p->local;
     if ((cpu | regs) & 7 || cpu > s[RAM_SIZE] - REGS_AT || regs > s[RAM_SIZE] - 8 * REG_WORDS) return -1;
     wasm2blood_cpu_copy(m, REGS_AT, (uintptr_t)(mem + cpu));
-    uint64_t *fields = (uint64_t *)m;
+    const lane *fields = (const lane *)m;
     uint64_t irq = fields[2], budget = fields[3];
     if (!budget || budget >> 62 || !irq || (irq & 3) || irq > s[RAM_SIZE] - 4 ||
         (fields[0] | fields[1]) & 4095 || fields[0] >= s[RAM_SIZE] || fields[1] >= s[RAM_SIZE] - fields[0]) return -1;
     s[IRQ] = (uintptr_t)(mem + irq);
-    if (__atomic_load_n((uint32_t *)s[IRQ], __ATOMIC_ACQUIRE)) return -1;
+    uint64_t pending = wasm2blood_cpu_word((uintptr_t)(mem + (irq & ~UINT64_C(7))));
+    if ((uint32_t)(pending >> ((irq & 4) * 8))) return -1;
     uint64_t epoch = wasm2blood_cpu_word(s[EPOCH]);
     if (s[SEEN] != epoch) { s[SEEN] = epoch; s[STALE] = 1; }
     wasm2blood_cpu_copy(m + REGS_AT, 8 * REG_WORDS, (uintptr_t)(mem + regs));

@@ -915,6 +915,10 @@ fn exclusive(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     check(mut c, mut p, mut b, va, size, !loads)
     if loads {
         store(mut c, mut b.o, va, MONITOR)
+        if b.host & SHARED != 0 {
+            number(mut c, mut b.o, T1, scale.to_u64())
+            store(mut c, mut b.o, T1, MONITOR_SCALE)
+        }
         add(mut c, mut b.o, T0, va, T2, 0)
         let to = if rt == 31 { T1 } else { target(rt, T1) }
         put(mut c, mut b.o, 0x08dffc00 | scale << 30 | T0 << 5 | to)
@@ -927,6 +931,13 @@ fn exclusive(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     sub(mut c, mut b.o, T1, T1, va)
     let other = b.o.at
     put(mut c, mut b.o, 0xb5000000 | T1)
+    let width = 0u64
+    if b.host & SHARED != 0 {
+        load(mut c, mut b.o, T1, MONITOR_SCALE)
+        add_number(mut c, mut b.o, T1, T1, -scale.to_i64())
+        width = b.o.at
+        put(mut c, mut b.o, 0xb5000000 | T1)
+    }
     add(mut c, mut b.o, T0, va, T2, 0)
     let again = b.o.at
     put(mut c, mut b.o, 0x085ffc00 | scale << 30 | T0 << 5 | T1)
@@ -936,11 +947,21 @@ fn exclusive(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     put(mut c, mut b.o, 0xb5000000 | T1)
     let from = value(mut c, mut b.o, rt, T2)
     put(mut c, mut b.o, 0x0800fc00 | scale << 30 | T1 << 16 | T0 << 5 | from)
-    put(mut c, mut b.o, 0x35000000 | T1)
-    let _a = aim(mut c, b.o.at - 1, again)
-    jump(mut c, mut b.o, b.o.at + 2)
+    if b.host & SHARED == 0 {
+        put(mut c, mut b.o, 0x35000000 | T1)
+        let _a = aim(mut c, b.o.at - 1, again)
+    }
+    // A racing writer may make STLXR fail. Return that status to the
+    // guest so retries still pass through the block's interrupt poll.
+    let success = b.o.at
+    put(mut c, mut b.o, 0x14000000)
     let failed = b.o.at
+    if width != 0 {
+        let _width = aim(mut c, width, failed)
+        put(mut c, mut b.o, 0xd5033f5f) // clrex
+    }
     number(mut c, mut b.o, T1, 1)
+    let _ok = aim(mut c, success, b.o.at)
     let _b = aim(mut c, other, failed)
     let _c = aim(mut c, changed, failed)
     put(mut c, mut b.o, 0x92800000 | T2)
@@ -1106,11 +1127,15 @@ fn zero(mut c: [u32], mut p: [u32], mut b: Block, rt: u32) -> u32 {
     ON
 }
 
-/// The kernel keeps the exclusive monitor across interpreted steps and
-/// provides ordered accesses, atomic updates and broadcast IC IVAU.
+/// Both hosts support a single exclusive register, CLREX, LDAR and STLR.
+/// Keep paired operations, LSE, barriers and IC IVAU with the emulator.
 fn needs_smp_emulator(w: u32) -> bool {
-    w & 0x3f000000 == 0x08000000 || w & 0x3b200c00 == 0x38200000 ||
-        w & 0xfffff01f == 0xd503301f || w & 0xffffffe0 == 0xd50b7520
+    if w & 0x3f000000 == 0x08000000 {
+        if w & 0x00bffc00 == 0x009ffc00 { return false } // LDAR or STLR
+        return w & 0x00a07c00 != 0x7c00 || w & 0x400000 != 0 && bits(w, 16, 5) != 31
+    }
+    w & 0x3b200c00 == 0x38200000 ||
+        w & 0xfffff01f == 0xd503301f && bits(w, 5, 3) != 2 || w & 0xffffffe0 == 0xd50b7520
 }
 
 fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {

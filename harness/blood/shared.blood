@@ -118,6 +118,7 @@ fn Tools.smp(t: Tools, docker: bool) needs { Machine, std.os.Libc } fails { Fail
     defer discard(root)
     let archive = t.cpu_test_archive(root, 2)?
     t.smp_console(root, archive)?
+    t.smp_workers(root, archive)?
     t.smp_session(root, archive)?
     t.smp_images(root, docker)?
 }
@@ -195,6 +196,26 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
     }
 }
 
+/// Pin one child to each CPU in the largest machine. Requiring the
+/// checked guest result and per-worker progress catches a partial pool.
+priv fn Tools.smp_workers(t: Tools, root: str, archive: str) needs { Machine } fails { Failure } {
+    let input = "$root/pinned"
+    write_text(input, "/blood-enter w $MAX_CPUS && echo 'pinned:'complete\n$POWER_OFF_FAST")?
+    let vm = t.guest_program(MAX_CPUS, archive).set("LINUX_MEMORY_MIB", "256").set("LINUX_COUNTS", "1").reading(input)
+    vm.isolated = true
+    let c = vm.command()
+    c.timeout_ns = 180000000000
+    let done = finished(std.sys.Process.run_status(c) catch { e => fail problem(e) })
+    if !done.ok || done.late || !done.out.contains("pinned:complete") ||
+        done.out.contains("Kernel panic") || done.err.contains("Kernel panic") {
+        fail bad("pinned work failed with $MAX_CPUS CPUs")
+    }
+    for i in 0u64..MAX_CPUS {
+        if !native_cpu(done.err, i) { fail bad("no native guest instructions on CPU $i of $MAX_CPUS") }
+    }
+    say("smp: PASS checked work and native translations on all $MAX_CPUS CPUs")
+}
+
 /// A host counter for each worker, independent of the guest transcript.
 /// Empty caches, an idle worker or a silent interpreter fallback must
 /// not count as running the JIT.
@@ -224,14 +245,15 @@ test "$(cat /sys/devices/system/cpu/online)" = 0-3
 test "$(grep -c '^processor' /proc/cpuinfo)" = 4
 /blood-enter 4
 /blood-enter w 4
+/blood-enter m 4
 for mode in 0 1 2; do /blood-enter p "$mode" 8; done
 echo counted"#
     let cmd = linux.Command { args: ["/bin/sh", "-c", script], timeout_ms: 120000 }
     let result = vm.guest.exec(cmd) catch { e => fail runtime_error(e) }
     if result.status() != 0 || result.stdout != std.bytes.of_str("counted\n") {
-        fail bad("shared counter, topology, task migration or pipe exchange failed (exit ${result.status()})")
+        fail bad("CPU work, topology, task migration or message exchange failed (exit ${result.status()})")
     }
-    say("smp: PASS four pinned computations, futex barrier, 4096 shared atomic increments, 16 task migrations and pipe exchanges")
+    say("smp: PASS four pinned computations, futex barrier, 4096 shared atomic increments, 16 task migrations, 8192 messages and pipe exchanges")
     let coherence = linux.Command { args: ["/blood-enter", "j"], timeout_ms: 30000 }
     let ran = vm.guest.exec(coherence) catch { e => fail runtime_error(e) }
     if ran.status() != 0 { fail bad("shared instruction update failed (exit ${ran.status()})") }

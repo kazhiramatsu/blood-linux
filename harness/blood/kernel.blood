@@ -675,7 +675,9 @@ priv fn connect_shared(package: str, machine: str, parts: Parts) needs { std.sys
     if !notifies { fail bad("missing shared memory notification") }
     if !released || parked.is_empty() { fail bad("unrecognized shared instance layout") }
     for r in replaced { if r.found != 1 { fail bad("missing or repeated shared function ${r.index}") } }
-    write_text("$package/shared_host.blood", host.replace("EMPTY_CPU", parked).replace("EMULATE", "o${parts.index("kw_run")?}"))?
+    write_text("$package/shared_host.blood", host.replace("EMPTY_CPU", parked)
+        .replace("EMULATE", "o${parts.index("kw_run")?}")
+        .replace("DROP_MAPPINGS", "x${parts.index("kw_flush_tlb_all")?}"))?
     write_text("$package/package.blood", "Package { name: \"kernel\", version: \"0.1.0\", caps: [.Scheduler], ffi: Ffi { symbols: [\"wasm2blood_*\"] } }\n")?
 }
 

@@ -32,8 +32,7 @@ static u32 one_instruction(u64 cpu, regs_t *r);
 u64 wasm2blood_guest_save(int f, u64 at); void wasm2blood_guest_load(int f, u64 at);
 u32 wasm2blood_kw_run(u8 *mm, size_t mn, void *g, u64 cpu, u64 regs) { handed++; return program ? one_instruction(cpu, (regs_t *)(mm + regs)) : 1; }
 static u64 *q(u64 at) { return (u64 *)(m + at); }
-static void map_page(u64 va, u64 pa, u64 flags) {
-    u64 t = PGD;
+static void map_in(u64 t, u64 va, u64 pa, u64 flags) {
     for (int s = 39; s > 12; s -= 9) {
         u64 *e = q(t + (va >> s & 511) * 8);
         if (!*e) { *e = tables_at >> 12 << 10 | 1; tables_at += 4096; }
@@ -41,6 +40,7 @@ static void map_page(u64 va, u64 pa, u64 flags) {
     }
     *q(t + (va >> 12 & 511) * 8) = pa >> 12 << 10 | flags;
 }
+static void map_page(u64 va, u64 pa, u64 flags) { map_in(PGD, va, pa, flags); }
 static int free_register(u32 w); static int field(u32 w, int at);
 static u64 seed = 88172645463325252ull;
 static u64 rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed * 0x2545F4914F6CDD1Dull; }
@@ -141,7 +141,7 @@ static u32 guest_run(regs_t *r, u64 budget) {
     if (shared_cases) {
         int event = run_shared(next_case++ & 1, r, budget);
         if (event == 1) r->pc -= 4;
-        else if (event == 8) handed++;
+        else if (event == 8 || event == 9) handed++;
         else if (event < 0 || event == 7) { printf("unexpected shared event %d\n", event); exit(1); }
         return event;
     }
@@ -1510,10 +1510,10 @@ static int kept_guard(const char *save, const char *load) {
 }
 // No kernel or guest binaries are needed to exercise shared dispatch.
 // These offsets provide two CPU headers and independent register files.
-static int run_shared(int i, regs_t *r, u64 budget) {
+static int run_root(int i, regs_t *r, u64 budget, u64 root) {
     u64 cpu = CPU + i * 16384, regs = REGS + i * 16384;
     *q(cpu) = 0;
-    *q(cpu + 8) = PGD;
+    *q(cpu + 8) = root;
     *q(cpu + 16) = IRQ_AT + 4 * i;
     *q(cpu + 24) = budget;
     *q(cpu + 32) = 0;
@@ -1523,6 +1523,8 @@ static int run_shared(int i, regs_t *r, u64 budget) {
     if (*q(cpu + 24) + *q(cpu + 32) != budget) return -2;
     return result;
 }
+
+static int run_shared(int i, regs_t *r, u64 budget) { return run_root(i, r, budget, PGD); }
 
 typedef struct { int index, event; regs_t regs; } runner;
 static void *on_cpu(void *ptr) {
@@ -1549,6 +1551,15 @@ static int shared_jit(void) {
         return 0;
     }
     REQUIRE(result == 1 && r.x[0] == 42 && r.pc == GUEST + 8 && *q(CPU + 24) == 98);
+    // The two pending interrupt words can occupy one RAM lane.
+    // A request for one CPU cannot divert the other to the emulator.
+    for (int i = 0; i < 2; ++i) {
+        *q(IRQ_AT) = 1ull << (32 * i);
+        r = (regs_t){.pc = GUEST, .sp = STACK};
+        REQUIRE(run_shared(i, &r, 100) == -1 && r.pc == GUEST);
+        REQUIRE(run_shared(1 - i, &r, 100) == 1 && r.x[0] == 42 && r.pc == GUEST + 8);
+    }
+    *q(IRQ_AT) = 0;
     // Both CPUs must be able to run translated code at the same time.
     // Each stores a flag and cannot leave the loop until its peer stores.
     code[2] = 0xf9000020; // str x0,[x1]
@@ -1609,9 +1620,95 @@ static int shared_jit(void) {
     }
     map_page(GUEST, CODE, 0x5b);
 
-    // No single-CPU emulation of atomics, memory ordering or IC IVAU.
-    const u32 slow[] = {0xc85f7c20, 0xc8027c20, 0xc8dffc20, 0xc89ffc20, 0xc8a07c22,
-                        0xf8200022, 0xd5033f5f, 0xd5033bbf, 0xd5033f9f, 0xd5033fdf, 0xd50b7521};
+    // Keep pairs in one engine across a branch. The second store
+    // must fail. Check all widths, both orders and both success paths.
+    map_page(BOTH_DATA, DATA, 0xd7);
+    for (u32 size = 0; size < 4; size++) for (u32 order = 0; order < 4; order++) {
+        u64 mask = ~0ull >> (64 - (8 << size));
+        u64 old = 0xfedcba9876543210ull, fresh = 0x0123456789abcdefull;
+        code[0] = 0x085f7c24 | size << 30 | (order & 1) << 15; // ldxr x4,[x1]
+        code[1] = 0x14000001; // b .+4
+        code[2] = 0x08027c20 | size << 30 | (order >> 1) << 15; // stxr w2,x0,[x1]
+        code[3] = 0x08037c20 | size << 30; // stxr w3,x0,[x1]
+        code[4] = svc;
+        *q(DATA) = old;
+        wasm2blood_guest_invalidate(0, 0, -1);
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {fresh, BOTH_DATA, 99}};
+        REQUIRE(run_shared(0, &r, 100) == 1 && r.x[2] == 0 && r.x[3] == 1);
+        REQUIRE(r.x[4] == (old & mask) && *q(DATA) == ((old & ~mask) | (fresh & mask)));
+    }
+    for (int i = 0; i < 4; i++) {
+        code[0] = 0xc85f7c24; // ldxr x4,[x1]
+        code[1] = i == 0 ? 0xd5033f5f : i == 1 ? 0xf9000025 : 0xd503201f; // clrex, str x5,[x1], nop
+        code[2] = i == 2 ? 0x88027c20 : i == 3 ? 0xc8027cc0 : 0xc8027c20; // other size or address
+        code[3] = svc;
+        wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
+        *q(DATA) = *q(DATA + 8) = 1;
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {3, BOTH_DATA, 0, 0, 0, 2, BOTH_DATA + 8}};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[2] == 1 && r.x[4] == 1);
+        REQUIRE(*q(DATA) == (i == 1 ? 2 : 1) && *q(DATA + 8) == 1);
+    }
+
+    // Two native LL/SC loops must retire exactly one update per pass.
+    const u32 count[] = {
+        0x885f7c22, 0x11000442, 0x88037c22, 0x35ffffa3, // ldxr, add, stxr, cbnz retry
+        0xf1000400, 0x54ffff61, 0xd4000001             // subs, b.ne next, svc
+    };
+    memcpy(code, count, sizeof count);
+    *q(DATA) = 0;
+    for (int i = 0; i < 2; i++) wasm2blood_guest_invalidate(i, 0, -1);
+    peer.regs = r = (regs_t){.pc = GUEST, .sp = STACK, .x = {65536, BOTH_DATA}};
+    alarm(15);
+    REQUIRE(!pthread_create(&thread, NULL, on_cpu, &peer));
+    result = run_shared(0, &r, 1ull << 36);
+    REQUIRE(!pthread_join(thread, NULL));
+    alarm(0);
+    REQUIRE(result == 1 && peer.event == 1 && *q(DATA) == 131072);
+
+    // If a pair needs the interpreter it keeps the remainder of the
+    // slice. This includes misaligned operations and paired exclusives.
+    code[0] = 0xc85f7c24;
+    code[1] = 0xd5033bbf; // barrier between load and store
+    code[2] = 0xc8027c20;
+    code[3] = svc;
+    wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
+    r = (regs_t){.pc = GUEST, .sp = STACK, .x = {1, BOTH_DATA}};
+    REQUIRE(run_shared(0, &r, 10) == 9 && r.pc == GUEST + 4 && *q(CPU + 24) == 9);
+    r.pc = GUEST;
+    r.x[1]++;
+    REQUIRE(run_shared(0, &r, 10) == 9 && r.pc == GUEST && *q(CPU + 24) == 10);
+    code[0] = 0xc87f0820; // ldxp x0,x2,[x1]
+    wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
+    r.x[1]--;
+    REQUIRE(run_shared(0, &r, 10) == 9 && r.pc == GUEST);
+
+    // LDAR and STLR of all four widths. Check the upper bytes and
+    // the source register even on hosts that emit an exchange.
+    for (u32 size = 0; size < 4; size++) {
+        u64 mask = ~0ull >> (64 - (8 << size));
+        u64 old = 0xfedcba9876543210ull, value = 0x0123456789abcdefull;
+        code[0] = 0x089ffc20 | size << 30; // stlr x0,[x1]
+        code[1] = 0x08dffc38 | size << 30; // ldar x24,[x1]
+        code[2] = 0x089ffc3f | size << 30; // stlr xzr,[x1]
+        code[3] = svc;
+        wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
+        *q(DATA) = old;
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {value, BOTH_DATA}};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == value);
+        REQUIRE(r.x[24] == (value & mask) && *q(DATA) == (old & ~mask));
+        if (!size) continue;
+        for (int i = 0; i < 2; ++i) {
+            r = (regs_t){.pc = GUEST + 4 * i, .sp = STACK, .x = {value, BOTH_DATA + 1}};
+            REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == GUEST + 4 * i);
+            REQUIRE(*q(DATA) == (old & ~mask));
+        }
+    }
+
+    // Keep unsupported operations on the SMP emulator.
+    *q(DATA) = 1;
+    code[0] = 0xd2800540;
+    const u32 slow[] = {0xc8a07c22, 0xf8200022,
+                        0xd5033bbf, 0xd5033f9f, 0xd5033fdf, 0xd50b7521};
     for (unsigned i = 0; i < sizeof slow / sizeof *slow; i++) {
         code[1] = slow[i];
         code[2] = svc;
@@ -1639,7 +1736,29 @@ static int shared_jit(void) {
     *(u32 *)(m + DATA) = r.x[0]; // The intercepted store.
     r.pc = target;
     REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 2);
-    puts("SMP JIT: parallel blocks, interrupt and RAM polls, code epoch, permissions, slow steps and aliases passed");
+    // Two tasks have the same virtual addresses for different code
+    // and data. A changed root alone must invalidate both fast paths,
+    // even after wrapping the per-frame generation twice.
+    const u64 other = 0xe000;
+    for (unsigned i = 0; i < 2; ++i) {
+        u64 root = i ? other : PGD;
+        u64 text = CODE + i * 4096, data = DATA + i * 4096;
+        map_in(root, GUEST, text, 0x5b);
+        map_in(root, BOTH_DATA, data, 0xd7);
+        u32 *fn = (u32 *)(m + text);
+        fn[0] = 0xd2800540 + (i << 5); // mov x0,#42 or #43
+        fn[1] = 0xf9400023; // ldr x3,[x1]
+        fn[2] = svc;
+        *q(data) = 101 + i;
+    }
+    wasm2blood_guest_invalidate(0, 0, -1);
+    for (unsigned n = 0; n < 260; ++n) {
+        unsigned task = n & 1;
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {0, BOTH_DATA}};
+        REQUIRE(run_root(0, &r, 10, task ? other : PGD) == 1);
+        REQUIRE(r.x[0] == 42 + task && r.x[3] == 101 + task && r.pc == GUEST + 12);
+    }
+    puts("SMP JIT: parallel blocks, polls, code changes, permissions, exclusives, ordered access, slow steps, aliases and task switches passed");
     return 0;
 }
 #undef REQUIRE

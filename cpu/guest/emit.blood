@@ -61,6 +61,7 @@ const IRQ: u32 = 4069 * 8
 const CLOSED: u32 = 4070 * 8
 const EPOCH: u32 = 4071 * 8
 const SEEN: u32 = 4072 * 8
+const MONITOR_SCALE: u32 = 4075 * 8
 /// On ARM, reserve the first 64 sets of four words for byte accesses.
 /// Each set holds a read pair and a write pair. Other accesses use pointers.
 const DIRECT_WORDS: u32 = 256
