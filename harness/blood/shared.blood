@@ -179,6 +179,7 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
             let ran = native_cpu(done.err, index)
             if ran != native { fail bad("CPU $index used native code: $ran, expected $native") }
         }
+        for line in done.err.lines() { if line.starts_with("smp-jit: ") { say("smp: $line") } }
         let online = done.out.contains("online:two")
         let processors = done.out.contains("processors:two")
         let helper = done.out.contains("pin:available")
