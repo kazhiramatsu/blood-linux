@@ -1648,6 +1648,41 @@ static int shared_branches(u32 *code, u32 svc) {
         }
     }
 
+    // Loop with an exit at the top. A full iteration costs five
+    // instructions. Leaving it costs two more plus SVC, even when
+    // the branch has been linked or its target is already translated.
+    const u32 exits[] = {0x54000080, 0xb4000080, 0x36000080}; // b.eq, cbz, tbz
+    branches[0] = 0xf100001f; // cmp x0,#0
+    branches[2] = 0xd1000400; // sub x0,x0,#1
+    branches[3] = 0x91000421; // add x1,x1,#1
+    branches[4] = 0x17fffffc; // b .-16
+    branches[5] = svc;
+    for (int k = 0; k < 3; ++k) {
+        branches[1] = exits[k];
+        for (int i = 0; i < 2; ++i) {
+            wasm2blood_guest_invalidate(i, 0, -1);
+            u64 cpu = CPU + i * 16384;
+            if (i) {
+                r = (regs_t){.pc = start + 20, .sp = STACK};
+                REQUIRE(run_shared(i, &r, 1) == 1 && r.pc == start + 24);
+            }
+            for (int pass = 0; pass < 2; ++pass) {
+                u64 loops = k == 2 ? 1 : 37;
+                r = (regs_t){.pc = start, .sp = STACK, .x = {loops}};
+                REQUIRE(run_shared(i, &r, 5 * loops + 5) == 1 && r.pc == start + 24);
+                REQUIRE(r.x[0] == 0 && r.x[1] == loops && r.nzcv == 0x60000000);
+                REQUIRE(*q(cpu + 24) == 2 && *q(cpu + 32) == 5 * loops + 3);
+                r = (regs_t){.pc = start, .sp = STACK, .x = {loops}};
+                REQUIRE(run_shared(i, &r, 5 * loops) == 0 && r.pc == start);
+                REQUIRE(r.x[0] == 0 && r.x[1] == loops && !*q(cpu + 24));
+            }
+            // A jump directly to the body must still check the budget.
+            r = (regs_t){.pc = start + 8, .sp = STACK, .x = {1}};
+            REQUIRE(run_shared(i, &r, 2) == 8 && r.pc == start + 8 && r.x[0] == 1);
+            REQUIRE(*q(cpu + 24) == 2);
+        }
+    }
+
     // Keep the short test-bit exits in range when the fallthrough
     // generates a long series of memory accesses and miss handlers.
     for (int j = 0; j < 768; ++j) {
