@@ -4,6 +4,9 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdatomic.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,7 +16,6 @@
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
-#include <pthread.h>
 #else
 #include <link.h>
 #endif
@@ -1482,6 +1484,146 @@ static int kept_guard(const char *save, const char *load) {
     }
     return 0;
 }
+// No kernel or guest binaries are needed to exercise shared dispatch.
+// These offsets provide two CPU headers and independent register files.
+enum { IRQ_AT = 0xc000, EPOCH_AT = 0xc008, BOTH_DATA = 0x800000 };
+static _Atomic unsigned closed;
+void wasm2blood_guest_pool(u32, u64, u64, u64, u64);
+int64_t wasm2blood_guest_shared(u64, u64, u64);
+void wasm2blood_guest_invalidate(u64, int64_t, int64_t);
+
+static int run_shared(int i, regs_t *r, u64 budget) {
+    u64 cpu = CPU + i * 16384, regs = REGS + i * 16384;
+    *q(cpu) = 0;
+    *q(cpu + 8) = PGD;
+    *q(cpu + 16) = IRQ_AT + 4 * i;
+    *q(cpu + 24) = budget;
+    *q(cpu + 32) = 0;
+    memcpy(m + regs, r, sizeof *r);
+    int result = (int)wasm2blood_guest_shared(i, cpu, regs);
+    memcpy(r, m + regs, sizeof *r);
+    if (*q(cpu + 24) + *q(cpu + 32) != budget) return -2;
+    return result;
+}
+
+typedef struct { int index, event; regs_t regs; } runner;
+static void *on_cpu(void *ptr) {
+    runner *task = ptr;
+    task->event = run_shared(task->index, &task->regs, 1ull << 36);
+    return NULL;
+}
+
+#define REQUIRE(expr) do { if (!(expr)) { printf("SMP JIT line %d failed: %s\n", __LINE__, #expr); return 1; } } while (0)
+static int shared_jit(void) {
+    const u32 svc = 0xd4000001;
+    u32 *code = (u32 *)(m + CODE);
+    map_page(GUEST, CODE, 0x5b);
+    map_page(BOTH_DATA, DATA, 0xd7);
+    wasm2blood_guest_pool(2, (uintptr_t)m, SIZE, (uintptr_t)&closed, EPOCH_AT);
+    regs_t r = {.pc = GUEST, .sp = STACK};
+    code[0] = 0xd2800540; // mov x0,#42
+    code[1] = svc;
+    int result = run_shared(0, &r, 100);
+    const char *want = getenv("LINUX_JIT");
+    if (want && *want == '0') {
+        REQUIRE(result == -1 && r.pc == GUEST && *q(CPU + 24) == 100);
+        puts("SMP interpreter selection leaves the guest unchanged");
+        return 0;
+    }
+    REQUIRE(result == 1 && r.x[0] == 42 && r.pc == GUEST + 8 && *q(CPU + 24) == 98);
+    // Both CPUs must be able to run translated code at the same time.
+    // Each stores a flag and cannot leave the loop until its peer stores.
+    code[2] = 0xf9000020; // str x0,[x1]
+    code[3] = 0xf9400043; // ldr x3,[x2]
+    code[4] = 0xb4ffffe3; // cbz x3,.-4
+    code[5] = svc;
+    wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
+    pthread_t thread;
+    runner peer = {1, 0, {.pc = GUEST + 8, .sp = STACK, .x = {2, BOTH_DATA + 8, BOTH_DATA}}};
+    r = (regs_t){.pc = GUEST + 8, .sp = STACK, .x = {1, BOTH_DATA, BOTH_DATA + 8}};
+    alarm(15);
+    REQUIRE(!pthread_create(&thread, NULL, on_cpu, &peer));
+    result = run_shared(0, &r, 1ull << 36);
+    REQUIRE(!pthread_join(thread, NULL));
+    REQUIRE(result == 1 && peer.event == 1 && r.x[3] == 2 && peer.regs.x[3] == 1);
+
+    // Interrupt a linked loop with each independent source. An epoch
+    // change must revalidate the old target, even without a TLB flush.
+    code[6] = 0x14000000; // b .
+    for (int k = 0; k < 3; k++) {
+        peer.regs = (regs_t){.pc = GUEST + 8, .sp = STACK, .x = {1, BOTH_DATA, BOTH_DATA + 8}};
+        *q(DATA) = 0;
+        code[3] = 0x14000003; // b .+12
+        code[6] = 0x14000000;
+        wasm2blood_guest_invalidate(1, GUEST, GUEST + 4096);
+        REQUIRE(!pthread_create(&thread, NULL, on_cpu, &peer));
+        while (!__atomic_load_n(q(DATA), __ATOMIC_ACQUIRE)) sched_yield();
+        if (!k) atomic_store(&closed, 1);
+        if (k == 1) __atomic_store_n((u32 *)(m + IRQ_AT + 4), 1, __ATOMIC_RELEASE);
+        if (k == 2) {
+            __atomic_store_n(code + 6, svc, __ATOMIC_RELEASE);
+            __atomic_add_fetch(q(EPOCH_AT), 1, __ATOMIC_RELEASE);
+        }
+        REQUIRE(!pthread_join(thread, NULL));
+        REQUIRE(peer.event == 7 && (peer.regs.pc == GUEST + 24 || peer.regs.pc == GUEST + 12));
+        atomic_store(&closed, 0);
+        *q(IRQ_AT) = 0;
+    }
+    alarm(0);
+    REQUIRE(run_shared(1, &peer.regs, 10) == 1 && peer.regs.pc == GUEST + 28);
+
+    // Both CPUs may hold translations. Drop write access, then revoke
+    // execution. A cached displacement or direct branch must not survive.
+    map_page(BOTH_DATA, DATA, 0x53);
+    for (int i = 0; i < 2; i++) {
+        wasm2blood_guest_invalidate(i, BOTH_DATA, BOTH_DATA + 4096);
+        r = (regs_t){.pc = GUEST + 8, .sp = STACK, .x = {5, BOTH_DATA}};
+        REQUIRE(run_shared(i, &r, 10) == 2 && r.pc == GUEST + 8 && *q(DATA) == 1);
+        REQUIRE(*q(CPU + i * 16384 + 48) == BOTH_DATA);
+    }
+    map_page(GUEST, CODE, 0x53);
+    for (int i = 0; i < 2; i++) {
+        wasm2blood_guest_invalidate(i, 0, -1);
+        r.pc = GUEST;
+        REQUIRE(run_shared(i, &r, 10) == 8 && r.pc == GUEST);
+    }
+    map_page(GUEST, CODE, 0x5b);
+
+    // No single-CPU emulation of atomics, memory ordering or IC IVAU.
+    const u32 slow[] = {0xc85f7c20, 0xc8027c20, 0xc8dffc20, 0xc89ffc20, 0xc8a07c22,
+                        0xf8200022, 0xd5033f5f, 0xd5033bbf, 0xd5033f9f, 0xd5033fdf, 0xd50b7521};
+    for (unsigned i = 0; i < sizeof slow / sizeof *slow; i++) {
+        code[1] = slow[i];
+        code[2] = svc;
+        wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {0, BOTH_DATA}};
+        REQUIRE(run_shared(0, &r, 100) == 8 && r.pc == GUEST + 4 && r.x[0] == 42);
+        REQUIRE(*q(CPU + 24) == 99 && *q(DATA) == 1);
+    }
+    // Write through a different virtual alias, first before and then
+    // after fetching instructions from the very same physical frame.
+    const u64 target = GUEST + 4096;
+    map_page(target, DATA, 0x5b);
+    map_page(BOTH_DATA, DATA, 0xd7);
+    code[0] = 0xb9000020; // str w0,[x1]
+    code[1] = svc;
+    ((u32 *)(m + DATA))[1] = svc;
+    wasm2blood_guest_invalidate(0, 0, -1);
+    r = (regs_t){.pc = GUEST, .sp = STACK, .x = {0xd2800020, BOTH_DATA}};
+    REQUIRE(run_shared(0, &r, 10) == 1);
+    r.pc = target;
+    REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 1);
+    r.pc = GUEST;
+    r.x[0] = 0xd2800040;
+    REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == GUEST && *(u32 *)(m + DATA) == 0xd2800020);
+    *(u32 *)(m + DATA) = r.x[0]; // The intercepted store.
+    r.pc = target;
+    REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 2);
+    puts("SMP JIT: parallel blocks, interrupt and RAM polls, code epoch, permissions, slow steps and aliases passed");
+    return 0;
+}
+#undef REQUIRE
+
 int wasm2blood_test_all(void) {
     if (getenv("RECORD") && !(record = fopen(getenv("RECORD"), "wb"))) { perror("RECORD"); return 1; }
     if (getenv("REPLAY") && !(replay = fopen(getenv("REPLAY"), "rb"))) { perror("REPLAY"); return 1; }
@@ -1489,6 +1631,7 @@ int wasm2blood_test_all(void) {
     u8 *there = record || replay ? (u8 *)0x7100000000 : NULL; // Addresses are in registers, and so in the record.
     m = mmap(there, SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (there && m != there) { printf("the memory of the record is in use\n"); return 1; }
+    if (getenv("ONLY") && *getenv("ONLY") == 'j') return shared_jit();
 #if defined(__APPLE__)
     nat = mmap(NULL, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0); u32 host = 1023 & ~256;
 #else

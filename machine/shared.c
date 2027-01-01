@@ -7,6 +7,7 @@
 
 int32_t wasm2blood_memory_pages(void);
 void wasm2blood_ram_init(int32_t pages);
+void wasm2blood_init_jit(unsigned cpus, uint64_t epoch);
 void wasm2blood_disks(int kept);
 void wasm2blood_idle_init(void);
 
@@ -25,6 +26,8 @@ int32_t wasm2blood_prepare_shared(int32_t limit) {
         exit(2);
     }
     wasm2blood_ram_init(wasm2blood_memory_pages());
+    // The epoch address is checked by the user loop digest in outline.blood.
+    wasm2blood_init_jit((unsigned)count, 12075648);
     wasm2blood_disks(0);
     wasm2blood_idle_init();
     return (int32_t)count;

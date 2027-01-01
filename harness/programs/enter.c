@@ -79,9 +79,64 @@ static void pipe_exchanges(unsigned mode, unsigned rounds) {
     end(0);
 }
 
+// A writable mapping on CPU 0 and an executable mapping on CPU 1
+// refer to the same frame. The reader signals from inside the generated
+// function, then spins on a direct branch until the writer replaces it.
+// No guest syscall or context switch is required to see the new code.
+static void shared_code(void) {
+    enum { CLONE = 220, SIGCHLD = 17, MMAP = 222, MPROTECT = 226, WAIT4 = 260 };
+    pin(0);
+    long address = call5(MMAP, 0, 8192, 3, 0x21, -1);
+    check(address);
+    volatile unsigned *code = (volatile unsigned *)address;
+    volatile unsigned *ready = code + 1024;
+    code[0] = 0xb9000001; // str w1,[x0]
+    code[1] = 0x14000000; // b .
+    code[2] = 0xd65f03c0; // ret
+    long pid = call5(CLONE, SIGCHLD, 0, 0, 0, 0);
+    check(pid);
+    if (!pid) {
+        pin(1);
+        check(call(MPROTECT, address, 4096, 5));
+        unsigned (*func)(volatile unsigned *, unsigned) = (void *)address;
+        if (func(ready, 1) != 42) end(116);
+        end(0);
+    }
+    while (!*ready) {
+        int status;
+        if (call5(WAIT4, pid, (long)&status, 1, 0, 0) != 0) end(117);
+    }
+    code[1] = 0x52800540; // mov w0,#42
+    __asm__ volatile("dc cvau,%0\ndsb ish\nic ivau,%0\ndsb ish\nisb" : : "r"(address) : "memory");
+    int status;
+    if (call5(WAIT4, pid, (long)&status, 0, 0, 0) != pid || status != 0) end(118);
+
+    // Remap the local instructions twice at the same virtual address.
+    for (unsigned i = 0; i < 2; ++i) {
+        check(call(MPROTECT, address, 4096, 3));
+        code[0] = 0x52800000 | (i + 1) << 5; // mov w0,#value
+        code[1] = 0xd65f03c0;
+        check(call(MPROTECT, address, 4096, 5));
+        unsigned (*func)(void) = (void *)address;
+        if (func() != i + 1) end(119);
+    }
+    end(0);
+}
+
+// A fixed number of independent load/add/store operations per CPU.
+// Each child verifies its own result before publishing completion.
+static void compute(unsigned id) {
+    volatile unsigned bins[256];
+    for (unsigned i = 0; i < 256; ++i) bins[i] = i;
+    for (unsigned i = 0; i < 262144; ++i) bins[i & 255] += id + 1;
+    for (unsigned i = 0; i < 256; ++i) {
+        if (bins[i] != i + 1024 * (id + 1)) end(125);
+    }
+}
+
 // The first word is a futex barrier. The second must retain every
 // increment by all children, even when they run on different CPUs.
-static void shared_counter(unsigned cpus) {
+static void shared_counter(unsigned cpus, int work) {
     enum { FUTEX = 98, WAIT = 0, WAKE = 1, CLONE = 220, SIGCHLD = 17, MMAP = 222, WAIT4 = 260 };
     long addr = call5(MMAP, 0, 4096, 3, 0x21, -1); // read/write, shared and anonymous
     check(addr);
@@ -98,7 +153,8 @@ static void shared_counter(unsigned cpus) {
             long result = call5(FUTEX, addr, WAIT, seen, 0, 0);
             if (result < 0 && result != -11 && result != -4) end(120);
         }
-        for (unsigned j = 0; j < 1024; ++j) __atomic_fetch_add(words + 1, 1, __ATOMIC_RELAXED);
+        if (work) compute(i);
+        for (unsigned j = 0; j < (work ? 1 : 1024); ++j) __atomic_fetch_add(words + 1, 1, __ATOMIC_RELAXED);
         end(0);
     }
     for (unsigned i = 0; i < cpus; ++i) {
@@ -106,7 +162,8 @@ static void shared_counter(unsigned cpus) {
         check(call5(WAIT4, -1, (long)&status, 0, 0, 0));
         if (status != 0) end(121);
     }
-    if (__atomic_load_n(words + 1, __ATOMIC_ACQUIRE) != cpus * 1024) end(122);
+    if (__atomic_load_n(words + 1, __ATOMIC_ACQUIRE) != cpus * (work ? 1 : 1024)) end(122);
+    if (work) end(0);
 
     // Force the same task to resume on every CPU. Its syscall results,
     // stack and the mapping inherited by the children must survive each move.
@@ -125,12 +182,14 @@ static void shared_counter(unsigned cpus) {
 __attribute__((used)) static void run(word *stack) {
     word count = stack[0];
     char **a = (char **)(stack + 1);
+    if (count == 2 && a[1][0] == 'j' && !a[1][1]) shared_code();
     if (count == 4 && a[1][0] == 'p' && !a[1][1]) pipe_exchanges(number(a[2]), number(a[3]));
     if (count < 2) end(126);
-    unsigned cpu = number(a[1]);
-    if (count == 2) {
+    int work = count == 3 && a[1][0] == 'w' && !a[1][1];
+    unsigned cpu = number(a[work ? 2 : 1]);
+    if (count == 2 || work) {
         if (cpu < 2 || cpu > sizeof(word) * 8) end(126);
-        shared_counter(cpu);
+        shared_counter(cpu, work);
     }
     pin(cpu);
     call(EXECVE, (long)a[2], (long)(a + 2), (long)(a + count + 1));

@@ -8,7 +8,7 @@ struct Revision { runner: Program, store: Store, socket: str }
 priv fn revision(root: str, dir: str, cpus: u64 = 1) -> Revision needs { Machine } fails { Failure } {
     let store = Store { root: "$dir/images" }
     let tools = Tools { root: root.clone(), width: 1 }
-    if !exists("$root/target/harness.exe") || !exists(tools.machine(cpus)) || cpus > 1 && !tools.shared_ready() {
+    if !exists("$root/target/harness.exe") || !exists(tools.machine(cpus)) || cpus > 1 && (!exists(tools.initramfs(cpus)) || !exists(tools.image_prefix(cpus))) {
         fail bad("build both revisions before comparing them")
     }
     let runner = program("$root/target/harness.exe", []).in_dir(root)
@@ -696,6 +696,66 @@ job=$!
 worker
 wait "$job"
 echo ready"#
+
+/// Compare the two dispatch modes of one shared machine, on the same
+/// host. Keep the kernel, CPU count and guest program identical. Only
+/// one guest is alive per interval for inherited instruction counters.
+fn Tools.profile_smp_jit(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready(2)?
+    let root = temporary()?
+    defer discard(root)
+    let archive = t.cpu_test_archive(root, 2)?
+    let hw = std.perf.HwCounters.open_inherited()
+    defer hw.close()
+    for n in [2u64, 4] {
+        let work = [ImageTimes {}, ImageTimes {}]
+        let sync = [ImageTimes {}, ImageTimes {}]
+        let startup = [ImageTimes {}, ImageTimes {}]
+        // One warmup followed by seven pairs in alternating order.
+        for i in 0..8 {
+            for k in 0..2 {
+                let j = (i + k) % 2
+                let dir = temporary()?
+                defer discard(dir)
+                let before = hw.read().instructions
+                let start = std.perf.now_ns()
+                let vm = t.start_with(dir, archive, Resources { cpus: n, interpret: j == 0 }, -1, 0, [])?
+                defer vm.close()
+                check_layout(vm, n)?
+                let boot = elapsed_ms(start)
+                let ready = hw.read().instructions
+                if i > 0 {
+                    startup[j].ms.push(boot)
+                    if delta(before, ready) is .Some(count) { startup[j].instructions.push(count) }
+                }
+                for task in ["compute", "synchronize"] {
+                    let args: Vec<str> = if task == "compute" { ["/blood-enter", "w", "$n"] } else { ["/blood-enter", "$n"] }
+                    let cmd = linux.Command { args, timeout_ms: 90000 }
+                    let initial = hw.read().instructions
+                    let at = std.perf.now_ns()
+                    let result = vm.guest.exec(cmd) catch { e => fail runtime_error(e) }
+                    let ms = elapsed_ms(at)
+                    let total = delta(initial, hw.read().instructions)
+                    if result.status() != 0 || !result.stdout.is_empty() || !result.stderr.is_empty() {
+                        fail bad("SMP $task failed with $n CPUs (exit ${result.status()})")
+                    }
+                    if i == 0 { continue }
+                    if task == "compute" {
+                        work[j].ms.push(ms)
+                        if total is .Some(count) { work[j].instructions.push(count) }
+                    } else {
+                        sync[j].ms.push(ms)
+                        if total is .Some(count) { sync[j].instructions.push(count) }
+                    }
+                }
+            }
+        }
+        say("smp: $n CPUs, before uses the interpreter, after uses the JIT")
+        paired_report("$n CPUs startup", startup[0], startup[1])?
+        paired_report("$n CPUs pinned arithmetic", work[0], work[1])?
+        paired_report("$n CPUs atomics and migration", sync[0], sync[1])?
+    }
+}
 
 /// Measure the complete exec command through its reply and exit. Each pair
 /// gets fresh machines of the same size. The shell workers do equal work.

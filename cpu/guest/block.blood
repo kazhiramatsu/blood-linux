@@ -1106,7 +1106,15 @@ fn zero(mut c: [u32], mut p: [u32], mut b: Block, rt: u32) -> u32 {
     ON
 }
 
+/// The kernel keeps the exclusive monitor across interpreted steps and
+/// provides ordered accesses, atomic updates and broadcast IC IVAU.
+fn needs_smp_emulator(w: u32) -> bool {
+    w & 0x3f000000 == 0x08000000 || w & 0x3b200c00 == 0x38200000 ||
+        w & 0xfffff01f == 0xd503301f || w & 0xffffffe0 == 0xd50b7520
+}
+
 fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
+    if b.host & SHARED != 0 && needs_smp_emulator(w) { return NOT_DONE }
     let how = plan(w, b.host)
     if how != 0 { return copy(mut c, mut p, mut b, w, how) }
     let group = bits(w, 25, 4)
@@ -1135,6 +1143,24 @@ fn leave(mut c: [u32], mut b: Block, pc: u64, why: u64) {
     jump(mut c, mut b.o, b.common.leave)
 }
 
+/// Poll at the entry of every block, including linked targets and
+/// back edges. Preserve the guest's flags. Refund the whole block on
+/// a hit, just as for a budget exit before its first instruction.
+priv fn poll(mut c: [u32], mut p: [u32], mut b: Block) {
+    load(mut c, mut b.o, T0, IRQ)
+    load(mut c, mut b.o, T1, CLOSED)
+    put(mut c, mut b.o, 0xb9400000 | T0 << 5 | T0)
+    put(mut c, mut b.o, 0xb9400000 | T1 << 5 | T1)
+    put(mut c, mut b.o, 0x2a000000 | T1 << 16 | T0 << 5 | T0)
+    load(mut c, mut b.o, T1, EPOCH)
+    load(mut c, mut b.o, T2, SEEN)
+    put(mut c, mut b.o, 0xc8dffc00 | T1 << 5 | T1) // ldar
+    put(mut c, mut b.o, 0xca000000 | T2 << 16 | T1 << 5 | T1)
+    put(mut c, mut b.o, 0xaa000000 | T1 << 16 | T0 << 5 | T0)
+    put(mut c, mut b.o, 0xb5000000 | T0)
+    part(mut p, mut b, POLL, b.pc, 0, 0, 0)
+}
+
 /// Translates the code at `pc`, whose page is at `page` of the memory, and returns where it starts.
 @overflow(wrap)
 fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u64 {
@@ -1154,6 +1180,7 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         put(mut c, mut b.o, 0xd1000000 | LEFT << 5 | LEFT)
         put(mut c, mut b.o, 0xb7f80000 | LEFT)
         part(mut p, mut b, SPENT, first, 0, 0, 0)
+        if b.host & SHARED != 0 { poll(mut c, mut p, mut b) }
         let how = ON
         while how == ON {
             b.at = b.o.at

@@ -31,11 +31,12 @@ fn Tools.processor(t: Tools, notes: str) -> Vec<str> needs { Machine } fails { F
     if !knows && notes.is_empty() { fail Failure { message: "this processor does not know the guest's instructions: `--notes DIR` has to say what one on ARM made of them" } }
     if !notes.is_empty() && knows { make_dir(notes)? }
     t.build_cpu_test()?
-    let parts = [("registers", "r"), ("faults", "n"), ("moved code", "c"), ("memory", "m"), ("sequences", "s"), ("flags", "z"), ("functions", "f"), ("programs", "")]
+    let parts = [("registers", "r"), ("faults", "n"), ("moved code", "c"), ("memory", "m"), ("sequences", "s"), ("flags", "z"), ("functions", "f"), ("SMP JIT", "j"), ("SMP fallback", "j0"), ("programs", "")]
     let runs: Vec<Program> = []
     for (_, only) in parts {
         let run = if only.is_empty() { program("bash", [t.at("cpu/test/programs.sh"), t.cpu_test(), t.busybox()?]).in_dir(t.build("")) } else { program(t.cpu_test(), []).set("ONLY", only).set("PAGES", "300") }
-        runs.push(if notes.is_empty() { run } else { run.set(if knows { "RECORD" } else { "REPLAY" }, "$notes/${if only.is_empty() { "p" } else { only }}") })
+        if only == "j0" { run = run.set("LINUX_JIT", "0") }
+        runs.push(if only.starts_with("j") || notes.is_empty() { run } else { run.set(if knows { "RECORD" } else { "REPLAY" }, "$notes/${if only.is_empty() { "p" } else { only }}") })
     }
     let done = t.batch(runs)?
     let failed: Vec<str> = []
