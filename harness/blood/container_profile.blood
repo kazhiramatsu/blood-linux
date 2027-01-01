@@ -857,11 +857,16 @@ priv fn Tools.fixed_work(t: Tools, archive: str, hw: std.perf.HwCounters) needs 
     check_layout(vm, 4)?
     let comparisons = [(1u64, 2u64), (1, 4), (2, 4)]
     let probes: Vec<CpuProbe> = []
-    for (a, b) in comparisons { probes.push(CpuProbe { label: "$a vs $b CPUs" }) }
+    for (a, b) in comparisons { probes.push(CpuProbe { label: "$a vs $b masks" }) }
     // Warm all placements once, then balance each position four times.
     for i in 0..1 + PLACEMENTS.len() * 2 {
         for width in PLACEMENTS[i % PLACEMENTS.len()] {
-            let cmd = linux.Command { args: ["/blood-enter", "f", "$width"], timeout_ms: 90000 }
+            let key = if width == 1 { "MASK_SIBLING" } else if width == 2 { "MASK_SEPARATE" } else { "MASK_ALL" }
+            let mask = std.sys.Env.var(key) ?? ""
+            if mask.is_empty() { fail bad("host placement is missing") }
+            let set = finish(program("taskset", ["--all-tasks", "--cpu-list", "--pid", mask.clone(), "${vm.child.pid}"]))?
+            if !set.ok { fail bad("could not set host placement") }
+            let cmd = linux.Command { args: ["/blood-enter", "f", "2"], timeout_ms: 90000 }
             let old = schedule(vm)?
             let before = hw.read().instructions
             let start = std.perf.now_ns()
@@ -869,7 +874,7 @@ priv fn Tools.fixed_work(t: Tools, archive: str, hw: std.perf.HwCounters) needs 
             let ms = elapsed_ms(start)
             let count = delta(before, hw.read().instructions)
             if result.status() != 0 || !result.stdout.is_empty() || !result.stderr.is_empty() {
-                fail bad("fixed work failed with $width CPUs (exit ${result.status()})")
+                fail bad("fixed work failed with mask $width (exit ${result.status()})")
             }
             if i == 0 { continue }
             let now = schedule(vm)?
@@ -882,7 +887,7 @@ priv fn Tools.fixed_work(t: Tools, archive: str, hw: std.perf.HwCounters) needs 
             }
         }
     }
-    say("smp: JIT fixed work, four children and 16777216 updates, changing only CPU affinity")
+    say("smp: four children on two guest CPUs, changing only the host affinity mask")
     for probe in mut probes {
         probe.complete()
         paired_report("fixed work ${probe.label}", probe.samples[0], probe.samples[1])?

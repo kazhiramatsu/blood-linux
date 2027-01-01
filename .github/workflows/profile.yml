@@ -44,6 +44,19 @@ jobs:
       - name: Measure the time on CPU and runnable time off CPU
         if: steps.counters.outputs.available == 'yes'
         run: |
+          read -r first sibling separate < <(lscpu -p=CPU,CORE,SOCKET | awk -F, '
+            !/^#/ {
+              if(!have) { have=1; first=$1; core=$2; socket=$3; next }
+              if($3==socket && $2==core && !sibling) sibling=$1
+              if($3==socket && $2!=core && !separate) separate=$1
+            }
+            END {print first, sibling, separate}')
+          if [[ -z "$sibling" || -z "$separate" ]]; then
+            echo "::error::This check needs two logical CPUs on one core and a second core"
+            exit 1
+          fi
+          export MASK_SIBLING="$first,$sibling" MASK_SEPARATE="$first,$separate" MASK_ALL="$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status)"
+          echo "smp: masks 1 siblings $MASK_SIBLING 2 separate $MASK_SEPARATE 4 all $MASK_ALL"
           for loops in 1 16 128; do
             echo "smp: passes per process $loops"
             git show HEAD:harness/programs/enter.c | sed "s/n < 16; ++n) compute(i)/n < $loops; ++n) compute(i)/" > harness/programs/enter.c
