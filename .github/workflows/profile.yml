@@ -1,204 +1,104 @@
-name: Profile
-
-# Where the time goes, for a branch whose name begins with "profile/". The numbers are in the log.
+name: Verify the guarded blocks in an independent long run
 on:
   push:
-    branches: ['profile/**']
-  workflow_dispatch:
-    inputs:
-      baseline:
-        description: Earlier commit for paired measurements only
-        type: string
-        required: true
-        default: HEAD^
-      suite:
-        description: Select a paired suite, a database profile or a multi-CPU check
-        type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, live-snapshots, boots, imports, builds, builders, copy, initdb, initdb-long, jit, database, smp, smp-pairs, smp-db-pairs, smp-db-samples, smp-jit, smp-layout, smp-initdb, smp-postgres, smp-containers, smp-databases]
-        default: all
-      runner:
-        description: Linux host
-        type: choice
-        options: [ubuntu-24.04-arm, ubuntu-24.04]
-        default: ubuntu-24.04-arm
-
-concurrency:
-  # A second host or a different suite should not cancel an in-flight measurement.
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.suite }}-${{ inputs.runner }}
-  cancel-in-progress: true
-
+    branches: ['profile/jit-**']
 permissions:
   contents: read
-
 jobs:
-  profile:
-    if: github.event_name == 'push' && !startsWith(github.ref_name, 'profile/containers/')
-    name: Profile
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/tools
-      - uses: actions/cache@v6
-        with:
-          path: |
-            target/machine/libkernel.a
-            target/machine/kernel.stamp
-          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - name: Install perf
-        run: |
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
-          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-      - run: ./harness.sh build
-      - run: ./harness.sh profile starts
-      # These take their time. The message of the commit asks for them.
-      - name: Each workload
-        if: contains(github.event.head_commit.message, 'workloads')
-        run: for name in loop clock spawn file; do echo "Run ./harness.sh profile $name"; ./harness.sh profile $name; done
-      - name: The order of functions
-        if: contains(github.event.head_commit.message, 'order')
-        timeout-minutes: 3
-        run: |
-          time ./harness.sh profile order
-          echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
-
   smp:
-    if: startsWith(inputs.suite, 'smp') && !endsWith(inputs.suite, '-pairs')
-    name: Multi-CPU Linux
-    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 60
+    name: Compare (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    timeout-minutes: 90
+    env:
+      BEFORE: b5488b242d4b41fc668aa14ba189db1ed3a6f7c0
+      BLOOD_THREADS: '2'
+      BLOOD_JOBS: '1'
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/tools
-      - uses: ./.github/actions/smp
-        if: inputs.suite == 'smp'
-      - uses: ./.github/actions/smp-jit
-        if: inputs.suite == 'smp-jit'
-      - uses: ./.github/actions/postgres
-        if: inputs.suite == 'smp-initdb' || inputs.suite == 'smp-postgres' || inputs.suite == 'smp-databases' || inputs.suite == 'smp-db-samples'
-      - name: Install Linux performance tools
-        if: inputs.suite == 'smp-db-samples'
-        run: sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
-      - name: Run the selected multi-CPU profile
-        if: inputs.suite != 'smp' && inputs.suite != 'smp-jit'
-        env:
-          SUITE: ${{ inputs.suite }}
-          BLOOD_THREADS: '2'
-          BLOOD_JOBS: '1'
+      - name: Check host instruction counters
+        id: counters
         run: |
-          sudo sysctl -w kernel.perf_event_paranoid=2
-          result=0
-          ./blood-linux profile "$SUITE" > "$RUNNER_TEMP/smp.log" 2>&1 || result=$?
-          grep -aE '^(smp|container): ' "$RUNNER_TEMP/smp.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          if [[ "$result" != 0 ]]; then
-            grep -aE '^(error|failed):' "$RUNNER_TEMP/smp.log" | cut -c1-160 | head || true
+          if [[ "$RUNNER_ARCH" != X64 || -d /sys/bus/event_source/devices/cpu ]]; then
+            echo "available=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::CPU PMU absent. No instruction comparison ran."
           fi
-          exit "$result"
-
-  database:
-    if: inputs.suite == 'database'
-    name: PostgreSQL CPU samples
-    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
-    timeout-minutes: 35
-    steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/tools
-      - uses: actions/cache/restore@v6
-        with:
-          path: |
-            target/machine/libkernel.a
-            target/machine/kernel.stamp
-          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - uses: ./.github/actions/postgres
-      - name: Collect aggregate samples for each phase
-        run: |
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
-          sudo sysctl -w kernel.perf_event_paranoid=2
-          ./harness.sh build > "$RUNNER_TEMP/build.log" 2>&1 || {
-            grep -aE '^(error|failed):' "$RUNNER_TEMP/build.log" | cut -c1-160 | head
-            exit 1
-          }
-          result=0
-          ./harness.sh profile database > "$RUNNER_TEMP/database.log" 2>&1 || result=$?
-          grep -aE '^(database|error|failed):' "$RUNNER_TEMP/database.log" | cut -c1-180 | tee -a "$GITHUB_STEP_SUMMARY"
-          exit "$result"
-
-  containers:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database' && (!startsWith(inputs.suite, 'smp') || endsWith(inputs.suite, '-pairs'))) || (github.event_name == 'push' && startsWith(github.ref_name, 'profile/containers/'))
-    name: Paired container measurements
-    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
-    timeout-minutes: ${{ endsWith(inputs.suite, '-pairs') && 90 || 45 }}
-    steps:
-      - uses: actions/checkout@v7
+        if: steps.counters.outputs.available == 'yes'
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Resolve both revisions
-        env:
-          BASELINE: ${{ inputs.baseline || 'HEAD^' }}
-        run: |
-          before=$(git rev-parse --verify --end-of-options "$BASELINE^{commit}")
-          git merge-base --is-ancestor "$before" HEAD
-          echo "Before $before"
-          echo "After  $GITHUB_SHA"
-          git worktree add --detach "$RUNNER_TEMP/before" "$before"
-      - uses: ./.github/actions/tools
-      - uses: actions/cache@v6
-        if: ${{ !endsWith(inputs.suite, '-pairs') }}
-        with:
-          path: |
-            target/machine/libkernel.a
-            target/machine/kernel.stamp
-          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('harness/blood.txt', 'machine/host.blood', 'harness/blood/kernel.blood', 'harness/blood/tools.blood') }}
-      - name: Build both machines on this runner
-        env:
-          SUITE: ${{ inputs.suite || 'all' }}
-        run: |
-          before="$RUNNER_TEMP/before"
-          options=()
-          if [[ "$SUITE" == smp-*-pairs || "$SUITE" == smp-pairs ]]; then options+=(--cpus 2); fi
-          build_machine() {
-            ./harness.sh build "${options[@]}" > "$RUNNER_TEMP/build-$1.log" 2>&1 || {
-              grep -aE '^(error|failed):' "$RUNNER_TEMP/build-$1.log" | cut -c1-160 | head
-              exit 1
-            }
-          }
-          build_machine after
-          # Only identical inputs can share the translated library. All files
-          # stay on this runner. Each checkout links its own machine.
-          if (( ${#options[@]} )); then
-            if git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/{host,shared}.blood harness/blood/{kernel,outline,tools,shared}.blood; then
-              mkdir -p "$before/target/smp"
-              cp target/smp/{libkernel.a,kernel.stamp} "$before/target/smp/"
-            fi
-          elif git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/host.blood harness/blood/kernel.blood harness/blood/tools.blood; then
-            mkdir -p "$before/target/machine"
-            cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
-          fi
-          (cd "$before" && ./harness.sh setup && build_machine before)
-      - uses: ./.github/actions/postgres
-        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'live-snapshots' || inputs.suite == 'initdb' || inputs.suite == 'initdb-long' || inputs.suite == 'jit' || inputs.suite == 'smp-db-pairs'
-      - name: Native shell for x86-64 snapshot measurements
-        if: runner.arch == 'X64' && inputs.suite == 'snapshots'
-        run: sudo apt-get install -y --no-install-recommends busybox-static
-      - name: Measure interleaved trials and check outputs
-        env:
-          SUITE: ${{ inputs.suite || 'all' }}
+        if: steps.counters.outputs.available == 'yes'
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=2
-          result=0
-          ./harness.sh profile containers --baseline "$RUNNER_TEMP/before" --suite "$SUITE" > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
-          grep -aE '^(smp|container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
-          exit "$result"
-      - name: Sample both multi-CPU machines after the timed trials
-        if: inputs.suite == 'smp-pairs'
+          git merge-base --is-ancestor "$BEFORE" HEAD
+          git worktree add --detach "$RUNNER_TEMP/before" "$BEFORE"
+          echo "Before $BEFORE"
+          echo "After  $GITHUB_SHA"
+      - uses: ./.github/actions/tools
+        if: steps.counters.outputs.available == 'yes'
+      - name: Identify loop exits in the standalone test program
+        if: steps.counters.outputs.available == 'yes'
         run: |
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
+          clang --target=aarch64-linux-gnu -Oz -ffreestanding -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -DBLOOD_PIN_CPU -mno-outline-atomics -fno-jump-tables -S harness/programs/enter.c -o "$RUNNER_TEMP/worker.s"
+          awk '
+            /^compute:/ { active=1;next }
+            active && /^\.Lfunc_end/ { active=0 }
+            active && /^\.LBB/ { labels[substr($1,1,length($1)-1)] = n; next }
+            active && $1 ~ /^[a-z]/ { op[n]=$1; for (i=2;i<=NF;i++) if ($i ~ /^\.LBB/) target[n]=$i; n++ }
+            END {
+              for (j=0;j<n;j++) {
+                if (op[j] !~ /^(b\.|[ct]bn?z)/ || !(target[j] in labels)) continue
+                to=labels[target[j]]
+                if (to>j+1 && op[to-1]=="b" && target[to-1] in labels && labels[target[to-1]]<=j)
+                   print "smp: loop exit, guard prefix", j - labels[target[to-1]], "instructions, body plus jump", to - j - 1
+              }
+              print "smp: arithmetic function has", n+0, "instructions in the standalone test"
+            }
+          ' "$RUNNER_TEMP/worker.s"
+      - name: Build both shared machines on this runner
+        if: steps.counters.outputs.available == 'yes'
+        run: |
+          build_machine() {
+            ./harness.sh build --cpus 2 > "$RUNNER_TEMP/$1.log" 2>&1 || {
+              grep -aE '^(smp|error|failed):' "$RUNNER_TEMP/$1.log" | cut -c1-160 | head || true
+              exit 1
+            }
+            grep -aE '^smp:' "$RUNNER_TEMP/$1.log" | cut -c1-160
+          }
+          build_machine after
+          before="$RUNNER_TEMP/before"
+          if git diff --quiet HEAD "$BEFORE" -- harness/blood.txt machine/{host,shared}.blood harness/blood/{kernel,outline,tools}.blood; then
+            mkdir -p "$before/target/smp"
+            cp target/smp/{libkernel.a,kernel.stamp} "$before/target/smp/"
+          fi
+          (cd "$before" && ./harness.sh setup && build_machine before)
+      - name: Compare 61 pairs including fixed work across two and four CPUs
+        if: steps.counters.outputs.available == 'yes'
+        run: |
           result=0
-          ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-samples > "$RUNNER_TEMP/samples.log" 2>&1 || result=$?
-          grep -aE '^(smp|error|failed):' "$RUNNER_TEMP/samples.log" | cut -c1-160 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-pairs > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
+          grep -aE '^(smp|container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          exit "$result"
+      - name: Test native and fallback dispatch on real guests
+        if: steps.counters.outputs.available == 'yes'
+        run: |
+          log="$RUNNER_TEMP/smp.log"
+          result=0
+          ./blood-linux smp --docker > "$log" 2>&1 || result=$?
+          grep -aE '^(smp|error|failed):' "$log" | cut -c1-200 || true
+          exit "$result"
+      - uses: ./.github/actions/postgres
+        if: steps.counters.outputs.available == 'yes'
+      - name: Compare 31 pairs of fresh two-CPU databases through teardown
+        if: steps.counters.outputs.available == 'yes'
+        run: |
+          log="$RUNNER_TEMP/smp-db-pairs.log"
+          result=0
+          ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-db-pairs > "$log" 2>&1 || result=$?
+          grep -aE '^(smp|container|error|failed):' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
           exit "$result"
