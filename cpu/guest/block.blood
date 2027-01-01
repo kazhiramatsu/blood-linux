@@ -502,13 +502,29 @@ fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     ENDED
 }
 
+/// A forward conditional branch can leave a shared block early.
+/// Only its fallthrough stays in this block. External entries, back
+/// edges and taken branches still enter through a budget and a poll.
+/// Count the budget and poll plus at most four more exits. This
+/// also bounds the short TBZ and TBNZ branches to the exit code.
+fn inline_fallthrough(p: [u32], b: Block, to: u64) -> bool {
+    b.host & SHARED != 0 && b.done + 1 < MOST_IN_BLOCK &&
+        b.parts - b.first_part < 6 && to > b.pc + 4 && to >> 12 == b.pc >> 12 &&
+        start_of(p, b, b.pc + 4) == 0
+}
+
 /// The branch just made goes to `to` if it is taken.
-fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
-    if to >> 12 == b.pc >> 12 {
-        let there = start_of(p, b, to)
-        if there != 0 && aim(mut c, b.o.at - 1, there.to_u64()) { return }
+fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
+    if inline_fallthrough(p, b, to) {
+        part(mut p, mut b, GO, to, b.done + 1, 0, 0)
+        return ON
     }
-    part(mut p, mut b, GO, to, b.done, 0, 0)
+    b.done += 1
+    let there = if to >> 12 == b.pc >> 12 { start_of(p, b, to) } else { 0 }
+    if there == 0 || !aim(mut c, b.o.at - 1, there.to_u64()) {
+        part(mut p, mut b, GO, to, b.done, 0, 0)
+    }
+    go(mut c, mut p, mut b, b.pc + 4)
 }
 
 /// Finds the page of the guest's address in `va`: T2 is then what to add to it. T1 is lost.
@@ -1021,23 +1037,17 @@ fn control(mut c: [u32], mut p: [u32], mut b: Block, w: u32) -> u32 {
     if top == 0x54 {
         if bits(w, 4, 1) == 1 { return NOT_DONE }
         put(mut c, mut b.o, 0x54000000 | w & 15)
-        b.done += 1
-        taken(mut c, mut p, mut b, near)
-        return go(mut c, mut p, mut b, next)
+        return taken(mut c, mut p, mut b, near)
     }
     if top & 0x7e == 0x34 {
         let from = value(mut c, mut b.o, bits(w, 0, 5), T0)
         put(mut c, mut b.o, w & 0xff000000 | from)
-        b.done += 1
-        taken(mut c, mut p, mut b, near)
-        return go(mut c, mut p, mut b, next)
+        return taken(mut c, mut p, mut b, near)
     }
     if top & 0x7e == 0x36 {
         let from = value(mut c, mut b.o, bits(w, 0, 5), T0)
         put(mut c, mut b.o, w & 0xfff80000 | from)
-        b.done += 1
-        taken(mut c, mut p, mut b, (b.pc.to_i64() + signed(w, 5, 14) * 4).to_u64())
-        return go(mut c, mut p, mut b, next)
+        return taken(mut c, mut p, mut b, (b.pc.to_i64() + signed(w, 5, 14) * 4).to_u64())
     }
     if w & 0xff9ffc1f == 0xd61f0000 && bits(w, 21, 2) != 3 {
         let from = value(mut c, mut b.o, bits(w, 5, 5), T0)
@@ -1242,7 +1252,7 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         if how != FOLLOW { break }
         // TBZ and TBNZ have a signed 14-bit displacement. Stop following
         // at half the forward range to leave room for a final block of
-        // 64 instructions and up to two short exits per block
+        // 64 instructions and up to six short exits per block
         // plus the final cross-page branch.
         if blocks >= MOST_BLOCKS || b.parts > 1200 || b.o.at - start >= 4096 {
             put(mut c, mut b.o, 0x14000000)
@@ -1290,6 +1300,14 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         put(mut c, mut b.o, p[at + PART_LOW])
         put(mut c, mut b.o, p[at + PART_HIGH])
         return
+    }
+    if why == GO && left != 0 {
+        // The taken path has not run the remaining instructions.
+        // Patch only the jump after the refund on subsequent visits.
+        let _near = aim(mut c, from, b.o.at)
+        add_number(mut c, mut b.o, LEFT, LEFT, left.to_i64())
+        from = b.o.at
+        put(mut c, mut b.o, 0x14000000)
     }
     if why == GO && pc >> 12 == b.pc >> 12 {
         let there = start_of(p, b, pc)

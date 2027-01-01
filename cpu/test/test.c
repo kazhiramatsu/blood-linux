@@ -1591,6 +1591,52 @@ static int shared_jit(void) {
     }
     code[1] = svc;
 
+    // Cold and patched forward branches. On CPU 1 the first taken
+    // destination already exists when the entry point is translated.
+    u32 *branches = code + 128;
+    const u64 start = GUEST + 512;
+    branches[0] = 0xb40000a1; // cbz x1,+20
+    branches[1] = 0x91000400; // add x0,x0,#1
+    branches[2] = 0x36000062; // tbz w2,#0,+12
+    branches[3] = 0x91000800; // add x0,x0,#2
+    branches[4] = 0x54000040; // b.eq +8
+    branches[5] = 0x91001000; // add x0,x0,#4
+    branches[6] = svc;
+    for (int i = 0; i < 2; ++i) {
+        u64 cpu = CPU + i * 16384;
+        wasm2blood_guest_invalidate(i, 0, -1);
+        if (i) {
+            r = (regs_t){.pc = start + 20, .sp = STACK};
+            REQUIRE(run_shared(i, &r, 13) == 1 && r.x[0] == 4);
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int path = 0; path < 4; ++path) {
+                const u64 value[] = {4, 5, 3, 7}, used[] = {3, 5, 6, 7};
+                r = (regs_t){.pc = start, .sp = STACK, .x = {0, path != 0, path >= 2},
+                             .nzcv = path == 2 ? 0x40000000 : 0};
+                REQUIRE(run_shared(i, &r, 13) == 1 && r.pc == start + 28 && r.x[0] == value[path]);
+                REQUIRE(*q(cpu + 24) == 13 - used[path] && *q(cpu + 32) == used[path]);
+            }
+        }
+        r = (regs_t){.pc = start, .sp = STACK, .x = {0, 1, 1}};
+        REQUIRE(run_shared(i, &r, 6) == 0 && r.pc == start + 24 && r.x[0] == 7);
+        REQUIRE(!*q(cpu + 24));
+    }
+    // A skipped load may not fault. A fault on the other path must
+    // charge only the completed prefix and leave the faulting PC.
+    branches[0] = 0xb4000081; // cbz x1,+16
+    branches[2] = 0xf9400083; // ldr x3,[x4]
+    branches[4] = svc;
+    for (int i = 0; i < 2; ++i) {
+        wasm2blood_guest_invalidate(i, 0, -1);
+        for (int load = 0; load < 2; ++load) {
+            r = (regs_t){.pc = start, .sp = STACK, .x = {0, load, 0, 0, 0x7fff000000}};
+            REQUIRE(run_shared(i, &r, 10) == 1 + load && r.pc == start + (load ? 8 : 20));
+            REQUIRE(*q(CPU + i * 16384 + 24) == 8 && r.x[0] == (u64)load);
+        }
+        wasm2blood_guest_invalidate(i, 0, -1);
+    }
+
     // Both CPUs must be able to run translated code at the same time.
     // Each stores a flag and cannot leave the loop until its peer stores.
     code[2] = 0xf9000020; // str x0,[x1]
