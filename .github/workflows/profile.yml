@@ -14,7 +14,7 @@ on:
       suite:
         description: Select a paired suite, a database profile or a multi-CPU check
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, live-snapshots, boots, imports, builds, builders, copy, initdb, initdb-long, jit, database, smp, smp-pairs, smp-layout, smp-initdb, smp-postgres, smp-containers, smp-databases]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, live-snapshots, boots, imports, builds, builders, copy, initdb, initdb-long, jit, database, smp, smp-pairs, smp-jit, smp-layout, smp-initdb, smp-postgres, smp-containers, smp-databases]
         default: all
       runner:
         description: Linux host

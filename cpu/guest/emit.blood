@@ -54,6 +54,13 @@ const NOBODYS: u32 = 504
 /// For each access in the code, as long as there are enough: the address of the TLB's pair that it needed last.
 const SLOTS: u32 = 512
 const SLOT_COUNT: u32 = 4000
+/// Shared-machine host flag and fields in the gap before the TLB.
+/// The first three are host addresses, the fourth is the last epoch.
+const SHARED: u32 = 1024
+const IRQ: u32 = 4069 * 8
+const CLOSED: u32 = 4070 * 8
+const EPOCH: u32 = 4071 * 8
+const SEEN: u32 = 4072 * 8
 /// On ARM, reserve the first 64 sets of four words for byte accesses.
 /// Each set holds a read pair and a write pair. Other accesses use pointers.
 const DIRECT_WORDS: u32 = 256
@@ -83,6 +90,8 @@ const SPENT: u32 = 5
 const SYSCALL: u32 = 6
 /// The guest has written code, and waits until that is what runs.
 const WRITTEN: u32 = 7
+/// An interrupt, exclusive RAM request or code epoch change.
+const POLL: u32 = 8
 
 /// Not 0: the guest has said that it wrote code (IC IVAU). A word of the state, behind the changes
 /// that cpu.blood notes there. The counters are at the start of a page that the code can name.
@@ -193,7 +202,7 @@ priv const PAIRS: [u32; 11] = [0, 2, 4, 6, 8, 10, 12, 19, 21, 23, 29]
 priv const SINGLE: u32 = 25
 
 /// The code to get in and out. It is the same for all blocks.
-fn common(mut c: [u32]) -> Common {
+fn common(mut c: [u32], shared: bool) -> Common {
     let o = Out { at: 0 }
     let made = Common { enter: 0 }
     // enter(state, where to go, what T2 is there)
@@ -261,9 +270,9 @@ fn common(mut c: [u32]) -> Common {
     store(mut c, mut o, T0, LIVE)
     put(mut c, mut o, 0xd61f0000 | T2 << 5)
     made.walk_read = o.at
-    made.find_read = walk_tables(mut c, mut o, false)
+    made.find_read = walk_tables(mut c, mut o, false, shared)
     made.walk_write = o.at
-    made.find_write = walk_tables(mut c, mut o, true)
+    made.find_write = walk_tables(mut c, mut o, true, shared)
     made.end = o.at
     made
 }
@@ -347,7 +356,7 @@ priv fn find_code(mut c: [u32], mut o: Out) {
 /// T0 to T2 are lost. The flags stay as they are.
 /// Returns where to go instead if the access has a slot, whose offset in the state is in T1. The page may only be another
 /// one than the last time.
-fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
+fn walk_tables(mut c: [u32], mut o: Out, writes: bool, shared: bool) -> u64 {
     let a: u32 = 9
     let b: u32 = 10
     let outs: [u64; 16] = [0; 16]
@@ -387,6 +396,13 @@ fn walk_tables(mut c: [u32], mut o: Out, writes: bool) -> u64 {
     let there = o.at
     put(mut c, mut o, 0x14000000)
     let _absent = aim(mut c, absent, o.at)
+    // In shared RAM, fill() also tracks writable aliases of executable
+    // frames. Keep hits in either way native, including slot repairs.
+    if shared {
+        outs[n] = o.at
+        n += 1
+        put(mut c, mut o, 0x14000000)
+    }
     // What is in the first place moves, if there is something.
     put(mut c, mut o, 0xf9400000 | T0 << 5 | T1)
     put(mut c, mut o, 0xd1000400 | T1 << 5 | b)
