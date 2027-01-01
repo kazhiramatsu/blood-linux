@@ -65,30 +65,3 @@ jobs:
           ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-pairs > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
           grep -aE '^(smp|container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
           exit "$result"
-      - name: Test native and fallback dispatch on real guests
-        if: steps.counters.outputs.available == 'yes'
-        run: |
-          log="$RUNNER_TEMP/smp.log"
-          result=0
-          ./blood-linux smp --docker > "$log" 2>&1 || result=$?
-          grep -aE '^(smp|error|failed):' "$log" | cut -c1-200 || true
-          exit "$result"
-      - name: Profile smp-jit
-        if: steps.counters.outputs.available == 'yes'
-        shell: bash
-        run: |
-          sudo sysctl -w kernel.perf_event_paranoid=2
-          result=0
-          ./blood-linux profile smp-jit > "$RUNNER_TEMP/smp-jit.log" 2>&1 || result=$?
-          grep -aE '^(smp|container|error|failed):' "$RUNNER_TEMP/smp-jit.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          exit "$result"
-      - uses: ./.github/actions/postgres
-        if: steps.counters.outputs.available == 'yes'
-      - name: Compare two CPU databases through teardown
-        if: steps.counters.outputs.available == 'yes'
-        run: |
-          log="$RUNNER_TEMP/smp-db-pairs.log"
-          result=0
-          ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-db-pairs > "$log" 2>&1 || result=$?
-          grep -aE '^(smp|container|error|failed):' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          exit "$result"

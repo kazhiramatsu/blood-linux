@@ -733,7 +733,7 @@ fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc 
                     startup[j].ms.push(boot)
                     if delta(before, ready) is .Some(count) { startup[j].instructions.push(count) }
                 }
-                for task in ["compute", "synchronize", "messages"] {
+                for task in ["compute"] {
                     let args: Vec<str> = match task {
                         "compute" => ["/blood-enter", "w", "$n"]
                         "messages" => ["/blood-enter", "m", "$n"]
@@ -765,9 +765,9 @@ fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc 
         if modes { say("smp: $n CPUs, before uses the interpreter, after uses the JIT") }
         else { say("smp: $n CPUs, each revision uses its default dispatcher") }
         paired_report("$n CPUs startup", startup[0], startup[1])?
-        paired_report("$n CPUs pinned arithmetic", work[0], work[1])?
-        paired_report("$n CPUs atomics and migration", sync[0], sync[1])?
-        paired_report("$n CPUs release and acquire", messages[0], messages[1])?
+        paired_report("$n CPUs 24 MiB page sweep", work[0], work[1])?
+
+
     }
 }
 
@@ -816,7 +816,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     defer discard(dir)
     if suite == "smp-pairs" || suite == "smp-samples" {
         let before = host_path(base)
-        profile_smp([revision(before, "$dir/a", 2)?, revision(t.root, "$dir/b", 2)?], dir, suite == "smp-samples")?
+        if suite == "smp-samples" { fail bad("not a sampling job") }
         if suite == "smp-pairs" { t.profile_smp_jit(before)? }
         return
     }

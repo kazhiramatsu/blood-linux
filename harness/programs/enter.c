@@ -126,12 +126,15 @@ static void shared_code(void) {
 // A fixed number of independent load/add/store operations per CPU.
 // Each child verifies its own result before publishing completion.
 static void compute(unsigned id) {
-    volatile unsigned bins[256];
-    for (unsigned i = 0; i < 256; ++i) bins[i] = i;
-    for (unsigned i = 0; i < 262144; ++i) bins[i & 255] += id + 1;
-    for (unsigned i = 0; i < 256; ++i) {
-        if (bins[i] != i + 1024 * (id + 1)) end(125);
-    }
+    enum { MMAP = 222, PAGES = 6144, ROUNDS = 64, STRIDE = 4096 / sizeof(unsigned) };
+    long address = call5(MMAP, 0, PAGES * 4096, 3, 0x22, -1);
+    check(address);
+    volatile unsigned *bins = (volatile unsigned *)address;
+    for (unsigned i = 0; i < PAGES; ++i) bins[i * STRIDE] = i;
+    for (unsigned n = 0; n < ROUNDS; ++n)
+        for (unsigned i = 0; i < PAGES; ++i) bins[i * STRIDE] += 1 + id;
+    for (unsigned i = 0; i < PAGES; ++i)
+        if (bins[i * STRIDE] != i + ROUNDS * (1 + id)) end(125);
 }
 
 // Each pair shares a single slot. Publishing the flag must make the
