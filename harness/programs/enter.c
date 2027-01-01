@@ -329,6 +329,14 @@ __attribute__((used)) static void run(word *stack) {
     check(call(SETGROUPS, n, (long)groups, 0));
     check(call(SETGID, number(a[4]), 0, 0));
     check(call(SETUID, number(a[3]), 0, 0));
+    // Placement control only. Keep the two-CPU kernel, its workers,
+    // the entrypoint and its children, but restrict the last two to CPU 0.
+    enum { SET_AFFINITY = 122, GET_CPU = 168 };
+    word mask = 1;
+    unsigned cpu = 2;
+    check(call(SET_AFFINITY, 0, sizeof mask, (long)&mask));
+    check(call(GET_CPU, (long)&cpu, 0, 0));
+    if (cpu != 0) end(123);
     int status = 127;
     for (; paths < args; ++paths) {
         long error = call(EXECVE, (long)*paths, (long)args, (long)env);

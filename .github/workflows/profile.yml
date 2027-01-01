@@ -1,4 +1,4 @@
-name: Check loop exits on both shared JITs
+name: Measure login work when the PostgreSQL family stays on one guest CPU
 on:
   push:
     branches: ['profile/jit-**']
@@ -14,17 +14,17 @@ jobs:
         os: [ubuntu-24.04-arm, ubuntu-24.04]
     timeout-minutes: 90
     env:
-      BEFORE: 608926c066592d76f6e75db306fb7904864ba13b
+      BEFORE: 25dfce3ef1f8bebdcbb1a36ba86791bb7ca396d7
       BLOOD_THREADS: '2'
       BLOOD_JOBS: '1'
     steps:
-      - name: Check host instruction counters
+      - name: Check the supported architecture
         id: counters
         run: |
-          if [[ "$RUNNER_ARCH" != X64 || -d /sys/bus/event_source/devices/cpu ]]; then
+          if [[ "$RUNNER_ARCH" == ARM64 || "$RUNNER_ARCH" == X64 ]]; then
             echo "available=yes" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::CPU PMU absent. No instruction comparison ran."
+            echo "::notice::Unknown processor. No per-worker counters available."
           fi
       - uses: actions/checkout@v7
         if: steps.counters.outputs.available == 'yes'
@@ -41,35 +41,22 @@ jobs:
           echo "After  $GITHUB_SHA"
       - uses: ./.github/actions/tools
         if: steps.counters.outputs.available == 'yes'
-      - name: Identify loop exits in the standalone test program
-        if: steps.counters.outputs.available == 'yes'
-        run: |
-          clang --target=aarch64-linux-gnu -Oz -ffreestanding -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -DBLOOD_PIN_CPU -mno-outline-atomics -fno-jump-tables -S harness/programs/enter.c -o "$RUNNER_TEMP/worker.s"
-          awk '
-            /^compute:/ { active=1;next }
-            active && /^\.Lfunc_end/ { active=0 }
-            active && /^\.LBB/ { labels[substr($1,1,length($1)-1)] = n; next }
-            active && $1 ~ /^[a-z]/ { op[n]=$1; for (i=2;i<=NF;i++) if ($i ~ /^\.LBB/) target[n]=$i; n++ }
-            END {
-              for (j=0;j<n;j++) {
-                if (op[j] !~ /^(b\.|[ct]bn?z)/ || !(target[j] in labels)) continue
-                to=labels[target[j]]
-                if (to>j+1 && op[to-1]=="b" && target[to-1] in labels && labels[target[to-1]]<=j)
-                   print "smp: loop exit, guard prefix", j - labels[target[to-1]], "instructions, body plus jump", to - j - 1
-              }
-              print "smp: arithmetic function has", n+0, "instructions in the standalone test"
-            }
-          ' "$RUNNER_TEMP/worker.s"
       - name: Build both shared machines on this runner
         if: steps.counters.outputs.available == 'yes'
         run: |
           build_machine() {
             ./harness.sh build --cpus 2 > "$RUNNER_TEMP/$1.log" 2>&1 || {
-              grep -aE '^(smp|error|failed):' "$RUNNER_TEMP/$1.log" | cut -c1-160 | head || true
+              grep -aE '^((smp|error|failed|ld.lld: error|clang: error):|.*net\.c:[0-9]+:[0-9]+: error:)' "$RUNNER_TEMP/$1.log" | cut -c1-160 | head || true
               exit 1
             }
             grep -aE '^smp:' "$RUNNER_TEMP/$1.log" | cut -c1-160
           }
+          git diff --quiet "$BEFORE" HEAD -- cpu/guest/*.blood machine/shared.blood machine/ram.c
+          git diff --quiet "$BEFORE" HEAD^ -- cpu/guest/cpu.c machine/net.c cpu/plug/main.blood
+          echo "smp: default placement vs a guest CPU 0 entrypoint, two CPUs online in both"
+          cp cpu/plug/main.blood "$RUNNER_TEMP/before/cpu/plug/"
+          cp cpu/guest/cpu.c "$RUNNER_TEMP/before/cpu/guest/"
+          cp machine/net.c "$RUNNER_TEMP/before/machine/"
           build_machine after
           before="$RUNNER_TEMP/before"
           if git diff --quiet HEAD "$BEFORE" -- harness/blood.txt machine/{host,shared}.blood harness/blood/{kernel,outline,tools}.blood; then
@@ -77,24 +64,9 @@ jobs:
             cp target/smp/{libkernel.a,kernel.stamp} "$before/target/smp/"
           fi
           (cd "$before" && ./harness.sh setup && build_machine before)
-      - name: Compare 24 pairs including fixed work across two and four CPUs
-        if: steps.counters.outputs.available == 'yes'
-        run: |
-          result=0
-          ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-pairs > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
-          grep -aE '^(smp|container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          exit "$result"
-      - name: Test native and fallback dispatch on real guests
-        if: steps.counters.outputs.available == 'yes'
-        run: |
-          log="$RUNNER_TEMP/smp.log"
-          result=0
-          ./blood-linux smp --docker > "$log" 2>&1 || result=$?
-          grep -aE '^(smp|error|failed):' "$log" | cut -c1-200 || true
-          exit "$result"
       - uses: ./.github/actions/postgres
         if: steps.counters.outputs.available == 'yes'
-      - name: Compare 18 pairs of fresh two-CPU databases through teardown
+      - name: Compare the default scheduler with guest CPU 0 in 16 fresh pairs
         if: steps.counters.outputs.available == 'yes'
         run: |
           log="$RUNNER_TEMP/smp-db-pairs.log"
