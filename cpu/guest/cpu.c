@@ -512,11 +512,30 @@ typedef struct {
     uint32_t *code, *tables;
     uint8_t *copies, *local;
     _Atomic uint64_t retired, translations, interpreted, invalidations;
+    _Atomic uint64_t entries, fills, matches, lines, slices;
 } processor;
 static processor *processors;
 static unsigned total;
 static size_t local_bytes;
 static int statistics;
+
+static _Thread_local uint64_t compared_pages, compared_lines;
+static _Atomic int login_ready;
+// Diagnostic only. The network worker reads the published counts,
+// never registers, RAM or a translator's private state.
+uint64_t wasm2blood_guest_turn(uint32_t counter) {
+    if (!atomic_load(&login_ready) || counter >= 18) return 0;
+    processor *p = processors + (counter & 1);
+    if (counter < 2) return atomic_load(&p->translations);
+    if (counter < 4) return atomic_load(&p->invalidations);
+    if (counter < 6) return atomic_load(&p->retired);
+    if (counter < 8) return atomic_load(&p->entries);
+    if (counter < 10) return atomic_load(&p->fills);
+    if (counter < 12) return atomic_load(&p->matches);
+    if (counter < 14) return atomic_load(&p->lines);
+    if (counter < 16) return atomic_load(&p->interpreted);
+    return atomic_load(&p->slices);
+}
 
 static void report_processors(void) {
     for (unsigned i = 0; i < total; i++) {
@@ -574,8 +593,9 @@ void wasm2blood_guest_pool(uint32_t n, uint64_t address, uint64_t len, uint64_t 
         p->state[VECTORS] = (uintptr_t)(p->local + REGS_AT + 288);
         wasm2blood_cpu_begin(p->state, STATE_WORDS, p->code, CODE_WORDS, p->tables, TABLE_WORDS);
     }
-    statistics = getenv("LINUX_COUNTS") != NULL;
+    statistics = range != NULL || getenv("LINUX_COUNTS") != NULL;
     if (statistics) atexit(report_processors);
+    if (range && total == 2) atomic_store(&login_ready, 1);
 }
 
 void wasm2blood_guest_invalidate(uint64_t index, int64_t from, int64_t to) {
@@ -601,7 +621,9 @@ void wasm2blood_cpu_copy(uint8_t *dest, size_t size, uint64_t address) {
 // to shared memory stays inside the current worker's RAM slot.
 uint32_t wasm2blood_cpu_matches(const uint8_t *saved, size_t size, uint64_t address, uint64_t lines) {
     if (size != 4096) abort();
+    compared_pages++;
     while (lines) {
+        compared_lines++;
         size_t start = (size_t)__builtin_ctzll(lines) * 64;
         uint64_t difference = 0;
         for (size_t at = start; at < start + 64; at += 8) {
@@ -653,6 +675,11 @@ int64_t wasm2blood_guest_shared(uint64_t index, uint64_t cpu, uint64_t regs) {
     if (statistics) {
         atomic_fetch_add(&p->retired, budget - fields[3]);
         atomic_store(&p->translations, s[COUNTS + 2]);
+        atomic_store(&p->entries, s[COUNTS]);
+        atomic_store(&p->fills, s[COUNTS+3]);
+        atomic_store(&p->matches, compared_pages);
+        atomic_store(&p->lines, compared_lines);
+        atomic_fetch_add(&p->slices, 1);
         atomic_store(&p->invalidations, s[COUNTS + 4]);
         if (event == 8) atomic_fetch_add(&p->interpreted, 1);
     }
