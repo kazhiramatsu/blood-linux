@@ -309,10 +309,18 @@ fn go(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u64) -> u32 {
 }
 
 /// If `condition` holds, goes to `to`.
-fn branch(mut c: [u32], mut p: [u32], mut b: guest.Block, condition: u32, to: u64) {
+fn branch(mut c: [u32], mut p: [u32], mut b: guest.Block, condition: u32, to: u64) -> u32 {
+    if guest.inline_fallthrough(p, b, to) {
+        let _at = jump_if(mut c, mut b.o, condition, 0)
+        part(mut p, mut b, guest.GO, to, b.done + 1, 0, 0, 0)
+        b.flags = 0
+        return guest.ON
+    }
+    b.done += 1
     let there = if to >> 12 == b.pc >> 12 { guest.start_of(p, b, to) } else { 0 }
     let _at = jump_if(mut c, mut b.o, condition, there.to_u64())
     if there == 0 { part(mut p, mut b, guest.GO, to, b.done, 0, 0, 0) }
+    go(mut c, mut p, mut b, b.pc + 4)
 }
 
 /// Leaves for the reason `why` with the address `pc`.
@@ -735,10 +743,8 @@ fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
     if top == 0x54 {
         if guest.bits(w, 4, 1) == 1 { return guest.NOT_DONE }
         let x = condition(mut c, mut b, w & 15)
-        b.done += 1
-        if x == ALWAYS { return go(mut c, mut p, mut b, away(w, b.pc)) }
-        branch(mut c, mut p, mut b, x, away(w, b.pc))
-        return go(mut c, mut p, mut b, next)
+        if x == ALWAYS { b.done += 1; return go(mut c, mut p, mut b, away(w, b.pc)) }
+        return branch(mut c, mut p, mut b, x, away(w, b.pc))
     }
     if top & 0x7c == 0x34 {
         let rt = guest.bits(w, 0, 5)
@@ -755,9 +761,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
                 ins(mut c, mut b.o, TEST, true, T0, home(rt))
             } else { test_number(mut c, mut b.o, false, state(rt * 8 + 4), 1 << bit) }
         }
-        b.done += 1
-        branch(mut c, mut p, mut b, if top & 1 == 0 { ZERO } else { NOT_ZERO }, away(w, b.pc))
-        return go(mut c, mut p, mut b, next)
+        return branch(mut c, mut p, mut b, if top & 1 == 0 { ZERO } else { NOT_ZERO }, away(w, b.pc))
     }
     if w & 0xff9ffc1f == 0xd61f0000 && guest.bits(w, 21, 2) != 3 {
         let from = value(mut c, mut b, guest.bits(w, 5, 5), T0)
@@ -977,6 +981,13 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
     let done = (p[at + guest.PART_DONE] >> 8).to_u64()
     let pc = p[at + guest.PART_LOW].to_u64() | p[at + guest.PART_HIGH].to_u64() << 32
     let back = p[at + guest.PART_BACK].to_u64()
+    if why == guest.GO && left != 0 {
+        // Guest flags have been saved. The patchable jump must always
+        // follow the refund, even when its destination is already known.
+        aim(mut c, from, b.o.at)
+        with_number(mut c, mut b.o, ADD, true, reg(LEFT), left.to_i64())
+        from = jump(mut c, mut b.o, 0)
+    }
     if why == guest.GO && pc >> 12 == b.pc >> 12 {
         let there = guest.start_of(p, b, pc)
         if there != 0 {
