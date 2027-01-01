@@ -320,6 +320,25 @@ Time is the ratio of trial to `bce4f53`. Host M gives millions of host instructi
 
 </details>
 
+#### Checking exec and boot with longer controls
+
+The [arm64 at `1cda2a5`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53127124917/job/164515149653) and [x86-64 at `25a386a`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53127361802/job/164516953571) jobs built [the previous release](https://github.com/kazhiramatsu/blood-linux/commit/2d787ea) and [the shared JIT release with the host topology report](https://github.com/kazhiramatsu/blood-linux/commit/63504bb) on the same runner per host. The latter has the CPU and machine code of `bce4f53`. Each job ran `sessions` and `boots` four ways. After one warmup pair, `sessions` measures 41 Alpine containers per side. Each machine runs one untimed command and 31 checked `/bin/echo ready` commands. Time covers one exec connection through exit. Instructions cover a batch including startup and warmup.
+
+Each entry is a ratio of medians. The last column swaps which build runs first, so a value below one there favors the old build. **Bold** means the new release lost or tied. The two middle columns measure the variation when comparing a build with itself. Boot times cover reply / exit.
+
+| Host and interval | Pairs | New / old | New / new | Old / old | Old / new |
+|---|---:|---:|---:|---:|---:|
+| arm64, direct exec | 1271 | 0.9971 | 1.0053 | 0.9962 | **0.9877** |
+| arm64, first boot | 31 | 0.9966 / 0.9954 | 1.0116 / 1.0033 | 1.0085 / 1.0021 | **0.9899** / **0.9971** |
+| arm64, boot with saved code | 61 | **1.0013** / **1.0045** | 1.0047 / 1.0102 | 1.0046 / 0.9913 | **0.9956** / **0.9969** |
+| x86-64, direct exec | 1271 | 0.9990 | 0.9900 | 1.0224 | 1.0031 |
+| x86-64, first boot | 31 | **1.0170** / **1.0158** | 1.0232 / 1.0245 | 1.0020 / 0.9981 | 1.0114 / 1.0068 |
+| x86-64, boot with saved code | 61 | **1.0110** / **1.0043** | 0.9891 / 0.9770 | 0.9594 / 0.9670 | **0.9982** / 1.0016 |
+
+On x86-64, the initial 5.42% exec loss did not recur. The new median was 0.10% and 0.31% faster in the two orders. The identical old builds differed by 2.24%. On arm64, the outcome changed with the order. Exec used 0.21–0.22% more host instructions per batch on arm64 and 0.26–0.27% more on x86-64. The 1,271 requests share 41 VM lifetimes, so treat batches as the independent unit.
+
+First boot changed direction on each host. Boot with saved code through reply lost both ways on both hosts. The largest new / old loss across orders was 1.25% for arm64 exec and 1.70% for x86-64 first boot. Even the identical x86-64 builds varied more than these gaps. Before changing either path, repeat the comparison with identical builds as controls and check the extra work during first boot separately from the cost of loading saved code.
+
 ### First shared JIT
 
 The [arm64 job](https://github.com/kazhiramatsu/blood-linux/actions/runs/53107539751/job/164453959129) at `44d92a0` and [x86-64 job](https://github.com/kazhiramatsu/blood-linux/actions/runs/53107633294/job/164454840731) at `a077e17` each built [the previous machine](https://github.com/kazhiramatsu/blood-linux/commit/2d787ea) and the machine in [the first JIT change](https://github.com/kazhiramatsu/blood-linux/commit/9819aaf). The trial revisions supply the comparison workflow. Each job alternated seven pairs after warming both builds. Every trial started a fresh BusyBox guest and checked an echo or two simultaneous sums of 0 through 399. Each sum had to equal 79,800.
@@ -596,7 +615,26 @@ The same JIT samples also show how much CPU time is attributed to the helpers di
 | x86-64, post-bootstrap | 12.17% | 0.90% | 0.87% | 5.98% |
 | x86-64, reconnect | 22.82% | 1.39% | 0.66% | 0.00% |
 
-On both hosts, most post-bootstrap samples came from executing translated code. To locate the remaining cost, distinguish the instruction ranges for block entry polls, memory checks and branch lookups in the private JIT mapping. Keep only aggregate counts. Use `smp-db-pairs` against [the measured revision](https://github.com/kazhiramatsu/blood-linux/commit/8c76db1) for a single change. Retain the loop interruption, cross-CPU code update and permission tests. Compare post-bootstrap, first SQL and cleanup in the same job. For reconnects, measure the server's RAM helper calls separately from the psql client.
+#### Inside translated code
+
+A [diagnostic build](https://github.com/kazhiramatsu/blood-linux/commit/e6ce0c3) of [`bce4f53`](https://github.com/kazhiramatsu/blood-linux/commit/bce4f53) repeated `smp-db-samples` in the [arm64 at `e6ce0c3`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53126885443/job/164514412160) and [x86-64 at `e6ce0c3`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53126885443/job/164514412565) jobs. The translator recorded a class for each range of emitted instructions in a separate map. This left the instructions themselves unchanged. The sampler matched the VM process and executable mapping before looking up a class. Addresses used for more than one class counted as unclassified. Only aggregate counts left the runner. The normal build omits this map.
+
+Each row covers three new servers at two CPUs and 1 GiB each. Reconnect includes 303 psql clients. Percentages are shares of **all user CPU samples** in that window. Together they account for the samples in the JIT mapping. This is a separate recording from the preceding tables.
+
+| Host and phase | JIT / total | Budget | Poll | Page checks | Misses and walks | Branches | Body | Other | Unclassified |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| arm64, bootstrap | 720 / 1251 | 3.20% | 11.35% | 9.35% | 4.16% | 11.27% | 17.51% | 0.72% | 0.00% |
+| arm64, post-bootstrap | 4392 / 7976 | 6.71% | 9.43% | 9.05% | 5.74% | 11.51% | 11.99% | 0.64% | 0.00% |
+| arm64, reconnect | 1923 / 6467 | 3.68% | 5.23% | 4.04% | 3.57% | 6.82% | 5.98% | 0.42% | 0.00% |
+| x86-64, bootstrap | 1013 / 1812 | 3.48% | 10.10% | 14.51% | 5.52% | 6.57% | 14.79% | 0.94% | 0.00% |
+| x86-64, post-bootstrap | 6791 / 12224 | 8.88% | 8.68% | 11.03% | 6.21% | 10.00% | 10.18% | 0.59% | 0.00% |
+| x86-64, reconnect | 2401 / 8168 | 4.40% | 4.51% | 5.07% | 4.15% | 6.24% | 4.62% | 0.42% | 0.00% |
+
+Budget checks bound the number of guest instructions. Polls check interrupts, shutdown and changes to shared code or mappings. Page checks include calculating addresses and checking the stack, fixed pages and cached translations. Misses and walks include slow paths for guest memory. Branches include indirect targets, lookups and exits to other blocks. Body includes the remaining guest operations, including actual loads, stores, barriers and atomics. Other covers entry, return and remaining exits.
+
+After bootstrap, budget checks and polls together account for 1,287 of 7,976 samples on arm64 (16.14%) and 2,146 of 12,224 on x86-64 (17.56%). Within translated code alone those shares are 29.30% and 31.60%. Samples can land after a stall. Recording the ranges adds translation work. These shares help choose experiments and cannot predict elapsed time savings.
+
+Measure changes to entry checks with `smp-db-pairs`. Keep the instruction limit, loop interruption, cross-CPU code update and permission tests. Compare post-bootstrap, first SQL and cleanup in the same job. For reconnects, measure the server's RAM helper calls separately from the psql client.
 
 #### One worker with the shared kernel
 
