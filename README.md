@@ -75,9 +75,11 @@ blood-linux exec --cpus 2 cat /sys/devices/system/cpu/online
 blood-linux run --rm --cpus 4 alpine:3.22 nproc
 ```
 
-The first command prints `0-1` and the second prints `4`. The first multi-CPU run needs Node.js and builds a separate kernel.
+The first command prints `0-1` and the second prints `4`. The first multi-CPU run needs Node.js. The launcher builds a separate kernel and replaces any older interpreter-only build.
 
-One CPU can run several processes and uses the JIT by default. For independent jobs, you can run [two single-CPU guests](CONTAINER-PERFORMANCE.md#one-guest-or-two) in parallel. Choose [multiple CPUs](MACHINE.md#multiple-cpus) when processes need to run in parallel inside the same Linux system. This mode currently interprets guest programs, so more CPUs can make a workload slower.
+The [JIT](CONTAINER-PERFORMANCE.md#multi-cpu-jit) runs by default with **1 to 16 CPUs** on supported hosts. With `--cpus 2`, two guest CPUs can execute native code at the same time in one host process. They share Linux, memory and files. Each CPU has its own translation cache.
+
+One CPU can already run several processes. Start there for short commands. Choose [multiple CPUs](MACHINE.md#multiple-cpus) for [parallel work](#parallel-work) in one Linux system. For independent jobs, you can also run [two separate guests](CONTAINER-PERFORMANCE.md#one-guest-or-two).
 
 ### Build and run a Dockerfile
 
@@ -169,6 +171,19 @@ blood-linux volume-tests --postgres
 
 ## Performance
 
+### Parallel work
+
+With two CPUs, switching on the JIT sped up a [checked arithmetic loop](CONTAINER-PERFORMANCE.md#interpreter-and-jit-in-the-same-build) by 8.77× on arm64 and 6.87× on x86-64. That compares execution modes at the same CPU count.
+
+To measure parallelism, we kept the JIT on and [spread four processes](CONTAINER-PERFORMANCE.md#fixed-work-on-one-two-and-four-cpus) over one, two or four CPUs in the same running guest. The work stayed fixed at 16,777,216 array updates. Each row shows medians from 12 trials per placement.
+
+| Linux host | All on CPU 0 | Two CPUs | Four CPUs |
+|---|---:|---:|---:|
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53116869567/job/164483037672) | 48.32 ms | 35.83 ms | 26.64 ms |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53116909031/job/164483159107) | 48.23 ms | 37.29 ms | 37.59 ms |
+
+Two CPUs helped on both hosts. Four helped further on this arm64 runner. On x86-64, [sharing a physical core](CONTAINER-PERFORMANCE.md#sharing-a-physical-core-on-x86-64) can limit the gain. For [short commands](CONTAINER-PERFORMANCE.md#one-guest-or-two), boot time can outweigh it.
+
 ### Time to the first PostgreSQL query
 
 Reusing an initialized PostgreSQL 16 Alpine volume skips `initdb`. Each row shows median time from `volume create` or `volume clone` through the first authenticated SQL response in [five paired trials](CONTAINER-PERFORMANCE.md#initialized-postgresql-volumes) on one runner at [`7d8aaaf`](https://github.com/kazhiramatsu/blood-linux/commit/7d8aaaf). The image was local, the seed was ready and the blood-linux Engine was running.
@@ -193,7 +208,7 @@ Saving took 1.35 s on arm64 and 2.18 s on x86-64 in those jobs. That one-time co
 
 ### Latest benchmarks
 
-GitHub Actions measures single-CPU guests on both Linux hosts on every push to `main`. The [container benchmarks](CONTAINER-PERFORMANCE.md) compare the built-in commands with go-linux on both hosts and the Docker CLI with native Docker on arm64. Those comparisons start with empty databases.
+GitHub Actions measures single-CPU guests on both Linux hosts on every push to `main`. The [container benchmarks](CONTAINER-PERFORMANCE.md) compare the built-in commands with go-linux on both hosts and the Docker CLI with native Docker on arm64. Those comparisons start with empty databases. For multiple CPUs, see the [shared JIT results](CONTAINER-PERFORMANCE.md#multi-cpu-jit) and [two-CPU PostgreSQL comparison](CONTAINER-PERFORMANCE.md#postgresql-with-two-cpus).
 
 | Host | Latest measurements | History | Charts |
 |---|---|---|---|

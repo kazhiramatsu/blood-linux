@@ -20,7 +20,7 @@ blood-linux exec --cpus 4 cat /sys/devices/system/cpu/online
 blood-linux run --cpus 2
 ```
 
-The build is optional. The next command starts four CPUs and prints `0-3`. The last command starts the two-CPU console. Run `grep -c '^processor' /proc/cpuinfo` at its prompt to see the number of processors. Shut down with `poweroff -f`.
+The build is optional. The next command starts four CPUs and prints `0-3`. The last command starts the two-CPU console. To see a per-CPU breakdown at shutdown, use `LINUX_COUNTS=1 blood-linux run --cpus 2`. Run `grep -c '^processor' /proc/cpuinfo` at its prompt to see the number of processors. Shut down with `poweroff -f`.
 
 Each multi-CPU machine runs in one host process. Each processor has its own worker, registers and kernel stacks. The workers share one Linux kernel, RAM and files. A separate worker delivers network and AF_VSOCK interrupts to CPU 0 when those devices are enabled. Linux schedules guest tasks and can move them between CPUs. The JIT translates guest instructions. Linux can switch tasks with the JIT enabled or disabled.
 
@@ -28,14 +28,14 @@ Each multi-CPU machine runs in one host process. Each processor has its own work
 |---|---|---|---|
 | Start both in one guest with the default CPU count | Yes | No, Linux switches between them | JIT by default |
 | Start two independent guests in parallel | No, each has private RAM | Yes | JIT by default |
-| Start both inside one guest with `--cpus 2` | Yes | Yes | Interpreter |
+| Start both inside one guest with `--cpus 2` | Yes | Yes | JIT on each CPU by default |
 
-Start with one CPU for short jobs. In [tests with two shell commands](CONTAINER-PERFORMANCE.md#one-guest-or-two), this had the shortest total time including startup. Two processes that [take turns sending messages](CONTAINER-PERFORMANCE.md#when-the-tasks-wait-for-each-other) can also finish sooner on the same CPU.
+Start with one CPU for [short shell commands](CONTAINER-PERFORMANCE.md#one-guest-or-two). Starting a shared guest can cost more than the work it does. Two processes that [take turns sending messages](CONTAINER-PERFORMANCE.md#when-the-tasks-wait-for-each-other) can also finish sooner on the same CPU. For [longer, independent computations](CONTAINER-PERFORMANCE.md#fixed-work-on-one-two-and-four-cpus), try a second CPU.
 
 - Select two or more CPUs for concurrent execution with shared memory, or to exercise CPU affinity. The host can have fewer physical cores than the guest sees.
-- The multi-CPU build uses the kernel's interpreter. The [RAM adapter](machine/ram.c) lets workers access separate words concurrently. An operation that spans two words, copies a range or lends memory to a device needs exclusive access. These operations can delay other CPUs.
+- Each CPU has a private translation cache. The [RAM adapter](machine/ram.c) lets workers use the same memory concurrently. A bulk copy, a device borrowing guest memory or an interpreter access spanning two 64-bit words needs exclusive access. These operations can delay other CPUs.
 - Guest RAM covers all processors. The [pinned kernel](https://github.com/pithings/unkernel/blob/8c60aa6/.agents/kernel/smp.md) reserves about 9 MiB per processor for emulation. Up to 10 CPUs the minimum is 128 MiB. With 11 to 16 CPUs the launcher requires 40 MiB plus 9 MiB per CPU. For example, 12 CPUs need at least 148 MiB and 16 need 184 MiB. These are [boot limits](CONTAINER-PERFORMANCE.md#minimum-guest-memory). Leave extra room for programs and large images. The 256 MiB default works for a 16-CPU BusyBox guest.
-- The single-CPU build supports the JIT, saved translations and snapshots. Leave `LINUX_SAVE`, `LINUX_SNAPSHOT`, `LINUX_CODE`, `LINUX_BOOT_CODE` and `LINUX_LEARN` unset for a multi-CPU console. Use [named volumes](CONTAINERS.md#named-volumes) for persistent container data.
+- Saved translations and snapshots require a single CPU. Leave `LINUX_SAVE`, `LINUX_SNAPSHOT`, `LINUX_CODE`, `LINUX_BOOT_CODE` and `LINUX_LEARN` unset for a multi-CPU console. Use [named volumes](CONTAINERS.md#named-volumes) for persistent container data.
 
 The launcher selects `target/smp/blood-linux` and its boot archive. The console uses `maxcpus=N kw.smp=boot` so all CPUs are available at the first prompt. Leave CPU selection out of a custom `LINUX_CMDLINE`.
 
@@ -71,10 +71,11 @@ These environment variables configure the console machine. [Image runs](CONTAINE
 | `LINUX_DISKS` | Colon-separated disk files, exposed as `/dev/wda`, `/dev/wdb` and so on. Append `,ro` to a filename for read-only access. |
 | `LINUX_NET` | Comma-separated [network options](#the-network-and-af_vsock) for `eth0`. Omit this variable to leave the interface disabled. |
 | `LINUX_VSOCK` | Base path for Unix sockets that carry guest `AF_VSOCK` connections. |
-| `LINUX_JIT` | Set to `0` to interpret guest programs. |
-| `LINUX_CODE` | File for native code translated during a boot. A later machine with the same build can reuse it. |
-| `LINUX_SAVE` | File to write when the console reaches the end of its input and the guest becomes idle. |
-| `LINUX_SNAPSHOT` | File to resume from on startup. Use the same executable and unchanged read-only disks. |
+| `LINUX_JIT` | Set to `0` to interpret guest programs on all CPUs. The comparison profiles use `required` to fail if native code is unavailable. |
+| `LINUX_COUNTS` | Set to `1` for translation statistics at shutdown. A shared machine reports native guest instructions, translations, emulator steps and flushes per CPU. |
+| `LINUX_CODE` | File for native code translated during a single-CPU boot. A later machine with the same build can reuse it. |
+| `LINUX_SAVE` | File to write when the single-CPU console reaches the end of its input and the guest becomes idle. |
+| `LINUX_SNAPSHOT` | File to resume on single-CPU startup. Use the same executable and unchanged read-only disks. |
 | `LINUX_TRY` | Input for the Linux trial restores that prepare a snapshot. The default runs `echo 'a' "b"`, `uname -a` and `poweroff -f` on separate lines. |
 
 Attach only files you intend the guest to access. A writable disk belongs to one machine at a time. Console snapshots with `LINUX_SAVE` and `LINUX_SNAPSHOT` require read-only disks. [Live container snapshots](#live-container-snapshots) can capture writable volumes because the runtime copies every mounted disk while the guest is parked.
@@ -132,9 +133,20 @@ For a temporary, writable disk restored by sparse copying on Linux, the harness 
 
 ## The guest's processor
 
-The [kernel builder](harness/blood/kernel.blood) extracts the initramfs and translates unkernel's WebAssembly kernel to Blood. The [host](machine/) supplies the console, disks, clocks, randomness, task stacks and snapshots. On a single CPU the [guest CPU](cpu/guest/) translates arm64 Linux programs while they run. Instructions outside the translator's supported set go to unkernel's emulator one at a time.
+The [kernel builder](harness/blood/kernel.blood) extracts the initramfs and translates unkernel's WebAssembly kernel to Blood. The [host](machine/) supplies the console, disks, clocks, randomness, task stacks and snapshots. The [guest CPU](cpu/guest/) translates arm64 Linux programs while they run. The translator can call unkernel's emulator for instructions outside its supported set.
 
-The Linux scheduler can switch tasks on each guest CPU in either execution mode. The single-CPU builder installs the translator at a function named `kw_run`. The pinned shared kernel has no function with that name. A multi-CPU translator would also need to invalidate cached mappings and translated code on the other CPUs when Linux changes a mapping or another task writes to a code page. The arm64 and x86-64 details below describe the single-CPU build.
+Linux can switch tasks and migrate them between CPUs with translation enabled. The single-CPU builder installs the translator at `kw_run`. The pinned shared kernel inlines that function. The [shared builder](harness/blood/outline.blood) checks the enclosing function's digest and extracts the emulator from the local module before conversion. A changed function stops the build so the call boundary can be reviewed.
+
+### How CPUs share memory
+
+Each worker owns its registers, translation cache and page mappings. Linux keeps the task's architectural state in guest RAM between runs. The [dispatcher](machine/shared.blood) can hand one instruction to the kernel's SMP emulator and resume translation with the remaining instruction budget. When an unsupported operation interrupts an exclusive sequence, the emulator keeps the rest of that time slice. A store can fail and retry after the handoff.
+
+- Generated code checks the CPU's pending interrupts, the shared code epoch and requests for exclusive RAM access at each block entry, including direct branches. A block contains at most 64 guest instructions. A pending request can therefore interrupt a linked loop.
+- Linux tells each affected CPU about page-table changes. Both the interpreter and the JIT invalidate cached mappings, including fast paths for the stack. Switching address spaces drops the CPU's cached mappings.
+- Each CPU tracks physical frames that supplied instructions. A store through another virtual mapping of the same frame takes the checked path. When one CPU executes `IC IVAU`, the other workers see the new epoch and recheck their code before continuing.
+- Translation reads page tables and instructions through aligned atomic loads. Each worker decodes from a private copy. When Linux remaps a page, the worker compares the 64-byte lines that contributed to the cached code against guest RAM before reuse. The JIT reserves 64 MiB of virtual address space per CPU for native code, plus private tables and copies of translated instructions. The host backs those pages as the workers touch them.
+- Both hosts translate single-register `LDXR`/`STXR` pairs, their acquire and release variants, `CLREX`, `LDAR` and `STLR`. They check the address, width and observed value before committing a store atomically. Like the underlying emulator, this check can miss an intervening write that restores the original value (the ABA case). Paired exclusives use the shared emulator.
+- The JIT also handles atomic add (`LDADD`), swap (`SWP`) and compare-and-swap (`CAS`). On arm64 it checks for the Large System Extensions (LSE). On x86-64 it uses locked memory operations. A guest `DMB` issues a full memory barrier on either host. The emulator handles the remaining LSE operations, missing host instructions, `DSB`, `ISB` and `IC IVAU`.
 
 ### On arm64
 
@@ -142,8 +154,8 @@ Many instructions use the host instruction directly after register renumbering. 
 
 - **Memory access** uses a table of 4,096 entries with two candidate slots per page. Generated code can check the entry that a previous access used in five instructions. Several accesses with the same base register can share a check. On a miss, the translator walks the guest page tables.
 - **Branches** link up to 12 blocks. A fixed branch can cross a page boundary after checking a bit for the target mapping. The first successful lookup can install that check. Remapping clears the bit and each process starts with its own set. Returns and indirect jumps use a hash table.
-- **Code changes** invalidate translations. The translator checks a page against the saved copy before executing it. Stable pages can be write-protected so a write signals a change.
-- **Reuse across boots** uses `LINUX_CODE`. A snapshot also carries its own translations. The machine checks code pages before reuse and checks the build that produced the file.
+- **Code changes** invalidate translations. The translator checks a page against the saved copy before executing it. On one CPU stable pages can be write-protected so a write signals a change.
+- **Reuse across boots** on one CPU uses `LINUX_CODE`. A snapshot also carries its own translations. The machine checks code pages before reuse and checks the build that produced the file.
 
 ### On x86-64
 
