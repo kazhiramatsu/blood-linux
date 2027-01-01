@@ -336,17 +336,25 @@ int32_t wasm2blood_freeze(uint8_t *m, size_t len, void *g) {
 
 static const char live_magic[16] = "blood-live 1";
 
-// Write a fresh file only in the private staging directory selected
-// by the harness. A cancelled or failed save must leave the source alive.
+// The harness keeps the newly created file open from before the first
+// write through fsync. Report its identity along with the mounted disks.
 static int save_live(int dir, const uint8_t *m, size_t len, const void *g, const uint8_t *map,
-                     uint64_t bits, uint64_t identity[16][2]) {
-    int fd = openat(dir, "memory", O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                     uint64_t bits, uint64_t identity[17][2]) {
+    int fd = openat(dir, "memory", O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size ||
+        st.st_uid != geteuid() || (st.st_mode & 077)) {
+        close(fd);
+        return 0;
+    }
+    identity[16][0] = st.st_dev;
+    identity[16][1] = st.st_ino;
     uint64_t at = put_memory(fd, m, len, g, map, bits);
     memcpy(file.h.magic, live_magic, sizeof live_magic);
     int ok = at && wasm2blood_live_disks(file.h.disks, identity);
     if (ok && !put_code(fd, at)) ok = !ftruncate(fd, (off_t)at);
-    ok = ok && write_at(fd, file.bytes, HEAD, 0) && !fsync(fd);
+    ok = ok && write_at(fd, file.bytes, HEAD, 0);
     return !close(fd) && ok;
 }
 
@@ -363,7 +371,7 @@ static char capture(int client, const char *key, uint8_t *m, size_t len, void *g
     if (n < 0 || (size_t)n >= sizeof path) return 'F';
     int dir = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dir < 0) return 'F';
-    uint64_t identity[16][2] = {{0}};
+    uint64_t identity[17][2] = {{0}};
     wasm2blood_reset(m, len, g, wasm2blood_processor);
     int ok = save_live(dir, m, len, g, map, bits, identity);
     close(dir);

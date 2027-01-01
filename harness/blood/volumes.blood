@@ -213,12 +213,14 @@ priv fn copy_volume_bytes(src: std.os.Fd, mut dst: std.os.Fd, size: u64) needs {
     }
 }
 
-fn clone_volume_disk(src: std.os.Fd, path: str, size: u64) -> str needs { Machine, std.os.Libc } fails { Failure } {
+/// Return the descriptor that received the writes. The caller must sync
+/// this descriptor before publishing the copy, including on a reflink.
+fn stage_volume_disk(src: std.os.Fd, path: str, size: u64) -> (std.os.Fd, str) needs { Machine, std.os.Libc } fails { Failure } {
     let flags = std.os.O_RDWR | std.os.o_nofollow()
     let cloned = std.os.clone_file_fd_to_path(src, path) catch { e => fail os_problem(e) }
     if !cloned { flags |= std.os.O_CREAT | std.os.O_EXCL }
     let dst = std.os.open(path, flags, 384) catch { e => fail os_problem(e) }
-    defer std.os.close_quiet(move dst)
+    errdefer std.os.close_quiet(move dst)
     if std.os.linux() {
         // FICLONE shares extents until either file is modified.
         cloned = try { Kernel.clone_disk(dst.borrow().raw_fd(), 0x40049409, src.borrow().raw_fd())? == 0 } catch { e => {
@@ -228,8 +230,14 @@ fn clone_volume_disk(src: std.os.Fd, path: str, size: u64) -> str needs { Machin
         } }
     }
     if !cloned { copy_volume_bytes(src, mut dst, size)? }
+    (move dst, if cloned { "reflink" } else { "sparse copy" })
+}
+
+fn clone_volume_disk(src: std.os.Fd, path: str, size: u64) -> str needs { Machine, std.os.Libc } fails { Failure } {
+    let (dst, method) = stage_volume_disk(src, path, size)?
+    defer std.os.close_quiet(move dst)
     std.os.sync(dst) catch { e => fail os_problem(e) }
-    if cloned { "reflink" } else { "sparse copy" }
+    method
 }
 
 fn Store.clone_volume(s: Store, source: str, destination: str) -> str needs { Machine, std.os.Libc } fails { Failure } {

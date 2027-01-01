@@ -46,6 +46,7 @@ priv fn abandon_capture(c: Live) needs { Machine, std.os.Libc } fails { Failure 
     let stage = "${c.dir}/save-$token"
     std.os.mkdir(stage, 448) catch { e => fail os_problem(e) }
     defer discard(stage)
+    state_file("$stage/memory", [])?
     let socket = hold_machine(c.socket()?, token)?
     std.os.close_quiet(move socket)
 }

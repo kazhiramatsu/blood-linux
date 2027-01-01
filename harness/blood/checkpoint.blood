@@ -141,9 +141,15 @@ fn hold_machine(socket: str, token: str) -> std.os.Fd needs { Kernel, std.os.Lib
 /// Disk I/O is synchronous. Once the guest is parked no guest write can
 /// race the copy. Check the identity supplied by the machine for every
 /// descriptor, including read-only mounts and disks of a restored guest.
-priv fn Store.copy_parked(s: Store, dir: str, source: str, restored: bool, info: LiveInfo, fd: std.os.Fd, began: u64) -> f64 needs { Machine, std.os.Libc } fails { Failure } {
-    let identities = Vec.zeroed_u8(16 * 16)
+priv fn Store.copy_parked(s: Store, dir: str, source: str, restored: bool, info: LiveInfo, fd: std.os.Fd, memory: std.os.Fd, began: u64) -> f64 needs { Machine, std.os.Libc } fails { Failure } {
+    let identities = Vec.zeroed_u8(17 * 16)
     take_reply(fd, mut identities)?
+    let ram = std.sys.Fs.stat_fd(memory) catch { e => fail problem(e) }
+    if ram.dev != std.bytes.load_u64_le(identities, 256) || ram.inode != std.bytes.load_u64_le(identities, 264) {
+        fail bad("the memory file changed before capture")
+    }
+    let copies = Vec.new_linear<std.os.Fd>()
+    defer Vec.drain_with(move copies) { move file => std.os.close_quiet(move file) }
     for i in 0..16 {
         let dev = std.bytes.load_u64_le(identities, i * 16)
         let inode = std.bytes.load_u64_le(identities, i * 16 + 8)
@@ -158,13 +164,23 @@ priv fn Store.copy_parked(s: Store, dir: str, source: str, restored: bool, info:
         defer std.os.close_quiet(move original)
         let st = std.sys.Fs.stat_fd(original) catch { e => fail problem(e) }
         if inode == 0 || dev != st.dev || inode != st.inode { fail bad("the mounted disk changed before capture") }
-        let _ = clone_volume_disk(original, "$dir/disk-$i", st.len)?
+        let (copy, _) = stage_volume_disk(original, "$dir/disk-$i", st.len)?
+        copies.push_linear(move copy)
     }
     std.os.send_all(fd, std.bytes.of_str("D")) catch { e => fail os_problem(e) }
     let released = [0u8]
     take_reply(fd, mut released)?
     if released[0] != 'K' { fail bad("machine did not confirm the disk copies") }
-    elapsed_ms(began)
+    let paused = elapsed_ms(began)
+    // All bytes now belong to private files. Let the guest work while
+    // storage catches up. A sync failure still prevents publication.
+    std.os.sync(memory) catch { e => fail os_problem(e) }
+    while !copies.is_empty() {
+        let file = copies.pop_linear() catch { _ => fail bad("missing disk copy") }
+        defer std.os.close_quiet(move file)
+        std.os.sync(file) catch { e => fail os_problem(e) }
+    }
+    paused
 }
 
 fn Store.capture(s: Store, source: str, socket: str, restored: bool, name: str, pid: u32, info: LiveInfo) -> f64 needs { Machine, std.os.Libc } fails { Failure } {
@@ -179,10 +195,12 @@ fn Store.capture(s: Store, source: str, socket: str, restored: bool, name: str, 
     std.os.mkdir(dir, 448) catch { e => fail os_problem(e) }
     errdefer discard(dir)
     let paused = {
+        let memory = std.os.open("$dir/memory", std.os.O_CREAT | std.os.O_EXCL | std.os.O_RDWR, 384) catch { e => fail os_problem(e) }
+        defer std.os.close_quiet(move memory)
         let began = std.perf.now_ns()
         let fd = hold_machine(socket, token)?
         defer std.os.close_quiet(move fd)
-        s.copy_parked(dir, source, restored, info, fd, began)?
+        s.copy_parked(dir, source, restored, info, fd, memory, began)?
     }
     let files: Vec<str> = []
     for i in 0..info.mounts.len() + 1 {
