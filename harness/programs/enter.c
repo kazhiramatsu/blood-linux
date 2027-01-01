@@ -134,6 +134,20 @@ static void compute(unsigned id) {
     }
 }
 
+// First fault in a private working set. Traverse more pages than
+// the software TLB holds, then check every cache line we updated.
+static void page_sweep(unsigned id) {
+    enum { MMAP = 222, PAGES = 6144, ROUNDS = 64, STRIDE = 4096 / sizeof(unsigned) };
+    long address = call5(MMAP, 0, PAGES * 4096, 3, 0x22, -1);
+    check(address);
+    volatile unsigned *bins = (volatile unsigned *)address;
+    for (unsigned i = 0; i < PAGES; ++i) bins[i * STRIDE] = i;
+    for (unsigned n = 0; n < ROUNDS; ++n)
+        for (unsigned i = 0; i < PAGES; ++i) bins[i * STRIDE] += 1 + id;
+    for (unsigned i = 0; i < PAGES; ++i)
+        if (bins[i * STRIDE] != i + ROUNDS * (1 + id)) end(125);
+}
+
 // Each pair shares a single slot. Publishing the flag must make the
 // payload visible, and the producer must wait for the reader's reply
 // before reusing it. No system call separates the two memory accesses.
@@ -206,6 +220,7 @@ static void shared_counter(unsigned cpus, int work) {
         }
         if (work == 1) compute(i);
         if (work == 3) lse(words, i);
+        if (work == 5) page_sweep(i);
         if (work == 2 || work == 4) messages(words + 16 * (1 + i / 2), i % 2, work == 4);
         for (unsigned j = 0; j < (work ? 1 : 1024); ++j) __atomic_fetch_add(words + 1, 1, __ATOMIC_RELAXED);
         end(0);
@@ -249,6 +264,7 @@ __attribute__((used)) static void run(word *stack) {
         if (a[1][0] == 'm') work = 2;
         if (a[1][0] == 'l') work = 3;
         if (a[1][0] == 'b') work = 4;
+        if (a[1][0] == 's') work = 5;
     }
     unsigned cpu = number(a[work ? 2 : 1]);
     if (count == 2 || work) {

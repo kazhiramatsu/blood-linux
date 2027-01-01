@@ -1641,8 +1641,11 @@ static int shared_jit(void) {
         code[0] = 0x085f7c24 | size << 30 | (order & 1) << 15; // ldxr x4,[x1]
         code[1] = 0x14000001; // b .+4
         code[2] = 0x08027c20 | size << 30 | (order >> 1) << 15; // stxr w2,x0,[x1]
-        code[3] = 0x08037c20 | size << 30; // stxr w3,x0,[x1]
-        code[4] = svc;
+        // An interrupt can clear the host's reservation. Retry inside
+        // the finite guest budget, then require a second store to fail.
+        code[3] = 0x35ffffa2; // cbnz w2,.-12
+        code[4] = 0x08037c20 | size << 30; // stxr w3,x0,[x1]
+        code[5] = svc;
         *q(DATA) = old;
         wasm2blood_guest_invalidate(0, 0, -1);
         r = (regs_t){.pc = GUEST, .sp = STACK, .x = {fresh, BOTH_DATA, 99}};
@@ -1681,14 +1684,15 @@ static int shared_jit(void) {
     // exclusive monitor. Cover load, store and full barriers in each domain.
     code[0] = 0xc85f7c24;
     code[2] = 0xc8027c20;
-    code[3] = svc;
+    code[3] = 0x35ffffa2; // cbnz w2,.-12
+    code[4] = svc;
     for (u32 option = 1; option < 16; ++option) {
         if (!(option & 3)) continue;
         code[1] = 0xd50330bf | option << 8;
         wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
         *q(DATA) = 41;
         r = (regs_t){.pc = GUEST, .sp = STACK, .x = {42, BOTH_DATA}, .nzcv = 0x60000000};
-        REQUIRE(run_shared(0, &r, 10) == 1 && r.pc == GUEST + 16);
+        REQUIRE(run_shared(0, &r, 100) == 1 && r.pc == GUEST + 20);
         REQUIRE(!r.x[2] && r.x[4] == 41 && *q(DATA) == 42 && r.nzcv == 0x60000000);
     }
 
@@ -1753,6 +1757,34 @@ static int shared_jit(void) {
         }
     }
 
+    if (native_lse()) {
+        // Spilled operands and XZR can be sources, destinations or both.
+        // All three accesses must fault without side effects on a read-only page.
+        code[0] = 0xf8f8003f; // ldaddal x24,xzr,[x1]
+        code[1] = 0xf8ff8038; // swpal xzr,x24,[x1]
+        code[2] = 0xc8fffc37; // casal xzr,x23,[x1]
+        code[3] = svc;
+        wasm2blood_guest_invalidate(0, 0, -1);
+        *q(DATA) = 20;
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {[1] = BOTH_DATA, [23] = 7, [24] = 22}};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[24] == 42 && r.x[23] == 7 && *q(DATA) == 7);
+        for (int i = 0; i < 3; ++i) {
+            r.pc = GUEST + i * 4;
+            r.x[1] = BOTH_DATA + 1;
+            REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == GUEST + i * 4 && *q(DATA) == 7);
+        }
+        map_page(BOTH_DATA, DATA, 0x53);
+        wasm2blood_guest_invalidate(0, BOTH_DATA, BOTH_DATA + 4096);
+        for (int i = 0; i < 3; ++i) {
+            r.pc = GUEST + i * 4;
+            r.x[1] = BOTH_DATA;
+            REQUIRE(run_shared(0, &r, 10) == 2 && r.pc == GUEST + i * 4 && *q(CPU + 48) == BOTH_DATA);
+            REQUIRE(r.x[24] == 42 && *q(DATA) == 7 && *q(CPU + 24) == 10);
+        }
+        map_page(BOTH_DATA, DATA, 0xd7);
+        wasm2blood_guest_invalidate(0, BOTH_DATA, BOTH_DATA + 4096);
+    }
+
     // Keep unsupported operations on the SMP emulator.
     *q(DATA) = 1;
     code[0] = 0xd2800540;
@@ -1785,6 +1817,37 @@ static int shared_jit(void) {
     *(u32 *)(m + DATA) = r.x[0]; // The intercepted store.
     r.pc = target;
     REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 2);
+    // A split store can change code in either frame. Execute the
+    // target, let the emulator write the pair and re-enter the target
+    // with no additional notification from the kernel.
+    for (int second = 0; second < 2; ++second) {
+        map_page(BOTH_DATA, DATA + (second ? 4096 : 0), 0xd7);
+        map_page(BOTH_DATA + 4096, DATA + (second ? 0 : 4096), 0xd7);
+        code[0] = 0xa9000820; // stp x0,x2,[x1]
+        code[1] = svc;
+        code[2] = 0xa9400820; // ldp x0,x2,[x1]
+        code[3] = svc;
+        u64 offset = second ? 0 : 4088, pc = target + offset;
+        const u64 before = (u64)svc << 32 | 0xd2800020;
+        const u64 after = (u64)svc << 32 | 0xd2800040;
+        *q(DATA + offset) = before;
+        wasm2blood_guest_invalidate(0, 0, -1);
+        r = (regs_t){.pc = pc, .sp = STACK};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 1);
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {after, BOTH_DATA + 4088, after}};
+        REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == GUEST && *q(CPU + 24) == 10);
+        REQUIRE(*q(DATA + offset) == before);
+        *q(DATA + offset) = after;
+        r.pc = pc;
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 2);
+        r.pc = GUEST + 8;
+        REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == GUEST + 8 && r.x[0] == 2);
+        *q(DATA + offset) = before;
+        __atomic_add_fetch(q(EPOCH_AT), 1, __ATOMIC_RELEASE);
+        r.pc = pc;
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 1);
+    }
+
     // The entry and exit are in the first and last lines. After a
     // cache hit, change only the final line and invalidate globally.
     code[0] = 0x140003fe; // b .+4088
