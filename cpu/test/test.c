@@ -141,7 +141,7 @@ static u32 guest_run(regs_t *r, u64 budget) {
     if (shared_cases) {
         int event = run_shared(next_case++ & 1, r, budget);
         if (event == 1) r->pc -= 4;
-        else if (event == 8) handed++;
+        else if (event == 8 || event == 9) handed++;
         else if (event < 0 || event == 7) { printf("unexpected shared event %d\n", event); exit(1); }
         return event;
     }
@@ -1609,9 +1609,73 @@ static int shared_jit(void) {
     }
     map_page(GUEST, CODE, 0x5b);
 
-    // No single-CPU emulation of atomics, memory ordering or IC IVAU.
-    const u32 slow[] = {0xc85f7c20, 0xc8027c20, 0xc8dffc20, 0xc89ffc20, 0xc8a07c22,
-                        0xf8200022, 0xd5033f5f, 0xd5033bbf, 0xd5033f9f, 0xd5033fdf, 0xd50b7521};
+    // Keep pairs in one engine across a branch. The second store
+    // must fail. Check all widths, both orders and both success paths.
+    map_page(BOTH_DATA, DATA, 0xd7);
+    for (u32 size = 0; size < 4; size++) for (u32 order = 0; order < 4; order++) {
+        u64 mask = ~0ull >> (64 - (8 << size));
+        u64 old = 0xfedcba9876543210ull, fresh = 0x0123456789abcdefull;
+        code[0] = 0x085f7c24 | size << 30 | (order & 1) << 15; // ldxr x4,[x1]
+        code[1] = 0x14000001; // b .+4
+        code[2] = 0x08027c20 | size << 30 | (order >> 1) << 15; // stxr w2,x0,[x1]
+        code[3] = 0x08037c20 | size << 30; // stxr w3,x0,[x1]
+        code[4] = svc;
+        *q(DATA) = old;
+        wasm2blood_guest_invalidate(0, 0, -1);
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {fresh, BOTH_DATA, 99}};
+        REQUIRE(run_shared(0, &r, 100) == 1 && r.x[2] == 0 && r.x[3] == 1);
+        REQUIRE(r.x[4] == (old & mask) && *q(DATA) == ((old & ~mask) | (fresh & mask)));
+    }
+    for (int i = 0; i < 4; i++) {
+        code[0] = 0xc85f7c24; // ldxr x4,[x1]
+        code[1] = i == 0 ? 0xd5033f5f : i == 1 ? 0xf9000025 : 0xd503201f; // clrex, str x5,[x1], nop
+        code[2] = i == 2 ? 0x88027c20 : i == 3 ? 0xc8027cc0 : 0xc8027c20; // other size or address
+        code[3] = svc;
+        wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
+        *q(DATA) = *q(DATA + 8) = 1;
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {3, BOTH_DATA, 0, 0, 0, 2, BOTH_DATA + 8}};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[2] == 1 && r.x[4] == 1);
+        REQUIRE(*q(DATA) == (i == 1 ? 2 : 1) && *q(DATA + 8) == 1);
+    }
+
+    // Two native LL/SC loops must retire exactly one update per pass.
+    const u32 count[] = {
+        0x885f7c22, 0x11000442, 0x88037c22, 0x35ffffa3, // ldxr, add, stxr, cbnz retry
+        0xf1000400, 0x54ffff61, 0xd4000001             // subs, b.ne next, svc
+    };
+    memcpy(code, count, sizeof count);
+    *q(DATA) = 0;
+    for (int i = 0; i < 2; i++) wasm2blood_guest_invalidate(i, 0, -1);
+    peer.regs = r = (regs_t){.pc = GUEST, .sp = STACK, .x = {65536, BOTH_DATA}};
+    alarm(15);
+    REQUIRE(!pthread_create(&thread, NULL, on_cpu, &peer));
+    result = run_shared(0, &r, 1ull << 36);
+    REQUIRE(!pthread_join(thread, NULL));
+    alarm(0);
+    REQUIRE(result == 1 && peer.event == 1 && *q(DATA) == 131072);
+
+    // If a pair needs the interpreter it keeps the remainder of the
+    // slice. This includes misaligned operations and paired exclusives.
+    code[0] = 0xc85f7c24;
+    code[1] = 0xd5033bbf; // barrier between load and store
+    code[2] = 0xc8027c20;
+    code[3] = svc;
+    wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
+    r = (regs_t){.pc = GUEST, .sp = STACK, .x = {1, BOTH_DATA}};
+    REQUIRE(run_shared(0, &r, 10) == 9 && r.pc == GUEST + 4 && *q(CPU + 24) == 9);
+    r.pc = GUEST;
+    r.x[1]++;
+    REQUIRE(run_shared(0, &r, 10) == 9 && r.pc == GUEST && *q(CPU + 24) == 10);
+    code[0] = 0xc87f0820; // ldxp x0,x2,[x1]
+    wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
+    r.x[1]--;
+    REQUIRE(run_shared(0, &r, 10) == 9 && r.pc == GUEST);
+
+    // No single-CPU emulation of LSE, ordering or IC IVAU.
+    *q(DATA) = 1;
+    code[0] = 0xd2800540;
+    const u32 slow[] = {0xc8dffc20, 0xc89ffc20, 0xc8a07c22, 0xf8200022,
+                        0xd5033bbf, 0xd5033f9f, 0xd5033fdf, 0xd50b7521};
     for (unsigned i = 0; i < sizeof slow / sizeof *slow; i++) {
         code[1] = slow[i];
         code[2] = svc;
@@ -1639,7 +1703,7 @@ static int shared_jit(void) {
     *(u32 *)(m + DATA) = r.x[0]; // The intercepted store.
     r.pc = target;
     REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 2);
-    puts("SMP JIT: parallel blocks, interrupt and RAM polls, code epoch, permissions, slow steps and aliases passed");
+    puts("SMP JIT: parallel blocks, interrupt and RAM polls, code epoch, permissions, exclusive loops, slow steps and aliases passed");
     return 0;
 }
 #undef REQUIRE

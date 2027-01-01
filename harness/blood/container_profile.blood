@@ -697,11 +697,14 @@ worker
 wait "$job"
 echo ready"#
 
-/// Compare the two dispatch modes of one shared machine, on the same
-/// host. Keep the kernel, CPU count and guest program identical. Only
+/// Compare the two dispatch modes of one shared machine or the defaults
+/// of two prepared revisions. Both run the very same guest program. Only
 /// one guest is alive per interval for inherited instruction counters.
-fn Tools.profile_smp_jit(t: Tools) needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc } fails { Failure } {
     t.ready(2)?
+    let modes = base.is_empty()
+    let before_root = if modes { t.root.clone() } else { base.clone() }
+    let platforms = [Tools { root: before_root, width: t.width }, t.clone()]
     let root = temporary()?
     defer discard(root)
     let archive = t.cpu_test_archive(root, 2)?
@@ -719,7 +722,7 @@ fn Tools.profile_smp_jit(t: Tools) needs { Machine, std.os.Libc } fails { Failur
                 defer discard(dir)
                 let before = hw.read().instructions
                 let start = std.perf.now_ns()
-                let vm = t.start_with(dir, archive, Resources { cpus: n, interpret: j == 0 }, -1, 0, [])?
+                let vm = platforms[j].start_with(dir, archive, Resources { cpus: n, interpret: modes && j == 0 }, -1, 0, [])?
                 defer vm.close()
                 check_layout(vm, n)?
                 let boot = elapsed_ms(start)
@@ -750,7 +753,8 @@ fn Tools.profile_smp_jit(t: Tools) needs { Machine, std.os.Libc } fails { Failur
                 }
             }
         }
-        say("smp: $n CPUs, before uses the interpreter, after uses the JIT")
+        if modes { say("smp: $n CPUs, before uses the interpreter, after uses the JIT") }
+        else { say("smp: $n CPUs, each revision uses its default dispatcher") }
         paired_report("$n CPUs startup", startup[0], startup[1])?
         paired_report("$n CPUs pinned arithmetic", work[0], work[1])?
         paired_report("$n CPUs atomics and migration", sync[0], sync[1])?
@@ -801,7 +805,10 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     let dir = temporary()?
     defer discard(dir)
     if suite == "smp-pairs" || suite == "smp-samples" {
-        return profile_smp([revision(host_path(base), "$dir/a", 2)?, revision(t.root, "$dir/b", 2)?], dir, suite == "smp-samples")?
+        let before = host_path(base)
+        profile_smp([revision(before, "$dir/a", 2)?, revision(t.root, "$dir/b", 2)?], dir, suite == "smp-samples")?
+        if suite == "smp-pairs" { t.profile_smp_jit(before)? }
+        return
     }
     if suite == "jit" { profile_workloads(t, base, dir, false)? }
     if suite == "boots" { return profile_boots(t, base, dir)? }

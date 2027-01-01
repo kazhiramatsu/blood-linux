@@ -41,6 +41,13 @@ priv fn run_user(mut w: [u8], mut g: G, cpu: i64, regs: i64) -> i32 needs { Host
         if result < 0 { return EMULATE(move pass(mut w), mut g, cpu, regs) }
         if result < 7 { return result.to_i32() }
         if result == 7 { continue }
+        if result == 9 {
+            // The fallback can touch other code pages before it returns.
+            // Retire both sets of mappings before resuming translation.
+            let event = EMULATE(move pass(mut w), mut g, cpu, regs)
+            DROP_MAPPINGS(move pass(mut w), mut g, cpu)
+            return event
+        }
         assert result == 8
         let at = cpu.to_u64() + 24
         let budget = Host.read_8(at)
