@@ -100,12 +100,21 @@ fn snapshot_postgres(cli: Program, store: Store, pairs: u64) needs { Machine, st
 /// One side boots the image and starts PostgreSQL on the stopped disk.
 /// The other resumes the saved server. No initdb, pull or capture enters
 /// this window. Keep the host probes and the first authenticated SQL equal.
-priv struct LiveTrials {
+struct LiveTrials {
     times: PgTimes = PgTimes {}
-    instructions: Vec<f64> = []
+    detached: ImageTimes = ImageTimes {}
+    query: ImageTimes = ImageTimes {}
+    update: ImageTimes = ImageTimes {}
+    committed: ImageTimes = ImageTimes {}
+    stopped: ImageTimes = ImageTimes {}
 }
 
-priv fn LiveTrials.trial(mut v: LiveTrials, cli: Program, store: Store, id: str, password: str, resume: bool) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn ImageTimes.interval(mut t: ImageTimes, time: f64, before: Option<u64>, after: Option<u64>) {
+    t.ms.push(time)
+    if delta(before, after) is .Some(n) { t.instructions.push(n) }
+}
+
+fn LiveTrials.trial(mut v: LiveTrials, cli: Program, store: Store, id: str, password: str, resume: bool) needs { Machine, std.os.Libc } fails { Failure } {
     let name = "trial"
     let port = 26915u64
     let server = seeded_server(cli, name, name, port, password)
@@ -120,24 +129,38 @@ priv fn LiveTrials.trial(mut v: LiveTrials, cli: Program, store: Store, id: str,
         live_check(cli, ["volume", "clone", "original", name.clone()], name)?
         volume_check(server, "start the initialized cluster", name)?
     }
-    v.times.mounted.push(elapsed_ms(began))
+    v.detached.interval(elapsed_ms(began), before, hw.read().instructions)
     first_sql(instance.dir, port, password, began, mut v.times)?
-    if delta(before, hw.read().instructions) is .Some(n) { v.instructions.push(n) }
-    let actual = host_query(password, port, "$LIVE_SQL CROSS JOIN live_check WHERE value = 'seed'")?
+    let queried = hw.read().instructions
+    v.query.interval(v.times.sql[v.times.sql.len() - 1], before, queried)
+    // Include a real commit. A faster first SELECT can otherwise hide
+    // disk work deferred until the first WAL flush.
+    let start = std.perf.now_ns()
+    let actual = host_query(password, port, "WITH changed AS (UPDATE live_check SET value='trial' WHERE value='seed' RETURNING value) $LIVE_SQL CROSS JOIN changed WHERE value='trial'")?
+    let written = std.perf.now_ns()
+    let committed = hw.read().instructions
+    v.update.interval((written - start).to_f64() / 1e6, queried, committed)
+    v.committed.interval((written - began).to_f64() / 1e6, before, committed)
     if resume {
         if actual != id { fail bad("trial did not resume the saved server") }
     } else if actual.split("|").len() != 3 || actual.split("|")[0] != id.split("|")[0] || actual.split("|")[1] == id.split("|")[1] {
         fail bad("trial did not restart the initialized cluster")
     }
     pg_shutdown(cli, name)?
+    v.stopped.interval(elapsed_ms(began), before, hw.read().instructions)
+    if resume { store.check_live_disk(name)? } else { store.check_ext4(name)? }
     live_check(cli, ["rm", name.clone()], name)?
     if !resume { live_check(cli, ["volume", "rm", name.clone()], name)? }
 }
 
+priv fn ImageTimes.counts(t: ImageTimes) -> str {
+    if t.instructions.len() == t.ms.len() { "${fixed(median(t.instructions), 2)} M" } else { "unavailable" }
+}
+
 priv fn LiveTrials.report(v: LiveTrials, label: str) needs { std.sys.Stdio } {
-    let n = v.times.sql.len()
-    let ins = if v.instructions.len() == n { "${fixed(median(v.instructions), 2)} M instructions" } else { "counters unavailable" }
-    say("snapshots: $label, $n trials, medians in ms, detached ${fixed(median(v.times.mounted), 1)}, TCP ${fixed(median(v.times.ready), 1)}, first SQL ${fixed(median(v.times.sql), 1)}, login ${fixed(median(v.times.connect), 2)}, through SQL $ins")
+    say("snapshots: $label, ${v.query.ms.len()} trials, medians in ms, detached ${fixed(median(v.detached.ms), 1)}, TCP ${fixed(median(v.times.ready), 1)}, first SQL ${fixed(median(v.query.ms), 1)}, login ${fixed(median(v.times.connect), 2)}")
+    say("snapshots: $label, medians in ms, UPDATE alone ${fixed(median(v.update.ms), 1)}, launch to commit ${fixed(median(v.committed.ms), 1)}, through shutdown ${fixed(median(v.stopped.ms), 1)}")
+    say("snapshots: $label, instructions through SQL ${v.query.counts()}, UPDATE alone ${v.update.counts()}, through commit ${v.committed.counts()}, through shutdown ${v.stopped.counts()}")
 }
 
 priv fn live_pairs(cli: Program, store: Store, id: str, password: str, count: u64) needs { Machine, std.os.Libc } fails { Failure } {

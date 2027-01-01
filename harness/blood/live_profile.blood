@@ -1,0 +1,104 @@
+/// Both checkouts provide their own machine, CLI and image store. A live
+/// snapshot always goes back to the build that made it. Keep the two
+/// servers alive for the same interval and alternate the trial order.
+namespace harness
+
+priv struct LiveProfile {
+    release: ImageTimes = ImageTimes {}
+    save: ImageTimes = ImageTimes {}
+    restore: LiveTrials = LiveTrials {}
+}
+
+priv fn live_release(line: str) -> f64 fails { Failure } {
+    let fields = line.trim().split(" ")
+    if fields.len() != 9 || !line.starts_with("ready (quiesce and copy ") ||
+       fields[5] != "ms," || fields[6] != "total" || fields[8] != "ms)" { fail bad("unexpected snapshot timing format") }
+    let (release, total) = (number(fields[4])?, number(fields[7])?)
+    if !(release > 0.0 && total >= release && std.f64.is_finite(total)) { fail bad("invalid snapshot interval") }
+    release
+}
+
+priv fn LiveProfile.sample(mut p: LiveProfile, rev: Revision, hw: std.perf.HwCounters, port: u64, password: str, id: str, keep: bool) needs { Machine, std.os.Libc } fails { Failure } {
+    let cli = rev.command()
+    let request = cli.clone().with(["snapshot", "create", "--verbose", "source", "ready"])
+    let before = hw.read().instructions
+    let began = std.perf.now_ns()
+    let done = finish(request)?
+    p.save.ms.push(elapsed_ms(began))
+    if delta(before, hw.read().instructions) is .Some(n) { p.save.instructions.push(n) }
+    if !done.ok { fail bad("both CLIs must support snapshot create --verbose") }
+    p.release.ms.push(live_release(done.out)?)
+    pg_live_check(password, port, id, "seed")?
+    p.restore.trial(cli, rev.store, id, password, true)?
+    if !keep { live_check(cli, ["snapshot", "rm", "ready"], "ready")? }
+}
+
+priv fn compare_live(label: str, a: LiveTrials, b: LiveTrials) needs { std.sys.Stdio } fails { Failure } {
+    paired_report("$label to attach", a.detached, b.detached)?
+    paired_report("$label to first SQL", a.query, b.query)?
+    paired_report("$label UPDATE alone", a.update, b.update)?
+    paired_report("$label through commit", a.committed, b.committed)?
+    paired_report("$label through shutdown", a.stopped, b.stopped)?
+}
+
+fn profile_live(revs: [Revision]) needs { Machine, std.os.Libc } fails { Failure } {
+    let image = database_image(revs[0].store)?
+    image.tags = ["blood-pg:16"]
+    let password = linux.hash_text("${revs[0].store.root}-${std.perf.now_ns()}")[7..39].clone()
+    let ports = [26931u64, 26932]
+    let ids: Vec<str> = []
+    let hw = std.perf.HwCounters.open_inherited()
+    defer hw.close()
+    errdefer stop_live_test(revs[0].command(), "source")
+    errdefer stop_live_test(revs[1].command(), "source")
+    for i in 0..2 {
+        let rev = revs[i]
+        rev.store.put(image)?
+        let times = PgTimes {}
+        let start = std.perf.now_ns()
+        volume_check(seeded_server(rev.command(), "source", "original", ports[i], password), "start snapshot source", "source")?
+        probe_database(rev.store.named("source")?.dir, ports[i], password, start, mut times)?
+        let id = host_query(password, ports[i], "CREATE TABLE live_check AS SELECT 'seed'::text AS value; $LIVE_SQL")?
+        if id.split("|").len() != 3 { fail bad("missing source server identity") }
+        ids.push(id)
+    }
+    let warm = LiveProfile {}
+    let (a, b) = (LiveProfile {}, LiveProfile {})
+    for i in 0..6 {
+        for j in 0..2 {
+            let k = (i + j) % 2
+            if i == 0 { warm.sample(revs[k], hw, ports[k], password, ids[k], false)? }
+            else if k == 0 { a.sample(revs[k], hw, ports[k], password, ids[k], i == 5)? }
+            else { b.sample(revs[k], hw, ports[k], password, ids[k], i == 5)? }
+        }
+    }
+    for i in 0..2 {
+        let rev = revs[i]
+        pg_live_check(password, ports[i], ids[i], "seed")?
+        pg_shutdown(rev.command(), "source")?
+        rev.store.check_ext4("original")?
+    }
+    paired_report("snapshot request through release", a.release, b.release)?
+    paired_report("snapshot command", a.save, b.save)?
+    compare_live("first restore", a.restore, b.restore)?
+    // A test suite normally reuses one saved server many times. Measure
+    // this after stopping both sources, away from the preceding sync.
+    let (left, right) = (LiveTrials {}, LiveTrials {})
+    for i in 0..10 {
+        for j in 0..2 {
+            let k = (i + j) % 2
+            let rev = revs[k]
+            if i == 0 { warm.restore.trial(rev.command(), rev.store, ids[k], password, true)? }
+            else if k == 0 { left.trial(rev.command(), rev.store, ids[k], password, true)? }
+            else { right.trial(rev.command(), rev.store, ids[k], password, true)? }
+        }
+    }
+    compare_live("repeated restore", left, right)?
+}
+
+test "the guest release interval ends no later than publication" {
+    assert live_release("ready (quiesce and copy 12.5 ms, total 92.3 ms)\n")? == 12.5
+    for invalid in ["ready", "ready (quiesce and copy 14.0 ms, total 13.5 ms)", "ready (quiesce and copy NaN ms, total 120 ms)"] {
+        assert (live_release(invalid) ?? -1.0) < 0.0
+    }
+}

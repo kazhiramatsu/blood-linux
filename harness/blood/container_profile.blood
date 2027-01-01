@@ -3,7 +3,7 @@
 /// No output from this experiment enters the KPI history.
 namespace harness
 
-priv struct Revision { runner: Program, store: Store, socket: str }
+struct Revision { runner: Program, store: Store, socket: str }
 
 priv fn revision(root: str, dir: str, cpus: u64 = 1) -> Revision needs { Machine } fails { Failure } {
     let store = Store { root: "$dir/images" }
@@ -17,7 +17,7 @@ priv fn revision(root: str, dir: str, cpus: u64 = 1) -> Revision needs { Machine
     Revision { runner, store, socket: "$dir/docker.sock" }
 }
 
-priv fn Revision.command(rev: Revision) -> Program {
+fn Revision.command(rev: Revision) -> Program {
     rev.runner.clone().set("BLOOD_IMAGE_STORE", rev.store.root)
 }
 
@@ -734,7 +734,7 @@ test "$(grep -c '^processor' /proc/cpuinfo)" = "$1"
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "boots", "imports", "builds", "builders", "copy", "initdb", "initdb-long", "jit", "smp-pairs", "smp-samples"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "live-snapshots", "boots", "imports", "builds", "builders", "copy", "initdb", "initdb-long", "jit", "smp-pairs", "smp-samples"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
@@ -749,6 +749,7 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
     if suite == "memory" { return profile_workloads(t, base, dir, false, true)? }
     if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
     let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
+    if suite == "live-snapshots" { return profile_live(revs)? }
     let initdb = suite == "initdb" || suite == "initdb-long" || suite == "jit"
     let database_only = initdb || suite == "postgres" || suite == "connections" || suite == "large" || suite == "preparation"
     if !database_only {
