@@ -603,12 +603,13 @@ int64_t wasm2blood_guest_shared(uint64_t index, uint64_t cpu, uint64_t regs) {
     uint8_t *mem = (uint8_t *)s[MEMORY], *m = p->local;
     if ((cpu | regs) & 7 || cpu > s[RAM_SIZE] - REGS_AT || regs > s[RAM_SIZE] - 8 * REG_WORDS) return -1;
     wasm2blood_cpu_copy(m, REGS_AT, (uintptr_t)(mem + cpu));
-    uint64_t *fields = (uint64_t *)m;
+    const lane *fields = (const lane *)m;
     uint64_t irq = fields[2], budget = fields[3];
     if (!budget || budget >> 62 || !irq || (irq & 3) || irq > s[RAM_SIZE] - 4 ||
         (fields[0] | fields[1]) & 4095 || fields[0] >= s[RAM_SIZE] || fields[1] >= s[RAM_SIZE] - fields[0]) return -1;
     s[IRQ] = (uintptr_t)(mem + irq);
-    if (__atomic_load_n((uint32_t *)s[IRQ], __ATOMIC_ACQUIRE)) return -1;
+    uint64_t pending = wasm2blood_cpu_word((uintptr_t)(mem + (irq & ~UINT64_C(7))));
+    if ((uint32_t)(pending >> ((irq & 4) * 8))) return -1;
     uint64_t epoch = wasm2blood_cpu_word(s[EPOCH]);
     if (s[SEEN] != epoch) { s[SEEN] = epoch; s[STALE] = 1; }
     wasm2blood_cpu_copy(m + REGS_AT, 8 * REG_WORDS, (uintptr_t)(mem + regs));
