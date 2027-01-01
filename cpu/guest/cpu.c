@@ -585,6 +585,25 @@ void wasm2blood_cpu_copy(uint8_t *dest, size_t size, uint64_t address) {
     }
 }
 
+// Check exactly the 64-byte lines used by this translation. Avoid
+// copying the whole page into the decoder on a cache hit. All access
+// to shared memory stays inside the current worker's RAM slot.
+uint32_t wasm2blood_cpu_matches(const uint8_t *saved, size_t size, uint64_t address, uint64_t lines) {
+    if (size != 4096) abort();
+    while (lines) {
+        size_t start = (size_t)__builtin_ctzll(lines) * 64;
+        uint64_t difference = 0;
+        for (size_t at = start; at < start + 64; at += 8) {
+            uint64_t word;
+            memcpy(&word, saved + at, 8);
+            difference |= word ^ __atomic_load_n((lane *)(address + at), __ATOMIC_RELAXED);
+        }
+        if (difference) return 0;
+        lines &= lines - 1;
+    }
+    return 1;
+}
+
 static void publish(uint8_t *to, const uint8_t *from, size_t size) {
     for (size_t i = 0; i < size; i += 8) {
         uint64_t v;
