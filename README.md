@@ -173,20 +173,20 @@ blood-linux volume-tests --postgres
 
 ### Parallel work
 
-With two CPUs, switching on the JIT sped up a [checked arithmetic loop](CONTAINER-PERFORMANCE.md#interpreter-and-jit-in-the-same-build) by 8.77× on arm64 and 6.87× on x86-64. That compares execution modes at the same CPU count.
+With two CPUs, switching on the JIT sped up a [checked arithmetic loop](CONTAINER-PERFORMANCE.md#interpreter-and-jit-in-the-same-build) by 8.18× on arm64 and 8.51× on x86-64 (and 35.5× / 27.5× on the longer fixed-work loop). That compares execution modes at the same CPU count.
 
 To measure parallelism, we kept the JIT on and [spread four processes](CONTAINER-PERFORMANCE.md#fixed-work-on-one-two-and-four-cpus) over one, two or four CPUs in the same running guest. The work stayed fixed at 16,777,216 array updates. Each row shows medians from 12 trials per placement.
 
 | Linux host | All on CPU 0 | Two CPUs | Four CPUs |
 |---|---:|---:|---:|
-| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53116869567/job/164483037672) | 48.32 ms | 35.83 ms | 26.64 ms |
-| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53116909031/job/164483159107) | 48.23 ms | 37.29 ms | 37.59 ms |
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53138917282/job/164551983619) | 35.46 ms | 29.01 ms | 21.94 ms |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53138981894/job/164552400096) | 38.19 ms | 32.13 ms | 33.28 ms |
 
-Two CPUs helped on both hosts. Four helped further on this arm64 runner. On x86-64, [sharing a physical core](CONTAINER-PERFORMANCE.md#sharing-a-physical-core-on-x86-64) can limit the gain. For [short commands](CONTAINER-PERFORMANCE.md#one-guest-or-two), boot time can outweigh it.
+Two CPUs helped on both hosts. Four helped further on this arm64 runner (four cores). On x86-64 (two cores, four threads), [sharing a physical core](CONTAINER-PERFORMANCE.md#sharing-a-physical-core-on-x86-64) can limit the gain. For [short commands](CONTAINER-PERFORMANCE.md#one-guest-or-two), boot time can outweigh it.
 
 ### Time to the first PostgreSQL query
 
-For an empty database, [one CPU reached the first query sooner than two](CONTAINER-PERFORMANCE.md#how-cpu-configuration-affects-initialization) in our tests. With two CPUs in [both builds](CONTAINER-PERFORMANCE.md#previous-and-new-defaults), the JIT cut the time from launch to the first authenticated SQL response from 56.75 to 4.35 seconds on arm64 and from 66.38 to 5.75 seconds on x86-64.
+For an empty database, [one CPU reached the first query sooner than two](CONTAINER-PERFORMANCE.md#how-cpu-configuration-affects-initialization) in our tests. With two CPUs in [both builds](CONTAINER-PERFORMANCE.md#previous-and-new-defaults), the JIT cut the time from launch to the first authenticated SQL response from 83.23 to 7.99 seconds on arm64 and from 66.36 to 5.68 seconds on x86-64.
 
 Reusing an initialized PostgreSQL 16 Alpine volume skips `initdb`. Each row shows median time from `volume create` or `volume clone` through the first authenticated SQL response in [five paired trials](CONTAINER-PERFORMANCE.md#initialized-postgresql-volumes) on one runner at [`7d8aaaf`](https://github.com/kazhiramatsu/blood-linux/commit/7d8aaaf). The image was local, the seed was ready and the blood-linux Engine was running.
 
