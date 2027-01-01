@@ -1671,10 +1671,32 @@ static int shared_jit(void) {
     r.x[1]--;
     REQUIRE(run_shared(0, &r, 10) == 9 && r.pc == GUEST);
 
-    // No single-CPU emulation of LSE, ordering or IC IVAU.
+    // LDAR and STLR of all four widths. Check the upper bytes and
+    // the source register even on hosts that emit an exchange.
+    for (u32 size = 0; size < 4; size++) {
+        u64 mask = ~0ull >> (64 - (8 << size));
+        u64 old = 0xfedcba9876543210ull, value = 0x0123456789abcdefull;
+        code[0] = 0x089ffc20 | size << 30; // stlr x0,[x1]
+        code[1] = 0x08dffc38 | size << 30; // ldar x24,[x1]
+        code[2] = 0x089ffc3f | size << 30; // stlr xzr,[x1]
+        code[3] = svc;
+        wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
+        *q(DATA) = old;
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {value, BOTH_DATA}};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == value);
+        REQUIRE(r.x[24] == (value & mask) && *q(DATA) == (old & ~mask));
+        if (!size) continue;
+        for (int i = 0; i < 2; ++i) {
+            r = (regs_t){.pc = GUEST + 4 * i, .sp = STACK, .x = {value, BOTH_DATA + 1}};
+            REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == GUEST + 4 * i);
+            REQUIRE(*q(DATA) == (old & ~mask));
+        }
+    }
+
+    // Keep unsupported operations on the SMP emulator.
     *q(DATA) = 1;
     code[0] = 0xd2800540;
-    const u32 slow[] = {0xc8dffc20, 0xc89ffc20, 0xc8a07c22, 0xf8200022,
+    const u32 slow[] = {0xc8a07c22, 0xf8200022,
                         0xd5033bbf, 0xd5033f9f, 0xd5033fdf, 0xd50b7521};
     for (unsigned i = 0; i < sizeof slow / sizeof *slow; i++) {
         code[1] = slow[i];
@@ -1703,7 +1725,7 @@ static int shared_jit(void) {
     *(u32 *)(m + DATA) = r.x[0]; // The intercepted store.
     r.pc = target;
     REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 2);
-    puts("SMP JIT: parallel blocks, interrupt and RAM polls, code epoch, permissions, exclusive loops, slow steps and aliases passed");
+    puts("SMP JIT: parallel blocks, interrupt and RAM polls, code epoch, permissions, exclusives, ordered access, slow steps and aliases passed");
     return 0;
 }
 #undef REQUIRE

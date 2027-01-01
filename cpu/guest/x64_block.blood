@@ -599,7 +599,15 @@ priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32
         let from = base(mut c, mut b, rn, T0)
         check_aligned(mut c, mut p, mut b, from, scale)
         check(mut c, mut p, mut b, T2, from, 0, size, !loads)
-        transfer(mut c, mut b, scale, if loads { 1 } else { 0 }, rt, near(T2, 0))
+        if !loads && b.host & guest.SHARED != 0 {
+            // An aligned MOV suffices for LDAR. STLR must also order
+            // the store before a following LDAR at another address.
+            // XCHG with memory is implicitly locked and leaves flags alone.
+            let data = value(mut c, mut b, rt, T1)
+            copy_to(mut c, mut b.o, T1, data)
+            let op: u32 = match scale { 0 => 0x86 | BYTE, 1 => 0x87 | O66, _ => 0x87 }
+            ins(mut c, mut b.o, op, scale == 3, T1, near(T2, 0))
+        } else { transfer(mut c, mut b, scale, if loads { 1 } else { 0 }, rt, near(T2, 0)) }
         return guest.ON
     }
     let from = base(mut c, mut b, rn, T0)
