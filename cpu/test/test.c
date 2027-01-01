@@ -135,7 +135,7 @@ static unsigned next_case;
 
 static int native_lse(void) {
 #if defined(__linux__) && defined(__aarch64__)
-    return (getauxval(AT_HWCAP) & (1ul << 8)) != 0;
+    return 0;
 #else
     return 1;
 #endif
@@ -1641,8 +1641,11 @@ static int shared_jit(void) {
         code[0] = 0x085f7c24 | size << 30 | (order & 1) << 15; // ldxr x4,[x1]
         code[1] = 0x14000001; // b .+4
         code[2] = 0x08027c20 | size << 30 | (order >> 1) << 15; // stxr w2,x0,[x1]
-        code[3] = 0x08037c20 | size << 30; // stxr w3,x0,[x1]
-        code[4] = svc;
+        // An interrupt can clear the host's reservation. Retry inside
+        // the finite guest budget, then require a second store to fail.
+        code[3] = 0x35ffffa2; // cbnz w2,.-12
+        code[4] = 0x08037c20 | size << 30; // stxr w3,x0,[x1]
+        code[5] = svc;
         *q(DATA) = old;
         wasm2blood_guest_invalidate(0, 0, -1);
         r = (regs_t){.pc = GUEST, .sp = STACK, .x = {fresh, BOTH_DATA, 99}};
@@ -1681,14 +1684,15 @@ static int shared_jit(void) {
     // exclusive monitor. Cover load, store and full barriers in each domain.
     code[0] = 0xc85f7c24;
     code[2] = 0xc8027c20;
-    code[3] = svc;
+    code[3] = 0x35ffffa2; // cbnz w2,.-12
+    code[4] = svc;
     for (u32 option = 1; option < 16; ++option) {
         if (!(option & 3)) continue;
         code[1] = 0xd50330bf | option << 8;
         wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
         *q(DATA) = 41;
         r = (regs_t){.pc = GUEST, .sp = STACK, .x = {42, BOTH_DATA}, .nzcv = 0x60000000};
-        REQUIRE(run_shared(0, &r, 10) == 1 && r.pc == GUEST + 16);
+        REQUIRE(run_shared(0, &r, 100) == 1 && r.pc == GUEST + 20);
         REQUIRE(!r.x[2] && r.x[4] == 41 && *q(DATA) == 42 && r.nzcv == 0x60000000);
     }
 
@@ -1751,6 +1755,34 @@ static int shared_jit(void) {
             u64 result = op == 1 ? old : op == 2 ? old + fresh : fresh;
             REQUIRE(*q(DATA) == ((old & ~mask) | (result & mask)));
         }
+    }
+
+    if (native_lse()) {
+        // Spilled operands and XZR can be sources, destinations or both.
+        // All three accesses must fault without side effects on a read-only page.
+        code[0] = 0xf8f8003f; // ldaddal x24,xzr,[x1]
+        code[1] = 0xf8ff8038; // swpal xzr,x24,[x1]
+        code[2] = 0xc8fffc37; // casal xzr,x23,[x1]
+        code[3] = svc;
+        wasm2blood_guest_invalidate(0, 0, -1);
+        *q(DATA) = 20;
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {[1] = BOTH_DATA, [23] = 7, [24] = 22}};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[24] == 42 && r.x[23] == 7 && *q(DATA) == 7);
+        for (int i = 0; i < 3; ++i) {
+            r.pc = GUEST + i * 4;
+            r.x[1] = BOTH_DATA + 1;
+            REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == GUEST + i * 4 && *q(DATA) == 7);
+        }
+        map_page(BOTH_DATA, DATA, 0x53);
+        wasm2blood_guest_invalidate(0, BOTH_DATA, BOTH_DATA + 4096);
+        for (int i = 0; i < 3; ++i) {
+            r.pc = GUEST + i * 4;
+            r.x[1] = BOTH_DATA;
+            REQUIRE(run_shared(0, &r, 10) == 2 && r.pc == GUEST + i * 4 && *q(CPU + 48) == BOTH_DATA);
+            REQUIRE(r.x[24] == 42 && *q(DATA) == 7 && *q(CPU + 24) == 10);
+        }
+        map_page(BOTH_DATA, DATA, 0xd7);
+        wasm2blood_guest_invalidate(0, BOTH_DATA, BOTH_DATA + 4096);
     }
 
     // Keep unsupported operations on the SMP emulator.

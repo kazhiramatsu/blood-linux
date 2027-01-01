@@ -254,7 +254,7 @@ static uint64_t features(void) {
 #if defined(__APPLE__)
     return 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 512;
 #else
-    unsigned long has = getauxval(AT_HWCAP);
+    unsigned long has = getauxval(AT_HWCAP) & ~(1ul << 8);
     return (has >> 7 & 1) | (has >> 8 & 1) << 1 | (has >> 3 & 1) << 2 | (has >> 6 & has >> 5 & 1) << 3 | (has >> 20 & 1) << 4 | (has >> 4 & 1) << 5
         | (has >> 21 & 1) << 6 | (has >> 17 & 1) << 7 | (has >> 13 & 1) << 9;
 #endif

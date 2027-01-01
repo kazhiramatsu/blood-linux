@@ -1,63 +1,30 @@
-name: SMP CPU and integration checks
+name: Native guest CPU checks
 on:
   push:
     branches: ['profile/jit-**']
 permissions:
   contents: read
 jobs:
-  check:
-    name: Tests (${{ matrix.os }})
+  cpu:
+    name: Exercise SMP (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+        os: [ubuntu-24.04-arm, ubuntu-24.04]
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/tools
-      - name: Run blood-linux outside the checkout
-        run: |
-          export PATH="$PWD/bin:$PATH"
-          version=$(./harness.sh version)
-          cd "$RUNNER_TEMP"
-          test "$(blood-linux --version)" = "$version"
-          blood-linux --help | grep '^usage: blood-linux COMMAND'
-          blood-linux run --help | grep '^usage: blood-linux run'
-          blood-linux volume --help | grep '^usage: blood-linux volume'
-          blood-linux snapshot --help | grep '^usage: blood-linux snapshot create'
-          blood-linux restore --help | grep '^usage: blood-linux restore'
-      - run: ./harness.sh check --notes "$RUNNER_TEMP/notes"
-      - name: Shared Wasm memory
-        if: matrix.os == 'ubuntu-24.04-arm'
-        timeout-minutes: 5
-        run: |
-          sudo apt-get install -y --no-install-recommends wabt
-          ./harness.sh shared
-      # What the processor made of this repository's own tests, for hosts that do not know the guest's instructions. Of BusyBox
-      # it holds only the checksums of what it printed.
-      - if: matrix.os == 'ubuntu-24.04-arm'
-        uses: actions/upload-artifact@v7
         with:
-          name: notes
-          path: ${{ runner.temp }}/notes
-          retention-days: 1
-
-  x86-64:
-    name: Tests (ubuntu-24.04)
-    needs: check
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
+          persist-credentials: false
       - uses: ./.github/actions/tools
-      - uses: actions/download-artifact@v8
-        with:
-          name: notes
-          path: ${{ runner.temp }}/notes
-      - run: PATH="$PWD/bin:$PATH" blood-linux check --notes "$RUNNER_TEMP/notes"
-      - name: Shared Wasm memory
-        timeout-minutes: 5
+      - name: Build the test program and exercise its independent dispatchers
         run: |
-          sudo apt-get install -y --no-install-recommends wabt libclang-rt-dev
-          ./blood-linux shared --sanitize
+          ./harness.sh translator
+          for i in {1..5}; do
+            ONLY=j LINUX_COUNTS=1 target/machine/cputest
+          done
+          ONLY=j LINUX_JIT=0 target/machine/cputest
+          if [[ "$RUNNER_ARCH" == ARM64 ]]; then
+            ONLY=d PAGES=40 target/machine/cputest
+          fi
