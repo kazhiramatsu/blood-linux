@@ -1836,9 +1836,87 @@ static int shared_jit(void) {
     for (int i = 0; i < 2; i++) {
         wasm2blood_guest_invalidate(i, 0, -1);
         r.pc = GUEST;
-        REQUIRE(run_shared(i, &r, 10) == 8 && r.pc == GUEST);
+        REQUIRE(run_shared(i, &r, 10) == 2 && r.pc == GUEST);
+        REQUIRE(*q(CPU + i * 16384 + 40) == (2ull << 32 | 2) && *q(CPU + i * 16384 + 48) == GUEST);
     }
     map_page(GUEST, CODE, 0x5b);
+
+    // Direct faults and syscalls on the shared slow path: unmapped code,
+    // SVC under an unaligned stack, and coalesced runs on COW or absent pages.
+    {
+        u64 cpu = CPU;
+        map_page(GUEST, 0, 0);
+        wasm2blood_guest_invalidate(0, 0, -1);
+        r = (regs_t){.pc = GUEST, .sp = STACK};
+        REQUIRE(run_shared(0, &r, 10) == 2 && r.pc == GUEST && *q(cpu + 24) == 10);
+        REQUIRE(*q(cpu + 40) == (2ull << 32 | 2) && *q(cpu + 48) == GUEST);
+        r = (regs_t){.pc = GUEST + 1, .sp = STACK};
+        REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == GUEST + 1 && *q(cpu + 24) == 10);
+        r = (regs_t){.pc = 1ull << 50, .sp = STACK};
+        REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == (1ull << 50) && *q(cpu + 24) == 10);
+        map_page(GUEST, CODE, 0x5b);
+        wasm2blood_guest_invalidate(0, 0, -1);
+
+        code[0] = svc;
+        r = (regs_t){.pc = GUEST, .sp = STACK + 1};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.pc == GUEST + 4 && *q(cpu + 24) == 9 && *q(cpu + 32) == 1);
+
+        // A coalesced store run on a read-only page faults directly without
+        // falling back to the single-step emulator or marking code stale.
+        code[0] = 0xf9000020; // str x0,[x1]
+        code[1] = 0xf9000422; // str x2,[x1,#8]
+        code[2] = svc;
+        code[4] = 0xf9000420; // str x0,[x1,#8]
+        code[5] = 0xf9000022; // str x2,[x1]
+        code[6] = svc;
+        code[8] = 0xf9400020; // ldr x0,[x1]
+        code[9] = 0xf9000422; // str x2,[x1,#8]
+        code[10] = svc;
+        map_page(BOTH_DATA, DATA, 0x53);
+        *q(DATA) = 0x1111;
+        *q(DATA + 8) = 0x2222;
+        wasm2blood_guest_invalidate(0, 0, -1);
+        for (int k = 0; k < 2; ++k) {
+            r = (regs_t){.pc = GUEST + k * 16, .sp = STACK, .x = {7, BOTH_DATA, 9}};
+            REQUIRE(run_shared(0, &r, 10) == 2 && r.pc == GUEST + k * 16 && *q(cpu + 24) == 10);
+            REQUIRE(*q(cpu + 40) == (1ull << 32 | 2) && *q(cpu + 48) == BOTH_DATA);
+            REQUIRE(*q(DATA) == 0x1111 && *q(DATA + 8) == 0x2222);
+        }
+        // Read-then-write run on a read-only page: the first instruction is a
+        // permitted load, so it must step instead of faulting; the store faults.
+        r = (regs_t){.pc = GUEST + 32, .sp = STACK, .x = {0, BOTH_DATA, 9}};
+        REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == GUEST + 32 && *q(cpu + 24) == 10);
+        r = (regs_t){.pc = GUEST + 36, .sp = STACK, .x = {0, BOTH_DATA, 9}};
+        REQUIRE(run_shared(0, &r, 10) == 2 && r.pc == GUEST + 36 && *q(cpu + 24) == 10);
+        REQUIRE(*q(cpu + 40) == (1ull << 32 | 2) && *q(cpu + 48) == BOTH_DATA + 8);
+        // The same read-then-write run on an unmapped page faults as a read.
+        map_page(BOTH_DATA, 0, 0);
+        wasm2blood_guest_invalidate(0, BOTH_DATA, BOTH_DATA + 4096);
+        r = (regs_t){.pc = GUEST + 32, .sp = STACK, .x = {0, BOTH_DATA, 9}};
+        REQUIRE(run_shared(0, &r, 10) == 2 && r.pc == GUEST + 32 && *q(cpu + 24) == 10);
+        REQUIRE(*q(cpu + 40) == (0ull << 32 | 2) && *q(cpu + 48) == BOTH_DATA);
+        // Coalesced store run to a writable alias of a fetched code page must
+        // still take the emulator step and revalidate the target code.
+        const u64 alias_code = GUEST + 4096;
+        map_page(alias_code, DATA, 0x5b);
+        map_page(BOTH_DATA, DATA, 0xd7);
+        u32 *alias_fn = (u32 *)(m + DATA);
+        alias_fn[0] = 0xd2800020; // mov x0,#1
+        alias_fn[1] = svc;
+        code[12] = 0xb9000020; // str w0,[x1]
+        code[13] = 0xb9000422; // str w2,[x1,#4]
+        code[14] = svc;
+        wasm2blood_guest_invalidate(0, 0, -1);
+        r = (regs_t){.pc = alias_code, .sp = STACK};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 1);
+        r = (regs_t){.pc = GUEST + 48, .sp = STACK, .x = {0xd2800040, BOTH_DATA, svc}};
+        REQUIRE(run_shared(0, &r, 10) == 8 && r.pc == GUEST + 48 && alias_fn[0] == 0xd2800020);
+        alias_fn[0] = 0xd2800040; // mov x0,#2
+        r = (regs_t){.pc = alias_code, .sp = STACK};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 2);
+        map_page(alias_code, 0, 0);
+        wasm2blood_guest_invalidate(0, 0, -1);
+    }
 
     // Keep pairs in one engine across a branch. The second store
     // must fail. Check all widths, both orders and both success paths.

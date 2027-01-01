@@ -771,7 +771,31 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
             // One instruction by the kernel's emulator, or the few that are left.
             let rest = s[BUDGET / 8]
             if many {
-                let reason = if rest == 0 { BUDGET_EVENT } else { prepare_step(mut m, mut s, cpu, split_store) }
+                if rest == 0 {
+                    put_registers(mut m, s, regs)
+                    return event(mut m, cpu, BUDGET_EVENT, 0, 0, 0, counted)
+                }
+                let pc = s[PC / 8]
+                let entry = walk(m, s, cpu, pc)
+                if entry & 0x58 != 0x58 && pc & 3 == 0 && pc >> 48 == 0 {
+                    put_registers(mut m, s, regs)
+                    return event(mut m, cpu, FAULT_EVENT, 2, pc, rest, counted - rest)
+                }
+                let reason = if entry & 0x58 == 0x58 && pc & 3 == 0 {
+                    let address = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
+                    let pair = Machine.ram_word(s[MEMORY] + address + (pc & 4088))
+                    let w = (pair >> ((pc & 4) * 8)).to_u32()
+                    if w & 0xffe0001f == 0xd4000001 {
+                        s[PC / 8] += 4
+                        put_registers(mut m, s, regs)
+                        return event(mut m, cpu, SYSCALL_EVENT, 0, 0, rest - 1, counted - rest + 1)
+                    }
+                    if missed && direction(w) != 2 && !allowed(m, s, cpu, s[ADDRESS / 8], direction(w) == 1) {
+                        put_registers(mut m, s, regs)
+                        return event(mut m, cpu, FAULT_EVENT, direction(w), s[ADDRESS / 8], rest, counted - rest)
+                    }
+                    prepare_step(mut m, mut s, cpu, address, w, split_store)
+                } else { STEP }
                 put_registers(mut m, s, regs)
                 return event(mut m, cpu, reason, 0, 0, rest, counted - rest)
             }
@@ -841,14 +865,8 @@ priv fn writable_data(m: [u8], s: [u64], cpu: u64, va: u64) -> bool needs { Mach
 /// For atomics the only address is Xn (or SP), so the usual case of a
 /// lock in a data page does not invalidate any instruction translations.
 @overflow(wrap)
-priv fn prepare_step(mut m: [u8], mut s: [u64], cpu: u64, split_store: u64) -> u32 needs { Machine } {
-    let pc = s[PC / 8]
-    let entry = walk(m, s, cpu, pc)
-    if entry & 0x58 != 0x58 || pc & 3 != 0 { return STEP }
-    let address = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
+priv fn prepare_step(mut m: [u8], mut s: [u64], cpu: u64, address: u64, w: u32, split_store: u64) -> u32 needs { Machine } {
     mark_code(mut m, mut s, address)
-    let pair = Machine.ram_word(s[MEMORY] + address + (pc & 4088))
-    let w = (pair >> ((pc & 4) * 8)).to_u32()
     // Do not split an interpreted exclusive sequence across engines.
     // Losing a native reservation can cause a single failed store. Give
     // the whole retry loop to one emulator until the next kernel event.
