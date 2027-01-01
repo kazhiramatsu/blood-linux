@@ -95,8 +95,10 @@ fn Tools.profile_layout(t: Tools) needs { Machine, std.os.Libc } fails { Failure
         Layout { name: "JIT one guest" }, Layout { name: "JIT two guests", separate: true },
         Layout { name: "interpreter one guest", interpret: true },
         Layout { name: "interpreter two guests", interpret: true, separate: true },
-        Layout { name: "two CPUs in one guest", cpus: 2 },
-        Layout { name: "two CPUs with sequential clients", cpus: 2, serial: true }
+        Layout { name: "two CPUs JIT", cpus: 2 },
+        Layout { name: "two CPUs JIT sequential clients", cpus: 2, serial: true },
+        Layout { name: "two CPUs interpreter", cpus: 2, interpret: true },
+        Layout { name: "two CPUs interpreter sequential clients", cpus: 2, interpret: true, serial: true }
     ]
     let samples: Vec<LayoutTimes> = []
     for _ in cases { samples.push(LayoutTimes {}) }
