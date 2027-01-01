@@ -8,22 +8,22 @@ For test databases, see [restarting a cloned volume](#initialized-postgresql-vol
 
 ## Open goals and next experiments
 
-The following single-CPU measurements are from the [eight-job check](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096350955) of [`46dc98f`](https://github.com/kazhiramatsu/blood-linux/commit/46dc98f). The two Linux jobs passed the ten upstream Docker CLI cases, the sample build, nine volume checks and ten live snapshot checks. The x86-64 job below lacked instruction counters. Both [paired live profiles](#combined-result-for-live-snapshots) had them. See the reports above for the latest published revision.
+The [eight jobs](https://github.com/kazhiramatsu/blood-linux/actions/runs/53123890116) at [`bce4f53`](https://github.com/kazhiramatsu/blood-linux/commit/bce4f53) include the following [single-CPU results](https://github.com/kazhiramatsu/blood-linux/tree/a55a6f6). Both Linux KPI jobs passed the ten upstream Docker CLI cases, the sample build, nine volume checks and ten live snapshot checks. The x86-64 runner lacked instruction counters. The [paired CPU profiles](#previous-and-new-defaults) had counters on both architectures. See the reports above for the latest published revision.
 
 | Host and comparison | Result in that job | Follow-up |
 |---|---|---|
-| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096350955/job/164419102511) vs go-linux | All 11 operations won. Reconnect and SELECT was closest at 0.651. | Use `connections` for the cost of new clients. |
-| arm64 vs Docker | Seven wins. The four losses below give both `native.worst` and `container.worst` a ratio of 2.011. | Start with `initdb`, then verify both sockets with the normal KPI job. |
-| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096350955/job/164419668206) vs go-linux | All 11 operations won. OCI import was closest at 0.549. Native Docker was unavailable. | Use `imports` for load and first use with `ubuntu-24.04`. |
-| Both hosts vs unkernel and go-linux | All six machine workloads won against both on each host. The mean time ratios against unkernel with the JIT were 0.20 on arm64 and 0.249 on x86-64. The interpreter means missed the 0.60 target at 0.68 and 0.82. | Use `interpreter` for the translated kernel and `workloads` for the guest JIT. |
-| Startup | Boot with saved code took 10.14 ms on arm64 and 17.67 ms on x86-64. Shell snapshot startup on arm64 was 2.74 times the native process time against a goal of 2.50. The x86-64 ratio was 2.47. | Use `snapshots` for the restored shell and `boots` for the first and repeated boot. |
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53123890116/job/164505100732) vs go-linux | All 11 operations won. Reconnect and SELECT was closest at 0.5590. | Use `connections` for the cost of new clients. |
+| arm64 vs Docker | Seven wins. The four losses below give both `native.worst` and `container.worst` a ratio of 2.4402. | Start with `initdb`, then verify both sockets with the normal KPI job. |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53123890116/job/164505684723) vs go-linux | All 11 operations won. OCI import was closest at 0.5598. Native arm64 Docker was unavailable. | Use `imports` for load and first use with `ubuntu-24.04`. |
+| Both hosts vs unkernel and go-linux | All six machine workloads won against both on each host. The mean time ratios against unkernel with the JIT were 0.1657 on arm64 and 0.2417 on x86-64. The interpreter means missed the 0.60 target at 0.6302 and 0.8551. | Use `interpreter` for the translated kernel and `workloads` for the guest JIT. |
+| Startup | Boot with saved code took 18.20 ms on arm64 and 14.95 ms on x86-64. Shell snapshot startup on arm64 was 2.56 times the native process time against a goal of 2.50. The x86-64 ratio was 2.48. | Use `snapshots` for the restored shell and `boots` for the first and repeated boot. |
 
 | arm64 operation | blood-linux ms | Native Docker ms | Ratio | Reduction to tie |
 |---|---:|---:|---:|---:|
-| PostgreSQL TCP ready | 1814.38 | 902.29 | 2.011 | 50.3% |
-| First SQL from launch | 1834.85 | 917.49 | 2.000 | 50.0% |
-| First psql and SELECT | 19.95 | 15.43 | 1.293 | 22.7% |
-| psql reconnect and SELECT | 12.19 | 10.36 | 1.177 | 15.0% |
+| PostgreSQL TCP ready | 2866.23 | 1174.61 | 2.4402 | 59.0% |
+| First SQL from launch | 2898.19 | 1194.47 | 2.4263 | 58.8% |
+| First psql and SELECT | 31.15 | 20.27 | 1.5370 | 34.9% |
+| psql reconnect and SELECT | 16.51 | 13.98 | 1.1813 | 15.3% |
 
 The last column is the fraction of the measured blood-linux time needed to match Docker on the same runner. Winning requires a further reduction. These intervals overlap. Do not add the gaps.
 
@@ -36,6 +36,8 @@ The last column is the fraction of the measured blood-linux time needed to match
 The default shared machine translates guest instructions on every active CPU. The [machine guide](MACHINE.md#how-cpus-share-memory) describes the checks on native paths. Use `smp-jit` to switch dispatchers in one build and `smp-pairs` to compare revisions. The [layout profile](#one-guest-or-two) helps decide how many CPUs to give an application. Each ratio below compares medians within a single job.
 
 For fresh two-CPU PostgreSQL containers, launch to the first authenticated query went from **56.75 to 4.35 seconds** on arm64 (13.06×) and **66.38 to 5.75 seconds** on x86-64 (11.54×) in [paired tests against the previous release](#previous-and-new-defaults). Both hosts improved in seven of seven pairs. See [how the same workload scales across CPUs](#fixed-work-on-one-two-and-four-cpus) and the separate comparisons with [go-linux and Docker](#postgresql-with-two-cpus).
+
+See the [one-CPU checks](#one-cpu-after-enabling-the-shared-jit) for the effect on the default machine and a discarded optimization.
 
 The [container comparison](#results-against-both-engines) covers eight Alpine and four PostgreSQL intervals per interface. Both hosts won 12 of 12 against go-linux. Native Docker won all 12 through the Docker CLI on arm64. The x86-64 runner had no native arm64 Docker comparison.
 
@@ -183,6 +185,140 @@ The [PostgreSQL profile](harness/blood/container_profile.blood) alternates seven
 | Through cleanup | 58228.85 / 4638.59 | 0.0797 | 7/7 | 68124.25 / 6083.76 | 0.0893 | 7/7 |
 
 The host instruction counts through all checks and cleanup were 1,057,421.07 / 42,972.29 M on arm64 and 998,670.99 / 45,078.13 M on x86-64. All nine intervals improved on both hosts. Mount had the highest ratio, 0.8949 on arm64 and 0.8910 on x86-64. See also the [comparison with go-linux and Docker](#postgresql-with-two-cpus).
+
+### One CPU after enabling the shared JIT
+
+The default single-CPU machine already used the JIT. The shared implementation changed the translator it uses. To check the cost, we built [`2d787ea`](https://github.com/kazhiramatsu/blood-linux/commit/2d787ea) and [`bce4f53`](https://github.com/kazhiramatsu/blood-linux/commit/bce4f53) together in the [arm64 at `2140f12`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53122125183/job/164499566484) and [x86-64 at `7e695b6`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53122161073/job/164499763702) jobs. Each ran `jit`, `boots` and `direct`. For the six CPU workloads, each pair took the best of three rounds per build and checked the output of every round.
+
+The first check showed slower startup. On arm64, first boot took 22.88 → 23.26 ms (105.43 → 106.05 M host instructions). On x86-64, first boot took 24.30 → 25.44 ms (156.88 → 157.72 M). The largest x86-64 difference was direct exec at 0.7742 → 0.8162 ms, with 68 wins in 155 requests. The instruction count for a whole batch rose from 338.76 to 339.81 M.
+
+The [arm64 at `8f119ad`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53124849580/job/164508083343) and [x86-64 at `77ed2a8`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53124891160/job/164508289698) jobs repeated the check and tested a separate entry point per machine. The trial made the machine type a constant in the dispatcher, page lookup and page table walk. Both versions used the same checks for guest memory permissions and the same native instructions inside translated blocks.
+
+In the repeat, first boot was faster on both hosts. On x86-64, that comparison took 25.40 → 24.64 ms (156.90 → 157.70 M). Direct exec still lost, 0.7951 → 0.8020 ms (338.74 → 339.93 M per batch). In both checks, `bce4f53` used more instructions on each host for the first boot, boot with saved code, direct start and direct exec. Timing varied even when the instruction counts agreed closely.
+
+**Discarded the separate entry points.** Against `bce4f53`, first boot used 0.09% fewer instructions on arm64 and 0.02% fewer on x86-64. The trial improved two of the six CPU workloads on arm64 and three on x86-64. On x86-64, the trial lost all seven loop pairs and 101 of 155 exec pairs. It also lost the first login to a shared database on both hosts.
+
+The [arm64 at `9d3e798`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53124973233/job/164508461002) and [x86-64 at `619f49a`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53125014798/job/164508590649) jobs compared the same trial with `bce4f53` on the shared machine. Both passed the multi-CPU integration tests. The time to first SQL changed by −0.57% on arm64 and +0.01% on x86-64, winning three and four of seven pairs respectively. First login was the largest arm64 loss (1.1291) and took 5.68% longer on x86-64. Two-CPU page sweeps were slower on both, with the highest x86-64 ratio (1.2835) despite 1.55% fewer host instructions in that test.
+
+<details>
+<summary>All one-CPU controls and the shared trial</summary>
+
+Each column comes from a separate series of alternating pairs on one runner. **Check** and **Repeat** divide `bce4f53` time by `2d787ea` time. **Trial** divides the specialized build by `bce4f53`. **Overall** compares that build directly with `2d787ea`. The last three series ran in the same job on each host. Use each ratio on its own. Ratios of medians at or above one are **bold**, including ties at the displayed precision. Where two ratios appear, read them as reply / exit. Exit ratios use the published exit medians.
+
+The three initial import rows each represent one observation. They are separate from the 13 repeated pairs with fresh stores. Direct exec pools five batches of 31 requests. Each database starts empty and accepts five reconnects. Instruction counts in the logs cover the entire machine run for the CPU tests, the complete batch for exec and all checks through cleanup for PostgreSQL.
+
+The summary counts each interval, including exit when available. The last column excludes rows with only one pair. The shared trial compares the two- and four-CPU prototype directly to the shared machine in `bce4f53`.
+
+| Host | Comparison | Wins | Worst time ratio | Worst repeated ratio |
+|---|---|---:|---|---|
+| arm64 | Check | 9/33 | First boot (1.0164) | First boot (1.0164) |
+| arm64 | Repeat | 10/33 | TCP ready (1.0180) | TCP ready (1.0180) |
+| arm64 | Trial | 17/33 | spawn (1.0125) | spawn (1.0125) |
+| arm64 | Overall | 13/33 | Initial start (1.0395) | spawn (1.0340) |
+| x86-64 | Check | 9/33 | Direct exec (1.0542) | Direct exec (1.0542) |
+| x86-64 | Repeat | 16/33 | First local start through exit (1.0305) | First local start through exit (1.0305) |
+| x86-64 | Trial | 20/33 | Initial start (1.2279) | Direct exec (1.0743) |
+| x86-64 | Overall | 14/33 | First local start through exit (1.0217) | First local start through exit (1.0217) |
+| arm64 | Shared trial | 23/31 | First login (1.1291) | First login (1.1291) |
+| x86-64 | Shared trial | 20/31 | 2 CPUs, page sweep (1.2835) | 2 CPUs, page sweep (1.2835) |
+
+#### arm64 with one CPU
+
+| Interval | Pairs | Check | Repeat | Trial | Overall |
+|---|---:|---:|---:|---:|---:|
+| loop | 7 | **1.0025** | **1.0037** | **1.0061** | **1.0039** |
+| clock | 7 | **1.0031** | 0.9993 | **1.0008** | 0.9963 |
+| spawn | 7 | **1.0075** | **1.0037** | **1.0125** | **1.0340** |
+| file | 7 | **1.0034** | **1.0061** | **1.0027** | 0.9874 |
+| sort | 7 | **1.0007** | **1.0017** | 0.9986 | 0.9975 |
+| sha256 | 7 | 0.9961 | **1.0007** | 0.9983 | **1.0015** |
+| PostgreSQL through cleanup | 11 | **1.0018** | **1.0126** | **1.0095** | 0.9978 |
+| Mount | 11 | **1.0036** | **1.0114** | 0.9980 | **1.0136** |
+| Bootstrap | 11 | **1.0046** | **1.0060** | **1.0025** | 0.9976 |
+| Post-bootstrap | 11 | **1.0037** | **1.0111** | **1.0053** | **1.0194** |
+| TCP ready | 11 | **1.0002** | **1.0180** | **1.0089** | **1.0182** |
+| First SQL from launch | 11 | **1.0005** | **1.0178** | **1.0088** | **1.0187** |
+| First login | 11 | 0.9990 | **1.0065** | 0.9940 | **1.0004** |
+| Reconnect | 55 | **1.0081** | **1.0110** | 0.9831 | 0.9788 |
+| Reconnect by server | 11 | **1.0014** | **1.0140** | 0.9818 | 0.9675 |
+| First boot | 31 | **1.0164** / **1.0129** | 0.9975 / **1.0013** | 0.9913 / 0.9933 | **1.0053** / **1.0031** |
+| Boot with saved code | 61 | **1.0003** / **1.0047** | **1.0060** / 0.9951 | **1.0060** / **1.0069** | **1.0173** / **1.0091** |
+| Initial load | 1 | 0.9531 | 0.9802 | 0.9918 | 0.9505 |
+| Initial start | 1 | 0.9340 / 0.9343 | 0.9599 / 0.9664 | 0.9988 / **1.0006** | **1.0395** / **1.0339** |
+| Initial load and start | 1 | 0.9435 / 0.9434 | 0.9701 / 0.9732 | 0.9953 / 0.9964 | 0.9943 / 0.9927 |
+| Repeated load | 13 | **1.0001** | **1.0110** | 0.9899 | 0.9946 |
+| First local start | 13 | **1.0040** / **1.0058** | 0.9980 / **1.0056** | 0.9985 / **1.0036** | **1.0299** / **1.0261** |
+| Load and first start | 13 | **1.0016** / **1.0058** | **1.0020** / **1.0038** | **1.0078** / **1.0065** | **1.0294** / **1.0251** |
+| Direct start | 21 | **1.0010** / **1.0013** | **1.0055** / 0.9933 | 0.9893 / 0.9984 | 0.9760 / 0.9826 |
+| Direct exec | 155 | 0.9961 | **1.0146** | **1.0041** | **1.0119** |
+| Direct build | 9 | 0.9924 | **1.0165** | 0.9719 | **1.0144** |
+
+#### x86-64 with one CPU
+
+| Interval | Pairs | Check | Repeat | Trial | Overall |
+|---|---:|---:|---:|---:|---:|
+| loop | 7 | **1.0170** | **1.0003** | **1.0153** | 0.9994 |
+| clock | 7 | **1.0098** | 0.9887 | 0.9963 | 0.9923 |
+| spawn | 7 | 0.9989 | **1.0042** | **1.0031** | **1.0074** |
+| file | 7 | **1.0055** | **1.0022** | 0.9956 | **1.0020** |
+| sort | 7 | **1.0020** | **1.0010** | 0.9993 | 0.9995 |
+| sha256 | 7 | **1.0227** | 0.9953 | **1.0094** | **1.0180** |
+| PostgreSQL through cleanup | 11 | **1.0043** | 0.9995 | 0.9956 | **1.0013** |
+| Mount | 11 | **1.0039** | 0.9950 | **1.0109** | **1.0038** |
+| Bootstrap | 11 | 0.9989 | **1.0027** | **1.0006** | 0.9982 |
+| Post-bootstrap | 11 | **1.0044** | **1.0056** | 0.9990 | 0.9972 |
+| TCP ready | 11 | **1.0050** | 0.9989 | 0.9940 | **1.0018** |
+| First SQL from launch | 11 | **1.0049** | 0.9989 | 0.9941 | **1.0019** |
+| First login | 11 | **1.0040** | **1.0075** | 0.9962 | **1.0054** |
+| Reconnect | 55 | **1.0004** | 0.9942 | 0.9983 | **1.0021** |
+| Reconnect by server | 11 | 0.9995 | **1.0056** | 0.9987 | **1.0011** |
+| First boot | 31 | **1.0468** / **1.0500** | 0.9702 / 0.9714 | 0.9840 / 0.9850 | 0.9872 / 0.9827 |
+| Boot with saved code | 61 | **1.0107** / **1.0090** | **1.0278** / **1.0177** | **1.0016** / **1.0180** | **1.0215** / **1.0211** |
+| Initial load | 1 | 0.7954 | 0.9446 | 0.9525 | 0.9169 |
+| Initial start | 1 | 0.9892 / 0.9697 | 0.9690 / 0.9688 | **1.2279** / **1.2275** | 0.8351 / 0.8412 |
+| Initial load and start | 1 | 0.8868 / 0.8797 | 0.9569 / 0.9570 | **1.0911** / **1.0933** | 0.8715 / 0.8744 |
+| Repeated load | 13 | **1.0041** | **1.0033** | **1.0159** | 0.9931 |
+| First local start | 13 | **1.0151** / **1.0140** | **1.0248** / **1.0305** | 0.9696 / 0.9654 | **1.0199** / **1.0217** |
+| Load and first start | 13 | **1.0090** / **1.0049** | **1.0036** / **1.0125** | 0.9838 / 0.9860 | **1.0100** / **1.0089** |
+| Direct start | 21 | **1.0345** / **1.0386** | 0.9191 / 0.9053 | 0.9939 / 0.9914 | 0.9942 / **1.0037** |
+| Direct exec | 155 | **1.0542** | **1.0087** | **1.0743** | **1.0003** |
+| Direct build | 9 | 0.9398 | **1.0070** | 0.9776 | **1.0115** |
+
+#### Two and four CPUs
+
+Time is the ratio of trial to `bce4f53`. Host M gives millions of host instructions for **`bce4f53` / trial**. The first four time cells on each host show reply / exit, with instruction counts through exit. The database cases use two CPUs and a fresh PostgreSQL 16 Alpine server per pair member. Its counters cover all checks through cleanup.
+
+| Interval | Pairs | arm64 time | Host M | x86-64 time | Host M |
+|---|---:|---:|---:|---:|---:|
+| 2 CPUs, echo | 7 | **1.0024** / 0.9987 | 802.04 / 803.06 | 0.9949 / 0.9944 | 801.12 / 800.53 |
+| 2 CPUs, sums | 7 | 0.9950 / 0.9964 | 961.32 / 963.29 | 0.9921 / 0.9929 | 981.79 / 978.04 |
+| 4 CPUs, echo | 7 | 0.9931 / 0.9949 | 939.54 / 939.36 | 0.9858 / 0.9884 | 929.81 / 928.40 |
+| 4 CPUs, sums | 7 | 0.9243 / 0.9263 | 1115.37 / 1119.34 | 0.9988 / **1.0013** | 1143.97 / 1141.75 |
+| 2 CPUs, startup | 7 | 0.9969 | 804.83 / 803.14 | 0.9925 | 802.58 / 801.84 |
+| 2 CPUs, pinned arithmetic | 7 | **1.0462** | 34.97 / 35.34 | 0.8223 | 39.47 / 38.47 |
+| 2 CPUs, atomics and migration | 7 | 0.9663 | 13.71 / 13.34 | 0.9798 | 12.93 / 12.66 |
+| 2 CPUs, messages | 7 | 0.9435 | 30.23 / 26.75 | **1.1720** | 16.48 / 20.65 |
+| 2 CPUs, LSE counters | 7 | 0.9936 | 12.25 / 11.69 | 0.9416 | 11.26 / 11.13 |
+| 2 CPUs, messages with barriers | 7 | 0.9557 | 46.00 / 40.01 | **1.2543** | 21.40 / 32.33 |
+| 2 CPUs, page sweep | 7 | **1.0604** | 693.88 / 698.96 | **1.2835** | 622.99 / 613.36 |
+| 4 CPUs, startup | 7 | **1.0922** | 941.29 / 942.82 | **1.0053** | 931.33 / 929.07 |
+| 4 CPUs, pinned arithmetic | 7 | 0.9662 | 67.80 / 67.27 | 0.9830 | 84.12 / 83.49 |
+| 4 CPUs, atomics and migration | 7 | 0.9588 | 21.86 / 19.33 | **1.0084** | 18.32 / 18.94 |
+| 4 CPUs, messages | 7 | 0.9848 | 54.30 / 50.86 | 0.9996 | 38.12 / 37.23 |
+| 4 CPUs, LSE counters | 7 | 0.9484 | 15.57 / 15.69 | 0.9863 | 14.67 / 14.70 |
+| 4 CPUs, messages with barriers | 7 | 0.9124 | 103.29 / 90.08 | **1.1365** | 42.29 / 42.06 |
+| 4 CPUs, page sweep | 7 | 0.9501 | 1482.84 / 1509.74 | **1.0089** | 1466.27 / 1476.69 |
+| PostgreSQL through cleanup | 7 | 0.9960 | 43764.51 / 43673.03 | 0.9999 | 45078.50 / 45105.24 |
+| Mount | 7 | **1.0059** | — | 0.9848 | — |
+| Bootstrap | 7 | **1.0087** | — | **1.0182** | — |
+| Post-bootstrap | 7 | 0.9891 | — | 0.9996 | — |
+| TCP ready | 7 | 0.9909 | — | 0.9985 | — |
+| First SQL from launch | 7 | 0.9943 | — | **1.0001** | — |
+| First login | 7 | **1.1291** | — | **1.0568** | — |
+| Reconnect | 35 | **1.0070** | — | 0.9827 | — |
+| Reconnect by server | 7 | 0.9876 | — | 0.9525 | — |
+
+</details>
 
 ### First shared JIT
 

@@ -186,6 +186,8 @@ Two CPUs helped on both hosts. Four helped further on this arm64 runner. On x86-
 
 ### Time to the first PostgreSQL query
 
+For an empty database, [one CPU reached the first query sooner than two](CONTAINER-PERFORMANCE.md#how-cpu-configuration-affects-initialization) in our tests. With two CPUs in [both builds](CONTAINER-PERFORMANCE.md#previous-and-new-defaults), the JIT cut the time from launch to the first authenticated SQL response from 56.75 to 4.35 seconds on arm64 and from 66.38 to 5.75 seconds on x86-64.
+
 Reusing an initialized PostgreSQL 16 Alpine volume skips `initdb`. Each row shows median time from `volume create` or `volume clone` through the first authenticated SQL response in [five paired trials](CONTAINER-PERFORMANCE.md#initialized-postgresql-volumes) on one runner at [`7d8aaaf`](https://github.com/kazhiramatsu/blood-linux/commit/7d8aaaf). The image was local, the seed was ready and the blood-linux Engine was running.
 
 | Linux host | New database | Cloned database | Time saved |
