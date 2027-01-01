@@ -60,7 +60,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
             say("ready: ${t.machine(cpus)}")
         }
         "translate" => t.translate()?
-        "translator" => t.build_translator()?
+        "translator" => t.build_cpu_test()?
         "shared" => {
             if words.len() > 2 || words.len() == 2 && words[1] != "--sanitize" { fail bad("expected shared [--sanitize]") }
             t.shared()?
