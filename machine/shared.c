@@ -43,3 +43,6 @@ int wasm2blood_timing(void) { return 0; }
 void wasm2blood_event(const char *what, uint64_t since, uint64_t wanted, const uint8_t *text, size_t size) {}
 void wasm2blood_stamp(const char *what) {}
 void wasm2blood_stamps(void) {}
+
+int64_t wasm2blood_run_user(uint64_t index, int64_t cpu, int64_t regs) { return -1; }
+void wasm2blood_invalidate(uint64_t index, int64_t from, int64_t to) {}

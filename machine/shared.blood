@@ -10,6 +10,8 @@ shareable extern service Host {
     fn network() -> i32 = "wasm2blood_net"
     fn next_irq() -> i32 = "wasm2blood_next_irq"
     fn wake_idle() = "wasm2blood_wake_idle"
+    fn run_user(index: u64, cpu: i64, regs: i64) -> i64 = "wasm2blood_run_user"
+    fn invalidate(index: u64, from: i64, to: i64) = "wasm2blood_invalidate"
     fn read_ram(at: u64, size: u64) -> u64 = "wasm2blood_read_ram"
     fn read_1(at: u64) -> u64 = "wasm2blood_read_1"
     fn write_1(at: u64, value: u64) = "wasm2blood_write_1"
@@ -25,6 +27,26 @@ shareable extern service Host {
     fn quiesce() = "wasm2blood_quiesce"
     fn exclusive(use: (mut [u8]) -> i64) -> i64 = "wasm2blood_exclusive"
     HOST_CALLS
+}
+
+/// Native code never holds a reference to shared RAM across a kernel
+/// call. Leave the emulator's monitor and its TLB with this same CPU.
+/// Negative means run the full remaining budget in the emulator, 0..6
+/// are guest events and 7 retries after yielding to a host RAM request.
+/// Larger values carry the budget set aside for an interpreted step.
+priv fn run_user(mut w: [u8], mut g: G, cpu: i64, regs: i64) -> i32 needs { Host } {
+    while true {
+        let result = Host.run_user(g.index, cpu, regs)
+        if result < 0 { return EMULATE(move pass(mut w), mut g, cpu, regs) }
+        if result < 7 { return result.to_i32() }
+        if result == 7 { continue }
+        let event = EMULATE(move pass(mut w), mut g, cpu, regs)
+        let at = cpu.to_u64() + 24
+        let left = Host.read_8(at) + (result - 8).to_u64()
+        Host.write_8(at, left)
+        if event != 0 || left == 0 { return event }
+    }
+    0
 }
 
 // Slot zero publishes the device interrupt address. Every other slot
