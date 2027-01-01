@@ -511,7 +511,39 @@ typedef struct {
     uint32_t *code, *tables;
     uint8_t *copies, *local;
     _Atomic uint64_t retired, translations, interpreted, invalidations;
+    unsigned long long calls, guest, steps, rest, cas, rmw, fence, isb, cache, scalar, vector, unknown, budget, polls;
 } processor;
+static const char *profile_dir;
+static void sample_cpu(processor *p, uint64_t idx, uint32_t ev, uint64_t retired) {
+    p->calls++; p->guest+=retired;
+    if(ev==7) p->polls++;
+    if(ev==9) p->rest++;
+    if(ev==8||ev==9) {
+        uint32_t w=p->state[COUNTS+10];
+        if(ev==8) p->steps++;
+        if((w&0x3f000000)==0x08000000) p->cas++;
+        else if((w&0x3b200c00)==0x38200000) p->rmw++;
+        else if((w&0xfffff01f)==0xd503301f) { if(((w>>5)&7)==6) p->isb++; else p->fence++; }
+        else if((w&0xffffffe0)==0xd50b7520) p->cache++;
+        else if((w&0x0a000000)==0x08000000) p->scalar++;
+        else if((w&0x0e000000)==0x0e000000) p->vector++;
+        else if(!w) p->unknown++;
+        else p->budget++;
+    }
+    if (!profile_dir || (p->calls & 511)) return;
+    char path[4096];
+    snprintf(path,sizeof path,"%s/%d-%llu",profile_dir,getpid(),(unsigned long long)idx);
+    FILE *f=fopen(path,"w");
+    if(!f) return;
+    fprintf(f,"cpu %llu retired %llu calls %llu polls %llu steps %llu rest %llu\n",
+        (unsigned long long)idx,p->guest,p->calls,p->polls,p->steps,p->rest);
+    fprintf(f,"cpu %llu CAS %llu LSE %llu DMB %llu ISB %llu IC %llu other-memory %llu vector %llu missing %llu other %llu\n",
+        (unsigned long long)idx,p->cas,p->rmw,p->fence,p->isb,p->cache,p->scalar,p->vector,p->unknown,p->budget);
+    fprintf(f,"cpu %llu entered %llu translated %llu filled %llu flushed %llu\n",(unsigned long long)idx,
+        (unsigned long long)p->state[COUNTS],(unsigned long long)p->state[COUNTS+2],
+        (unsigned long long)p->state[COUNTS+3],(unsigned long long)p->state[COUNTS+4]);
+    fclose(f);
+}
 static processor *processors;
 static unsigned total;
 static size_t local_bytes;
@@ -545,6 +577,7 @@ void wasm2blood_guest_pool(uint32_t n, uint64_t address, uint64_t len, uint64_t 
     if (arena == MAP_FAILED) { fallback(wanted, "executable memory"); return; }
     processors = calloc(n, sizeof *processors);
     if (!processors) abort();
+    profile_dir = getenv("BLOOD_DIAG");
     total = n;
     local_bytes = LOCAL_BYTES + (len >> 12);
     for (unsigned i = 0; i < n; i++) {
@@ -637,6 +670,7 @@ int64_t wasm2blood_guest_shared(uint64_t index, uint64_t cpu, uint64_t regs) {
     wasm2blood_cpu_copy(m + REGS_AT, 8 * REG_WORDS, (uintptr_t)(mem + regs));
     uint32_t event = wasm2blood_cpu_run(m, local_bytes, s, STATE_WORDS, p->code, CODE_WORDS, p->tables, TABLE_WORDS,
                                        p->copies, PAGES * 4096ul, 0, REGS_AT);
+    sample_cpu(p, index, event, budget - fields[3]);
     publish(mem + regs, m + REGS_AT, 8 * REG_WORDS);
     publish(mem + cpu + 24, m + 24, event >= 7 ? 16 : 40);
     if (statistics) {
