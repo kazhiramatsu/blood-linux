@@ -420,14 +420,15 @@ fn Tools.profile_order(t: Tools) needs { Machine } fails { Failure } {
 
 /// The sampling child never participates in KPI runs. Keep the same
 /// image, SCRAM check, query, writes and shutdown as the database test.
-fn Tools.sample_database(t: Tools, cpus: u64 = 1) needs { Machine, std.os.Libc } fails { Failure } {
+fn Tools.sample_database(t: Tools, cpus: u64 = 1, ranges: str = "") needs { Machine, std.os.Libc } fails { Failure } {
     let dir = temporary()?
     defer discard(dir)
     let store = Store { root: "$dir/images" }
     let image = database_image(store)?
     let times = PgTimes {}
     for i in 0..3 {
-        t.database_once(store, image.tags[0], 27432 + i, mut times, .Sample, cpus)?
+        let file = if cpus > 1 { "$ranges/arena-$i" } else { "" }
+        t.database_once(store, image.tags[0], 27432 + i, mut times, .Sample(file), cpus)?
     }
 }
 
@@ -554,19 +555,38 @@ priv fn category(comm: str, address: u64, symbol: str, shared: bool = false) -> 
 
 priv fn Window.include(w: Window, time: u64) -> bool { w.start <= time && time < w.end }
 
-priv fn collect_samples(windows: [Window], lines: str, shared: bool = false) -> [Samples; 3] fails { Failure } {
+/// Each guest in the sampling job has its own executable mapping.
+priv struct JitRange { pid: str, first: u64, end: u64 }
+
+priv fn jit_range(line: str) -> JitRange fails { Failure } {
+    let f = words(line)
+    if f.len() != 3 || (whole(f[0]) ?? 0) == 0 { fail bad("invalid JIT process") }
+    let (first, end) = (whole(f[1]) ?? 0, whole(f[2]) ?? 0)
+    if first == 0 || first >= end { fail bad("invalid JIT range") }
+    JitRange { pid: f[0].clone(), first, end }
+}
+
+priv fn collect_samples(windows: [Window], lines: str, ranges: [JitRange] = []) -> [Samples; 3] fails { Failure } {
     let groups = [Samples {}, Samples {}, Samples {}]
     let seen = Vec.filled(windows.len(), false)
+    // The shared profile requests an extra PID field after comm.
+    let shared = !ranges.is_empty()
+    let shift = if shared { 1u64 } else { 0 }
     for line in lines.lines() {
         let f = words(line)
-        if f.len() < 4 { continue }
-        let .Some(time) = sample_ns(f[1]) else { continue }
-        let .Some(address) = hexadecimal(f[2]) else { continue }
+        if f.len() < 4 + shift { continue }
+        let .Some(time) = sample_ns(f[1 + shift]) else { continue }
+        let .Some(address) = hexadecimal(f[2 + shift]) else { continue }
         for i in 0..windows.len() {
             let w = windows[i]
             if !w.include(time) { continue }
             seen[i] = true
-            let name = category(f[0], address, f[3], shared)
+            let name = category(f[0], address, f[3 + shift], shared)
+            if shared && f[0] == "blood-linux" {
+                for r in ranges {
+                    if f[1] == r.pid && address >= r.first && address < r.end { name = "translated guest"; break }
+                }
+            }
             let count = groups[w.stage].counts.lookup(name) ?? 0
             groups[w.stage].counts.insert(name, count + 1)
             groups[w.stage].total += 1
@@ -608,17 +628,38 @@ fn Tools.profile_database(t: Tools, shared: bool = false) needs { Machine, std.o
     let dir = temporary()?
     defer discard(dir)
     let data = "$dir/database.data"
-    let child = t.other([if shared { "sample-smp-database" } else { "sample-database" }])?
+    let child = t.other(if shared { ["sample-smp-database", dir.clone()] } else { ["sample-database"] })?
     let job = finish(perf(["record", "-q", "-k", "mono", "-F", "997", "-e", "cpu-clock:u", "-o", data.clone(), "--"], child))?
     if !job.ok { fail bad("database sampling failed. Check perf permissions, PostgreSQL client tools and the image pull") }
     let windows = sample_windows(job.out)?
-    let script = finish(program("perf", ["script", "--ns", "-F", "comm,time,ip,sym", "-i", data]))?
+    let ranges: Vec<JitRange> = []
+    if shared {
+        for i in 0..3 { ranges.push(jit_range(read_text("$dir/arena-$i")?)?) }
+    }
+    let fields = if shared { "comm,pid,time,ip,sym" } else { "comm,time,ip,sym" }
+    let script = finish(program("perf", ["script", "--ns", "-F", fields, "-i", data]))?
     if !script.ok { fail bad("could not decode the database samples") }
-    let groups = collect_samples(windows, script.out, shared)?
+    let groups = collect_samples(windows, script.out, ranges)?
     let prefix = if shared { "smp" } else { "database" }
     say("$prefix: user CPU samples from three fresh servers and 303 separate psql logins")
     for i in 0..STAGES.len() {
         groups[i].report("$prefix: ${STAGES[i]}")
+    }
+}
+
+test "shared code samples require the right process and a byte inside its mapping" {
+    let interval = [Window { stage: 0, start: 1000000000, end: 2000000000 }]
+    let lines = "blood-linux 7 1.000000001: 1000 [unknown]\nblood-linux 7 1.000000002: 1fff [unknown]\n"
+    lines.push("blood-linux 7 1.000000003: 2000 [unknown]\nblood-linux 8 1.000000004: 1000 [unknown]\n")
+    lines.push("psql 7 1.000000005: 1000 [unknown]\nblood-linux 8 1.000000006: 3000 [unknown]\n")
+    let groups = collect_samples(interval, lines, [jit_range("7 4096 8192\n")?, jit_range("8 12288 16384")?])?
+    assert groups[0].total == 6
+    assert groups[0].counts.lookup("translated guest") == .Some(3)
+    assert groups[0].counts.lookup("unresolved") == .Some(2)
+    assert groups[0].counts.lookup("psql") == .Some(1)
+    for line in ["", "7 9", "0 1 3", "1 0 3", "7 4 4", "7 5 4", "bad 1 2", "7 bad 2"] {
+        let rejected = try { let _ = jit_range(line)?; false } catch { _ => true }
+        assert rejected
     }
 }
 

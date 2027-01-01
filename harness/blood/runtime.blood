@@ -11,8 +11,7 @@ fn discard(dir: str) needs { std.os.Libc } { std.os.remove_all(dir) catch { _ =>
 
 /// Ordinary launches allow interpreter fallback. A profile naming an
 /// engine must get that engine even when executable memory is denied.
-@derive(Copy)
-enum Dispatch { Auto, Interpreter, Jit }
+enum Dispatch { Auto, Interpreter, Jit, ProfileJit(str) }
 
 fn profile_dispatch(interpret: bool) -> Dispatch {
     if interpret { .Interpreter } else { .Jit }
@@ -23,6 +22,7 @@ fn Program.dispatch(move p: Program, mode: Dispatch) -> Program {
         .Auto => move p
         .Interpreter => p.set("LINUX_JIT", "0")
         .Jit => p.set("LINUX_JIT", "required")
+        .ProfileJit(file) => p.set("LINUX_JIT", "required").set("LINUX_JIT_RANGE", file)
     }
 }
 
@@ -37,7 +37,8 @@ test "only profiles pin the dispatch engine" {
     let machine = program("machine", [])
     assert machine.clone().dispatch(.Auto).environment.is_empty()
     assert machine.clone().dispatch(profile_dispatch(true)).environment == ["LINUX_JIT=0"]
-    assert machine.dispatch(profile_dispatch(false)).environment == ["LINUX_JIT=required"]
+    assert machine.clone().dispatch(profile_dispatch(false)).environment == ["LINUX_JIT=required"]
+    assert machine.dispatch(.ProfileJit("range")).environment == ["LINUX_JIT=required", "LINUX_JIT_RANGE=range"]
 }
 
 fn cpu_count(value: str) -> u64 fails { Failure } {
