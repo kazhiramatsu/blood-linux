@@ -464,7 +464,7 @@ priv fn shared_category(symbol: str) -> str {
     if symbol == "wasm2blood_cpu_matches" { return "code validation" }
     if symbol == "wasm2blood_cpu_word" { return "RAM reads" }
     if symbol == "wasm2blood_cpu_enter" { return "native entry" }
-    if symbol == "wasm2blood_cpu_run" { return "translator" }
+    if symbol == "wasm2blood_cpu_run" || symbol == "wasm2blood_cpu_run_shared" { return "translator" }
     if symbol.contains("guest_guest.") || symbol.contains("guest_guest_") { return "translator" }
     if symbol.starts_with("wasm2blood_cpu_") || symbol.starts_with("wasm2blood_guest_") ||
         symbol == "wasm2blood_run_user" || symbol == "publish" { return "dispatch" }

@@ -38,6 +38,7 @@ void wasm2blood_cpu_slots(uint64_t *s, size_t sn, uint64_t count);
 void wasm2blood_cpu_empty(uint64_t *s, size_t sn);
 void wasm2blood_cpu_begin(uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn);
 uint32_t wasm2blood_cpu_run(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn, uint8_t *k, size_t kn, uint64_t cpu, uint64_t regs);
+uint32_t wasm2blood_cpu_run_shared(uint8_t *m, size_t mn, uint64_t *s, size_t sn, uint32_t *c, size_t cn, uint32_t *p, size_t pn, uint8_t *k, size_t kn, uint64_t cpu, uint64_t regs);
 uint32_t wasm2blood_kw_run(uint8_t *m, size_t mn, void *g, uint64_t cpu, uint64_t regs);
 
 static const uint64_t EMPTY = 0xa55a0000000000; // As in cpu.blood.
@@ -646,7 +647,7 @@ int64_t wasm2blood_guest_shared(uint64_t index, uint64_t cpu, uint64_t regs) {
     uint64_t epoch = wasm2blood_cpu_word(s[EPOCH]);
     if (s[SEEN] != epoch) { s[SEEN] = epoch; s[STALE] = 1; }
     wasm2blood_cpu_copy(m + REGS_AT, 8 * REG_WORDS, (uintptr_t)(mem + regs));
-    uint32_t event = wasm2blood_cpu_run(m, local_bytes, s, STATE_WORDS, p->code, CODE_WORDS, p->tables, TABLE_WORDS,
+    uint32_t event = wasm2blood_cpu_run_shared(m, local_bytes, s, STATE_WORDS, p->code, CODE_WORDS, p->tables, TABLE_WORDS,
                                        p->copies, PAGES * 4096ul, 0, REGS_AT);
     publish(mem + regs, m + REGS_AT, 8 * REG_WORDS);
     publish(mem + cpu + 24, m + 24, event >= 7 ? 16 : 40);

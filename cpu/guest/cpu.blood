@@ -74,9 +74,6 @@ const EMULATE_REST: u32 = 9
 @inline
 priv fn shared(s: [u64]) -> bool { s[HOST] & SHARED.to_u64() != 0 }
 
-@inline
-priv fn ram_size(m: [u8], s: [u64]) -> u64 { if shared(s) { s[RAM_SIZE] } else { m.len() } }
-
 /// The first word of the entry of the TLB for a page, and of the table of jumps for an address.
 @inline
 priv fn tlb_entry(page: u64) -> u64 { (TLB / 8).to_u64() + tlb_number(page) * 4 }
@@ -298,17 +295,17 @@ priv fn see_changes(mut s: [u64], mut p: [u32]) {
 priv fn word(m: [u8], at: u64) -> u64 { std.bytes.load_u64_le(m, at) }
 
 /// The entry of the kernel's page tables for an address of the guest; 0 if there is none.
-@overflow(wrap)
-priv fn walk(m: [u8], s: [u64], cpu: u64, va: u64) -> u64 needs { Machine } {
+@inline(always) @overflow(wrap)
+priv fn walk(m: [u8], s: [u64], cpu: u64, va: u64, many: bool) -> u64 needs { Machine } {
     if va >> 48 != 0 { return 0 }
     let physical = word(m, cpu)
     let table = word(m, cpu + 8)
-    let bytes = ram_size(m, s)
+    let bytes = if many { s[RAM_SIZE] } else { m.len() }
     let shift: u64 = 39
     while true {
         let at = physical + table + (va >> shift & 511) * 8
         if at + 8 > bytes { return 0 }
-        let entry = if shared(s) { Machine.ram_word(s[MEMORY] + at) } else { word(m, at) }
+        let entry = if many { Machine.ram_word(s[MEMORY] + at) } else { word(m, at) }
         if entry & 1 == 0 { return 0 }
         table = (entry >> 10 & 0xfffffffffff) << 12
         if shift == 12 { return if physical + table + 4096 <= bytes { entry } else { 0 } }
@@ -329,7 +326,7 @@ priv fn direction(w: u32) -> u64 {
 
 /// Whether the guest may read the page of `va`, or write to it, without the kernel having to see to it first.
 priv fn allowed(m: [u8], s: [u64], cpu: u64, va: u64, writes: bool) -> bool needs { Machine } {
-    let entry = walk(m, s, cpu, va)
+    let entry = walk(m, s, cpu, va, false)
     entry & 0x50 == 0x50 && (if writes { entry & 0x84 == 0x84 } else { entry & 2 != 0 })
 }
 
@@ -347,7 +344,6 @@ priv fn mark_code(mut m: [u8], mut s: [u64], address: u64) {
 }
 
 priv fn stage(mut m: [u8], mut s: [u64], address: u64) -> u64 needs { Machine } {
-    if !shared(s) { return address }
     if s[STAGED] != address + 1 {
         mark_code(mut m, mut s, address)
         Machine.copy_page(mut m[PAGE_BUFFER..FRAME_MARKS], s[MEMORY] + address)
@@ -358,9 +354,9 @@ priv fn stage(mut m: [u8], mut s: [u64], address: u64) -> u64 needs { Machine } 
 
 /// 0 for a missing permission, 1 on success and 2 for a store through
 /// an alias of a page from which this CPU has fetched instructions.
-@overflow(wrap)
-priv fn fill(mut m: [u8], mut s: [u64], cpu: u64, va: u64, writes: bool) -> u32 needs { Machine } {
-    let entry = walk(m, s, cpu, va)
+@inline(always) @overflow(wrap)
+priv fn fill(mut m: [u8], mut s: [u64], cpu: u64, va: u64, writes: bool, many: bool) -> u32 needs { Machine } {
+    let entry = walk(m, s, cpu, va, many)
     if entry & 0x50 != 0x50 { return 0 }
     let page = va & ~4095u64
     let address = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
@@ -368,7 +364,7 @@ priv fn fill(mut m: [u8], mut s: [u64], cpu: u64, va: u64, writes: bool) -> u32 
     let reads = entry & 2 != 0
     let stores = entry & 0x84 == 0x84
     if writes && !stores || !writes && !reads { return 0 }
-    if shared(s) && stores {
+    if many && stores {
         let mark = FRAME_MARKS + (address >> 12)
         if m[mark].to_u64() == s[FRAME_ROUND] + 2 {
             if writes { return 2 }
@@ -409,8 +405,8 @@ priv fn unchanged(p: [u32], k: [u8], now: [u8], number: u32) -> bool {
 
 /// The record of the page of code at `pc`, whose content is what it was when it was translated: its number, or 0 if the
 /// kernel has to see to it first. `where` is then the place of the page in the memory.
-@overflow(wrap)
-priv fn code_page(mut m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc: u64) -> u32 needs { Machine } {
+@inline(always) @overflow(wrap)
+priv fn code_page(mut m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64, pc: u64, many: bool) -> u32 needs { Machine } {
     let page = pc >> 12
     let bucket = page & 1023
     let round = s[ROUND].to_u32()
@@ -420,10 +416,9 @@ priv fn code_page(mut m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64
         if p[record + 3] == round && p[record].to_u64() | p[record + 1].to_u64() << 32 == page { return of }
         of = p[record + 2]
     }
-    let entry = walk(m, s, cpu, pc)
+    let entry = walk(m, s, cpu, pc, many)
     if entry & 0x58 != 0x58 { return 0 }
     let at = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
-    let many = shared(s)
     if many { mark_code(mut m, mut s, at) }
     let guard = if many { 0u32 } else { Machine.guarded(at) }
     of = p[bucket]
@@ -487,7 +482,15 @@ priv fn code_page(mut m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64
 /// Runs the guest from its registers until something happens, as the kernel's kw_run.
 @export("wasm2blood_cpu_run") @overflow(wrap)
 pub fn run(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8], cpu: u64, regs: u64) -> u32 {
-    provide { Machine } { go_on(mut m, mut s, mut c, mut p, mut k, cpu, regs) }
+    provide { Machine } { go_on(mut m, mut s, mut c, mut p, mut k, cpu, regs, false) }
+}
+
+/// The shared machine runs the same dispatcher with a private staging
+/// buffer. Separate entry points let the compiler remove the other
+/// machine's checks and emulator protocol from each hot loop.
+@export("wasm2blood_cpu_run_shared") @overflow(wrap)
+pub fn run_shared(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8], cpu: u64, regs: u64) -> u32 {
+    provide { Machine } { go_on(mut m, mut s, mut c, mut p, mut k, cpu, regs, true) }
 }
 
 /// The record of the page of `pc`, which has just run.
@@ -572,12 +575,11 @@ priv fn event(mut m: [u8], cpu: u64, kind: u32, access: u64, va: u64, left: u64,
     kind
 }
 
-@overflow(wrap)
-priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8], cpu: u64, regs: u64) -> u32 needs { Machine } {
+@inline(always) @overflow(wrap)
+priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8], cpu: u64, regs: u64, many: bool) -> u32 needs { Machine } {
     let budget = word(m, cpu + 24)
     let waiting = word(m, cpu + 16)
-    let many = shared(s)
-    let bytes = ram_size(m, s)
+    let bytes = if many { s[RAM_SIZE] } else { m.len() }
     let physical = word(m, cpu)
     let root = physical + word(m, cpu + 8)
     if many {
@@ -635,11 +637,11 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
         let missed = false
         let split_store = 0u64
         if !alone {
-            let page = code_page(mut m, mut s, mut p, mut k, cpu, pc)
+            let page = code_page(mut m, mut s, mut p, mut k, cpu, pc, many)
             if page == 0 && s[NEXT_PAGE] >= PAGES_MAX.to_u64() {
                 forget(mut s, mut p, made.end)
                 link = 0
-                page = code_page(mut m, mut s, mut p, mut k, cpu, pc)
+                page = code_page(mut m, mut s, mut p, mut k, cpu, pc, many)
             }
             if page != 0 {
                 at = p[STARTS_AT + (page - 1) * 1024 + (pc & 4095).to_u32() / 4].to_u64()
@@ -649,13 +651,13 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                         link = 0
                         continue
                     }
-                    let entry = walk(m, s, cpu, pc)
-                    if shared(s) && entry & 0x58 != 0x58 {
+                    let entry = walk(m, s, cpu, pc, many)
+                    if many && entry & 0x58 != 0x58 {
                         put_registers(mut m, s, regs)
                         return event(mut m, cpu, FAULT_EVENT, 2, pc, left, counted - left)
                     }
                     let address = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
-                    let from = stage(mut m, mut s, address)
+                    let from = if many { stage(mut m, mut s, address) } else { address }
                     let b = Block { o: Out { at: s[NEXT_WORD] }, common: made, host, page: page - 1, pc, slot: s[NEXT_SLOT].to_u32() }
                     let known = lines_of(p, page - 1)
                     Machine.open()
@@ -726,7 +728,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     s[LIVE / 8] = 0
                     break
                 }
-                let filled = if (va & 4095) + (size & 4095) <= 4096 { fill(mut m, mut s, cpu, va, why == MISS_WRITE) } else { 0u32 }
+                let filled = if (va & 4095) + (size & 4095) <= 4096 { fill(mut m, mut s, cpu, va, why == MISS_WRITE, many) } else { 0u32 }
                 if filled == 2 {
                     s[STALE] = 1
                     s[LIVE / 8] = 0
@@ -778,7 +780,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
             let one: u64 = if s[INFO / 8] & 255 == SPENT.to_u64() && rest < 64 { rest } else { 1 }
             if rest == 0 { one = 0 }
             // IC IVAU: the guest has written code.
-            let entry = walk(m, s, cpu, s[PC / 8])
+            let entry = walk(m, s, cpu, s[PC / 8], false)
             s[HANDED] = 0
             if entry & 0x58 != 0x58 && one != 0 && s[PC / 8] & 3 == 0 && s[PC / 8] >> 48 == 0 {
                 // The kernel has to see to the page of the code first.
@@ -830,7 +832,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
 /// A checked store can span two frames. Any uncertainty about the
 /// target makes us revalidate instructions after the emulator runs.
 priv fn writable_data(m: [u8], s: [u64], cpu: u64, va: u64) -> bool needs { Machine } {
-    let entry = walk(m, s, cpu, va)
+    let entry = walk(m, s, cpu, va, true)
     if entry & 0xd4 != 0xd4 { return false }
     let frame = (word(m, cpu) >> 12) + (entry >> 10 & 0xfffffffffff)
     m[FRAME_MARKS + frame].to_u64() != s[FRAME_ROUND] + 2
@@ -843,7 +845,7 @@ priv fn writable_data(m: [u8], s: [u64], cpu: u64, va: u64) -> bool needs { Mach
 @overflow(wrap)
 priv fn prepare_step(mut m: [u8], mut s: [u64], cpu: u64, split_store: u64) -> u32 needs { Machine } {
     let pc = s[PC / 8]
-    let entry = walk(m, s, cpu, pc)
+    let entry = walk(m, s, cpu, pc, true)
     if entry & 0x58 != 0x58 || pc & 3 != 0 { return STEP }
     let address = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
     mark_code(mut m, mut s, address)
