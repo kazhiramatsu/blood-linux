@@ -70,21 +70,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/tools
       - uses: ./.github/actions/smp
-      - name: Compare the shared interpreter and JIT
-        env:
-          BLOOD_THREADS: '2'
-          BLOOD_JOBS: '1'
-        run: |
-          sudo sysctl -w kernel.perf_event_paranoid=2
-          log="$RUNNER_TEMP/smp-jit.log"
-          result=0
-          ./blood-linux profile smp-jit > "$log" 2>&1 || result=$?
-          # Only aggregate harness results leave the runner.
-          grep -aE '^(smp|container): ' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          if [[ "$result" != 0 ]]; then
-            grep -aE '^(error|failed):' "$log" | cut -c1-160 | head || true
-            exit "$result"
-          fi
+      - uses: ./.github/actions/smp-jit
 
   x86-64:
     name: Tests (ubuntu-24.04)

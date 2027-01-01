@@ -731,6 +731,40 @@ test "a missing counter discards only the CPU probe's instruction comparison" {
     assert probe.samples[0].instructions.is_empty() && probe.samples[1].instructions.is_empty()
 }
 
+/// Compact rows for the Actions summary. Use the same paired observations
+/// as the log, including ties and an explicit gap when a PMU is absent.
+priv fn CpuProbe.row(probe: CpuProbe, label: str) -> str fails { Failure } {
+    let a = probe.samples[0]
+    let b = probe.samples[1]
+    let p = paired_times(a.ms, b.ms, label)?
+    let (before, after) = (median(a.ms), median(b.ms))
+    let counts = if a.instructions.len() == a.ms.len() && b.instructions.len() == b.ms.len() {
+        "${fixed(median(a.instructions), 2)} / ${fixed(median(b.instructions), 2)}"
+    } else { "unavailable" }
+    "| $label | ${fixed(before, 2)} | ${fixed(after, 2)} | ${fixed(after / before, 4)} | ${p.faster} / ${p.tied} / ${p.slower} | $counts |"
+}
+
+priv fn cpu_table(title: str, rows: [str]) needs { std.sys.Stdio } {
+    say("smp-report: ### $title")
+    say("smp-report: ")
+    say("smp-report: | Probe | Before ms | After ms | After / before | Faster / tied / slower | Host instructions M before / after |")
+    say("smp-report: |---|---:|---:|---:|---:|---:|")
+    for row in rows { say("smp-report: $row") }
+    say("smp-report: ")
+}
+
+test "the CPU summary preserves pairs and never reports partial counters" {
+    let p = CpuProbe { label: "example" }
+    for (a, b) in [(2.0f64, 1.0f64), (3.0, 3.0), (9.0, 4.0)] {
+        p.record(0, a, .Some(a * 2.0))
+        p.record(1, b, .Some(b))
+    }
+    assert p.row("same job")? == "| same job | 3.00 | 3.00 | 1.0000 | 2 / 1 / 0 | 6.00 / 3.00 |"
+    p.record(0, 6.0, .Some(1.0))
+    p.record(1, 7.0, .None)
+    assert p.row("same job")? == "| same job | 6.00 | 4.00 | 0.6667 | 2 / 1 / 1 | unavailable |"
+}
+
 /// Compare the two dispatch modes of one shared machine or the defaults
 /// of two prepared revisions. Both run the very same guest program. Only
 /// one guest is alive per interval for inherited instruction counters.
@@ -746,6 +780,7 @@ fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc 
     defer hw.close()
     let worst = 0.0
     let slowest = ""
+    let rows: Vec<str> = []
     for n in [2u64, 4] {
         let probes = [
             CpuProbe { label: "startup" }
@@ -794,12 +829,18 @@ fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc 
             probe.complete()
             let label = "$n CPUs ${probe.label}"
             paired_report(label, probe.samples[0], probe.samples[1])?
+            if modes { rows.push(probe.row(label)?) }
             let ratio = median(probe.samples[1].ms) / median(probe.samples[0].ms)
             if ratio > worst { worst = ratio; slowest = label.clone() }
         }
     }
     say("smp: worst after/before time ratio ${fixed(worst, 4)} for $slowest")
-    if modes { t.fixed_work(archive, hw)? }
+    if modes {
+        cpu_table("Interpreter before, guest JIT after", rows)
+        say("smp-report: Highest time ratio **${fixed(worst, 4)}** for $slowest.")
+        say("smp-report: ")
+        t.fixed_work(archive, hw)?
+    }
 }
 
 /// Every permutation of the three placements. All four children execute
@@ -852,10 +893,13 @@ priv fn Tools.fixed_work(t: Tools, archive: str, hw: std.perf.HwCounters) needs 
         }
     }
     say("smp: JIT fixed work, four children and 16777216 updates, changing only CPU affinity")
+    let rows: Vec<str> = []
     for probe in mut probes {
         probe.complete()
         paired_report("fixed work ${probe.label}", probe.samples[0], probe.samples[1])?
+        rows.push(probe.row(probe.label)?)
     }
+    cpu_table("Four JIT workers with fixed work, fewer CPUs before and more after", rows)
 }
 
 /// Measure the complete exec command through its reply and exit. Each pair

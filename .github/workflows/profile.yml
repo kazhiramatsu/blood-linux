@@ -74,13 +74,15 @@ jobs:
       - uses: ./.github/actions/tools
       - uses: ./.github/actions/smp
         if: inputs.suite == 'smp'
+      - uses: ./.github/actions/smp-jit
+        if: inputs.suite == 'smp-jit'
       - uses: ./.github/actions/postgres
         if: inputs.suite == 'smp-initdb' || inputs.suite == 'smp-postgres' || inputs.suite == 'smp-databases' || inputs.suite == 'smp-db-samples'
       - name: Install Linux performance tools
         if: inputs.suite == 'smp-db-samples'
         run: sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
       - name: Run the selected multi-CPU profile
-        if: inputs.suite != 'smp'
+        if: inputs.suite != 'smp' && inputs.suite != 'smp-jit'
         env:
           SUITE: ${{ inputs.suite }}
           BLOOD_THREADS: '2'

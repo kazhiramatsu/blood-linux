@@ -1,0 +1,22 @@
+name: Shared guest JIT
+description: Compare execution modes and fixed CPU work within one Linux runner
+runs:
+  using: composite
+  steps:
+    - name: Compare the shared interpreter and JIT
+      shell: bash
+      env:
+        BLOOD_THREADS: '2'
+        BLOOD_JOBS: '1'
+      run: |
+        sudo sysctl -w kernel.perf_event_paranoid=2
+        log="$RUNNER_TEMP/smp-jit.log"
+        result=0
+        ./blood-linux profile smp-jit > "$log" 2>&1 || result=$?
+        # Keep the full pairs in the job log and the two tables in the summary.
+        grep -aE '^(smp|container): ' "$log" | cut -c1-200 || true
+        if [[ "$result" != 0 ]]; then
+          grep -aE '^(error|failed):' "$log" | cut -c1-160 | head || true
+          exit "$result"
+        fi
+        grep -a '^smp-report: ' "$log" | sed 's/^smp-report: //' | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY"
