@@ -459,6 +459,11 @@ priv fn shared_category(symbol: str) -> str {
     if symbol.starts_with("wasm2blood_read_ram") || symbol.starts_with("wasm2blood_write_ram") ||
         symbol.contains("_in") && (symbol.contains("kernel_kernel.ld") || symbol.contains("kernel_kernel.st")) { return "loads and stores" }
     if symbol.contains("sync.mutex") { return "mutex" }
+    if symbol == "wasm2blood_cpu_copy" { return "page copies" }
+    if symbol == "wasm2blood_cpu_matches" { return "code validation" }
+    if symbol == "wasm2blood_cpu_word" { return "RAM reads" }
+    if symbol == "wasm2blood_cpu_enter" { return "native entry" }
+    if symbol == "wasm2blood_cpu_run" { return "translator" }
     if symbol.contains("guest_guest.") || symbol.contains("guest_guest_") { return "translator" }
     if symbol.starts_with("wasm2blood_cpu_") || symbol.starts_with("wasm2blood_guest_") ||
         symbol == "wasm2blood_run_user" || symbol == "publish" { return "dispatch" }
@@ -496,6 +501,8 @@ fn sample_shared(cmd: Program, dir: str, label: str) needs { Machine } fails { F
 test "shared profiles keep only counts from the machine executable" {
     assert shared_category("kernel_kernel.st64_in") == "loads and stores"
     assert shared_category("first_write") == "new memory access"
+    assert shared_category("wasm2blood_cpu_copy") == "page copies"
+    assert shared_category("wasm2blood_cpu_matches") == "code validation"
     assert category("blood-linux", 0x2900010000, "[unknown]", true) == "unresolved"
     assert category("blood-linux", 0, "wasm2blood_guest_shared", true) == "dispatch"
     assert category("blood-linux", 0, "guest_guest.translate", true) == "translator"

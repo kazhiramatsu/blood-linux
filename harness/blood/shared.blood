@@ -179,6 +179,7 @@ if [ "$(cat /tmp/cpu0 /tmp/cpu1)" = "$(printf '4950\n4950')" ]; then echo 'share
             let ran = native_cpu(done.err, index)
             if ran != native { fail bad("CPU $index used native code: $ran, expected $native") }
         }
+        for line in done.err.lines() { if line.starts_with("smp-jit: ") { say("smp: $line") } }
         let online = done.out.contains("online:two")
         let processors = done.out.contains("processors:two")
         let helper = done.out.contains("pin:available")
@@ -246,6 +247,8 @@ test "$(grep -c '^processor' /proc/cpuinfo)" = 4
 /blood-enter 4
 /blood-enter w 4
 /blood-enter m 4
+/blood-enter l 4
+/blood-enter b 4
 for mode in 0 1 2; do /blood-enter p "$mode" 8; done
 echo counted"#
     let cmd = linux.Command { args: ["/bin/sh", "-c", script], timeout_ms: 120000 }
@@ -254,6 +257,8 @@ echo counted"#
         fail bad("CPU work, topology, task migration or message exchange failed (exit ${result.status()})")
     }
     say("smp: PASS four pinned computations, futex barrier, 4096 shared atomic increments, 16 task migrations, 8192 messages and pipe exchanges")
+    say("smp: PASS 4096 LSE additions and compare-and-swap updates across four CPUs")
+    say("smp: PASS 8192 messages ordered by explicit data memory barriers")
     let coherence = linux.Command { args: ["/blood-enter", "j"], timeout_ms: 30000 }
     let ran = vm.guest.exec(coherence) catch { e => fail runtime_error(e) }
     if ran.status() != 0 { fail bad("shared instruction update failed (exit ${ran.status()})") }
