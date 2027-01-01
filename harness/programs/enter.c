@@ -202,35 +202,45 @@ static void lse(unsigned *words, unsigned id) {
 // The first word is a futex barrier. The second must retain every
 // increment by all children, even when they run on different CPUs.
 static void shared_counter(unsigned cpus, int work) {
-    enum { FUTEX = 98, WAIT = 0, WAKE = 1, CLONE = 220, SIGCHLD = 17, MMAP = 222, WAIT4 = 260 };
+    enum { FUTEX = 98, WAIT = 0, WAKE = 1, CLONE = 220, SIGCHLD = 17, MMAP = 222, WAIT4 = 260, GETCPU = 168 };
+    // Keep the same four children and barrier when measuring the
+    // effect of spreading a fixed amount of work over more CPUs.
+    unsigned workers = work == 6 ? 4 : cpus;
     long addr = call5(MMAP, 0, 4096, 3, 0x21, -1); // read/write, shared and anonymous
     check(addr);
     unsigned *words = (unsigned *)addr;
-    for (unsigned i = 0; i < cpus; ++i) {
+    for (unsigned i = 0; i < workers; ++i) {
         long pid = call5(CLONE, SIGCHLD, 0, 0, 0, 0);
         check(pid);
         if (pid) continue;
-        pin(i);
-        if (__atomic_add_fetch(words, 1, __ATOMIC_ACQ_REL) == cpus) check(call(FUTEX, addr, WAKE, cpus));
+        unsigned cpu = i % cpus;
+        pin(cpu);
+        if (__atomic_add_fetch(words, 1, __ATOMIC_ACQ_REL) == workers) check(call(FUTEX, addr, WAKE, workers));
         for (;;) {
             unsigned seen = __atomic_load_n(words, __ATOMIC_ACQUIRE);
-            if (seen == cpus) break;
+            if (seen == workers) break;
             long result = call5(FUTEX, addr, WAIT, seen, 0, 0);
             if (result < 0 && result != -11 && result != -4) end(120);
         }
         if (work == 1) compute(i);
         if (work == 3) lse(words, i);
         if (work == 5) page_sweep(i);
+        if (work == 6) {
+            for (unsigned n = 0; n < 16; ++n) compute(i);
+            unsigned current = cpus;
+            check(call(GETCPU, (long)&current, 0, 0));
+            if (current != cpu) end(123);
+        }
         if (work == 2 || work == 4) messages(words + 16 * (1 + i / 2), i % 2, work == 4);
         for (unsigned j = 0; j < (work ? 1 : 1024); ++j) __atomic_fetch_add(words + 1, 1, __ATOMIC_RELAXED);
         end(0);
     }
-    for (unsigned i = 0; i < cpus; ++i) {
+    for (unsigned i = 0; i < workers; ++i) {
         int status;
         check(call5(WAIT4, -1, (long)&status, 0, 0, 0));
         if (status != 0) end(121);
     }
-    if (__atomic_load_n(words + 1, __ATOMIC_ACQUIRE) != cpus * (work ? 1 : 1024)) end(122);
+    if (__atomic_load_n(words + 1, __ATOMIC_ACQUIRE) != workers * (work ? 1 : 1024)) end(122);
     if (work == 3) {
         unsigned total = cpus * 1024, sum = 0;
         for (unsigned i = 0; i < cpus; ++i) sum += words[4 + i];
@@ -240,7 +250,6 @@ static void shared_counter(unsigned cpus, int work) {
 
     // Force the same task to resume on every CPU. Its syscall results,
     // stack and the mapping inherited by the children must survive each move.
-    enum { GETCPU = 168 };
     pin(cpus - 1);
     for (unsigned i = 0; i < 4 * cpus; ++i) {
         unsigned current = cpus;
@@ -265,10 +274,13 @@ __attribute__((used)) static void run(word *stack) {
         if (a[1][0] == 'l') work = 3;
         if (a[1][0] == 'b') work = 4;
         if (a[1][0] == 's') work = 5;
+        if (a[1][0] == 'f') work = 6;
     }
     unsigned cpu = number(a[work ? 2 : 1]);
     if (count == 2 || work) {
-        if (cpu < 2 || cpu > sizeof(word) * 8 || ((work == 2 || work == 4) && cpu % 2)) end(126);
+        if (work == 6) {
+            if (cpu != 1 && cpu != 2 && cpu != 4) end(126);
+        } else if (cpu < 2 || cpu > sizeof(word) * 8 || ((work == 2 || work == 4) && cpu % 2)) end(126);
         shared_counter(cpu, work);
     }
     pin(cpu);
