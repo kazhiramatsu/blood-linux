@@ -1,5 +1,6 @@
 // The guest's processor: memory for translated code, and the ways into it and back.
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -543,6 +544,16 @@ void wasm2blood_guest_pool(uint32_t n, uint64_t address, uint64_t len, uint64_t 
 #endif
                            , -1, 0);
     if (arena == MAP_FAILED) { fallback(wanted, "executable memory"); return; }
+    // Optional metadata for the database sampler. Never dump code.
+    const char *range = getenv("LINUX_JIT_RANGE");
+    if (range) {
+        int fd = open(range, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd < 0 || dprintf(fd, "%ld %llu %llu\n", (long)getpid(), (unsigned long long)(uintptr_t)arena,
+                              (unsigned long long)(uintptr_t)(arena + n * (size_t)CODE_WORDS)) < 0 || close(fd)) {
+            perror("recording the guest JIT range");
+            exit(1);
+        }
+    }
     processors = calloc(n, sizeof *processors);
     if (!processors) abort();
     total = n;
@@ -614,7 +625,7 @@ static void publish(uint8_t *to, const uint8_t *from, size_t size) {
 
 // Called only inside an active RAM slot. A poll can return 7 to yield
 // the slot. The SMP emulator handles one step for 8 or the rest of the
-// current budget for 9 (an exclusive sequence).
+// current budget for 9 (an exclusive sequence or a short final block).
 int64_t wasm2blood_guest_shared(uint64_t index, uint64_t cpu, uint64_t regs) {
     if (index >= total) return -1;
     processor *p = processors + index;

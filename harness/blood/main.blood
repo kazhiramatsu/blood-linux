@@ -161,7 +161,10 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
             return layout_client(words[1])?
         }
         "sample-database" => t.sample_database()?
-        "sample-smp-database" => t.sample_database(2)?
+        "sample-smp-database" => {
+            if words.len() != 2 { fail bad("expected a private sampling directory") }
+            t.sample_database(2, words[1])?
+        }
         "processor" => {
             let failed = t.processor(notes)?
             let r = Results.new()

@@ -633,6 +633,7 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
         let left = s[BUDGET / 8]
         let alone = s[31] & 15 != 0 || left == 0 || pc & 3 != 0 || foreign
         let missed = false
+        let split_store = 0u64
         if !alone {
             let page = code_page(mut m, mut s, mut p, mut k, cpu, pc)
             if page == 0 && s[NEXT_PAGE] >= PAGES_MAX.to_u64() {
@@ -751,6 +752,9 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
                     put_registers(mut m, s, regs)
                     return event(mut m, cpu, FAULT_EVENT, if why == MISS_WRITE { 1 } else { 0 }, va, rest, counted - rest)
                 }
+                if many && why == MISS_WRITE && va >> 48 == 0 && size <= 64 && (va & 4095) + size > 4096 {
+                    split_store = va
+                }
                 alone = true
                 missed = size >= 4096 && va >> 48 == 0
             } else if why == LOOKUP { link = info >> 32 } else if why == SYSCALL && s[BUDGET / 8] != 0 {
@@ -766,12 +770,16 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
         if alone {
             // One instruction by the kernel's emulator, or the few that are left.
             let rest = s[BUDGET / 8]
+            let tail = s[INFO / 8] & 255 == SPENT.to_u64() && rest < 64
             if many {
-                let reason = if rest == 0 { BUDGET_EVENT } else { prepare_step(mut m, mut s, cpu) }
+                // The next block would exceed the budget. The emulator
+                // can finish this slice before we copy registers again.
+                let reason = if rest == 0 { BUDGET_EVENT } else if tail { EMULATE_REST }
+                    else { prepare_step(mut m, mut s, cpu, split_store) }
                 put_registers(mut m, s, regs)
                 return event(mut m, cpu, reason, 0, 0, rest, counted - rest)
             }
-            let one: u64 = if s[INFO / 8] & 255 == SPENT.to_u64() && rest < 64 { rest } else { 1 }
+            let one: u64 = if tail { rest } else { 1 }
             if rest == 0 { one = 0 }
             // IC IVAU: the guest has written code.
             let entry = walk(m, s, cpu, s[PC / 8])
@@ -823,12 +831,21 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
     0
 }
 
+/// A checked store can span two frames. Any uncertainty about the
+/// target makes us revalidate instructions after the emulator runs.
+priv fn writable_data(m: [u8], s: [u64], cpu: u64, va: u64) -> bool needs { Machine } {
+    let entry = walk(m, s, cpu, va)
+    if entry & 0xd4 != 0xd4 { return false }
+    let frame = (word(m, cpu) >> 12) + (entry >> 10 & 0xfffffffffff)
+    m[FRAME_MARKS + frame].to_u64() != s[FRAME_ROUND] + 2
+}
+
 /// Make the emulator's instruction page visible to the alias tracker as
 /// well. A store it interprets could change code behind the JIT's back.
 /// For atomics the only address is Xn (or SP), so the usual case of a
 /// lock in a data page does not invalidate any instruction translations.
 @overflow(wrap)
-priv fn prepare_step(mut m: [u8], mut s: [u64], cpu: u64) -> u32 needs { Machine } {
+priv fn prepare_step(mut m: [u8], mut s: [u64], cpu: u64, split_store: u64) -> u32 needs { Machine } {
     let pc = s[PC / 8]
     let entry = walk(m, s, cpu, pc)
     if entry & 0x58 != 0x58 || pc & 3 != 0 { return STEP }
@@ -841,12 +858,14 @@ priv fn prepare_step(mut m: [u8], mut s: [u64], cpu: u64) -> u32 needs { Machine
     // the whole retry loop to one emulator until the next kernel event.
     if s[MONITOR / 8] != ~0u64 || w & 0x3f800000 == 0x08000000 { return EMULATE_REST }
     if w & 0x3f000000 == 0x08000000 || w & 0x3b200c00 == 0x38200000 {
-        let va = s[w >> 5 & 31]
-        let data = walk(m, s, cpu, va)
-        if data & 0xd4 != 0xd4 { return STEP }
-        let to = word(m, cpu) + ((data >> 10 & 0xfffffffffff) << 12)
-        if m[FRAME_MARKS + (to >> 12)].to_u64() != s[FRAME_ROUND] + 2 { return STEP }
-    } else if w & 0x0a000000 != 0x08000000 && w & 0xffffffe0 != 0xd50b7420 { return STEP }
+        if writable_data(m, s, cpu, s[w >> 5 & 31]) { return STEP }
+    } else {
+        if w & 0x0a000000 != 0x08000000 && w & 0xffffffe0 != 0xd50b7420 { return STEP }
+        let access = direction(w)
+        if access == 0 { return STEP }
+        if access == 1 && split_store != 0 && writable_data(m, s, cpu, split_store) &&
+            writable_data(m, s, cpu, (split_store & ~4095u64) + 4096) { return STEP }
+    }
     s[STALE] = 1
     STEP
 }
