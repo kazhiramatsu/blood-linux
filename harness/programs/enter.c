@@ -137,18 +137,28 @@ static void compute(unsigned id) {
 // Each pair shares a single slot. Publishing the flag must make the
 // payload visible, and the producer must wait for the reader's reply
 // before reusing it. No system call separates the two memory accesses.
-static void messages(unsigned *slot, unsigned reader) {
+static void messages(unsigned *slot, unsigned reader, int barriers) {
     volatile unsigned *payload = slot + 1;
     int bad = 0;
     for (unsigned i = 1; i <= 4096; ++i) {
-        while (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != reader) {}
+        if (barriers) {
+            while (__atomic_load_n(slot, __ATOMIC_RELAXED) != reader) {}
+            __asm__ volatile("dmb ishld" : : : "memory");
+        } else {
+            while (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != reader) {}
+        }
         if (reader) {
             if (payload[0] != i || payload[1] != ~i) bad = 1;
         } else {
             payload[0] = i;
             payload[1] = ~i;
         }
-        __atomic_store_n(slot, reader ^ 1, __ATOMIC_RELEASE);
+        if (barriers) {
+            __asm__ volatile("dmb ish" : : : "memory");
+            __atomic_store_n(slot, reader ^ 1, __ATOMIC_RELAXED);
+        } else {
+            __atomic_store_n(slot, reader ^ 1, __ATOMIC_RELEASE);
+        }
     }
     if (bad) end(115);
 }
@@ -196,7 +206,7 @@ static void shared_counter(unsigned cpus, int work) {
         }
         if (work == 1) compute(i);
         if (work == 3) lse(words, i);
-        if (work == 2) messages(words + 16 * (1 + i / 2), i % 2);
+        if (work == 2 || work == 4) messages(words + 16 * (1 + i / 2), i % 2, work == 4);
         for (unsigned j = 0; j < (work ? 1 : 1024); ++j) __atomic_fetch_add(words + 1, 1, __ATOMIC_RELAXED);
         end(0);
     }
@@ -238,10 +248,11 @@ __attribute__((used)) static void run(word *stack) {
         if (a[1][0] == 'w') work = 1;
         if (a[1][0] == 'm') work = 2;
         if (a[1][0] == 'l') work = 3;
+        if (a[1][0] == 'b') work = 4;
     }
     unsigned cpu = number(a[work ? 2 : 1]);
     if (count == 2 || work) {
-        if (cpu < 2 || cpu > sizeof(word) * 8 || (work == 2 && cpu % 2)) end(126);
+        if (cpu < 2 || cpu > sizeof(word) * 8 || ((work == 2 || work == 4) && cpu % 2)) end(126);
         shared_counter(cpu, work);
     }
     pin(cpu);
