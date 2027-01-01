@@ -1546,6 +1546,82 @@ static void *on_cpu(void *ptr) {
 }
 
 #define REQUIRE(expr) do { if (!(expr)) { printf("SMP JIT line %d failed: %s\n", __LINE__, #expr); return 1; } } while (0)
+
+static int shared_branches(u32 *code, u32 svc) {
+    u32 *branches = code + 128;
+    // Cold and patched forward branches. On CPU 1 the first taken
+    // destination already exists when the entry point is translated.
+    const u64 start = GUEST + 512;
+    const u64 values[] = {4, 5, 3, 7}, used[] = {3, 5, 6, 7};
+    regs_t r;
+    branches[0] = 0xb40000a1; // cbz x1,+20
+    branches[1] = 0x91000400; // add x0,x0,#1
+    branches[2] = 0x36000062; // tbz w2,#0,+12
+    branches[3] = 0x91000800; // add x0,x0,#2
+    branches[4] = 0x54000040; // b.eq +8
+    branches[5] = 0x91001000; // add x0,x0,#4
+    branches[6] = svc;
+    for (int i = 0; i < 2; ++i) {
+        u64 cpu = CPU + i * 16384;
+        wasm2blood_guest_invalidate(i, 0, -1);
+        if (i) {
+            r = (regs_t){.pc = start + 20, .sp = STACK};
+            REQUIRE(run_shared(i, &r, 13) == 1 && r.x[0] == 4);
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int path = 0; path < 4; ++path) {
+                r = (regs_t){.pc = start, .sp = STACK, .x = {0, path != 0, path >= 2},
+                             .nzcv = path == 2 ? 0x40000000 : 0};
+                REQUIRE(run_shared(i, &r, 13) == 1 && r.pc == start + 28 && r.x[0] == values[path]);
+                REQUIRE(r.nzcv == (path == 2 ? 0x40000000u : 0));
+                REQUIRE(*q(cpu + 24) == 13 - used[path] && *q(cpu + 32) == used[path]);
+            }
+        }
+        r = (regs_t){.pc = start, .sp = STACK, .x = {0, 1, 1}};
+        REQUIRE(run_shared(i, &r, 6) == 0 && r.pc == start + 24 && r.x[0] == 7);
+        REQUIRE(!*q(cpu + 24));
+    }
+
+    // A skipped load must not fault. A fault on the other path must
+    // charge only the completed prefix and leave the faulting PC.
+    branches[0] = 0xb4000081; // cbz x1,+16
+    branches[2] = 0xf9400083; // ldr x3,[x4]
+    branches[4] = svc;
+    for (int i = 0; i < 2; ++i) {
+        wasm2blood_guest_invalidate(i, 0, -1);
+        u64 cpu = CPU + i * 16384;
+        for (int load = 0; load < 2; ++load) {
+            r = (regs_t){.pc = start, .sp = STACK, .x = {0, load, 0, 0, 0x7fff000000}};
+            REQUIRE(run_shared(i, &r, 10) == (load ? 2 : 1) && r.pc == start + (load ? 8 : 20));
+            REQUIRE(*q(cpu + 24) == 8 && r.x[0] == (u64)load);
+            if (load) REQUIRE(*q(cpu + 48) == r.x[4]);
+        }
+    }
+
+    // Keep the short test-bit exits in range when the fallthrough
+    // generates a long series of memory accesses and miss handlers.
+    for (int j = 0; j < 768; ++j) {
+        if (j < 5) branches[j] = 0x36000000 | (u32)j << 19 | (u32)(768 - j) << 5;
+        else branches[j] = 0xa940c610; // ldp x16,x17,[x16,#8]
+    }
+    branches[768] = svc;
+    for (int i = 0; i < 2; ++i) {
+        wasm2blood_guest_invalidate(i, 0, -1);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int j = 0; j < 5; ++j) {
+                r = (regs_t){.pc = start, .sp = STACK, .x = {(1u << j) - 1}};
+                REQUIRE(run_shared(i, &r, 128) == 1 && r.pc == start + 769 * 4);
+                REQUIRE(*q(CPU + i * 16384 + 32) == (u64)j + 2);
+            }
+        }
+        r = (regs_t){.pc = start, .sp = STACK, .x = {31}};
+        REQUIRE(run_shared(i, &r, 128) == 2 && r.pc == start + 20);
+        REQUIRE(*q(CPU + i * 16384 + 32) == 5);
+        wasm2blood_guest_invalidate(i, 0, -1);
+    }
+    return 0;
+}
+
 static int shared_jit(void) {
     const u32 svc = 0xd4000001;
     u32 *code = (u32 *)(m + CODE);
@@ -1590,6 +1666,8 @@ static int shared_jit(void) {
         REQUIRE(!*q(CPU + 24));
     }
     code[1] = svc;
+
+    if (shared_branches(code, svc)) return 1;
 
     // Both CPUs must be able to run translated code at the same time.
     // Each stores a flag and cannot leave the loop until its peer stores.
