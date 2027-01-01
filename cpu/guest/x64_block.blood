@@ -858,6 +858,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
             return guest.ON
         }
         if code < 4 || code > 6 { return guest.NOT_DONE }
+        if code == 5 && b.host & guest.SHARED != 0 { bytes(mut c, mut b.o, 0xf0ae0f, 3) } // mfence
         if code != 5 {
             // DSB, which has to follow IC IVAU, and ISB, which has to follow that.
             with_number(mut c, mut b.o, CMP, true, state(guest.STALE * 8), 0)

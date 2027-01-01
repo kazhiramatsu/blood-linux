@@ -1677,12 +1677,24 @@ static int shared_jit(void) {
     alarm(0);
     REQUIRE(result == 1 && peer.event == 1 && *q(DATA) == 131072);
 
-    // If a pair needs the interpreter it keeps the remainder of the
-    // slice. This includes misaligned operations and paired exclusives.
+    // A DMB orders the accesses and preserves the guest's flags and
+    // exclusive monitor. Cover load, store and full barriers in each domain.
     code[0] = 0xc85f7c24;
-    code[1] = 0xd5033bbf; // barrier between load and store
     code[2] = 0xc8027c20;
     code[3] = svc;
+    for (u32 option = 1; option < 16; ++option) {
+        if (!(option & 3)) continue;
+        code[1] = 0xd50330bf | option << 8;
+        wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
+        *q(DATA) = 41;
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {42, BOTH_DATA}, .nzcv = 0x60000000};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.pc == GUEST + 16);
+        REQUIRE(!r.x[2] && r.x[4] == 41 && *q(DATA) == 42 && r.nzcv == 0x60000000);
+    }
+
+    // If a pair needs the interpreter it keeps the remainder of the
+    // slice. This includes misaligned operations and paired exclusives.
+    code[1] = 0xd5033fdf; // ISB between load and store
     wasm2blood_guest_invalidate(0, GUEST, GUEST + 4096);
     r = (regs_t){.pc = GUEST, .sp = STACK, .x = {1, BOTH_DATA}};
     REQUIRE(run_shared(0, &r, 10) == 9 && r.pc == GUEST + 4 && *q(CPU + 24) == 9);
@@ -1745,7 +1757,7 @@ static int shared_jit(void) {
     *q(DATA) = 1;
     code[0] = 0xd2800540;
     const u32 slow[] = {0xf8201022, 0xf8203022,
-                        0xd5033bbf, 0xd5033f9f, 0xd5033fdf, 0xd50b7521};
+                        0xd5033f9f, 0xd5033fdf, 0xd50b7521};
     for (unsigned i = 0; i < sizeof slow / sizeof *slow; i++) {
         code[1] = slow[i];
         code[2] = svc;
@@ -1841,7 +1853,7 @@ static int shared_jit(void) {
         REQUIRE(*q(SIZE - 4096) == 88);
         if (i) REQUIRE(r.pc == GUEST + 8 && *q(CPU + 48) == BOTH_DATA);
     }
-    puts("SMP JIT: parallel blocks, polls, code changes, permissions, exclusives, ordered access, LSE, slow steps, aliases, task switches and frame bounds passed");
+    puts("SMP JIT: parallel blocks, polls, code changes, permissions, exclusives, ordered access, LSE, DMB, slow steps, aliases, task switches and frame bounds passed");
     return 0;
 }
 #undef REQUIRE
