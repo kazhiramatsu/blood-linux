@@ -203,10 +203,25 @@ static void put(int f, const uint8_t *p, size_t n, uint64_t at) {
     if (!write_at(f, p, n, at)) fail("write");
 }
 
-static int held(const uint8_t *m, uint64_t page, const uint8_t *map, uint64_t bits) {
-    static const uint8_t zero[PAGE];
-    if (page < bits && map[page / 8] >> (page % 8) & 1) return 0;
-    return memcmp(m + page * PAGE, zero, PAGE) != 0;
+// A parked machine cannot change the pages as we write them. Most
+// parts are either entirely free or can go straight to the file. Only
+// mixed parts need a buffer to clear the pages Linux has released.
+static const uint8_t *saved_part(const uint8_t *data, uint64_t first, const uint8_t *map, uint64_t bits) {
+    enum { PAGES = PART / PAGE };
+    static const uint8_t zero[PART];
+    static uint8_t mixed[PART];
+    unsigned unused = 0;
+    for (unsigned k = 0; map && k < PAGES && first + k < bits; ++k) {
+        uint64_t page = first + k;
+        unused |= (unsigned)(map[page / 8] >> (page % 8) & 1) << k;
+    }
+    if (unused == (1u << PAGES) - 1) return NULL;
+    if (unused) {
+        for (unsigned k = 0; k < PAGES; ++k)
+            memcpy(mixed + k * PAGE, unused & (1u << k) ? zero : data + k * PAGE, PAGE);
+        data = mixed;
+    }
+    return memcmp(data, zero, PART) ? data : NULL;
 }
 
 // This program becomes the machine `which` that tries the new snapshot.
@@ -254,13 +269,9 @@ static uint64_t put_memory(int f, const uint8_t *m, size_t len, const void *g, c
     wasm2blood_net_known(h->network);
     h->clock = now() - wasm2blood_start;
     memcpy(h->globals, g, GLOBALS);
-    static uint8_t part[PART];
     for (uint64_t i = 0; i < parts; i++) {
-        int any = 0;
-        memset(part, 0, PART);
-        for (int k = 0; k < PART / PAGE; k++)
-            if (held(m, i * (PART / PAGE) + k, map, map ? bits : 0)) { any = 1; memcpy(part + k * PAGE, m + i * PART + k * PAGE, PAGE); }
-        if (!any) continue;
+        const uint8_t *part = saved_part(m + i * PART, i * (PART / PAGE), map, bits);
+        if (!part) continue;
         run *r = h->runs ? &h->run[h->runs - 1] : NULL;
         // A small hole is cheaper than another mapping.
         if (r && (i - last <= NEAR || h->runs == RUNS)) { at += (i - last - 1) * PART; r->size = (i + 1) * PART - r->at; }
