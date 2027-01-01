@@ -100,7 +100,7 @@ fn Tools.build_shared(t: Tools, rebuild: bool = true) needs { Machine, std.os.Li
     atomic(t.image_prefix(2), linux.initrd_prefix(read_bytes("$root/initrd.new")?, helper))?
     rename("$root/initrd.new", t.initramfs(2))?
     rename("$output.new", output)?
-    atomic("$root/jit-v1", [])?
+    atomic(t.shared_marker(), [])?
 }
 
 fn Tools.cpu_test_archive(t: Tools, root: str, cpus: u64) -> str needs { Machine } fails { Failure } {
