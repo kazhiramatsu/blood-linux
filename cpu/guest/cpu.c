@@ -287,6 +287,14 @@ static void init_state(uint64_t *s, uint32_t *c, uint32_t *p, uint8_t *m, uint64
     wasm2blood_cpu_empty(s, STATE_WORDS);
 }
 
+// A profile must never report interpreter fallback as a JIT result.
+static void fallback(const char *wanted, const char *reason) {
+    if (wanted && !strcmp(wanted, "required")) {
+        fprintf(stderr, "error: guest JIT unavailable (%s)\n", reason);
+        exit(1);
+    }
+}
+
 /// Before the first program runs, in the memory `m`.
 void wasm2blood_guest_begin(uint8_t *m) {
     if (ready) return;
@@ -299,7 +307,7 @@ void wasm2blood_guest_begin(uint8_t *m) {
     ready = -1;
 #if defined(__aarch64__) || defined(__x86_64__)
     if (wanted && *wanted == '0') return;
-    if (!features()) return;
+    if (!features()) { fallback(wanted, "host CPU features"); return; }
     void *at[4];
     uint64_t size[4];
     wasm2blood_guest_memory(at, size);
@@ -308,6 +316,8 @@ void wasm2blood_guest_begin(uint8_t *m) {
     large_code();
     ready = 1;
     if (getenv("LINUX_COUNTS")) { counting = 1; atexit(counts); signal(SIGTERM, on_end); }
+#else
+    fallback(wanted, "host architecture");
 #endif
 }
 
@@ -523,7 +533,8 @@ void wasm2blood_guest_pool(uint32_t n, uint64_t address, uint64_t len, uint64_t 
     uint8_t *m = (uint8_t *)address;
     const char *wanted = getenv("LINUX_JIT");
     uint64_t host = features();
-    if ((wanted && *wanted == '0') || !host) return;
+    if (wanted && *wanted == '0') return;
+    if (!host) { fallback(wanted, "host CPU features"); return; }
     if (processors || !n || n > 32 || (len & 4095) || (epoch & 7) || epoch >= len) abort();
     uint32_t *arena = mmap(NULL, n * (CODE_WORDS * 4ul), PROT_READ | PROT_WRITE | PROT_EXEC,
                            MAP_PRIVATE | MAP_ANON
@@ -531,7 +542,7 @@ void wasm2blood_guest_pool(uint32_t n, uint64_t address, uint64_t len, uint64_t 
                            | MAP_JIT
 #endif
                            , -1, 0);
-    if (arena == MAP_FAILED) return; // The host can forbid executable mappings.
+    if (arena == MAP_FAILED) { fallback(wanted, "executable memory"); return; }
     processors = calloc(n, sizeof *processors);
     if (!processors) abort();
     total = n;

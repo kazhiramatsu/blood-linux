@@ -722,7 +722,8 @@ fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc 
                 defer discard(dir)
                 let before = hw.read().instructions
                 let start = std.perf.now_ns()
-                let vm = platforms[j].start_with(dir, archive, Resources { cpus: n, interpret: modes && j == 0 }, -1, 0, [])?
+                let dispatch: Dispatch = if modes { profile_dispatch(j == 0) } else { .Auto }
+                let vm = platforms[j].start_with(dir, archive, Resources { cpus: n, dispatch }, -1, 0, [])?
                 defer vm.close()
                 check_layout(vm, n)?
                 let boot = elapsed_ms(start)

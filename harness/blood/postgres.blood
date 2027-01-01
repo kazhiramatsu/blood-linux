@@ -196,7 +196,7 @@ fn Tools.database_once(t: Tools, store: Store, name: str, port: u64, mut times: 
         user: ""
     }, .None) catch { e => fail runtime_error(e) }
     let resources = Resources { memory_mib: 1024, cpus }
-    if mode is .CpuProfile(interpret) { resources.interpret = interpret }
+    if mode is .CpuProfile(interpret) { resources.dispatch = profile_dispatch(interpret) }
     resources.publish("127.0.0.1:$port:5432")?
     let c = t.image_with(dir, store, move source, cmd, resources)?
     defer c.close()

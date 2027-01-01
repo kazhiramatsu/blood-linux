@@ -59,7 +59,7 @@ priv fn Layout.measure(c: Layout, t: Tools, mut times: LayoutTimes) needs { Mach
     defer discard(b)
     let hw = std.perf.HwCounters.open_inherited()
     defer hw.close()
-    let resources = Resources { cpus: c.cpus, interpret: c.interpret }
+    let resources = Resources { cpus: c.cpus, dispatch: profile_dispatch(c.interpret) }
     let archive = t.initramfs(c.cpus)
     let before = hw.read().instructions
     let start = std.perf.now_ns()
@@ -138,7 +138,7 @@ priv fn Layout.pipes(c: Layout, t: Tools, mut r: Results) needs { Machine, std.o
     let archive = t.cpu_test_archive(root, c.cpus)?
     let hw = std.perf.HwCounters.open_inherited()
     defer hw.close()
-    let resources = Resources { cpus: c.cpus, interpret: c.interpret }
+    let resources = Resources { cpus: c.cpus, dispatch: profile_dispatch(c.interpret) }
     let p = t.start_with(root, archive, resources, -1, 0, [])?
     defer p.close()
     check_layout(p, c.cpus)?
