@@ -134,6 +134,25 @@ static void compute(unsigned id) {
     }
 }
 
+// Each pair shares a single slot. Publishing the flag must make the
+// payload visible, and the producer must wait for the reader's reply
+// before reusing it. No system call separates the two memory accesses.
+static void messages(unsigned *slot, unsigned reader) {
+    volatile unsigned *payload = slot + 1;
+    int bad = 0;
+    for (unsigned i = 1; i <= 4096; ++i) {
+        while (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != reader) {}
+        if (reader) {
+            if (payload[0] != i || payload[1] != ~i) bad = 1;
+        } else {
+            payload[0] = i;
+            payload[1] = ~i;
+        }
+        __atomic_store_n(slot, reader ^ 1, __ATOMIC_RELEASE);
+    }
+    if (bad) end(115);
+}
+
 // The first word is a futex barrier. The second must retain every
 // increment by all children, even when they run on different CPUs.
 static void shared_counter(unsigned cpus, int work) {
@@ -153,7 +172,8 @@ static void shared_counter(unsigned cpus, int work) {
             long result = call5(FUTEX, addr, WAIT, seen, 0, 0);
             if (result < 0 && result != -11 && result != -4) end(120);
         }
-        if (work) compute(i);
+        if (work == 1) compute(i);
+        if (work == 2) messages(words + 16 * (1 + i / 2), i % 2);
         for (unsigned j = 0; j < (work ? 1 : 1024); ++j) __atomic_fetch_add(words + 1, 1, __ATOMIC_RELAXED);
         end(0);
     }
@@ -185,10 +205,14 @@ __attribute__((used)) static void run(word *stack) {
     if (count == 2 && a[1][0] == 'j' && !a[1][1]) shared_code();
     if (count == 4 && a[1][0] == 'p' && !a[1][1]) pipe_exchanges(number(a[2]), number(a[3]));
     if (count < 2) end(126);
-    int work = count == 3 && a[1][0] == 'w' && !a[1][1];
+    int work = 0;
+    if (count == 3 && a[1][0] && !a[1][1]) {
+        if (a[1][0] == 'w') work = 1;
+        if (a[1][0] == 'm') work = 2;
+    }
     unsigned cpu = number(a[work ? 2 : 1]);
     if (count == 2 || work) {
-        if (cpu < 2 || cpu > sizeof(word) * 8) end(126);
+        if (cpu < 2 || cpu > sizeof(word) * 8 || (work == 2 && cpu % 2)) end(126);
         shared_counter(cpu, work);
     }
     pin(cpu);

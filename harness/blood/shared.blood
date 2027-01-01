@@ -224,14 +224,15 @@ test "$(cat /sys/devices/system/cpu/online)" = 0-3
 test "$(grep -c '^processor' /proc/cpuinfo)" = 4
 /blood-enter 4
 /blood-enter w 4
+/blood-enter m 4
 for mode in 0 1 2; do /blood-enter p "$mode" 8; done
 echo counted"#
     let cmd = linux.Command { args: ["/bin/sh", "-c", script], timeout_ms: 120000 }
     let result = vm.guest.exec(cmd) catch { e => fail runtime_error(e) }
     if result.status() != 0 || result.stdout != std.bytes.of_str("counted\n") {
-        fail bad("shared counter, topology, task migration or pipe exchange failed (exit ${result.status()})")
+        fail bad("CPU work, topology, task migration or message exchange failed (exit ${result.status()})")
     }
-    say("smp: PASS four pinned computations, futex barrier, 4096 shared atomic increments, 16 task migrations and pipe exchanges")
+    say("smp: PASS four pinned computations, futex barrier, 4096 shared atomic increments, 16 task migrations, 8192 messages and pipe exchanges")
     let coherence = linux.Command { args: ["/blood-enter", "j"], timeout_ms: 30000 }
     let ran = vm.guest.exec(coherence) catch { e => fail runtime_error(e) }
     if ran.status() != 0 { fail bad("shared instruction update failed (exit ${ran.status()})") }

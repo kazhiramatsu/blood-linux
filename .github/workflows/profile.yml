@@ -14,7 +14,7 @@ on:
       suite:
         description: Select a paired suite, a database profile or a multi-CPU check
         type: choice
-        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, live-snapshots, boots, imports, builds, builders, copy, initdb, initdb-long, jit, database, smp, smp-pairs, smp-jit, smp-layout, smp-initdb, smp-postgres, smp-containers, smp-databases]
+        options: [all, direct, cli, daemon, postgres, large, preparation, connections, sessions, scale, workloads, memory, interpreter, snapshots, live-snapshots, boots, imports, builds, builders, copy, initdb, initdb-long, jit, database, smp, smp-pairs, smp-db-pairs, smp-db-samples, smp-jit, smp-layout, smp-initdb, smp-postgres, smp-containers, smp-databases]
         default: all
       runner:
         description: Linux host
@@ -63,7 +63,7 @@ jobs:
           echo "order.txt begins"; cat machine/order.txt; echo "order.txt ends"
 
   smp:
-    if: startsWith(inputs.suite, 'smp') && inputs.suite != 'smp-pairs'
+    if: startsWith(inputs.suite, 'smp') && !endsWith(inputs.suite, '-pairs')
     name: Multi-CPU Linux
     runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 60
@@ -75,7 +75,10 @@ jobs:
       - uses: ./.github/actions/smp
         if: inputs.suite == 'smp'
       - uses: ./.github/actions/postgres
-        if: inputs.suite == 'smp-initdb' || inputs.suite == 'smp-postgres' || inputs.suite == 'smp-databases'
+        if: inputs.suite == 'smp-initdb' || inputs.suite == 'smp-postgres' || inputs.suite == 'smp-databases' || inputs.suite == 'smp-db-samples'
+      - name: Install Linux performance tools
+        if: inputs.suite == 'smp-db-samples'
+        run: sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
       - name: Run the selected multi-CPU profile
         if: inputs.suite != 'smp'
         env:
@@ -123,10 +126,10 @@ jobs:
           exit "$result"
 
   containers:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database' && (!startsWith(inputs.suite, 'smp') || inputs.suite == 'smp-pairs')) || (github.event_name == 'push' && startsWith(github.ref_name, 'profile/containers/'))
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'database' && (!startsWith(inputs.suite, 'smp') || endsWith(inputs.suite, '-pairs'))) || (github.event_name == 'push' && startsWith(github.ref_name, 'profile/containers/'))
     name: Paired container measurements
     runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
-    timeout-minutes: ${{ inputs.suite == 'smp-pairs' && 90 || 45 }}
+    timeout-minutes: ${{ endsWith(inputs.suite, '-pairs') && 90 || 45 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -143,7 +146,7 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/before" "$before"
       - uses: ./.github/actions/tools
       - uses: actions/cache@v6
-        if: inputs.suite != 'smp-pairs'
+        if: ${{ !endsWith(inputs.suite, '-pairs') }}
         with:
           path: |
             target/machine/libkernel.a
@@ -155,7 +158,7 @@ jobs:
         run: |
           before="$RUNNER_TEMP/before"
           options=()
-          if [[ "$SUITE" == smp-pairs ]]; then options+=(--cpus 2); fi
+          if [[ "$SUITE" == smp-*-pairs || "$SUITE" == smp-pairs ]]; then options+=(--cpus 2); fi
           build_machine() {
             ./harness.sh build "${options[@]}" > "$RUNNER_TEMP/build-$1.log" 2>&1 || {
               grep -aE '^(error|failed):' "$RUNNER_TEMP/build-$1.log" | cut -c1-160 | head
@@ -165,13 +168,18 @@ jobs:
           build_machine after
           # Only identical inputs can share the translated library. All files
           # stay on this runner. Each checkout links its own machine.
-          if [[ "$SUITE" != smp-pairs ]] && git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/host.blood harness/blood/kernel.blood harness/blood/tools.blood; then
+          if (( ${#options[@]} )); then
+            if git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/{host,shared}.blood harness/blood/{kernel,outline,tools,shared}.blood; then
+              mkdir -p "$before/target/smp"
+              cp target/smp/{libkernel.a,kernel.stamp} "$before/target/smp/"
+            fi
+          elif git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/host.blood harness/blood/kernel.blood harness/blood/tools.blood; then
             mkdir -p "$before/target/machine"
             cp target/machine/{libkernel.a,kernel.stamp} "$before/target/machine/"
           fi
           (cd "$before" && ./harness.sh setup && build_machine before)
       - uses: ./.github/actions/postgres
-        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'live-snapshots' || inputs.suite == 'initdb' || inputs.suite == 'initdb-long' || inputs.suite == 'jit'
+        if: github.event_name == 'push' || inputs.suite == 'all' || inputs.suite == 'postgres' || inputs.suite == 'connections' || inputs.suite == 'live-snapshots' || inputs.suite == 'initdb' || inputs.suite == 'initdb-long' || inputs.suite == 'jit' || inputs.suite == 'smp-db-pairs'
       - name: Native shell for x86-64 snapshot measurements
         if: runner.arch == 'X64' && inputs.suite == 'snapshots'
         run: sudo apt-get install -y --no-install-recommends busybox-static
