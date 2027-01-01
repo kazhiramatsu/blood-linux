@@ -9,7 +9,7 @@ struct Function { name: str, index: u64 }
 struct Extra { name: str, bytes: Vec<u8> }
 
 /// What the module holds.
-struct Parts { wasm: Vec<u8>, extras: Vec<Extra>, functions: Vec<Function> }
+struct Parts { wasm: Vec<u8>, extras: Vec<Extra>, functions: Vec<Function>, imported: u64 = 0 }
 
 /// The functions that `connect` changes or calls: those that run or concern the guest's code, where a machine from a snapshot
 /// begins, and what brings the tasks to rest for one.
@@ -17,13 +17,13 @@ const KNOWN: [str; 8] = ["__wasm_init_memory", "kw_cpu_setup", "kw_run", "kw_res
 
 struct Reader { bytes: Vec<u8>, at: u64 }
 
-priv fn Reader.byte(mut r: Reader) -> u8 fails { Failure } {
+fn Reader.byte(mut r: Reader) -> u8 fails { Failure } {
     if r.at >= r.bytes.len() { fail Failure { message: "the module ends too early" } }
     r.at += 1
     r.bytes[r.at - 1]
 }
 
-priv fn Reader.number(mut r: Reader) -> u64 fails { Failure } {
+fn Reader.number(mut r: Reader) -> u64 fails { Failure } {
     let (value, shift) = (0u64, 0u64)
     while true {
         let b = r.byte()?
@@ -35,7 +35,7 @@ priv fn Reader.number(mut r: Reader) -> u64 fails { Failure } {
     value
 }
 
-priv fn Reader.take(mut r: Reader, n: u64) -> Vec<u8> fails { Failure } {
+fn Reader.take(mut r: Reader, n: u64) -> Vec<u8> fails { Failure } {
     if n > r.bytes.len() - r.at { fail Failure { message: "the module ends too early" } }
     r.at += n
     r.bytes.view_of()[r.at - n..r.at].to_vec()
@@ -84,7 +84,7 @@ priv fn prepare(module: Vec<u8>, pages: u64, shared_limit: u64 = 0) -> Parts fai
         if id == 0 {
             let b = Reader { bytes: body.clone(), at: 0 }
             let name = b.name()?
-            if name == "name" { parts.functions = known_functions(mut b)? }
+            if name == "name" { parts.functions = known_functions(mut b, shared)? }
             if name.starts_with("unkernel.") {
                 parts.extras.push(Extra { name: name[9..name.len()].clone(), bytes: body.view_of()[b.at..body.len()].to_vec() })
             } else {
@@ -117,6 +117,7 @@ priv fn prepare(module: Vec<u8>, pages: u64, shared_limit: u64 = 0) -> Parts fai
                     fail Failure { message: "the kernel imports something of kind $kind" }
                 }
             }
+            parts.imported = count
             let imports: Vec<u8> = []
             push_number(mut imports, count)
             imports.push_bytes(kept)
@@ -131,7 +132,7 @@ priv fn prepare(module: Vec<u8>, pages: u64, shared_limit: u64 = 0) -> Parts fai
     parts
 }
 
-priv fn known_functions(mut names: Reader) -> Vec<Function> fails { Failure } {
+priv fn known_functions(mut names: Reader, shared: bool) -> Vec<Function> fails { Failure } {
     let found: Vec<Function> = []
     while names.at < names.bytes.len() {
         let kind = names.byte()?
@@ -141,7 +142,7 @@ priv fn known_functions(mut names: Reader) -> Vec<Function> fails { Failure } {
         for _ in 0..b.number()? {
             let index = b.number()?
             let name = b.name()?
-            let known = false
+            let known = shared && name == "user_mode_loop"
             for k in KNOWN { if k == name { known = true } }
             if known { found.push(Function { name, index }) }
         }
@@ -378,13 +379,27 @@ priv fn clears(source: str, at: u64) -> str fails { Failure } {
     "${source[0..at + begin]}$new${source[at + begin + known.len()..source.len()]}"
 }
 
-priv fn Parts.index(p: Parts, name: str) -> u64 fails { Failure } {
+fn Parts.index(p: Parts, name: str) -> u64 fails { Failure } {
     for f in p.functions { if f.name == name { return f.index } }
     fail Failure { message: "the kernel has no $name" }
 }
 
 /// A function that gets another body. What was `x12` is `o12` then.
 struct Replacement { index: u64, call: str, found: u64 }
+
+priv fn wrap_calls(text: str, mut replaced: Vec<Replacement>) -> str fails { Failure } {
+    let source = text.clone()
+    for i in 0..replaced.len() {
+        let head = "priv fn x${replaced[i].index}(move w: [u8], mut g: G"
+        let start = source.find(head) catch { _ => continue }
+        let line = line_at(source, start)
+        if !line.ends_with(" needs { Host } {") { fail Failure { message: "a function of another shape" } }
+        let end = end_of(source, start)? + 3
+        source = "${source[0..start]}priv fn o${source[start + 9..end]}@inline(always) $line\n  ${replaced[i].call}\n}\n${source[end..source.len()]}"
+        replaced[i].found += 1
+    }
+    source
+}
 
 /// Connects the translated kernel in `package` with `machine/`, which leads to the translator of the guest's code.
 priv fn connect(package: str, machine: str, parts: Parts) needs { std.sys.Fs } fails { Failure } {
@@ -406,15 +421,7 @@ priv fn connect(package: str, machine: str, parts: Parts) needs { std.sys.Fs } f
     for name in names(package) {
         if !name.starts_with("code_") { continue }
         let source = needs_host(read_text("$package/$name")?)
-        for i in 0..replaced.len() {
-            let head = "priv fn x${replaced[i].index}(move w: [u8], mut g: G"
-            let start = source.find(head) catch { _ => continue }
-            let line = line_at(source, start)
-            if !line.ends_with(" needs { Host } {") { fail Failure { message: "a function of another shape" } }
-            let end = end_of(source, start)? + 3
-            source = "${source[0..start]}priv fn o${source[start + 9..end]}@inline(always) $line\n  ${replaced[i].call}\n}\n${source[end..source.len()]}"
-            replaced[i].found += 1
-        }
+        source = wrap_calls(source, mut replaced)?
         if source.contains(resume) {
             let split = without_reset(source, place(source, resume, "")?)?
             source = split.source.clone()
@@ -522,6 +529,7 @@ fn Tools.translate_shared(t: Tools, file: str) needs { Machine } fails { Failure
     // Every instance attaches to the same fixed allocation. The module
     // admits the whole range of sizes the host may select at startup.
     let parts = prepare(read_bytes(file)?, 128 * 16, 4095 * 16)?
+    outline_emulator(mut parts)?
     make_dir(root)?
     remove(package)?
     write_bytes("$root/kernel.wasm", parts.wasm)?
@@ -548,7 +556,7 @@ fn Tools.translate_shared(t: Tools, file: str) needs { Machine } fails { Failure
     let data = read_text("$package/data_0.blood")?
     if !data.contains("unpack(mut m, ") || data.contains("std.slice.fill(") { fail bad("unsupported shared data initialization") }
     take_data(package, "$root/data")?
-    connect_shared(package, t.at("machine"))?
+    connect_shared(package, t.at("machine"), parts)?
     write_text("$root/workspace.blood", "Workspace { members: [\"kernel\"] }\n")?
     warn("smp: connected the shared host")
 }
@@ -616,7 +624,7 @@ priv fn shared_accesses(source: str) -> str fails { Failure } {
     out
 }
 
-priv fn connect_shared(package: str, machine: str) needs { std.sys.Fs } fails { Failure } {
+priv fn connect_shared(package: str, machine: str, parts: Parts) needs { std.sys.Fs } fails { Failure } {
     let service = read_text("$machine/host.blood")?
     let initial = line_at(service, place(service, "fn initial_pages(", "missing page count")?)
     let io = between(service, "    fn args_sizes_get(", "    fn snapshot(")?
@@ -625,6 +633,18 @@ priv fn connect_shared(package: str, machine: str) needs { std.sys.Fs } fails { 
     let calls = "$initial\n    fn args_sizes_get(${io}    fn disk_info($devices"
     if !calls.contains(stack) { fail bad("shared host needs stack dumps") }
     let host = read_text("$machine/shared.blood")?.replace("HOST_CALLS", calls.trim()).replace("CPU_LIMIT", "$MAX_CPUS")
+    // Both caches see the kernel's shootdowns. The emulator can run
+    // again after any block, including one ending in a memory fault.
+    let replaced: Vec<Replacement> = []
+    for (name, call) in [
+        ("kw_run", "run_user(mut w, mut g, p0, p1)")
+        ("kw_flush_tlb_range", "Host.invalidate(g.index, p1, p2)\n  o#(move w, mut g, p0, p1, p2)")
+        ("kw_flush_tlb_all", "Host.invalidate(g.index, 0i64, -1i64)\n  o#(move w, mut g, p0)")
+        ("kw_set_pgd", "Host.invalidate(g.index, 0i64, -1i64)\n  o#(move w, mut g, p0, p1)")
+    ] {
+        let index = parts.index(name)?
+        replaced.push(Replacement { index, call: call.replace("#", "$index"), found: 0 })
+    }
     let parked = ""
     let released = false
     let notifies = false
@@ -644,6 +664,7 @@ priv fn connect_shared(package: str, machine: str) needs { std.sys.Fs } fails { 
         }
         if name == "imports.blood" { source = imports(source, true)? }
         if name == "lib.blood" || name.starts_with("code_") { source = needs_host(source) }
+        if name.starts_with("code_") { source = wrap_calls(source, mut replaced)? }
         if source.contains("let G { shared, .. } = move g") {
             source = source.replace("let G { shared, .. } = move g", "let G { shared, wake, .. } = move g")
                 .replace("  shared.release()", "  shared.release()\n  std.Vec.drain_with(move wake) { move signal => std.sync.Shared.release(move signal) }")
@@ -653,7 +674,8 @@ priv fn connect_shared(package: str, machine: str) needs { std.sys.Fs } fails { 
     }
     if !notifies { fail bad("missing shared memory notification") }
     if !released || parked.is_empty() { fail bad("unrecognized shared instance layout") }
-    write_text("$package/shared_host.blood", host.replace("EMPTY_CPU", parked))?
+    for r in replaced { if r.found != 1 { fail bad("missing or repeated shared function ${r.index}") } }
+    write_text("$package/shared_host.blood", host.replace("EMPTY_CPU", parked).replace("EMULATE", "o${parts.index("kw_run")?}"))?
     write_text("$package/package.blood", "Package { name: \"kernel\", version: \"0.1.0\", caps: [.Scheduler], ffi: Ffi { symbols: [\"wasm2blood_*\"] } }\n")?
 }
 
