@@ -162,14 +162,18 @@ test "storage trials require a database and leave the Docker client optional for
     assert refused
 }
 
+/// Only the disposable store moves to the chosen filesystem. The relay
+/// sockets still need short paths even when the parent has a long name.
+fn storage_scratch() -> str needs { Machine, std.os.Libc } fails { Failure } {
+    let parent = std.sys.Env.var("BLOOD_VOLUME_TEST_DIR") ?? "/tmp"
+    std.os.temp_dir(host_path(parent), "volume-checks") catch { e => fail os_problem(e) }
+}
+
 fn Tools.volume_tests(t: Tools, suite: StorageSuite) needs { Machine, std.os.Libc } fails { Failure } {
     t.ready()?
     let dir = temporary()?
     defer discard(dir)
-    // Keep socket paths short even when checking an external filesystem.
-    // All test data belongs to a new private subdirectory of the chosen parent.
-    let parent = std.sys.Env.var("BLOOD_VOLUME_TEST_DIR") ?? dir.clone()
-    let scratch = std.os.temp_dir(host_path(parent), "volume-checks") catch { e => fail os_problem(e) }
+    let scratch = storage_scratch()?
     defer discard(scratch)
     let store = Store { root: "$scratch/store: with spaces" }
     store.put(t.test_image()?)?

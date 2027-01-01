@@ -57,7 +57,7 @@ priv fn abandon_capture(c: Live) needs { Machine, std.os.Libc } fails { Failure 
 
 fn Tools.snapshot_tests(t: Tools, suite: StorageSuite) needs { Machine, std.os.Libc } fails { Failure } {
     t.ready()?
-    let dir = temporary()?
+    let dir = storage_scratch()?
     defer discard(dir)
     let store = Store { root: "$dir/live: private" }
     let cli = t.other([])?.set("BLOOD_IMAGE_STORE", store.root)
