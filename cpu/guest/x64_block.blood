@@ -309,8 +309,8 @@ fn go(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u64) -> u32 {
 }
 
 /// If `condition` holds, goes to `to`.
-fn branch(mut c: [u32], mut p: [u32], mut b: guest.Block, condition: u32, to: u64) -> u32 {
-    if guest.inline_fallthrough(p, b, to) {
+fn branch(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, condition: u32, to: u64) -> u32 {
+    if guest.leaves_loop(m, page, b, to) {
         let _at = jump_if(mut c, mut b.o, condition, 0)
         part(mut p, mut b, guest.GO, to, b.done + 1, 0, 0, 0)
         b.flags = 0
@@ -732,7 +732,7 @@ priv fn atomic(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
 }
 
 /// Branches, and what else is in their part of the instructions.
-fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
+fn control(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
     let top = w >> 24
     let next = b.pc + 4
     if top & 0x7c == 0x14 {
@@ -744,7 +744,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
         if guest.bits(w, 4, 1) == 1 { return guest.NOT_DONE }
         let x = condition(mut c, mut b, w & 15)
         if x == ALWAYS { b.done += 1; return go(mut c, mut p, mut b, away(w, b.pc)) }
-        return branch(mut c, mut p, mut b, x, away(w, b.pc))
+        return branch(m, page, mut c, mut p, mut b, x, away(w, b.pc))
     }
     if top & 0x7c == 0x34 {
         let rt = guest.bits(w, 0, 5)
@@ -761,7 +761,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
                 ins(mut c, mut b.o, TEST, true, T0, home(rt))
             } else { test_number(mut c, mut b.o, false, state(rt * 8 + 4), 1 << bit) }
         }
-        return branch(mut c, mut p, mut b, if top & 1 == 0 { ZERO } else { NOT_ZERO }, away(w, b.pc))
+        return branch(m, page, mut c, mut p, mut b, if top & 1 == 0 { ZERO } else { NOT_ZERO }, away(w, b.pc))
     }
     if w & 0xff9ffc1f == 0xd61f0000 && guest.bits(w, 21, 2) != 3 {
         let from = value(mut c, mut b, guest.bits(w, 5, 5), T0)
@@ -880,7 +880,7 @@ fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u
     match flag_use(w) { PLAIN | SETS | FORKS | GOES | LEAVES => b.flags = 0, _ => {} }
     let group = guest.bits(w, 25, 4)
     if group & 5 == 4 { return memory(m, page, mut c, mut p, mut b, w) }
-    if group & 14 == 10 { return control(mut c, mut p, mut b, w) }
+    if group & 14 == 10 { return control(m, page, mut c, mut p, mut b, w) }
     if guest.bits(w, 24, 5) == 16 {
         let n = guest.signed(w, 5, 19) * 4 + guest.bits(w, 29, 2).to_i64()
         let to = if w >> 31 == 1 { (b.pc & ~4095u64).to_i64() + (n << 12) } else { b.pc.to_i64() + n }

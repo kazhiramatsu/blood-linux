@@ -1,4 +1,4 @@
-name: Repeat forward branch comparisons
+name: Compare branch layouts
 on:
   push:
     branches: ['profile/jit-**']
@@ -14,7 +14,7 @@ jobs:
         os: [ubuntu-24.04-arm, ubuntu-24.04]
     timeout-minutes: 90
     env:
-      BEFORE: b5488b242d4b41fc668aa14ba189db1ed3a6f7c0
+      BEFORE: 9c515271659b901172c836206de395ebd5e36d48
       BLOOD_THREADS: '2'
       BLOOD_JOBS: '1'
     steps:
@@ -41,6 +41,25 @@ jobs:
           echo "After  $GITHUB_SHA"
       - uses: ./.github/actions/tools
         if: steps.counters.outputs.available == 'yes'
+      - name: Identify loop exits in the standalone test program
+        if: steps.counters.outputs.available == 'yes'
+        run: |
+          clang --target=aarch64-linux-gnu -Oz -ffreestanding -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -DBLOOD_PIN_CPU -mno-outline-atomics -fno-jump-tables -S harness/programs/enter.c -o "$RUNNER_TEMP/worker.s"
+          awk '
+            /^compute:/ { active=1;next }
+            active && /^\.Lfunc_end/ { active=0 }
+            active && /^\.LBB/ { labels[substr($1,1,length($1)-1)] = n; next }
+            active && $1 ~ /^[a-z]/ { op[n]=$1; for (i=2;i<=NF;i++) if ($i ~ /^\.LBB/) target[n]=$i; n++ }
+            END {
+              for (j=0;j<n;j++) {
+                if (op[j] !~ /^(b\.|[ct]bn?z)/ || !(target[j] in labels)) continue
+                to=labels[target[j]]
+                if (to>j+1 && op[to-1]=="b" && target[to-1] in labels && labels[target[to-1]]<=j)
+                   print "smp: loop exit, guard prefix", j - labels[target[to-1]], "instructions, body plus jump", to - j - 1
+              }
+              print "smp: arithmetic function has", n+0, "instructions in the standalone test"
+            }
+          ' "$RUNNER_TEMP/worker.s"
       - name: Build both shared machines on this runner
         if: steps.counters.outputs.available == 'yes'
         run: |
@@ -81,5 +100,33 @@ jobs:
           log="$RUNNER_TEMP/smp-db-pairs.log"
           result=0
           ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-db-pairs > "$log" 2>&1 || result=$?
+          grep -aE '^(smp|container|error|failed):' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          exit "$result"
+      - name: Build the previous dispatcher for a control
+        if: steps.counters.outputs.available == 'yes' && runner.arch == 'X64'
+        run: |
+          echo "smp: start stable comparison"
+          stable=b5488b242d4b41fc668aa14ba189db1ed3a6f7c0
+          git merge-base --is-ancestor "$stable" HEAD
+          git diff --quiet HEAD "$stable" -- harness/blood.txt machine/{host,shared}.blood harness/blood/{kernel,outline,tools,shared}.blood
+          git worktree add --detach "$RUNNER_TEMP/stable" "$stable"
+          mkdir -p "$RUNNER_TEMP/stable/target/smp"
+          cp target/smp/{libkernel.a,kernel.stamp} "$RUNNER_TEMP/stable/target/smp/"
+          (cd "$RUNNER_TEMP/stable" && ./harness.sh setup && ./harness.sh build --cpus 2) > "$RUNNER_TEMP/stable.log" 2>&1 || { grep -aE '^(smp|error|failed):' "$RUNNER_TEMP/stable.log" | cut -c1-150 | head || true; exit 1; }
+          echo "Before $stable"
+          echo "After  $GITHUB_SHA"
+      - name: Check the control against 24 pairs including fixed work across two and four CPUs
+        if: steps.counters.outputs.available == 'yes' && runner.arch == 'X64'
+        run: |
+          result=0
+          ./blood-linux profile containers --baseline "$RUNNER_TEMP/stable" --suite smp-pairs > "$RUNNER_TEMP/pairs.log" 2>&1 || result=$?
+          grep -aE '^(smp|container|error|failed):' "$RUNNER_TEMP/pairs.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          exit "$result"
+      - name: Check the control against 18 pairs of fresh two-CPU databases through teardown
+        if: steps.counters.outputs.available == 'yes' && runner.arch == 'X64'
+        run: |
+          log="$RUNNER_TEMP/smp-db-pairs.log"
+          result=0
+          ./blood-linux profile containers --baseline "$RUNNER_TEMP/stable" --suite smp-db-pairs > "$log" 2>&1 || result=$?
           grep -aE '^(smp|container|error|failed):' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
           exit "$result"
