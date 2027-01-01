@@ -1636,6 +1636,7 @@ static int shared_branches(u32 *code, u32 svc) {
     // charge only the completed prefix and leave the faulting PC.
     branches[0] = 0xb4000081; // cbz x1,+16
     branches[2] = 0xf9400083; // ldr x3,[x4]
+    branches[3] = 0x17fffffd; // b .-12, so the fault is inside a guarded loop
     branches[4] = svc;
     for (int i = 0; i < 2; ++i) {
         wasm2blood_guest_invalidate(i, 0, -1);
@@ -1680,6 +1681,28 @@ static int shared_branches(u32 *code, u32 svc) {
             r = (regs_t){.pc = start + 8, .sp = STACK, .x = {1}};
             REQUIRE(run_shared(i, &r, 2) == 8 && r.pc == start + 8 && r.x[0] == 1);
             REQUIRE(*q(cpu + 24) == 2);
+        }
+    }
+
+    // The exit is the last word on the page. A loop that just fits
+    // the block budget and one that spills into a second block must
+    // charge the same two instructions for the final TBNZ and SVC.
+    for (int len = 63; len <= 65; ++len) {
+        u32 *loop = code + 1023 - len;
+        u64 entry = GUEST + 4092 - 4 * len;
+        loop[0] = 0xb7f80000 | (u32)len << 5; // tbnz x0,#63,exit
+        loop[1] = 0xd1000400; // sub x0,x0,#1
+        for (int j = 2; j < len - 1; ++j) loop[j] = 0x91000421; // add x1,x1,#1
+        loop[len - 1] = 0x14000000 | ((1 - len) & 0x03ffffff); // b entry
+        loop[len] = svc;
+        for (int i = 0; i < 2; ++i) {
+            wasm2blood_guest_invalidate(i, 0, -1);
+            for (int pass = 0; pass < 2; ++pass) {
+                r = (regs_t){.pc = entry, .sp = STACK, .x = {1}};
+                REQUIRE(run_shared(i, &r, 256) == 1 && r.pc == GUEST + 4096);
+                REQUIRE(r.x[0] == ~0ull && r.x[1] == 2u * (len - 3));
+                REQUIRE(*q(CPU + i * 16384 + 32) == 2u * len + 2);
+            }
         }
     }
 
