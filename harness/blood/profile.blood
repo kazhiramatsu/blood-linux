@@ -556,7 +556,34 @@ priv fn category(comm: str, address: u64, symbol: str, shared: bool = false) -> 
 priv fn Window.include(w: Window, time: u64) -> bool { w.start <= time && time < w.end }
 
 /// Each guest in the sampling job has its own executable mapping.
-priv struct JitRange { pid: str, first: u64, end: u64 }
+priv struct JitRange { pid: str, first: u64, end: u64, groups: Vec<u8> = [] }
+
+priv fn JitRange.group(r: JitRange, address: u64) -> str {
+    if r.groups.is_empty() { return "translated guest" }
+    match r.groups[address - r.first] {
+            0 => "JIT unmarked"
+            1 => "JIT budget"
+            2 => "JIT poll"
+            3 => "JIT memory check"
+            4 => "JIT stack check"
+            5 => "JIT fixed check"
+            6 => "JIT memory body"
+            7 => "JIT control"
+            8 => "JIT indirect branch"
+            9 => "JIT other body"
+            10 => "JIT memory exit"
+            11 => "JIT branch exit"
+            12 => "JIT other exit"
+            13 => "JIT entry"
+            14 => "JIT jump search"
+            15 => "JIT return"
+            16 => "JIT table walk"
+            17 => "JIT interpreter exit"
+            18 => "JIT barrier"
+            19 => "JIT atomic body"
+            _ => "JIT reused"
+    }
+}
 
 priv fn jit_range(line: str) -> JitRange fails { Failure } {
     let f = words(line)
@@ -584,7 +611,7 @@ priv fn collect_samples(windows: [Window], lines: str, ranges: [JitRange] = []) 
             let name = category(f[0], address, f[3 + shift], shared)
             if shared && f[0] == "blood-linux" {
                 for r in ranges {
-                    if f[1] == r.pid && address >= r.first && address < r.end { name = "translated guest"; break }
+                    if f[1] == r.pid && address >= r.first && address < r.end { name = r.group(address); break }
                 }
             }
             let count = groups[w.stage].counts.lookup(name) ?? 0
@@ -634,7 +661,12 @@ fn Tools.profile_database(t: Tools, shared: bool = false) needs { Machine, std.o
     let windows = sample_windows(job.out)?
     let ranges: Vec<JitRange> = []
     if shared {
-        for i in 0..3 { ranges.push(jit_range(read_text("$dir/arena-$i")?)?) }
+        for i in 0..3 {
+            let r = jit_range(read_text("$dir/arena-$i")?)?
+            r.groups = read_bytes("$dir/arena-$i.groups")?
+            if r.groups.len() != r.end - r.first { fail bad("incomplete group table") }
+            ranges.push(move r)
+        }
     }
     let fields = if shared { "comm,pid,time,ip,sym" } else { "comm,time,ip,sym" }
     let script = finish(program("perf", ["script", "--ns", "-F", fields, "-i", data]))?

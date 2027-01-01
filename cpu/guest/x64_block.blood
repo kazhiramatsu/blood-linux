@@ -325,6 +325,13 @@ fn leave(mut c: [u32], mut b: guest.Block, pc: u64, why: u64) {
 /// to = the host address for the checked access or, with split, its translation offset. T1 is lost.
 /// The slot remembers the page as in the other translator. It may lead to any page, so both ends of the access have to be in it.
 fn check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: i64, size: u32, writes: bool, split: bool = false) {
+    b.check_lo = b.o.at
+    b.check_kind = if from == SP { 4u32 } else { 3 }
+    emit_check(mut c, mut p, mut b, to, from, n, size, writes, split)
+    b.check_hi = b.o.at
+}
+
+priv fn emit_check(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u32, from: u32, n: i64, size: u32, writes: bool, split: bool = false) {
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let half: u32 = if writes { 1 } else { 0 }
@@ -908,7 +915,7 @@ priv fn poll(mut c: [u32], mut p: [u32], mut b: guest.Block) {
 
 /// Translates the code at `pc`, whose page is at `page` of the memory, and returns where it starts.
 @overflow(wrap)
-fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block) -> u64 {
+fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block) -> u64 needs { guest.Machine } {
     // Where the processor begins to read.
     while b.o.at % 32 != 0 { bytes(mut c, mut b.o, 0xcc, 1) }
     let start = b.o.at
@@ -927,22 +934,33 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block)
         with_number(mut c, mut b.o, SUB, true, reg(LEFT), 1)
         let _at = jump_if(mut c, mut b.o, BELOW, 0)
         part(mut p, mut b, guest.SPENT, first, 0, 0, 0, 0)
+        guest.label_code(c, begin, b.o.at, 1)
+        let before_poll = b.o.at
         if b.host & guest.SHARED != 0 { poll(mut c, mut p, mut b) }
+        guest.label_code(c, before_poll, b.o.at, 2)
         let how = guest.ON
         while how == guest.ON {
             b.at = b.o.at
+            b.check_kind = 0
+            let before_step = b.o.at
             let w = guest.read(m, page, mut p, b, b.pc)
             how = step(m, page, mut c, mut p, mut b, w)
+            guest.label_step(c, b, before_step, if how == guest.NOT_DONE { b.at } else { b.o.at }, w)
             if how == guest.ON {
                 if b.pc < b.run_last { b.run_moved += guest.effect(w, 31, b.run_base).by }
                 b.done += 1
                 let next = b.pc + 4
-                if next & 4095 == 0 || b.done == guest.MOST_IN_BLOCK { how = go(mut c, mut p, mut b, next) } else { b.pc = next }
+                if next & 4095 == 0 || b.done == guest.MOST_IN_BLOCK {
+                    let edge = b.o.at
+                    how = go(mut c, mut p, mut b, next)
+                    guest.label_code(c, edge, b.o.at, 7)
+                } else { b.pc = next }
             }
         }
         if how == guest.NOT_DONE {
             b.o.at = b.at
             leave(mut c, mut b, b.pc, guest.INTERPRET.to_u64())
+            guest.label_code(c, b.at, b.o.at, 17)
         }
         let count = begin + 3
         let k = (count & 3).to_u32() * 8
@@ -969,7 +987,13 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block)
 }
 
 /// Makes the part `i`.
-priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
+priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) needs { guest.Machine } {
+    let first = b.o.at
+    emit_exit(mut c, mut p, mut b, i)
+    guest.label_exit(c, p, first, b.o.at, i)
+}
+
+priv fn emit_exit(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
     let at = guest.PARTS_AT + i * guest.PART_WORDS
     let from = p[at + guest.PART_FROM].to_u64()
     let why = p[at + guest.PART_WHY]

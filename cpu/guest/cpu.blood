@@ -2,6 +2,7 @@ namespace guest
 
 /// What the host does for the guest's processor, in C.
 pub extern service Machine {
+    fn label(c: [u32], first: u64, end: u64, kind: u32) = "wasm2blood_cpu_class"
     /// Goes to the code at the word `at`, with the word `then` as an address in T2.
     fn enter(mut m: [u8], mut s: [u64], mut c: [u32], at: u64, then: u64) = "wasm2blood_cpu_enter"
     /// Reads from the shared machine's RAM, under the worker's active slot.
@@ -230,6 +231,10 @@ priv fn ready_slots(mut s: [u64], count: u64) {
     provide { Machine } {
         Machine.open()
         let made = if unit(s) == 1 { x64.common(mut c, shared(s)) } else { common(mut c, shared(s)) }
+        label_code(c, 0, made.second, 13)
+        label_code(c, made.second, made.leave, 14)
+        label_code(c, made.leave, made.walk_read, 15)
+        label_code(c, made.walk_read, made.end, 16)
         Machine.close(c, 0, made.end)
         s[CODE] = made.leave | made.vectors << 16 | made.end << 32 | made.second << 48
         s[WALKS] = made.walk_read | made.walk_write << 16

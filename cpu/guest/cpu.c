@@ -527,6 +527,36 @@ static void report_processors(void) {
     }
 }
 
+
+// Sampling experiment. Each byte in this sparse file is a small group
+// number. Do not read, copy or store any byte of the executable mapping.
+static uint8_t *classes;
+static uintptr_t code_base;
+static size_t span;
+static void sample_classes(const char *file, const void *start, size_t size) {
+    char name[4096];
+    int n = snprintf(name, sizeof name, "%s.groups", file);
+    if (n < 1 || n >= (int)sizeof name) abort();
+    int fd = open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0 || ftruncate(fd, (off_t)size)) abort();
+    void *labels = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (labels == MAP_FAILED || close(fd)) abort();
+    code_base = (uintptr_t)start;
+    span = size;
+    classes = labels;
+}
+void wasm2blood_cpu_class(const uint32_t *c, size_t cn, uint64_t first, uint64_t end, uint32_t kind) {
+    if (!classes) return;
+    size_t base = (uintptr_t)c - code_base;
+    if (first > end || end > cn * (4 / UNIT) || base >= span || end * UNIT > span - base || !kind || kind >= 255) abort();
+    // The private code partitions do not overlap. If an address is used
+    // by different groups after a reset, do not guess which ran.
+    for (size_t i = base + first * UNIT; i < base + end * UNIT; i++) {
+        unsigned was = classes[i];
+        classes[i] = was && was != kind ? 255 : (uint8_t)kind;
+    }
+}
+
 // Called once, before starting any workers. In particular, macOS uses
 // a single MAP_JIT region with disjoint, page-aligned partitions.
 // Only the owner writes its partition and write protection is per thread.
@@ -547,6 +577,7 @@ void wasm2blood_guest_pool(uint32_t n, uint64_t address, uint64_t len, uint64_t 
     // Optional metadata for the database sampler. Never dump code.
     const char *range = getenv("LINUX_JIT_RANGE");
     if (range) {
+        sample_classes(range, arena, (size_t)n * CODE_WORDS * 4);
         int fd = open(range, O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (fd < 0 || dprintf(fd, "%ld %llu %llu\n", (long)getpid(), (unsigned long long)(uintptr_t)arena,
                               (unsigned long long)(uintptr_t)(arena + n * (size_t)CODE_WORDS)) < 0 || close(fd)) {

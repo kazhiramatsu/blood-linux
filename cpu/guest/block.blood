@@ -65,6 +65,9 @@ const MOST_BLOCKS: u32 = 12
 /// What is being translated.
 @derive(Copy)
 struct Block {
+    check_kind: u32 = 0
+    check_lo: u64 = 0
+    check_hi: u64 = 0
     o: Out
     common: Common
     host: u32
@@ -517,6 +520,13 @@ fn taken(mut c: [u32], mut p: [u32], mut b: Block, to: u64) {
 /// The slot may lead to any page, also to the next one, so both ends of the access have to be in it. For one that is a
 /// multiple of its size a single mask tells; others lose their slot.
 fn check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: bool, stack: bool = false, offset: i64 = 0) {
+    b.check_lo = b.o.at
+    b.check_kind = if stack && ((offset & 15) + size.to_i64() <= 16 || !(b.pc <= b.run_last && b.run_last != 0)) { 4u32 } else { 3 }
+    emit_check(mut c, mut p, mut b, va, size, writes, stack, offset)
+    b.check_hi = b.o.at
+}
+
+priv fn emit_check(mut c: [u32], mut p: [u32], mut b: Block, va: u32, size: u32, writes: bool, stack: bool = false, offset: i64 = 0) {
     let at = (b.pc & 4095).to_u32() / 4
     let slot: u32 = 0
     let busy = b.pc <= b.run_last && b.run_last != 0
@@ -687,8 +697,11 @@ priv fn fixed_page(mut c: [u32], mut p: [u32], mut b: Block, addr: u64, form: u3
     p[at] = (page + 1).to_u32()
     p[at + 1] = ((page + 1) >> 32).to_u32()
     let slot = FIXED + key * 2 + (if writes { 1u32 } else { 0 })
+    b.check_kind = 5
+    b.check_lo = b.o.at
     load(mut c, mut b.o, T2, slot * 8)
     put(mut c, mut b.o, 0xb4000000 | T2)
+    b.check_hi = b.o.at
     let offset = (addr & 4095).to_u32()
     part(mut p, mut b, if writes { MISS_WRITE } else { MISS_READ }, b.pc, b.done, offset, size | slot << 16)
     let w = 0x39000000 | form & 0xc4c00000 | offset / size << 10 | T2 << 5
@@ -1199,7 +1212,7 @@ priv fn poll(mut c: [u32], mut p: [u32], mut b: Block) {
 
 /// Translates the code at `pc`, whose page is at `page` of the memory, and returns where it starts.
 @overflow(wrap)
-fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u64 {
+fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u64 needs { Machine } {
     // Where the processor begins to read, so that a loop is as fast in one place as in another. Nothing runs through these words.
     while b.o.at % 8 != 0 { put(mut c, mut b.o, 0) }
     let start = b.o.at
@@ -1216,22 +1229,33 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         put(mut c, mut b.o, 0xd1000000 | LEFT << 5 | LEFT)
         put(mut c, mut b.o, 0xb7f80000 | LEFT)
         part(mut p, mut b, SPENT, first, 0, 0, 0)
+        label_code(c, begin, b.o.at, 1)
+        let before_poll = b.o.at
         if b.host & SHARED != 0 { poll(mut c, mut p, mut b) }
+        label_code(c, before_poll, b.o.at, 2)
         let how = ON
         while how == ON {
             b.at = b.o.at
+            b.check_kind = 0
+            let before_step = b.o.at
             let w = read(m, page, mut p, b, b.pc)
             how = step(m, page, mut c, mut p, mut b, w)
+            label_step(c, b, before_step, if how == NOT_DONE { b.at } else { b.o.at }, w)
             if how == ON {
                 if b.pc < b.run_last { b.run_moved += effect(w, b.host, b.run_base).by }
                 b.done += 1
                 let next = b.pc + 4
-                if next & 4095 == 0 || b.done == MOST_IN_BLOCK { how = go(mut c, mut p, mut b, next) } else { b.pc = next }
+                if next & 4095 == 0 || b.done == MOST_IN_BLOCK {
+                    let edge = b.o.at
+                    how = go(mut c, mut p, mut b, next)
+                    label_code(c, edge, b.o.at, 7)
+                } else { b.pc = next }
             }
         }
         if how == NOT_DONE {
             b.o.at = b.at
             leave(mut c, mut b, b.pc, INTERPRET.to_u64())
+            label_code(c, b.at, b.o.at, 17)
         }
         c[begin] = c[begin] | b.done << 10
         for i in b.first_part..b.parts {
@@ -1275,7 +1299,13 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
 }
 
 /// Makes the part `i`.
-fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
+fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) needs { Machine } {
+    let first = b.o.at
+    emit_exit(mut c, mut p, mut b, i)
+    label_exit(c, p, first, b.o.at, i)
+}
+
+priv fn emit_exit(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
     let at = PARTS_AT + i * PART_WORDS
     let from = p[at + PART_FROM].to_u64()
     let why = p[at + PART_WHY]
@@ -1376,4 +1406,35 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         }
         _ => leave(mut c, mut b, pc, why.to_u64() | left << 8)
     }
+}
+
+/// Attribute emitted instruction ranges only in the diagnostic build.
+/// A label describes a range of host instructions, not its latency.
+fn label_code(c: [u32], first: u64, end: u64, kind: u32) needs { Machine } {
+    if first < end { Machine.label(c, first, end, kind) }
+}
+
+fn label_step(c: [u32], b: Block, first: u64, end: u64, w: u32) needs { Machine } {
+    let group = bits(w, 25, 4)
+    let kind = if w & 0xfe000000 == 0xd6000000 { 8u32 }
+        else if w & 0xfffff01f == 0xd503301f { 18 }
+        else if w & 0x3f000000 == 0x08000000 || w & 0x3b200c00 == 0x38200000 { 19 }
+        else if group & 5 == 4 { 6 }
+        else if group & 14 == 10 { 7 }
+        else { 9 }
+    if b.check_kind != 0 && b.check_lo >= first && b.check_hi <= end {
+        label_code(c, first, b.check_lo, kind)
+        label_code(c, b.check_lo, b.check_hi, b.check_kind)
+        label_code(c, b.check_hi, end, kind)
+    } else { label_code(c, first, end, kind) }
+}
+
+fn label_exit(c: [u32], p: [u32], first: u64, end: u64, i: u32) needs { Machine } {
+    let reason = p[PARTS_AT + i * PART_WORDS + PART_WHY]
+    let kind = match reason {
+        MISS_READ | MISS_WRITE => 10u32
+        GO | UNLINKED | MISSING | LOOKUP => 11
+        _ => 12
+    }
+    label_code(c, first, end, kind)
 }
