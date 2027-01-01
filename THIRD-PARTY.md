@@ -20,7 +20,9 @@ Translating the kernel to another language does not change its licence. These ar
 - the generated Blood package `target/machine/kernel`,
 - the program `target/machine/blood-linux`,
 - the shared WebAssembly module, generated package, initramfs, library and multi-CPU machine under `target/smp/`,
-- snapshots, which hold a copy of the kernel's memory and of every program that was running.
+- console and live container snapshots, which hold a copy of the kernel's memory and of every program that was running.
+
+Keep the machine store private. This includes `instances-v1` and `snapshots-v1` under `BLOOD_IMAGE_STORE` (by default `.images/`). Live state can contain application data and credentials. Keep it out of Git, image archives and CI artifacts.
 
 **You may build and run them without further obligations. If you give one to others, the GPL applies**: among other things you have to offer the complete corresponding source, which includes unkernel's sources, Linux with its patches, BusyBox, this repository and wasm2blood. This is a summary, not legal advice.
 

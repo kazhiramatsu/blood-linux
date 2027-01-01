@@ -4,24 +4,26 @@ The goal is to beat both comparison engines on every measured operation. Start w
 
 The published KPI history measures the default single-CPU machine. [Multi-CPU tests](DEVELOPMENT.md#multi-cpu-tests) check concurrency and devices. For several processes, start with [one guest or two](#one-guest-or-two). See the separate results for [Alpine](#multi-cpu-container-comparisons), [PostgreSQL](#postgresql-with-two-cpus), [JIT and interpreter costs](#how-cpu-configuration-affects-initialization) and [shared RAM](#effect-of-the-shared-ram-changes).
 
+For test databases, see [restarting a cloned volume](#initialized-postgresql-volumes) and [restoring a running server](#restoring-a-running-postgresql-server). The latter includes [pause time](#how-long-the-source-pauses) and [the first committed write](#private-disks-on-restore).
+
 ## Open goals and next experiments
 
-The following single-CPU measurements are from the [eight-job check](https://github.com/kazhiramatsu/blood-linux/actions/runs/53030669916) of [`f47d4d1`](https://github.com/kazhiramatsu/blood-linux/commit/f47d4d1). Both Linux jobs had instruction counters. Both passed the ten upstream Docker CLI cases, the sample build and all nine volume checks. See the reports above for the latest published revision.
+The following single-CPU measurements are from the [eight-job check](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096350955) of [`46dc98f`](https://github.com/kazhiramatsu/blood-linux/commit/46dc98f). The two Linux jobs passed the ten upstream Docker CLI cases, the sample build, nine volume checks and ten live snapshot checks. The x86-64 job below lacked instruction counters. Both [paired live profiles](#combined-result-for-live-snapshots) had them. See the reports above for the latest published revision.
 
 | Host and comparison | Result in that job | Follow-up |
 |---|---|---|
-| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53030669916/job/164206011546) vs go-linux | All 11 operations won. Reconnect and SELECT was closest at 0.536. | Use `connections` for the cost of new clients. |
-| arm64 vs Docker | Seven wins. The four losses below give both `native.worst` and `container.worst` a ratio of 2.493. | Start with `initdb`, then verify both sockets with the normal KPI job. |
-| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53030669916/job/164206869240) vs go-linux | All 11 operations won. OCI import was closest at 0.573. Native Docker was unavailable. | Use `imports` for load and first use with `ubuntu-24.04`. |
-| Both hosts vs unkernel and go-linux | All six machine workloads won against both on each host. The mean time ratios against unkernel with the JIT were 0.17 on arm64 and 0.22 on x86-64. The interpreter means missed the 0.60 target at 0.63 and 0.80. | Use `interpreter` for the translated kernel and `workloads` for the guest JIT. |
-| Startup | Boot with saved code took 17.56 ms on arm64 and 17.40 ms on x86-64. Snapshot startup on arm64 was 2.56 times the native process time against a goal of 2.50. The x86-64 ratio was 2.09. | Use `snapshots` for the restored shell and `boots` for the first and repeated boot. |
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096350955/job/164419102511) vs go-linux | All 11 operations won. Reconnect and SELECT was closest at 0.651. | Use `connections` for the cost of new clients. |
+| arm64 vs Docker | Seven wins. The four losses below give both `native.worst` and `container.worst` a ratio of 2.011. | Start with `initdb`, then verify both sockets with the normal KPI job. |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096350955/job/164419668206) vs go-linux | All 11 operations won. OCI import was closest at 0.549. Native Docker was unavailable. | Use `imports` for load and first use with `ubuntu-24.04`. |
+| Both hosts vs unkernel and go-linux | All six machine workloads won against both on each host. The mean time ratios against unkernel with the JIT were 0.20 on arm64 and 0.249 on x86-64. The interpreter means missed the 0.60 target at 0.68 and 0.82. | Use `interpreter` for the translated kernel and `workloads` for the guest JIT. |
+| Startup | Boot with saved code took 10.14 ms on arm64 and 17.67 ms on x86-64. Shell snapshot startup on arm64 was 2.74 times the native process time against a goal of 2.50. The x86-64 ratio was 2.47. | Use `snapshots` for the restored shell and `boots` for the first and repeated boot. |
 
 | arm64 operation | blood-linux ms | Native Docker ms | Ratio | Reduction to tie |
 |---|---:|---:|---:|---:|
-| PostgreSQL TCP ready | 2825.12 | 1133.36 | 2.493 | 59.9% |
-| First SQL from launch | 2855.18 | 1153.18 | 2.476 | 59.6% |
-| First psql and SELECT | 29.74 | 19.06 | 1.561 | 35.9% |
-| psql reconnect and SELECT | 15.32 | 12.99 | 1.180 | 15.2% |
+| PostgreSQL TCP ready | 1814.38 | 902.29 | 2.011 | 50.3% |
+| First SQL from launch | 1834.85 | 917.49 | 2.000 | 50.0% |
+| First psql and SELECT | 19.95 | 15.43 | 1.293 | 22.7% |
+| psql reconnect and SELECT | 12.19 | 10.36 | 1.177 | 15.0% |
 
 The last column is the fraction of the measured blood-linux time needed to match Docker on the same runner. Winning requires a further reduction. These intervals overlap. Do not add the gaps.
 
@@ -314,6 +316,7 @@ gh run view RUN_ID --log | grep 'container:'
 | `interpreter` | Run the same six workloads with the guest JIT disabled. Check one round per VM, seven VMs per workload. |
 | `boots` | Pair 31 first boots and 61 boots with saved translations. Each revision primes its own file. Time to the same first shell reply as the KPI, count instructions through shutdown. On Linux, follow with 21 separate instrumented boots of each kind on the candidate. |
 | `snapshots` | Compare four sets of 200 shell restores with native sh. Collect instruction counts separately from 60 more restores per revision. On Linux, break down 51 extra restores on the current revision. |
+| `live-snapshots` | Compare [live PostgreSQL snapshots](#restoring-a-running-postgresql-server). Measure five saves and their first restores, then nine restores of the last saved state per revision. Check independent commits and clean shutdown on each trial. |
 
 The database pairs retain the first cold launch and alternate which side goes first. Check both launch orders separately. Both ratios are candidate divided by baseline. Also compare the median of the five new clients on each database, pairing one server with one server. In an [arm64 control with identical machines](https://github.com/kazhiramatsu/blood-linux/actions/runs/52895962869/job/163759082988) the 25 TCP pairs gave a median ratio of 1.0015, with 12 wins. The medians for the two launch orders were 1.0074 and 0.9994. Reconnects grouped by server gave 1.0104 with seven wins. Repeat small differences before crediting a change.
 
@@ -359,17 +362,108 @@ The [Linux range-copy experiment](https://github.com/kazhiramatsu/blood-linux/ac
 | [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52910773680/job/163807416762) | 104.58 → 179.22 ms | 6.526 → 0.842 M | 0 of 21 |
 | [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52910773680/job/163807416423) | 140.06 → 254.62 ms | 3.947 → 0.978 M | 1 of 21 |
 
+### Restoring a running PostgreSQL server
+
+Use `blood-linux snapshot-tests --postgres --repeat 5` in GitHub Actions. The [suite](harness/blood/live_postgres.blood) saves a running PostgreSQL 16 Alpine server with a committed row. It verifies the postmaster PID, server start time, cluster identifier and row in two copies, tests independent updates and runs read-only ext4 checks after shutdown. A second generation must resume after removing the source, its image and its named volume.
+
+The timed pair uses the built-in CLI on both sides. Restart clones the cleanly stopped original volume and boots the image. Restore copies the saved backing disk and resumes the running server. Both use an initialized cluster, a 1 GiB guest, a 256 MiB disk, 8 MiB shared buffers and the same host clients. The harness warms both paths once and alternates order. The first SQL interval ends after an authenticated query. Login covers just the final client call. Instructions include the harness and inherited processes. Capture is a separate one-time cost. Keep these results separate from the fresh-database Docker and go-linux KPIs.
+
+The suite also measures an authenticated `UPDATE` in a second connection, total time from launch through that commit, and total time through shutdown. Each trial must change one seed row and return the expected server identity. It must leave a clean ext4 disk before cleanup. Read the three intervals independently to spot work delayed until the first WAL flush.
+
+For a change to the runtime, compare two revisions in the [paired profile](harness/blood/live_profile.blood). Both must support `snapshot create --verbose`. Set `baseline` to the parent of the change. The following command starts with the revision that introduced early guest release. Repeat with `runner=ubuntu-24.04` for x86-64.
+
+```sh
+gh workflow run profile.yml --ref main -f baseline=5196bf0 -f suite=live-snapshots -f runner=ubuntu-24.04-arm
+```
+
+Each revision uses its own build, image store, original disk and running server. Only the pinned image and workload are common. After a warm-up, five alternating pairs measure the save command and first restore of each new snapshot. The harness then shuts down both sources, warms up again and alternates nine pairs from the last two snapshots. A saved machine always resumes on its own build. Compare the command time with the time through guest release. Instruction counts for the save include activity in the running sources. No separate counter sample is taken at the release boundary.
+
+These [five-pair checks](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096350955) used `46dc98f`. Each row compares two paths within one job, including the disk copy. Both used sparse copies. The [earlier baseline](https://github.com/kazhiramatsu/blood-linux/actions/runs/53091145822) at `0366a2c` measured only through the first SQL.
+
+| Linux job | Restart to SQL | Restore to SQL | Restore / restart | Login, restart / restore | M instructions, restart / restore |
+|---|---:|---:|---:|---:|---:|
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096350955/job/164419102511) | 389.8 ms | 92.3 ms | 0.237 | 25.87 / 14.79 ms | 1958.35 / 116.87 |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096350955/job/164419668206) | 510.1 ms | 142.6 ms | 0.280 | 39.71 / 21.71 ms | unavailable |
+
+| Same job | UPDATE alone, restart / restore | Through commit | Through shutdown | One save, release / publication |
+|---|---:|---:|---:|---:|
+| arm64 | 19.6 / 20.0 ms | 410.3 / 112.4 ms | 447.7 / 172.1 ms | 109.0 / 1346.6 ms |
+| x86-64 | 28.2 / 30.2 ms | 538.4 / 170.4 ms | 589.8 / 241.7 ms | 146.7 / 2184.8 ms |
+
+For a rough estimate of when repeated use pays for the save, divide publication time by the time saved per restore. Using the first SQL medians and the one observed save per job, the first whole numbers of sequential restores that cover the save are five on arm64 and six on x86-64. This estimate excludes preparing the original server, any parallelism and cleanup.
+
+In a [four-way restore](https://github.com/kazhiramatsu/blood-linux/actions/runs/53094003235) at `de43b48`, the test deleted the source, image and volume, waited 75 seconds, then issued four simultaneous restores. Each saw the original PID, postmaster start time and cluster identifier. All four committed different values and kept serving clients after deletion of the snapshot. In the writable, private mappings of the memory file, `/proc/PID/smaps` reported 79,300–79,364 KiB shared clean and 6,284–6,332 KiB private dirty per [arm64 machine](https://github.com/kazhiramatsu/blood-linux/actions/runs/53094003235/job/164411781664). The [x86-64 machines](https://github.com/kazhiramatsu/blood-linux/actions/runs/53094003235/job/164411781511) showed 79,920–84,560 KiB shared clean and 6,236–6,340 KiB private dirty. These figures cover only the selected file mappings. Shared pages count in multiple processes.
+
+Set `BLOOD_VOLUME_TEST_DIR` to a writable directory in Actions to exercise another host filesystem. The [XFS test](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096296528) at `9fc388c` required `FICLONE` for every disk, including read-only mounts and the next generation. The runner provisioned a disposable filesystem. The unprivileged suite passed with sparse fallback disabled on [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096296528/job/164418936647) and [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096296528/job/164418936326). The regular suite supports both copy paths.
+
+#### Combined result for live snapshots
+
+The [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096349814/job/164419106383) and [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096354154/job/164419116485) profiles compared `5b8cd08` → `46dc98f`. Each column gives paired medians in ms within one job. The parent already supported live snapshots. These trials compare implementation changes to that feature.
+
+| Milestone | arm64 | x86-64 |
+|---|---:|---:|
+| Request through guest release | 1728.5 → 106.6 | 1918.3 → 123.9 |
+| Save through publication | 1731.12 → 1628.36 | 1920.01 → 1916.08 |
+| First restore through first SQL | 137.12 → 77.07 | 154.05 → 155.17 |
+| First restore through commit | 167.82 → 114.62 | 184.59 → 183.81 |
+| Repeated restore through first SQL | 136.66 → 74.47 | 57.82 → 57.13 |
+| Repeated restore through commit | 167.02 → 104.58 | 86.81 → 84.80 |
+| Repeated restore through shutdown | 247.70 → 183.53 | 145.75 → 150.13 |
+
+All five saves released the guest sooner on each host. Save instructions fell from 142.41 to 20.39 M on arm64 and from 39.37 to 14.67 M on x86-64. The arm64 `UPDATE` alone took longer for both the first restore (30.40 → 31.94 ms) and repeated restores (29.92 → 31.08 ms). On x86-64, the first attach took 122.68 → 123.76 ms and the first SQL also lost. Only four of nine repeated restores won through SQL and three won through shutdown. Prioritize the release interval for a running source and verify the whole transaction for each consumer.
+
+#### How long the source pauses
+
+The [phase probe](https://github.com/kazhiramatsu/blood-linux/actions/runs/53092028601) found that synchronizing the memory file dominated capture. In `5196bf0`, the guest resumes as soon as all bytes have private copies. The controller keeps descriptors open through synchronization and publishes only after the writes succeed. `snapshot create --verbose` reports time from the first park request through release, including any busy retries, and total time through publication.
+
+The [paired check](https://github.com/kazhiramatsu/blood-linux/actions/runs/53092485997) compared the parent `5b8cd08` with this change, using identical initialized databases in two running machines. One warm-up per revision preceded five alternating pairs. Every saved server was restored and probed. Medians are before → after. The shorter pause costs slightly more user instructions. The time to a durable snapshot is similar.
+
+| Linux job | Request through release | Through publication | M instructions per command |
+|---|---:|---:|---:|
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53092485997/job/164406991005) | 1358.8 → 136.2 ms | 1359.9 → 1357.4 ms | 131.56 → 131.61 |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53092485997/job/164406991140) | 1689.2 → 122.5 ms | 1690.0 → 1686.6 ms | 34.27 → 34.42 |
+
+The [memory writer](machine/snapshot.c) can read a full part directly from the parked machine. It skips free parts, clears the free pages of mixed parts in a buffer and combines adjacent direct writes up to 1 MiB. A comparison with the original writer on 96 synthetic layouts checked every output byte and every mapping record, including a partial bitmap and holes across write boundaries.
+
+Each row below compares **one change** with its parent on one runner. The [direct write trial](https://github.com/kazhiramatsu/blood-linux/actions/runs/53095084747) compared `8d252e4` with `5081791` for `cb9a300`. The [batching trial](https://github.com/kazhiramatsu/blood-linux/actions/runs/53095389634) compared `5081791` with `3fd5841` for `81c9191`. All five pairs in each job shortened the pause. Synchronization still accounts for most of the command time. Publication can vary, including a [counterless x86-64 trial](https://github.com/kazhiramatsu/blood-linux/actions/runs/53095084747/job/164417533182) where direct writes took 2406.51 → 2429.18 ms through publication.
+
+| Change and job | Request through release | Through publication | M instructions per command |
+|---|---:|---:|---:|
+| Direct, [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53095084747/job/164415144259) | 114.6 → 107.9 ms | 1750.13 → 1741.89 ms | 142.66 → 21.93 |
+| Direct, [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53095084747/job/164418282041) | 144.3 → 137.9 ms | 1920.98 → 1919.63 ms | 39.84 → 15.14 |
+| Batching, [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53095389634/job/164416103882) | 144.6 → 111.3 ms | 1564.22 → 1526.92 ms | 21.63 → 20.09 |
+| Batching, [arm64 repeat](https://github.com/kazhiramatsu/blood-linux/actions/runs/53095389634/job/164416970251) | 138.0 → 105.3 ms | 1558.66 → 1525.49 ms | 21.63 → 20.22 |
+| Batching, [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53095389634/job/164416104297) | 136.9 → 120.8 ms | 1930.93 → 1922.66 ms | 15.41 → 14.56 |
+
+The restore control had mixed results. In the first arm64 batching job, all nine repeated restores lost through commit, with medians of 91.72 → 97.31 ms. The repeat won seven of nine, with 98.69 → 98.48 ms. On x86-64 the medians were 83.01 → 83.48 ms, with six of nine wins. Batching changes capture only. To reproduce, dispatch `live-snapshots` against `cb9a300` at `81c9191` and keep the release, publication and restore intervals separate.
+
+#### Private disks on restore
+
+Reflinks, read-only disks and durable volume clones sync before use. For a temporary writable Linux disk copied by streaming, `5f7212c` requests writeback while the guest reconnects. The same open file description goes to the [disk adapter](machine/disk.c). Guest flush requests still issue `fdatasync`. An unsupported hint falls back to a synchronous copy. The saved master remains read-only.
+
+The [isolated comparison](https://github.com/kazhiramatsu/blood-linux/actions/runs/53095243589) ran `5196bf0` and `f3e7a54` with the same machine executable and the same saved disk. After warm-up, 21 alternating pairs each ran a first query, committed an update, checked it from another connection, stopped the server and passed `e2fsck -fn`. Times below are medians in ms. The last column gives millions of instructions through commit.
+
+| Job | First SQL | UPDATE alone | Through commit | Through shutdown | M instructions |
+|---|---:|---:|---:|---:|---:|
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53095243589/job/164415650893) | 134.21 → 72.58 | 24.55 → 26.05 | 158.92 → 98.93 | 261.06 → 199.61 | 218.55 → 218.84 |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53095243589/job/164416314886) | 53.57 → 51.91 | 23.01 → 23.49 | 76.88 → 75.53 | 149.45 → 149.02 | 235.60 → 235.07 |
+
+Writeback won through commit in 21 of 21 pairs on arm64 and 13 of 21 on x86-64. The isolated update took longer on both hosts. The x86-64 benefit varies with storage. In the [first job without counters](https://github.com/kazhiramatsu/blood-linux/actions/runs/53095243589/job/164415651208) time through shutdown rose from 273.73 to 286.72 ms. An [earlier trial with counters](https://github.com/kazhiramatsu/blood-linux/actions/runs/53094065544/job/164411980573) also lost through first SQL, commit and shutdown with ratios of 1.010, 1.008 and 1.005 respectively. Keep the slow cases in the results.
+
+Simply skipping synchronization on the ephemeral disk [moved the wait to the first commit](https://github.com/kazhiramatsu/blood-linux/actions/runs/53092869547/job/164408907463). On arm64 the first SQL dropped from 131.54 to 51.35 ms, but the update grew from 26.19 to 105.36 ms. That variant was discarded. To improve this further, separate the host disk copy and first WAL flush on the same runner. Check the repeated and first restores in `live-snapshots`. Keep an unmodified master, a real synchronous transaction and the clean-disk check.
+
 ## Source map
 
 | Task | Start here |
 |---|---|
-| Reproduce or extend a pair | [Paired profiler](harness/blood/container_profile.blood), [runner steps](.github/workflows/profile.yml), [process timing](harness/blood/process.blood) |
+| Reproduce or extend a pair | [Paired profiler](harness/blood/container_profile.blood), [live database profile](harness/blood/live_profile.blood), [runner steps](.github/workflows/profile.yml), [process timing](harness/blood/process.blood) |
 | Direct and Docker comparisons | [Image trials](harness/blood/image_starts.blood), [Docker trials](harness/blood/docker_times.blood), [database probes](harness/blood/postgres.blood) |
 | Import and verify | [Archive reader](harness/linux/archive.blood), [image store](harness/blood/store.blood), [prepared files](harness/blood/prepared.blood), [newc output](harness/linux/cpio.blood) |
 | Build an image | [Dockerfile](harness/linux/dockerfile.blood), [builder](harness/blood/builder.blood), [tree cache](harness/linux/image.blood), [layer changes](harness/linux/layers.blood) |
 | Start and attach | [Machine launch](harness/blood/container.blood), [image reads](machine/host.c), [requests](harness/blood/attach.blood), [records](harness/blood/containers.blood) |
 | Named volumes | [Store and clone](harness/blood/volumes.blood), [guest mounts](harness/blood/volume_runtime.blood), [Engine API](harness/blood/volume_api.blood), [PostgreSQL validation](harness/blood/volume_postgres.blood) |
 | Live commands and network | [AF_VSOCK sessions](harness/linux/session.blood), [host sockets](machine/net.c), [network stack](net/stack) |
+| Live snapshots | [CLI and relay](harness/blood/live.blood), [disk barrier and store](harness/blood/checkpoint.blood), [park and restore](machine/snapshot.c), [shell tests](harness/blood/live_checks.blood), [database trials](harness/blood/live_postgres.blood) |
 | Translator changes | [Page identity and dispatch](cpu/guest/cpu.blood), [ARM blocks](cpu/guest/block.blood), [x86-64 blocks](cpu/guest/x64_block.blood), [native tests](cpu/test/test.c) |
 | Report a new metric | [KPI definitions](harness/blood/kpi.blood), [charts](harness/blood/chart.blood), [publication](.github/actions/kpi/action.yml) |
 
@@ -633,6 +727,16 @@ The `boots` diagnostic timestamps machine setup, RAM, the archive, the first gue
 [Preparing writable guest RAM on a second thread](https://github.com/kazhiramatsu/blood-linux/actions/runs/52892380068/job/163747269303) lost 674 of 800 arm64 restores. The median rose from 0.4869 to 0.5481 ms with 1.94 M user instructions on each side. Starting a thread for those 70 pages is too costly here.
 
 For a boot experiment use `boots` and check the shell answer in both modes. For snapshot changes include all four batches from `snapshots`. The latter also measures the native shell on that runner. Avoid drawing conclusions about boot time from a restore.
+
+The shared memory writer for [live captures](#how-long-the-source-pauses) also prepares ordinary shell snapshots. These controls compared `1aaefda` → `46dc98f`. Each row has four independent batches of 200 first answers per revision and 60 separate counter trials when available. Columns 1 to 4 give the ratio to native `sh` in the same batch. The last column counts individual paired times. The results show no consistent change in shell startup. The normal KPI job measures a separate set of launches and may still miss the 2.50 goal.
+
+| Job | 1 | 2 | 3 | 4 | Median ms | Instruction ratio | Faster / tied / slower |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096352104/job/164419110574) | 2.398 → 2.472 | 2.455 → 2.449 | 2.470 → 2.483 | 2.461 → 2.457 | 0.8151 → 0.8259 | 1.0002 | 350 / 1 / 449 |
+| [arm64 repeat](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096352104/job/164421039110) | 2.463 → 2.468 | 2.456 → 2.406 | 2.421 → 2.417 | 2.475 → 2.443 | 0.8200 → 0.8126 | 1.0013 | 416 / 1 / 383 |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096356541/job/164419124688) | 2.230 → 2.235 | 2.216 → 2.119 | 2.151 → 2.169 | 2.215 → 2.164 | 1.2647 → 1.2538 | unavailable | 457 / 0 / 343 |
+| [x86-64 repeat](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096356541/job/164421034548) | 2.134 → 2.196 | 2.131 → 2.119 | 2.020 → 2.077 | 2.142 → 2.119 | 1.3200 → 1.3315 | unavailable | 344 / 0 / 456 |
+| [x86-64 with counters](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096356541/job/164421864440) | 1.818 → 1.901 | 1.918 → 1.830 | 1.842 → 1.908 | 1.919 → 1.828 | 0.7178 → 0.7176 | 1.0004 | 413 / 0 / 387 |
 
 The extra Linux timings are diagnostic. Each interval is computed within one process before taking medians. `program` to `head` checks the snapshot and its devices. `head` to `ram` maps guest RAM and stacks. `ram` to `cpu` prepares the translator regions. `cpu` to `code` loads saved translations. `code` to `private` prepares writable pages. `private` to `mapped` initializes the translator. `mapped` to `guest` resumes kernel work until the first guest program runs. A terminal echo may precede it. Keep the uninstrumented first answer as the comparison. In the [first check](https://github.com/kazhiramatsu/blood-linux/actions/runs/52887968030/job/163732737426), preparing pages took 178 µs and resuming to the guest took 155 µs.
 

@@ -1,13 +1,13 @@
 # blood-linux
 
-**Run Linux in a regular process.** Each container boots its own Linux kernel with its own memory and process tree. You can run arm64 Linux images on macOS (Apple silicon) or Linux (arm64 or x86-64) without root privileges, Docker, a background service or a hypervisor.
+**Run Linux in a regular process.** Each container has its own Linux kernel, memory and process tree. You can run arm64 Linux images on macOS (Apple silicon) or Linux (arm64 or x86-64) without root privileges, Docker, a background service or a hypervisor.
 
 > **Thank you, [goccy](https://github.com/goccy), for creating [go-linux](https://github.com/goccy/go-linux).**
 > We borrowed most of the ideas behind blood-linux from your work. Seeing a real Linux kernel boot inside a Go process made us wonder if we could do the same in [Blood](https://blood-lang.org).
 
-Try an Alpine shell, build a Dockerfile or give two tests independent copies of the same PostgreSQL database.
+Try an Alpine shell, build a Dockerfile or [clone a running PostgreSQL server](CONTAINERS.md#clone-a-running-postgresql-server) for two independent tests.
 
-[Quick start](#quick-start) · [Examples](#examples) · [Containers](CONTAINERS.md) · [Volume clones](#persistent-volumes-and-independent-clones) · [Performance](#performance) · [Compatibility](#compatibility-and-limits) · [How it works](#how-it-works)
+[Quick start](#quick-start) · [Examples](#examples) · [Live snapshots](#clone-a-running-container) · [Containers](CONTAINERS.md) · [Volume clones](#persistent-volumes-and-independent-clones) · [Performance](#performance) · [Compatibility](#compatibility-and-limits) · [How it works](#how-it-works)
 
 <a id="usage"></a>
 
@@ -100,6 +100,32 @@ blood-linux postgres
 
 The [smoke test](CONTAINERS.md#postgresql-smoke-test) starts PostgreSQL 16 Alpine, connects over TCP, writes a row, reconnects and reads back `1|blood-linux`. It shuts down the temporary database when it finishes.
 
+## Clone a running container
+
+Save a running container once and resume it as many times as you need. Each copy continues from the same point in the program. Memory pages are shared until a copy writes to them. Each copy gets its own writable files.
+
+Use the default single CPU. If you built an older checkout, run `blood-linux build` first. This example pauses `source` briefly to save it as `ready`. The original then continues.
+
+```sh
+blood-linux run -d --name source alpine:3.22 sleep 600
+blood-linux exec --container source sh -c 'echo original > /tmp/note'
+blood-linux snapshot create source ready
+blood-linux restore ready --name copy
+blood-linux exec --container copy sh -c 'echo changed > /tmp/note'
+blood-linux exec --container source cat /tmp/note
+blood-linux exec --container copy cat /tmp/note
+```
+
+The last two commands print `original` and `changed`. You can restore `ready` again under another name, even after removing `source`. These commands clean up the example.
+
+```sh
+blood-linux stop source copy
+blood-linux rm source copy
+blood-linux snapshot rm ready
+```
+
+**Keep snapshots private.** They can contain credentials and executable state tied to the machine build. Close TCP clients and finish `exec` sessions before saving. Reconnect each client to its copy's new port. The [PostgreSQL walkthrough](CONTAINERS.md#clone-a-running-postgresql-server) shows how to check that two copies share a start time and keep separate rows.
+
 ## Persistent volumes and independent clones
 
 Each container starts with a private filesystem. Use a [named volume](CONTAINERS.md#named-volumes) to keep data after the container exits. To give two tests the same starting data, stop all readers and writers, then clone the volume. Each clone can run in its own Linux machine.
@@ -153,6 +179,17 @@ Reusing an initialized PostgreSQL 16 Alpine volume skips `initdb`. Each row show
 | [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/52914997642/job/163822001489) | 2,463.2 ms | 491.7 ms | 80.0% |
 
 Both jobs used sparse copies. Cloning saved time during initialization. Once PostgreSQL was listening, the first login itself took longer on both clones. In a [separate XFS test](https://github.com/kazhiramatsu/blood-linux/actions/runs/52911375005), the **clone command alone** took a median of 1.80 ms on arm64 and 2.54 ms on x86-64.
+
+### Resume an already running database
+
+If several tests need the same initial rows, [save the running server once](CONTAINERS.md#clone-a-running-postgresql-server). Each test can resume a private copy. The [five paired trials](CONTAINER-PERFORMANCE.md#restoring-a-running-postgresql-server) at [`46dc98f`](https://github.com/kazhiramatsu/blood-linux/commit/46dc98f) used the built-in CLI and the same initialized PostgreSQL 16 cluster on both sides. Each median includes the disk copy and ends at the first authenticated SQL response.
+
+| Linux host | Clone volume and restart | Resume live snapshot | Time saved |
+|---|---:|---:|---:|
+| [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096350955/job/164419102511) | 389.8 ms | 92.3 ms | 76.3% |
+| [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53096350955/job/164419668206) | 510.1 ms | 142.6 ms | 72.0% |
+
+Saving took 1.35 s on arm64 and 2.18 s on x86-64 in those jobs. That one-time cost is separate. The first update itself took slightly longer after restore. Total time through its commit still fell from 410.3 to 112.4 ms on arm64 and from 538.4 to 170.4 ms on x86-64.
 
 ### Latest benchmarks
 
@@ -210,6 +247,7 @@ GitHub Actions measures single-CPU guests on both Linux hosts on every push to `
 | Hosts | Linux arm64, Linux x86-64 and macOS on Apple silicon. Older x86-64 processors can fall back to the [interpreter](MACHINE.md#the-guests-processor). |
 | Guests | Linux arm64 programs only, including on x86-64 hosts. Each container has 1–16 virtual CPUs (default 1) and shared memory through `/dev/shm`. The default RAM is 256 MiB and increases for larger images. |
 | Storage | Named volumes support one writer or several readers. Host bind mounts and anonymous volumes are unsupported. |
+| Live snapshots | Use `run -d --name` with one CPU. Restores use private disks and new connections. |
 | Docker | The optional [Docker CLI endpoint](CONTAINERS.md#use-the-docker-cli) supports a subset of the Engine API. BuildKit and full Compose support are unavailable. |
 | Network | IPv4, loopback port forwarding and [AF_VSOCK](MACHINE.md#the-network-and-af_vsock). No IPv6. |
 

@@ -77,7 +77,7 @@ These environment variables configure the console machine. [Image runs](CONTAINE
 | `LINUX_SNAPSHOT` | File to resume from on startup. Use the same executable and unchanged read-only disks. |
 | `LINUX_TRY` | Input for the Linux trial restores that prepare a snapshot. The default runs `echo 'a' "b"`, `uname -a` and `poweroff -f` on separate lines. |
 
-Attach only files you intend the guest to access. A writable disk belongs to one machine at a time. Snapshots require every disk to be read-only. For a database that needs to write to its own disk, see [named volumes and clones](README.md#persistent-volumes-and-independent-clones).
+Attach only files you intend the guest to access. A writable disk belongs to one machine at a time. Console snapshots with `LINUX_SAVE` and `LINUX_SNAPSHOT` require read-only disks. [Live container snapshots](#live-container-snapshots) can capture writable volumes because the runtime copies every mounted disk while the guest is parked.
 
 ## Starting from a snapshot
 
@@ -106,13 +106,29 @@ Look for `Hello, Ada` and `Hello, Lin` in the guest output. The shell waits in `
 
 The host maps the snapshot copy-on-write. Restored machines share unchanged pages. Each gets private copies of the pages it writes. On resume, the kernel resets its clock and reseeds its random number generator.
 
-The Linux host can prepare a snapshot in three steps.
+The Linux host can prepare a console snapshot in three steps.
 
 1. **Save sleeping tasks.** Where the executable and stacks can use fixed addresses, a trial restore starts the guest's tasks once. When they are idle, the host saves their stacks so later restores can skip that work.
 2. **Keep translations.** A trial machine runs the sample input and saves the translated code needed after a restore.
 3. **Record writes.** Another trial records which pages it modifies. Later machines can prepare groups of pages as needed for the first response, program execution and shutdown. This avoids taking a separate page fault for every write.
 
 Set `LINUX_TRY` to representative input for the guest program. The [implementation](machine/snapshot.c) runs the trial restores on Linux. macOS can save and restore the initial snapshot directly.
+
+### Live container snapshots
+
+The [named container commands](CONTAINERS.md#live-snapshots) use the single-CPU park point and a separate on-disk format. The original keeps running after the save. No trial restore runs the application. Each `restore` starts a new host machine, maps saved memory privately and resumes the original guest processes. The machine checks the kernel and executable build IDs before using saved code.
+
+1. The [session owner](harness/blood/live.blood) opens a detachable guest terminal with the kwtty service. The guest assigns the main PID. Each named machine has a private Unix socket and an inbound-only virtual network. Ports are optional.
+2. The [host socket listener](net/stack/vsock.blood) accepts a local `SAVE` request only when the main session is alone and TCP clients have closed. The [network thread](machine/net.c) requests IRQ 8 and waits for the kernel. At the park point, all tasks are at rest and the host rechecks device queues.
+3. The [machine](machine/snapshot.c) skips free pages and writes memory and translations to private staging storage. It supplies the device and inode of each open disk. The [harness](harness/blood/checkpoint.blood) verifies the locked files and copies them in device order. Disk I/O is synchronous. An acknowledgement releases the guest. A disconnect, copy error or timeout also releases it and prevents publication.
+4. After guest release the harness syncs the private copies through descriptors it has held since creation. The manifest binds the memory and disk files to their identities, sizes and timestamps. A rename publishes the complete directory. These checks detect accidental changes. The store must be trusted. Restores can read concurrently while deletion waits.
+5. The runtime opens the saved memory read-only and gives the machine new disk files through inherited descriptors. It preserves read-only mounts and checks sizes and access modes. After the guest resets its transports, the [client](harness/linux/session.blood) attaches to the saved terminal and verifies the original guest PID. Host clients reconnect to the new loopback ports.
+
+The launcher holds a lock until the session relay takes ownership. The machine inherits the relay's lock and checks its parent. If the relay dies, the machine exits and releases its disks. `wait` reports 125 if the relay could not record a guest exit status. `rm` then removes the abandoned instance and its private socket.
+
+For a temporary, writable disk restored by sparse copying on Linux, the harness starts writeback before resuming. The machine receives the same open file description and honors guest flush requests. The [paired measurements](CONTAINER-PERFORMANCE.md#private-disks-on-restore) include a committed update and clean shutdown.
+
+`LINUX_LIVE`, `LINUX_LIVE_OWNER`, `LINUX_LIVE_FD` and `LINUX_DISK_FDS` belong to this internal exchange. Use the CLI to keep the descriptors, locks and resume point together. The shared-memory build rejects live snapshots.
 
 ## The guest's processor
 

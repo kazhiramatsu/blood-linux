@@ -23,8 +23,12 @@ For a quick local check, build the guest translator with `blood-linux translator
 | `blood-linux postgres` | A [PostgreSQL 16 smoke test](CONTAINERS.md#postgresql-smoke-test) with the host's `psql` and `pg_isready`. |
 | `blood-linux volume-tests` | Named volumes and independent clones without Docker. |
 | `blood-linux volume-tests --postgres` | Persistence and parallel database clones through a private blood-linux socket. Requires the Docker CLI, PostgreSQL clients and `e2fsprogs`. |
+| `blood-linux snapshot-tests` | Detached shell state, an open FIFO and ext4 writer, concurrent restores, busy clients, relay failure, cancellation and damaged files. Requires `e2fsprogs`. |
+| `blood-linux snapshot-tests --postgres` | Resume a running PostgreSQL 16 server, verify its PID and start time, isolate commits, remove the source and restore a second generation. Requires `psql` and `pg_isready` as well. |
 
 The [volume suite](.github/actions/volumes/action.yml) runs on all three hosts. It verifies that a committed row survives container removal and recreation, starts two clones concurrently, and checks that their writes stay independent. After shutdown, `e2fsck -fn` checks all three disks without changing them. The Linux jobs add `--repeat 5` to time [five paired starts](CONTAINER-PERFORMANCE.md#initialized-postgresql-volumes).
+
+The same workflow runs [live snapshot tests](harness/blood/live_checks.blood) and the [PostgreSQL restore tests](harness/blood/live_postgres.blood). The [walkthrough check](https://github.com/kazhiramatsu/blood-linux/actions/runs/53097199826) also interrupted an active save by killing the CLI and verified a successful retry. To exercise a specific host filesystem in Actions, set `BLOOD_VOLUME_TEST_DIR` to a writable directory. Both storage suites create their own private subdirectories there.
 
 ### Measurements
 
@@ -35,6 +39,8 @@ The [volume suite](.github/actions/volumes/action.yml) runs on all three hosts. 
 | `blood-linux measure --notes DIR` | Full x86-64 Linux suite with the arm64 reference results. |
 | `blood-linux image-starts` | Alpine builds, startup, live exec and import against go-linux. |
 | `blood-linux docker-times` | Both Engine sockets through the Docker CLI on arm64 Linux. |
+| `blood-linux snapshot-tests --postgres --repeat 5` | Compare [live restore and restart](CONTAINER-PERFORMANCE.md#restoring-a-running-postgresql-server) from one initialized database through first SQL, a committed update and shutdown. |
+| `blood-linux profile containers --baseline DIR --suite live-snapshots` | Compare two builds in the [Profile workflow](.github/workflows/profile.yml). Time saves, first restores and repeated restores separately. Each revision uses its own snapshots. |
 | `blood-linux profile starts` | Where startup spends time, using Linux `perf`. |
 | `blood-linux profile containers --baseline DIR --suite all` | Paired measurements of two prepared checkouts on one runner. |
 

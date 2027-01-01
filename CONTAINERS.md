@@ -20,6 +20,7 @@ Each run gets a private root filesystem. The program runs with the image's entry
 | `--pull always`, `missing` or `never` | Choose when to fetch an image. The default is `missing`. |
 | `--platform linux/arm64` | Select the supported architecture. |
 | `-i`, `-t` | Forward stdin or request a guest terminal. A terminal combines output streams. |
+| `-d --name NAME` | Start a single-CPU container in the background and keep its main terminal available for [live snapshots](#live-snapshots). |
 | `-u USER[:GROUP]`, `-w DIR` | Use numeric IDs or names from the image, and an absolute working directory. |
 | `-e KEY=VALUE`, `-e KEY` | Supply a value or explicitly pass an existing host variable. |
 | `-v NAME:/dir[:ro]`, `--mount type=volume,src=NAME,dst=/dir` | Attach a [named volume](#named-volumes) inside this guest. |
@@ -27,9 +28,80 @@ Each run gets a private root filesystem. The program runs with the image's entry
 | `-m 1g` | Set guest RAM. The default is 256 MiB and increases for larger images. The range is 128 to 4095 MiB. The [minimum increases above 10 CPUs](MACHINE.md#multiple-cpus). |
 | `-p 127.0.0.1:25432:5432` | Publish a TCP port on the host loopback interface. The shorter form `-p 25432:5432` also binds only to loopback. |
 | `--timeout-ms N`, `--max-output BYTES` | Bound a command or its combined output. Zero means unlimited. |
-| `--rm` | Accepted for compatibility. Direct runs always discard their machine on exit. |
+| `--rm` | Accepted on foreground runs, which discard the machine on exit. Use `blood-linux rm NAME` for stopped background instances. |
 
-`blood-linux exec PROGRAM` starts a fresh machine with the small built-in userspace. For another command on a **running** container use `docker exec` with the socket below.
+`blood-linux exec PROGRAM` starts a fresh machine with the small built-in userspace. Use `blood-linux exec --container NAME PROGRAM` to run another command in a named container. The optional Docker endpoint has its own containers, managed through `docker exec` and the other Docker commands.
+
+## Live snapshots
+
+Use a live snapshot when tests need the same running processes, open files and database state. Use a [volume clone](#named-volumes) when you need a named disk to attach to a fresh machine. Both work as a regular user. Start with the [Alpine example](README.md#clone-a-running-container) for a short walkthrough.
+
+| Command | What happens |
+|---|---|
+| `blood-linux run -d --name db IMAGE …` | Start the main program on a detachable terminal. The command returns after the guest acknowledges its PID. An application may still be initializing. |
+| `blood-linux ps` or `ps -a` | Show running or all named instances in this store, their guest PIDs and published ports. PIDs are local to each guest. |
+| `blood-linux logs db` | Print combined output from this instance's main terminal. Each copy starts a new log. |
+| `blood-linux exec --container db -u postgres id` | Run another process. It inherits the launch environment, working directory and user unless overridden. |
+| `blood-linux snapshot create db [ready]` | Pause the guest and save memory and all mounted disks. The source continues afterwards. The default snapshot name is `db`. Choose an unused name. |
+| `blood-linux snapshot ls` | List saved names. They occupy a separate namespace from containers. |
+| `blood-linux restore ready --name copy [-p HOST:GUEST]` | Resume the saved process in a new background machine. Choose new port mappings on each restore. The entrypoint and initialization scripts have already run. |
+| `blood-linux stop db` and `blood-linux wait db` | Send the image's stop signal or TERM, then KILL after ten seconds. Use `stop -s INT db` to choose a signal. `wait` prints the guest exit code after disk release. |
+| `blood-linux rm db` | Remove a stopped instance, including its logs and private disk copies. Original named volumes and snapshots remain. |
+| `blood-linux snapshot rm ready` | Delete the saved state. Running copies continue independently. |
+
+Use the same `BLOOD_IMAGE_STORE` throughout. Names begin with a letter or digit and may also contain `.`, `-` or `_`. Each named machine has its own relay process, which exits with the machine. There is no shared daemon. Detached runs use one CPU, have no interactive stdin and exclude `--rm`, `--timeout-ms` and `--max-output`.
+
+Close TCP clients and finish `exec` sessions before saving. The command retries briefly if a connection is draining, then reports a busy container. Host connections cannot move to another machine. Each copy has private writable memory and private copies of all disks, including read-only mounts, which remain read-only. Storage uses filesystem clones where available and sparse copies elsewhere. Allow space for RAM, translations and disks.
+
+Use `blood-linux snapshot create --verbose db ready` to see two intervals. The first includes waiting for clients to drain, parking Linux and copying the state through guest release. The source can then work while the host syncs those copies. The total includes synchronization and publication. Wait for a successful exit before restoring.
+
+If a save is interrupted, check `blood-linux snapshot ls` before retrying. A published name is complete. If no snapshot appeared, the next save from that container reclaims unfinished files. Removing the stopped container also clears them.
+
+**Use only local, trusted snapshots with the same machine build.** Saved memory can include secrets, cached application randomness and process identities. Each restore inherits them. Use disposable test credentials. Treat `instances-v1` and `snapshots-v1` inside the store as sensitive. Keep them out of Git, archives and CI artifacts. Image `save` and `load` handle images only. See [the machine guide](MACHINE.md#live-container-snapshots) for consistency checks and build requirements.
+
+### Clone a running PostgreSQL server
+
+Install `e2fsprogs`, `openssl` and the [PostgreSQL client tools](README.md#test-postgresql). Choose unused names and loopback ports. This example uses a new named volume, one server and two private copies. Run all blocks in the same host shell.
+
+```sh
+export POSTGRES_PASSWORD="$(openssl rand -hex 16)"
+export PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE=disable
+blood-linux run -d --name db -m 1g -p 25431:5432 \
+  -v pg-data:/var/lib/postgresql/data -e POSTGRES_PASSWORD \
+  postgres:16-alpine postgres -c shared_buffers=8MB -c max_connections=10 \
+  -c jit=off -c 'listen_addresses=*'
+pg_isready -h 127.0.0.1 -p 25431 -U postgres
+```
+
+Repeat `pg_isready` until the server accepts connections. Use `blood-linux logs db` to check initialization. Each `psql` below closes its connection before the next command.
+
+```sh
+query_copy() {
+  psql -XqAtw -v ON_ERROR_STOP=1 -h 127.0.0.1 -p "$1" -U postgres -d postgres -c "$2"
+}
+query_copy 25431 "CREATE TABLE sample AS SELECT 'base' AS value"
+blood-linux snapshot create db ready
+blood-linux restore ready --name left  -p 25432:5432
+blood-linux restore ready --name right -p 25433:5432
+query_copy 25432 "UPDATE sample SET value = 'left'"
+for port in 25431 25432 25433; do
+  query_copy "$port" "SELECT pg_postmaster_start_time(), value FROM sample"
+done
+```
+
+Expect the same server start time on all three ports and values `base`, `left` and `base`. To keep the changes on `left`, take another snapshot before stopping it. For cleanup, check that `wait` prints three zeroes before deleting the test data.
+
+```sh
+blood-linux stop -s INT db left right
+blood-linux wait db left right
+```
+
+```sh
+blood-linux rm db left right
+blood-linux snapshot rm ready
+blood-linux volume rm pg-data
+unset POSTGRES_PASSWORD PGPASSWORD PGSSLMODE
+```
 
 ## Named volumes
 
@@ -84,9 +156,9 @@ During a Dockerfile build, `RUN` and `COPY --from` can use a single copy of the 
 
 A single-image import prepares the image files while the verified layer tree is available. A pull can prepare them on first use. The store keeps `prepared-v1/<image-id>.files` and `.json` for that image. The metadata binds the manifest, expanded size, account records and payload digest. The prepared files contain only the image payload. The machine, boot archive, guest helper and running state stay separate.
 
-Each launch verifies the configuration and layer digests, checks the prepared data and passes the checked file descriptor to a fresh machine. A damaged cache is rebuilt from verified layers. A different working directory bypasses the cache. Deleting the last image reference removes its prepared files. This detects accidental corruption. Only the trusted owner of the store should have write access.
+Each image launch verifies the configuration and layer digests, checks the prepared data and passes the checked file descriptor to a fresh machine. A damaged cache is rebuilt from verified layers. A different working directory bypasses the cache. Deleting the last image reference removes its prepared files. This detects accidental corruption. Only the trusted owner of the store should have write access.
 
-Each guest boots independently with fresh files, memory, credentials and processes. The single-CPU machine can reuse native code translated during boot through the mount helper's first reply, before the image command runs. The Docker daemon keeps this file in a private temporary directory. Direct runs and Dockerfile RUN steps use `target/machine/image-boot-code` beside the executable.
+An ordinary `run` boots independently with fresh files, memory, credentials and processes. The single-CPU machine can reuse native code translated during boot through the mount helper's first reply, before the image command runs. The Docker daemon keeps this file in a private temporary directory. Direct runs and Dockerfile RUN steps use `target/machine/image-boot-code` beside the executable.
 
 Keep the build directory private. The translations are executable and belong to this machine build. Never import them from images or share them as artifacts. The file is optional. Removing it costs one cold start. The machine ignores symlinks, files owned by other users and files with group or other permissions. It checks the build ID and saved format, starts with fresh page mappings and verifies guest code before reuse.
 
