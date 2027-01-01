@@ -7,6 +7,7 @@ pub extern service Machine {
     /// Reads from the shared machine's RAM, under the worker's active slot.
     fn ram_word(address: u64) -> u64 = "wasm2blood_cpu_word"
     fn copy_page(mut dest: [u8], address: u64) = "wasm2blood_cpu_copy"
+    fn same_lines(saved: [u8], address: u64, lines: u64) -> u32 = "wasm2blood_cpu_matches"
     /// The kernel's own emulator.
     fn interpret(mut m: [u8], cpu: u64, regs: u64) -> u32 = "wasm2blood_cpu_interpret"
     /// Before the code is changed, and after that, with what was changed.
@@ -422,15 +423,19 @@ priv fn code_page(mut m: [u8], mut s: [u64], mut p: [u32], mut k: [u8], cpu: u64
     let entry = walk(m, s, cpu, pc)
     if entry & 0x58 != 0x58 { return 0 }
     let at = word(m, cpu) + ((entry >> 10 & 0xfffffffffff) << 12)
-    let from = stage(mut m, mut s, at)
-    let now = m[from..from + 4096]
-    let guard = if shared(s) { 0u32 } else { Machine.guarded(at) }
+    let many = shared(s)
+    if many { mark_code(mut m, mut s, at) }
+    let guard = if many { 0u32 } else { Machine.guarded(at) }
     of = p[bucket]
     while of != 0 {
         let record = PAGES_AT + (of - 1) * PAGE_WORDS
         if p[record].to_u64() | p[record + 1].to_u64() << 32 == page {
-            if guard != 0 && p[GUARDS_AT + of - 1] == guard || unchanged(p, k, now, of - 1) {
-                if guard == 0 && !shared(s) { guard = Machine.guard(at) }
+            let same = if many {
+                let copy = (of - 1).to_u64() * 4096
+                Machine.same_lines(k[copy..copy + 4096], s[MEMORY] + at, lines_of(p, of - 1)) != 0
+            } else { guard != 0 && p[GUARDS_AT + of - 1] == guard || unchanged(p, k, m[at..at + 4096], of - 1) }
+            if same {
+                if guard == 0 && !many { guard = Machine.guard(at) }
                 p[GUARDS_AT + of - 1] = guard
                 p[record + 3] = round
                 link_page(mut s, p, of - 1)

@@ -1736,6 +1736,19 @@ static int shared_jit(void) {
     *(u32 *)(m + DATA) = r.x[0]; // The intercepted store.
     r.pc = target;
     REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 2);
+    // The entry and exit are in the first and last lines. After a
+    // cache hit, change only the final line and invalidate globally.
+    code[0] = 0x140003fe; // b .+4088
+    code[1022] = 0xd2800020;
+    code[1023] = svc;
+    for (int i = 0; i < 3; ++i) {
+        if (i == 2) code[1022] = 0xd2800040;
+        __atomic_add_fetch(q(EPOCH_AT), 1, __ATOMIC_RELEASE);
+        r = (regs_t){.pc = GUEST, .sp = STACK};
+        REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == (i == 2 ? 2 : 1));
+        REQUIRE(r.pc == GUEST + 4096 && *q(CPU + 24) == 7);
+    }
+
     // Two tasks have the same virtual addresses for different code
     // and data. A changed root alone must invalidate both fast paths,
     // even after wrapping the per-frame generation twice.
