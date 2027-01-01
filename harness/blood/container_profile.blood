@@ -765,12 +765,72 @@ test "the CPU summary preserves pairs and never reports partial counters" {
     assert p.row("same job")? == "| same job | 6.00 | 4.00 | 0.6667 | 2 / 1 / 1 | unavailable |"
 }
 
+/// The host may expose several threads per core and allow this process
+/// only a subset of them. Count each (socket, core) once inside that set.
+/// CPU identifiers can have gaps. Never expand an unbounded range.
+priv fn host_topology(info: str, status: str) -> str fails { Failure } {
+    let ranges: Vec<(u64, u64)> = []
+    for line in status.lines() {
+        let .Some(("Cpus_allowed_list", list)) = cut(line, ":") else { continue }
+        for span in list.trim().split(",") {
+            let (lo, hi) = cut(span, "-") ?? (span.clone(), span.clone())
+            let (first, last) = (whole(lo)?, whole(hi)?)
+            if first > last { fail bad("invalid host CPU range") }
+            ranges.push((first, last))
+        }
+    }
+    let cpus: Set<u64> = Set.new()
+    let cores: Set<str> = Set.new()
+    for line in info.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let fields = line.split(",")
+        if fields.len() != 3 { fail bad("unknown host CPU description") }
+        let cpu = whole(fields[0])?
+        let allowed = for (first, last) in ranges {
+            if first <= cpu && cpu <= last { break true }
+        } else { false }
+        if !allowed { continue }
+        if cpus.contains(cpu) { fail bad("repeated host CPU") }
+        let (core, socket) = (whole(fields[1])?, whole(fields[2])?)
+        cpus.insert(cpu)
+        cores.insert("$socket/$core")
+    }
+    if cpus.len() == 0 { fail bad("missing host CPU topology") }
+    let logical = if cpus.len() == 1 { "1 logical CPU" } else { "${cpus.len()} logical CPUs" }
+    let physical = if cores.len() == 1 { "1 core" } else { "${cores.len()} cores" }
+    "The host reports $logical on $physical in this process's affinity mask."
+}
+
+test "host topology distinguishes siblings, sockets and restricted CPU masks" {
+    let rows = "# CPU,Core,Socket\n0,0,0\n2,1,0\n4,0,0\n6,1,0\n9,0,1\n"
+    let status = "Name:\tharness\nCpus_allowed_list:\t"
+    assert host_topology(rows, "${status}0-6")?.contains("4 logical CPUs on 2 cores")
+    assert host_topology(rows, "${status}0,4")?.contains("2 logical CPUs on 1 core")
+    assert host_topology(rows, "${status}0,9")?.contains("2 logical CPUs on 2 cores")
+    assert host_topology(rows, "${status}1-2,9")?.contains("2 logical CPUs on 2 cores")
+    assert host_topology(rows, "${status}9")?.contains("1 logical CPU on 1 core")
+    assert (host_topology(rows, "") ?? "") == ""
+    for (table, mask) in [("", "0"), ("0,-,-", "0"), (rows.clone(), "4-0"), (rows.clone(), "3"), ("0,0,0\n0,1,0", "0")] {
+        assert (host_topology(table, "$status$mask") ?? "") == ""
+    }
+}
+
 /// Compare the two dispatch modes of one shared machine or the defaults
 /// of two prepared revisions. Both run the very same guest program. Only
 /// one guest is alive per interval for inherited instruction counters.
 fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc } fails { Failure } {
     t.ready(2)?
     let modes = base.is_empty()
+    if std.os.linux() {
+        // Keep discovery outside both the timers and inherited counters.
+        let info = output(program("lscpu", ["-p=CPU,CORE,SOCKET"])) ?? ""
+        let host = host_topology(info, read_text("/proc/self/status") ?? "") ?? "Host CPU topology unavailable."
+        say("smp: $host")
+        if modes {
+            say("smp-report: $host")
+            say("smp-report: ")
+        }
+    }
     let before_root = if modes { t.root.clone() } else { base.clone() }
     let platforms = [Tools { root: before_root, width: t.width }, t.clone()]
     let root = temporary()?

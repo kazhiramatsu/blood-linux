@@ -127,7 +127,7 @@ A separate test on [x86-64 at `d8726c8`](https://github.com/kazhiramatsu/blood-l
 
 With 16 passes, using separate cores cut elapsed time by 40.1% and won all 12 rounds against a shared core. Host instructions differed by less than 0.2%. This shows that sharing a core can limit throughput on this host. Leaving placement to the scheduler gave a similar median to two separate cores for the two longer tests, winning only six rounds in each. The unrestricted mask lost at one and 128 passes against the separate mask. Its worst ratio was 1.0564.
 
-Keep the host scheduler in charge. To test the remaining two-to-four CPU gap, repeat `smp-jit` on an x86-64 runner with at least four distinct cores. Record the topology reported by `lscpu -p=CPU,CORE,SOCKET` and the allowed list from `/proc/self/status`. Compare placements inside that job. Use the same-core and separate-core masks only as controls when the runner exposes both.
+Keep the host scheduler in charge. To test the remaining two-to-four CPU gap, repeat `smp-jit` on an x86-64 runner with at least four distinct cores. On Linux, `smp-jit` and `smp-pairs` now report logical CPUs and distinct socket/core pairs from `lscpu -p=CPU,CORE,SOCKET` within the allowed list from `/proc/self/status`. Missing topology is marked unavailable. Compare placements inside that job. Use the same-core and separate-core masks only as controls when the runner exposes both.
 
 ### Previous and new defaults
 
