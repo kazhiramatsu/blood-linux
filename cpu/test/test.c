@@ -1572,6 +1572,25 @@ static int shared_jit(void) {
         REQUIRE(run_shared(1 - i, &r, 100) == 1 && r.x[0] == 42 && r.pc == GUEST + 8);
     }
     *q(IRQ_AT) = 0;
+    // The second block needs six instructions. Give the emulator the
+    // exact remaining budget when only part of that block fits. Do not
+    // execute or charge the following syscall on an exact boundary.
+    code[1] = 0x14000001; // b .+4
+    for (int i = 2; i < 8; ++i) code[i] = 0x91000400; // add x0,x0,#1
+    code[8] = svc;
+    wasm2blood_guest_invalidate(0, 0, -1);
+    for (int i = 3; i < 8; ++i) {
+        r = (regs_t){.pc = GUEST, .sp = STACK};
+        REQUIRE(run_shared(0, &r, i) == 9 && r.pc == GUEST + 8 && r.x[0] == 42);
+        REQUIRE(*q(CPU + 24) == (u64)i - 2 && *q(CPU + 32) == 2);
+    }
+    for (int i = 0; i < 2; ++i) {
+        r = (regs_t){.pc = GUEST, .sp = STACK};
+        REQUIRE(run_shared(0, &r, 8 + i) == i && r.pc == GUEST + 32 + i * 4 && r.x[0] == 48);
+        REQUIRE(!*q(CPU + 24));
+    }
+    code[1] = svc;
+
     // Both CPUs must be able to run translated code at the same time.
     // Each stores a flag and cannot leave the loop until its peer stores.
     code[2] = 0xf9000020; // str x0,[x1]

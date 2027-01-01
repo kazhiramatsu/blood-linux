@@ -770,12 +770,16 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
         if alone {
             // One instruction by the kernel's emulator, or the few that are left.
             let rest = s[BUDGET / 8]
+            let tail = s[INFO / 8] & 255 == SPENT.to_u64() && rest < 64
             if many {
-                let reason = if rest == 0 { BUDGET_EVENT } else { prepare_step(mut m, mut s, cpu, split_store) }
+                // The next block would exceed the budget. The emulator
+                // can finish this slice before we copy registers again.
+                let reason = if rest == 0 { BUDGET_EVENT } else if tail { EMULATE_REST }
+                    else { prepare_step(mut m, mut s, cpu, split_store) }
                 put_registers(mut m, s, regs)
                 return event(mut m, cpu, reason, 0, 0, rest, counted - rest)
             }
-            let one: u64 = if s[INFO / 8] & 255 == SPENT.to_u64() && rest < 64 { rest } else { 1 }
+            let one: u64 = if tail { rest } else { 1 }
             if rest == 0 { one = 0 }
             // IC IVAU: the guest has written code.
             let entry = walk(m, s, cpu, s[PC / 8])

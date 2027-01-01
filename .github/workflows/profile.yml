@@ -14,7 +14,7 @@ jobs:
         os: [ubuntu-24.04-arm, ubuntu-24.04]
     timeout-minutes: 90
     env:
-      BEFORE: 6d6229079abf6f2a91c1e81b0a2a4433df2394f7
+      BEFORE: ca7f4b07f52eedbf12972a4a9453c44f56bc40aa
       BLOOD_THREADS: '2'
       BLOOD_JOBS: '1'
     steps:
@@ -90,14 +90,5 @@ jobs:
           log="$RUNNER_TEMP/smp-db-pairs.log"
           result=0
           ./blood-linux profile containers --baseline "$RUNNER_TEMP/before" --suite smp-db-pairs > "$log" 2>&1 || result=$?
-          grep -aE '^(smp|container|error|failed):' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          exit "$result"
-      - name: Sample shared database CPU categories
-        if: steps.counters.outputs.available == 'yes'
-        run: |
-          sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
-          log="$RUNNER_TEMP/db-samples.log"
-          result=0
-          ./blood-linux profile smp-db-samples > "$log" 2>&1 || result=$?
           grep -aE '^(smp|container|error|failed):' "$log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
           exit "$result"

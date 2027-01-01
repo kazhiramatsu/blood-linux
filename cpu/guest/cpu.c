@@ -614,7 +614,7 @@ static void publish(uint8_t *to, const uint8_t *from, size_t size) {
 
 // Called only inside an active RAM slot. A poll can return 7 to yield
 // the slot. The SMP emulator handles one step for 8 or the rest of the
-// current budget for 9 (an exclusive sequence).
+// current budget for 9 (an exclusive sequence or a short final block).
 int64_t wasm2blood_guest_shared(uint64_t index, uint64_t cpu, uint64_t regs) {
     if (index >= total) return -1;
     processor *p = processors + index;
