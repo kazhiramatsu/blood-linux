@@ -32,8 +32,7 @@ static u32 one_instruction(u64 cpu, regs_t *r);
 u64 wasm2blood_guest_save(int f, u64 at); void wasm2blood_guest_load(int f, u64 at);
 u32 wasm2blood_kw_run(u8 *mm, size_t mn, void *g, u64 cpu, u64 regs) { handed++; return program ? one_instruction(cpu, (regs_t *)(mm + regs)) : 1; }
 static u64 *q(u64 at) { return (u64 *)(m + at); }
-static void map_page(u64 va, u64 pa, u64 flags) {
-    u64 t = PGD;
+static void map_in(u64 t, u64 va, u64 pa, u64 flags) {
     for (int s = 39; s > 12; s -= 9) {
         u64 *e = q(t + (va >> s & 511) * 8);
         if (!*e) { *e = tables_at >> 12 << 10 | 1; tables_at += 4096; }
@@ -41,6 +40,7 @@ static void map_page(u64 va, u64 pa, u64 flags) {
     }
     *q(t + (va >> 12 & 511) * 8) = pa >> 12 << 10 | flags;
 }
+static void map_page(u64 va, u64 pa, u64 flags) { map_in(PGD, va, pa, flags); }
 static int free_register(u32 w); static int field(u32 w, int at);
 static u64 seed = 88172645463325252ull;
 static u64 rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed * 0x2545F4914F6CDD1Dull; }
@@ -1510,10 +1510,10 @@ static int kept_guard(const char *save, const char *load) {
 }
 // No kernel or guest binaries are needed to exercise shared dispatch.
 // These offsets provide two CPU headers and independent register files.
-static int run_shared(int i, regs_t *r, u64 budget) {
+static int run_root(int i, regs_t *r, u64 budget, u64 root) {
     u64 cpu = CPU + i * 16384, regs = REGS + i * 16384;
     *q(cpu) = 0;
-    *q(cpu + 8) = PGD;
+    *q(cpu + 8) = root;
     *q(cpu + 16) = IRQ_AT + 4 * i;
     *q(cpu + 24) = budget;
     *q(cpu + 32) = 0;
@@ -1523,6 +1523,8 @@ static int run_shared(int i, regs_t *r, u64 budget) {
     if (*q(cpu + 24) + *q(cpu + 32) != budget) return -2;
     return result;
 }
+
+static int run_shared(int i, regs_t *r, u64 budget) { return run_root(i, r, budget, PGD); }
 
 typedef struct { int index, event; regs_t regs; } runner;
 static void *on_cpu(void *ptr) {
@@ -1549,6 +1551,15 @@ static int shared_jit(void) {
         return 0;
     }
     REQUIRE(result == 1 && r.x[0] == 42 && r.pc == GUEST + 8 && *q(CPU + 24) == 98);
+    // The two pending interrupt words can occupy one RAM lane.
+    // A request for one CPU cannot divert the other to the emulator.
+    for (int i = 0; i < 2; ++i) {
+        *q(IRQ_AT) = 1ull << (32 * i);
+        r = (regs_t){.pc = GUEST, .sp = STACK};
+        REQUIRE(run_shared(i, &r, 100) == -1 && r.pc == GUEST);
+        REQUIRE(run_shared(1 - i, &r, 100) == 1 && r.x[0] == 42 && r.pc == GUEST + 8);
+    }
+    *q(IRQ_AT) = 0;
     // Both CPUs must be able to run translated code at the same time.
     // Each stores a flag and cannot leave the loop until its peer stores.
     code[2] = 0xf9000020; // str x0,[x1]
@@ -1725,7 +1736,29 @@ static int shared_jit(void) {
     *(u32 *)(m + DATA) = r.x[0]; // The intercepted store.
     r.pc = target;
     REQUIRE(run_shared(0, &r, 10) == 1 && r.x[0] == 2);
-    puts("SMP JIT: parallel blocks, interrupt and RAM polls, code epoch, permissions, exclusives, ordered access, slow steps and aliases passed");
+    // Two tasks have the same virtual addresses for different code
+    // and data. A changed root alone must invalidate both fast paths,
+    // even after wrapping the per-frame generation twice.
+    const u64 other = 0xe000;
+    for (unsigned i = 0; i < 2; ++i) {
+        u64 root = i ? other : PGD;
+        u64 text = CODE + i * 4096, data = DATA + i * 4096;
+        map_in(root, GUEST, text, 0x5b);
+        map_in(root, BOTH_DATA, data, 0xd7);
+        u32 *fn = (u32 *)(m + text);
+        fn[0] = 0xd2800540 + (i << 5); // mov x0,#42 or #43
+        fn[1] = 0xf9400023; // ldr x3,[x1]
+        fn[2] = svc;
+        *q(data) = 101 + i;
+    }
+    wasm2blood_guest_invalidate(0, 0, -1);
+    for (unsigned n = 0; n < 260; ++n) {
+        unsigned task = n & 1;
+        r = (regs_t){.pc = GUEST, .sp = STACK, .x = {0, BOTH_DATA}};
+        REQUIRE(run_root(0, &r, 10, task ? other : PGD) == 1);
+        REQUIRE(r.x[0] == 42 + task && r.x[3] == 101 + task && r.pc == GUEST + 12);
+    }
+    puts("SMP JIT: parallel blocks, polls, code changes, permissions, exclusives, ordered access, slow steps, aliases and task switches passed");
     return 0;
 }
 #undef REQUIRE

@@ -580,6 +580,11 @@ priv fn go_on(mut m: [u8], mut s: [u64], mut c: [u32], mut p: [u32], mut k: [u8]
         // before copying the public fields into this private buffer.
         s[STAGED] = 0
         s[INFO / 8] = 0
+        // Also check the actual address space on entry. An inlined
+        // change of PGD can bypass the kw_set_pgd call boundary.
+        if s[ROOT / 8] != 0 && (s[ROOT / 8] != s[MEMORY] + root || s[PHYSICAL / 8] != s[MEMORY] + physical) {
+            s[CHANGED] = CHANGES_MOST + 1
+        }
         if s[CHANGED] > CHANGES_MOST {
             s[FRAME_ROUND] += 2
             if s[FRAME_ROUND] == 254 {

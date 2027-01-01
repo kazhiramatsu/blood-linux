@@ -1,44 +1,63 @@
-name: SMP JIT verification
+name: SMP CPU and integration checks
 on:
   push:
     branches: ['profile/jit-**']
 permissions:
   contents: read
 jobs:
-  trial:
-    name: Check (${{ matrix.os }})
+  check:
+    name: Tests (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, ubuntu-24.04]
+        os: [ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 105
-    env:
-      BLOOD_THREADS: '2'
-      BLOOD_JOBS: '1'
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/tools
-      - uses: ./.github/actions/postgres
-      - name: Install performance tools
-        run: sudo apt-get install -y --no-install-recommends "linux-tools-$(uname -r)" > /dev/null
-      - name: Prepare the shared machine
-        shell: bash
+      - name: Run blood-linux outside the checkout
         run: |
-          log="$RUNNER_TEMP/smp.log"
-          result=0
-          ./blood-linux smp --docker > "$log" 2>&1 || result=$?
-          grep -aE '^smp: ' "$log" | cut -c1-200 || true
-          if [[ "$result" != 0 ]]; then
-            grep -aE '^(error|failed|ld.lld: error|\[check\] rejected|clang: error|\[build\] rejected)' "$log" | cut -c1-155 | head || true
-            exit "$result"
-          fi
-      - name: Profile smp-db-samples
-        if: ${{ !cancelled() }}
-        shell: bash
+          export PATH="$PWD/bin:$PATH"
+          version=$(./harness.sh version)
+          cd "$RUNNER_TEMP"
+          test "$(blood-linux --version)" = "$version"
+          blood-linux --help | grep '^usage: blood-linux COMMAND'
+          blood-linux run --help | grep '^usage: blood-linux run'
+          blood-linux volume --help | grep '^usage: blood-linux volume'
+          blood-linux snapshot --help | grep '^usage: blood-linux snapshot create'
+          blood-linux restore --help | grep '^usage: blood-linux restore'
+      - run: ./harness.sh check --notes "$RUNNER_TEMP/notes"
+      - name: Shared Wasm memory
+        if: matrix.os == 'ubuntu-24.04-arm'
+        timeout-minutes: 5
         run: |
-          sudo sysctl -w kernel.perf_event_paranoid=2
-          result=0
-          ./blood-linux profile smp-db-samples > "$RUNNER_TEMP/smp-db-samples.log" 2>&1 || result=$?
-          grep -aE '^(smp|container|error|failed):' "$RUNNER_TEMP/smp-db-samples.log" | cut -c1-200 | tee -a "$GITHUB_STEP_SUMMARY" || true
-          exit "$result"
+          sudo apt-get install -y --no-install-recommends wabt
+          ./harness.sh shared
+      # What the processor made of this repository's own tests, for hosts that do not know the guest's instructions. Of BusyBox
+      # it holds only the checksums of what it printed.
+      - if: matrix.os == 'ubuntu-24.04-arm'
+        uses: actions/upload-artifact@v7
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes
+          retention-days: 1
+
+  x86-64:
+    name: Tests (ubuntu-24.04)
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/tools
+      - uses: actions/download-artifact@v8
+        with:
+          name: notes
+          path: ${{ runner.temp }}/notes
+      - run: PATH="$PWD/bin:$PATH" blood-linux check --notes "$RUNNER_TEMP/notes"
+      - name: Shared Wasm memory
+        timeout-minutes: 5
+        run: |
+          sudo apt-get install -y --no-install-recommends wabt libclang-rt-dev
+          ./blood-linux shared --sanitize
