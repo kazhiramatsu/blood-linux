@@ -40,12 +40,16 @@ fn private_file(path: str, writable: bool = false) -> std.os.Fd needs { std.os.L
     let mode = if writable { std.os.O_RDWR } else { std.os.O_RDONLY }
     let fd = std.os.open(path, mode | std.os.o_nofollow() | std.os.O_NONBLOCK, 0) catch { e => fail os_problem(e) }
     errdefer std.os.close_quiet(move fd)
+    check_private(fd)?
+    move fd
+}
+
+priv fn check_private(fd: std.os.Fd) needs { std.os.Libc } fails { Failure } {
     let st = fd.fstat() catch { e => fail os_problem(e) }
     let meta = std.sys.stat_meta(st)
     if meta.kind != .File || meta.nlink != 1 || meta.mode & 63 != 0 || std.os.current_euid() != .Some(std.sys.stat_uid(st)) {
         fail bad("expected a private regular file")
     }
-    move fd
 }
 
 /// The store is trusted. Refuse replaced files, truncation and in-place
@@ -220,6 +224,31 @@ fn Store.capture(s: Store, source: str, socket: str, restored: bool, name: str, 
     paused
 }
 
+/// Leave a temporary writable copy on the same open file description
+/// through guest FLUSH requests and clean unmount. Saved snapshots and
+/// named volume clones still sync every file before publication.
+priv fn restore_disk(master: std.os.Fd, path: str, read_only: bool) -> std.os.Fd needs { Machine, std.os.Libc } fails { Failure } {
+    let size = std.sys.Fs.size(master) catch { e => fail problem(e) }
+    if std.os.linux() && !read_only {
+        let (disk, method) = stage_volume_disk(master, path, size)?
+        errdefer std.os.close_quiet(move disk)
+        check_private(disk)?
+        // Start writeback while the guest reconnects. SYNC_FILE_RANGE_WRITE
+        // is a hint. Every guest flush still goes through the disk adapter.
+        if method == "reflink" { std.os.sync(disk) catch { e => fail os_problem(e) } }
+        else {
+            let _ = Kernel.write_back(disk.borrow().raw_fd(), 0, 0, 2) catch { e => {
+                if e.code != std.os.ENOSYS && e.code != std.os.ENOTSUP && e.code != std.os.EINVAL && e.code != std.os.EPERM { fail os_problem(e) }
+                std.os.sync(disk) catch { err => fail os_problem(err) }
+                0i32
+            } }
+        }
+        return move disk
+    }
+    let _ = clone_volume_disk(master, path, size)?
+    private_file(path, !read_only)?
+}
+
 /// Restore never boots, mounts, or replays an entrypoint. The original
 /// filesystem is already mounted in saved RAM. Give it only fresh copies
 /// of the corresponding backing files, in exactly the same order.
@@ -237,9 +266,7 @@ fn Tools.resume_machine(t: Tools, socket_dir: str, store: Store, name: str, limi
         let master = checked_file("$src/disk-$i", point.files[i + 1])?
         defer std.os.close_quiet(move master)
         let path = "${limits.live}/disk-$i"
-        let size = std.sys.Fs.size(master) catch { e => fail problem(e) }
-        let _ = clone_volume_disk(master, path, size)?
-        let disk = private_file(path, !point.info.mounts[i].read_only)?
+        let disk = restore_disk(master, path, point.info.mounts[i].read_only)?
         std.os.flock(disk, .ExclusiveNonBlocking) catch { e => { std.os.close_quiet(move disk); fail os_problem(e) } }
         disks.push(disk.borrow().raw_fd())
         files.push_linear(move disk)
