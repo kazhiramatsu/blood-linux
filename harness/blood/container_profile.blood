@@ -8,7 +8,7 @@ struct Revision { runner: Program, store: Store, socket: str }
 priv fn revision(root: str, dir: str, cpus: u64 = 1) -> Revision needs { Machine } fails { Failure } {
     let store = Store { root: "$dir/images" }
     let tools = Tools { root: root.clone(), width: 1 }
-    if !exists("$root/target/harness.exe") || !exists(tools.machine(cpus)) || cpus > 1 && !tools.shared_ready() {
+    if !exists("$root/target/harness.exe") || !exists(tools.machine(cpus)) || cpus > 1 && (!exists(tools.initramfs(cpus)) || !exists(tools.image_prefix(cpus))) {
         fail bad("build both revisions before comparing them")
     }
     let runner = program("$root/target/harness.exe", []).in_dir(root)
@@ -498,7 +498,7 @@ test "time initdb progress across arbitrary boundaries and reject missing or mal
 
 /// Isolate changes in the two machines with one instrumented harness.
 /// Time the stock entrypoint on a new database and retain the full checks.
-priv fn profile_initdb(t: Tools, base: str, revs: [Revision], count: u64) needs { Machine, std.os.Libc } fails { Failure } {
+priv fn profile_initdb(t: Tools, base: str, revs: [Revision], count: u64, cpus: u64 = 1) needs { Machine, std.os.Libc } fails { Failure } {
     let before = Tools { root: host_path(base), width: t.width }
     let hw = std.perf.HwCounters.open_inherited()
     defer hw.close()
@@ -510,7 +510,7 @@ priv fn profile_initdb(t: Tools, base: str, revs: [Revision], count: u64) needs 
             let machine = if j == 0 { before } else { t }
             let begin = hw.read().instructions
             let start = std.perf.now_ns()
-            machine.database_once(revs[j].store, "profile-postgres", 27632 + 2*i + j, mut pg[j], .Timed)?
+            machine.database_once(revs[j].store, "profile-postgres", 27632 + 2*i + j, mut pg[j], .Timed, cpus)?
             whole[j].ms.push(elapsed_ms(start))
             if delta(begin, hw.read().instructions) is .Some(n) { whole[j].instructions.push(n) }
         }
@@ -697,6 +697,80 @@ worker
 wait "$job"
 echo ready"#
 
+/// Compare the two dispatch modes of one shared machine or the defaults
+/// of two prepared revisions. Both run the very same guest program. Only
+/// one guest is alive per interval for inherited instruction counters.
+fn Tools.profile_smp_jit(t: Tools, base: str = "") needs { Machine, std.os.Libc } fails { Failure } {
+    t.ready(2)?
+    let modes = base.is_empty()
+    let before_root = if modes { t.root.clone() } else { base.clone() }
+    let platforms = [Tools { root: before_root, width: t.width }, t.clone()]
+    let root = temporary()?
+    defer discard(root)
+    let archive = t.cpu_test_archive(root, 2)?
+    let hw = std.perf.HwCounters.open_inherited()
+    defer hw.close()
+    for n in [2u64, 4] {
+        let work = [ImageTimes {}, ImageTimes {}]
+        let sync = [ImageTimes {}, ImageTimes {}]
+        let messages = [ImageTimes {}, ImageTimes {}]
+        let startup = [ImageTimes {}, ImageTimes {}]
+        // One warmup followed by seven pairs in alternating order.
+        for i in 0..8 {
+            for k in 0..2 {
+                let j = (i + k) % 2
+                let dir = temporary()?
+                defer discard(dir)
+                let before = hw.read().instructions
+                let start = std.perf.now_ns()
+                let dispatch: Dispatch = if modes { profile_dispatch(j == 0) } else { .Auto }
+                let vm = platforms[j].start_with(dir, archive, Resources { cpus: n, dispatch }, -1, 0, [])?
+                defer vm.close()
+                check_layout(vm, n)?
+                let boot = elapsed_ms(start)
+                let ready = hw.read().instructions
+                if i > 0 {
+                    startup[j].ms.push(boot)
+                    if delta(before, ready) is .Some(count) { startup[j].instructions.push(count) }
+                }
+                for task in ["compute", "synchronize", "messages"] {
+                    let args: Vec<str> = match task {
+                        "compute" => ["/blood-enter", "w", "$n"]
+                        "messages" => ["/blood-enter", "m", "$n"]
+                        _ => ["/blood-enter", "$n"]
+                    }
+                    let cmd = linux.Command { args, timeout_ms: 90000 }
+                    let initial = hw.read().instructions
+                    let at = std.perf.now_ns()
+                    let result = vm.guest.exec(cmd) catch { e => fail runtime_error(e) }
+                    let ms = elapsed_ms(at)
+                    let total = delta(initial, hw.read().instructions)
+                    if result.status() != 0 || !result.stdout.is_empty() || !result.stderr.is_empty() {
+                        fail bad("SMP $task failed with $n CPUs (exit ${result.status()})")
+                    }
+                    if i == 0 { continue }
+                    if task == "compute" {
+                        work[j].ms.push(ms)
+                        if total is .Some(count) { work[j].instructions.push(count) }
+                    } else if task == "messages" {
+                        messages[j].ms.push(ms)
+                        if total is .Some(count) { messages[j].instructions.push(count) }
+                    } else {
+                        sync[j].ms.push(ms)
+                        if total is .Some(count) { sync[j].instructions.push(count) }
+                    }
+                }
+            }
+        }
+        if modes { say("smp: $n CPUs, before uses the interpreter, after uses the JIT") }
+        else { say("smp: $n CPUs, each revision uses its default dispatcher") }
+        paired_report("$n CPUs startup", startup[0], startup[1])?
+        paired_report("$n CPUs pinned arithmetic", work[0], work[1])?
+        paired_report("$n CPUs atomics and migration", sync[0], sync[1])?
+        paired_report("$n CPUs release and acquire", messages[0], messages[1])?
+    }
+}
+
 /// Measure the complete exec command through its reply and exit. Each pair
 /// gets fresh machines of the same size. The shell workers do equal work.
 priv fn profile_smp(revs: [Revision], dir: str, sample: bool) needs { Machine } fails { Failure } {
@@ -734,23 +808,27 @@ test "$(grep -c '^processor' /proc/cpuinfo)" = "$1"
 }
 
 fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, std.os.Libc } fails { Failure } {
-    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "live-snapshots", "boots", "imports", "builds", "builders", "copy", "initdb", "initdb-long", "jit", "smp-pairs", "smp-samples"]
+    let suites: Vec<str> = ["all", "direct", "cli", "daemon", "postgres", "large", "preparation", "connections", "sessions", "scale", "workloads", "memory", "interpreter", "snapshots", "live-snapshots", "boots", "imports", "builds", "builders", "copy", "initdb", "initdb-long", "jit", "smp-pairs", "smp-samples", "smp-db-pairs"]
     if !suites.contains(suite) {
         fail bad("choose a suite from ${std.text.join(suites, ", ")}")
     }
     let dir = temporary()?
     defer discard(dir)
     if suite == "smp-pairs" || suite == "smp-samples" {
-        return profile_smp([revision(host_path(base), "$dir/a", 2)?, revision(t.root, "$dir/b", 2)?], dir, suite == "smp-samples")?
+        let before = host_path(base)
+        profile_smp([revision(before, "$dir/a", 2)?, revision(t.root, "$dir/b", 2)?], dir, suite == "smp-samples")?
+        if suite == "smp-pairs" { t.profile_smp_jit(before)? }
+        return
     }
     if suite == "jit" { profile_workloads(t, base, dir, false)? }
     if suite == "boots" { return profile_boots(t, base, dir)? }
     if suite == "snapshots" { return profile_snapshots(t, base)? }
     if suite == "memory" { return profile_workloads(t, base, dir, false, true)? }
     if suite == "workloads" || suite == "interpreter" { return profile_workloads(t, base, dir, suite == "interpreter")? }
-    let revs = [revision(host_path(base), "$dir/a")?, revision(t.root, "$dir/b")?]
+    let cpus = if suite == "smp-db-pairs" { 2u64 } else { 1 }
+    let revs = [revision(host_path(base), "$dir/a", cpus)?, revision(t.root, "$dir/b", cpus)?]
     if suite == "live-snapshots" { return profile_live(revs)? }
-    let initdb = suite == "initdb" || suite == "initdb-long" || suite == "jit"
+    let initdb = suite == "initdb" || suite == "initdb-long" || suite == "jit" || suite == "smp-db-pairs"
     let database_only = initdb || suite == "postgres" || suite == "connections" || suite == "large" || suite == "preparation"
     if !database_only {
         let image = alpine(revs[0].store)?
@@ -772,7 +850,10 @@ fn Tools.profile_containers(t: Tools, base: str, suite: str) needs { Machine, st
         pg.tags = ["profile-postgres:latest"]
         for rev in revs { rev.store.put(pg)? }
     }
-    if initdb { return profile_initdb(t, base, revs, if suite == "initdb-long" { 25 } else { 11 })? }
+    if initdb {
+        let pairs: u64 = match suite { "initdb-long" => 25, "smp-db-pairs" => 7, _ => 11 }
+        return profile_initdb(t, base, revs, pairs, cpus)?
+    }
     if suite == "preparation" { profile_large(revs, true)? }
     if suite == "large" || suite == "preparation" { return profile_large(revs, false)? }
     profile_sockets(revs, dir, suite)?

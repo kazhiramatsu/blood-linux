@@ -566,8 +566,8 @@ fn memory(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w:
     guest.ON
 }
 
-/// Load and store exclusive, and loads and stores with an order. With a single processor there is nothing to wait for or to lock:
-/// what the guest has seen since its load tells whether its store succeeds.
+/// Load and store exclusive, and loads and stores with an order.
+/// Shared stores use LOCK CMPXCHG against the load's observed value.
 priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
     let scale = w >> 30
     let rt = guest.bits(w, 0, 5)
@@ -599,7 +599,15 @@ priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32
         let from = base(mut c, mut b, rn, T0)
         check_aligned(mut c, mut p, mut b, from, scale)
         check(mut c, mut p, mut b, T2, from, 0, size, !loads)
-        transfer(mut c, mut b, scale, if loads { 1 } else { 0 }, rt, near(T2, 0))
+        if !loads && b.host & guest.SHARED != 0 {
+            // An aligned MOV suffices for LDAR. STLR must also order
+            // the store before a following LDAR at another address.
+            // XCHG with memory is implicitly locked and leaves flags alone.
+            let data = value(mut c, mut b, rt, T1)
+            copy_to(mut c, mut b.o, T1, data)
+            let op: u32 = match scale { 0 => 0x86 | BYTE, 1 => 0x87 | O66, _ => 0x87 }
+            ins(mut c, mut b.o, op, scale == 3, T1, near(T2, 0))
+        } else { transfer(mut c, mut b, scale, if loads { 1 } else { 0 }, rt, near(T2, 0)) }
         return guest.ON
     }
     let from = base(mut c, mut b, rn, T0)
@@ -607,6 +615,10 @@ priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32
     check(mut c, mut p, mut b, T2, from, 0, size, !loads)
     if loads {
         store(mut c, mut b.o, from, guest.MONITOR)
+        if b.host & guest.SHARED != 0 {
+            long(mut c, mut b.o, 0xc7, true, 0, state(guest.MONITOR_SCALE), 4)
+            bytes(mut c, mut b.o, scale.to_u64(), 4)
+        }
         let d = target(rt, T0)
         load_to(mut c, mut b, scale, d, near(T2, 0))
         store(mut c, mut b.o, d, guest.MONITORED)
@@ -616,13 +628,24 @@ priv fn exclusive(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32
     let rs = guest.bits(w, 16, 5)
     ins(mut c, mut b.o, CMP, true, from, state(guest.MONITOR))
     let other = skip_if(mut c, mut b.o, NOT_ZERO)
-    load_to(mut c, mut b, scale, T1, near(T2, 0))
-    ins(mut c, mut b.o, CMP, true, T1, state(guest.MONITORED))
-    let changed = skip_if(mut c, mut b.o, NOT_ZERO)
-    let stored = if rt == 31 { 16 } else { value(mut c, mut b, rt, T0) }
-    store_from(mut c, mut b, scale, stored, near(T2, 0))
+    if b.host & guest.SHARED != 0 {
+        with_number(mut c, mut b.o, CMP, true, state(guest.MONITOR_SCALE), scale.to_i64())
+        let different = skip_if(mut c, mut b.o, NOT_ZERO)
+        load(mut c, mut b.o, T0, guest.MONITORED)
+        let stored = value(mut c, mut b, rt, T1)
+        let op: u32 = match scale { 0 => 0x1b0 | BYTE, 1 => 0x1b1 | O66, _ => 0x1b1 }
+        bytes(mut c, mut b.o, 0xf0, 1)
+        ins(mut c, mut b.o, op, scale == 3, stored, near(T2, 0))
+        land(mut c, b.o, different)
+    } else {
+        load_to(mut c, mut b, scale, T1, near(T2, 0))
+        ins(mut c, mut b.o, CMP, true, T1, state(guest.MONITORED))
+        let changed = skip_if(mut c, mut b.o, NOT_ZERO)
+        let stored = if rt == 31 { 16 } else { value(mut c, mut b, rt, T0) }
+        store_from(mut c, mut b, scale, stored, near(T2, 0))
+        land(mut c, b.o, changed)
+    }
     land(mut c, b.o, other)
-    land(mut c, b.o, changed)
     // The flags still say whether it was done.
     long(mut c, mut b.o, 0xc7, true, 0, state(guest.MONITOR), 4)
     bytes(mut c, mut b.o, 0xffffffff, 4)
@@ -823,6 +846,7 @@ fn control(mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
 }
 
 fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u32) -> u32 {
+    if b.host & guest.SHARED != 0 && guest.needs_smp_emulator(w) { return guest.NOT_DONE }
     // Whatever does not say that it keeps the host's flags loses them.
     match flag_use(w) { PLAIN | SETS | FORKS | GOES | LEAVES => b.flags = 0, _ => {} }
     let group = guest.bits(w, 25, 4)
@@ -840,6 +864,21 @@ fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u
         5 | 13 => register(m, page, mut c, mut p, mut b, w)
         _ => vector(m, page, mut c, mut p, mut b, w)
     }
+}
+
+/// As on arm64, poll even on direct branches. At a block boundary
+/// the flags of the guest are already saved.
+priv fn poll(mut c: [u32], mut p: [u32], mut b: guest.Block) {
+    load(mut c, mut b.o, T0, guest.IRQ)
+    load(mut c, mut b.o, T1, guest.CLOSED)
+    ins(mut c, mut b.o, MOV, false, T0, near(T0, 0))
+    ins(mut c, mut b.o, OR, false, T0, near(T1, 0))
+    load(mut c, mut b.o, T1, guest.EPOCH)
+    ins(mut c, mut b.o, MOV, true, T1, near(T1, 0))
+    ins(mut c, mut b.o, XOR, true, T1, state(guest.SEEN))
+    ins(mut c, mut b.o, OR, true, T0, reg(T1))
+    let _at = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+    part(mut p, mut b, guest.POLL, b.pc, 0, 0, 0, 0)
 }
 
 /// Translates the code at `pc`, whose page is at `page` of the memory, and returns where it starts.
@@ -863,6 +902,7 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block)
         with_number(mut c, mut b.o, SUB, true, reg(LEFT), 1)
         let _at = jump_if(mut c, mut b.o, BELOW, 0)
         part(mut p, mut b, guest.SPENT, first, 0, 0, 0, 0)
+        if b.host & guest.SHARED != 0 { poll(mut c, mut p, mut b) }
         let how = guest.ON
         while how == guest.ON {
             b.at = b.o.at

@@ -142,10 +142,12 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
                     let .Some(base) = option(words, "--baseline") else { fail bad("missing --baseline DIR") }
                     t.profile_containers(base, option(words, "--suite") ?? "all")?
                 }
+                "smp-jit" => t.profile_smp_jit()?
                 "smp-layout" => t.profile_layout()?
                 "smp-initdb" => t.profile_database_cpus()?
                 "smp-postgres" => t.smp_postgres()?
                 "smp-databases" => t.smp_databases()?
+                "smp-db-samples" => t.profile_database(true)?
                 "smp-containers" => t.smp_containers()?
                 "database" => t.profile_database()?
                 "starts" => t.profile_starts()?
@@ -159,6 +161,7 @@ priv fn dispatch(words: Vec<str>) -> u8 needs { Machine, std.os.Libc, std.sys.Si
             return layout_client(words[1])?
         }
         "sample-database" => t.sample_database()?
+        "sample-smp-database" => t.sample_database(2)?
         "processor" => {
             let failed = t.processor(notes)?
             let r = Results.new()
