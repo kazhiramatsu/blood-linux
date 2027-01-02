@@ -1206,7 +1206,9 @@ priv fn poll(mut c: [u32], mut p: [u32], mut b: Block) {
     put(mut c, mut b.o, 0x2a000000 | T1 << 16 | T0 << 5 | T0)
     load(mut c, mut b.o, T1, EPOCH)
     load(mut c, mut b.o, T2, SEEN)
-    put(mut c, mut b.o, 0xc8dffc00 | T1 << 5 | T1) // ldar
+    // On a mismatch, POLL returns RETRY and wasm2blood_guest_shared()
+    // re-reads EPOCH with acquire ordering before validating code.
+    put(mut c, mut b.o, 0xf9400000 | T1 << 5 | T1)
     put(mut c, mut b.o, 0xca000000 | T2 << 16 | T1 << 5 | T1)
     put(mut c, mut b.o, 0xaa000000 | T1 << 16 | T0 << 5 | T0)
     put(mut c, mut b.o, 0xb5000000 | T0)
