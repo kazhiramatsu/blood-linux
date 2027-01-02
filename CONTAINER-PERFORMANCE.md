@@ -39,7 +39,7 @@ For fresh two-CPU PostgreSQL containers, launch to the first authenticated query
 
 See the [one-CPU checks](#one-cpu-after-enabling-the-shared-jit) for the effect on the default machine, the unchanged-path confirmation for guarded loops and a discarded optimization.
 
-The [container comparison](#results-against-both-engines) covers eight Alpine and four PostgreSQL intervals per interface. On arm64, direct commands won 10 of 12 against go-linux (missing first login at 1.1676 and reconnect at 1.0239). On x86-64, direct commands won 12 of 12 against go-linux (worst 0.6946). Native Docker won all 12 through the Docker CLI on arm64 (worst 6.8762). The x86-64 runner had no native arm64 Docker comparison.
+The [container comparison](#results-against-both-engines) covers eight Alpine and four PostgreSQL intervals per interface. On arm64, direct commands won all 12 against go-linux (worst 0.9216, reconnect). On x86-64, direct commands won all 12 against go-linux (worst 0.7042, first login). Native Docker still won all 12 through the Docker CLI on arm64 (worst 5.7553, TCP ready). The x86-64 runner had no native arm64 Docker comparison.
 
 ### Interpreter and JIT in the same build
 
@@ -395,6 +395,7 @@ Each change below has its own comparison. Each job built both machines, alternat
 - Each worker in the LSE probe uses `LDADDAL` and `CASAL` 1,024 times. The parent checks both final counters and the sum of the previous values. The barrier probe repeats the message test with relaxed access and explicit `DMB` instructions. Both probes improved in every pair at both CPU counts on both hosts.
 - For stores that cross a page boundary, the dispatcher checks whether either physical frame holds translated code. It avoids retiring all translations on a read or a checked store to two data frames. Launch to first SQL improved in all seven pairs on each host. The x86-64 first login lost by 1.63%. The two-CPU arithmetic time ratio was 1.2445 on 1.0011 times the host instructions. Its median of per-pair time ratios was 1.0376.
 - **Discarded** the experiment that let the emulator run the rest of the slice when a block exceeded the remaining budget. It had to discard cached mappings after each such handoff. The first SQL took longer in all seven pairs on both hosts. The [budget test](cpu/test/test.c) checks the remaining count at a linked block boundary, including a budget that ends just before a syscall.
+- Returning `FAULT_EVENT` and `SYSCALL_EVENT` directly on the shared slow path (`73cdc18`) avoids falling into `prepare_step()` on unmapped/non-executable code pages, `SVC`, and faulting first accesses of coalesced memory runs (`size >= 4096`). Previously each coalesced copy-on-write write fault set `STALE = 1`, invalidating all 4,096 code pages and unlinking every cross-page branch before single-stepping into the Wasm emulator. In paired seven-server PostgreSQL runs against `41fecb4`, launch to first SQL dropped 14.2% on arm64 and 12.5% on x86-64 (7/7 faster on both), through-cleanup host instructions dropped 9.8% / 9.2%, and arm64 first login dropped 27.2% (7/7 faster). In the separate `smp-pairs` run on arm64, two-CPU BusyBox sums regressed to 1.1113 (1/7 faster, 1.0028 instructions) while four-CPU sums and both x86-64 two-CPU shell checks improved.
 
 | Change and baseline | Trial | Probe | 2 CPUs | 4 CPUs | PostgreSQL, 2 CPUs |
 |---|---|---|---:|---:|---:|
@@ -416,6 +417,8 @@ Each change below has its own comparison. Each job built both machines, alternat
 | [Split data accesses](https://github.com/kazhiramatsu/blood-linux/commit/ab69130) from `6d62290` | [x86-64 at `5e25395`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53114334600/job/164475500925) | Shell sums | 0.9989 / 0.9885 | 0.9997 / 0.9961 | 0.9510 / 0.9314 |
 | Partial blocks (discarded) from `ca7f4b0` | [arm64 at `f365ea1`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53114763970/job/164476416021) | Shell sums | 0.9941 / 1.0049 | 1.1016 / 1.0051 | 1.0439 / 1.0326 |
 | Partial blocks (discarded) from `ca7f4b0` | [x86-64 at `f365ea1`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53114763970/job/164476415758) | Shell sums | 0.9935 / 0.9957 | 0.9996 / 1.0077 | 1.0357 / 1.0274 |
+| [Direct slow-path faults](https://github.com/kazhiramatsu/blood-linux/commit/73cdc18) from `41fecb4` | [arm64 `smp-pairs`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53157547049/job/164610479912) / [`smp-db-pairs`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53157535244/job/164610440559) | Shell sums & DB | 1.1113 / 1.0028 | 0.9982 / 1.0001 | 0.8628 / 0.9018 |
+| [Direct slow-path faults](https://github.com/kazhiramatsu/blood-linux/commit/73cdc18) from `41fecb4` | [x86-64 `smp-pairs`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53157550144/job/164610487928) / [`smp-db-pairs`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53157538307/job/164610450625) | Shell sums & DB | 0.9904 / 0.9887 | 1.0049 / 0.9976 | 0.8773 / 0.9081 |
 
 <details>
 <summary>Other measurements that tied or regressed in each trial</summary>
@@ -433,6 +436,7 @@ These are time ratios of medians rounded to four decimal places. A value of 1.00
 | Data memory barriers (data memory barriers) | 2 CPU startup 1.0039, 2 CPU arithmetic 1.0407, 2 CPU LSE 1.0242, 4 CPU startup 1.0029, 4 CPU arithmetic 1.0056, 4 CPU migration 1.1036, 4 CPU messages 1.0505, 4 CPU LSE 1.0155, reconnect 1.0002 | 2 CPU echo 1.0019, 2 CPU sums 1.0147, 4 CPU echo 1.0014, 4 CPU sums 1.0035, 2 CPU arithmetic 1.2585, 2 CPU migration 1.0195, 4 CPU arithmetic 1.3016, 4 CPU messages 1.1611, 2 CPU sums exit 1.0129, 4 CPU echo exit 1.0007, 4 CPU sums exit 1.0023 |
 | Split data accesses (shell sums) | 2 CPU sums 1.0033, 4 CPU echo 1.0003, 4 CPU sums 1.0052, 2 CPU startup 1.0027, 2 CPU arithmetic 1.0007, 2 CPU migration 1.0163, 2 CPU messages 1.0109, 2 CPU 24 MiB page sweep 1.0168, 4 CPU startup 1.0017, 4 CPU arithmetic 1.0195, 4 CPU migration 1.0137, 4 CPU messages 1.0492, 4 CPU LSE 1.0300, 4 CPU 24 MiB page sweep 1.0140, 2 CPU sums exit 1.0048, 4 CPU echo exit 1.0002, 4 CPU sums exit 1.0056 | 2 CPU arithmetic 1.2445, 4 CPU messages 1.0087, 4 CPU LSE 1.0556, 4 CPU barriers 1.0421, 4 CPU 24 MiB page sweep 1.0084, first login 1.0163, 4 CPU sums exit 1.0016 |
 | Partial blocks (discarded) | 2 CPU echo 1.0048, 4 CPU echo 1.0080, 4 CPU sums 1.1016, 2 CPU arithmetic 1.0688, 2 CPU LSE 1.0332, 2 CPU barriers 1.0858, 4 CPU startup 1.0954, 4 CPU arithmetic 1.0477, 4 CPU migration 1.1130, 4 CPU barriers 1.0156, through cleanup 1.0439, initdb bootstrap 1.1119, initdb post-bootstrap 1.0567, TCP ready 1.0511, launch to SQL 1.0458, reconnect 1.0021, reconnect by database 1.0152, 2 CPU echo exit 1.0054, 4 CPU echo exit 1.0045, 4 CPU sums exit 1.0949 | 2 CPU echo 1.0116, 4 CPU echo 1.0218, 2 CPU startup 1.0071, 2 CPU migration 1.0148, 2 CPU 24 MiB page sweep 1.0358, through cleanup 1.0357, initdb bootstrap 1.1100, initdb post-bootstrap 1.0377, TCP ready 1.0357, launch to SQL 1.0373, first login 1.1128, reconnect 1.0091, reconnect by database 1.0169, 2 CPU echo exit 1.0108, 4 CPU echo exit 1.0166 |
+| Direct slow-path faults (`73cdc18`) | 2 CPU echo exit 1.0024, 2 CPU sums 1.1113, 2 CPU sums exit 1.1121, 2 CPU startup 1.0016, 2 CPU arithmetic 1.0168, 2 CPU migration 1.0209, 2 CPU LSE 1.0385, 2 CPU barriers 1.0147, 2 CPU fixed work 1.0128, 4 CPU migration 1.0799, 4 CPU LSE 1.0324, 4 CPU 24 MiB page sweep 1.0174, 4 CPU fixed work 1.0180, mount 1.0152 | 4 CPU sums 1.0049, 4 CPU sums exit 1.0100, 2 CPU arithmetic 1.1635, 2 CPU migration 1.0156, 2 CPU LSE 1.0040, 4 CPU migration 1.0434, 4 CPU release and acquire 1.2008, 4 CPU barriers 1.0519, 4 CPU 24 MiB page sweep 1.0031, 4 CPU fixed work 1.0324 |
 
 </details>
 
@@ -705,7 +709,29 @@ In slice 6 of client 0, all 24 servers on each host executed the same 13.26 M gu
 - **arm64** (slice 6 range `78.94–121.28 ms`, correlation with lines checked `r = +0.928`, with translations `r = -0.754`): the 9 servers with `lines > 1.3M` (median `1,534,475` lines, `372` new translations) had median slice 6 wall time **113.28 ms** (**8.58 ns/inst**), whereas the 15 servers with `lines <= 1.3M` (median `875,075` lines, `2,534` new translations) took **82.24 ms** (**6.23 ns/inst**). This bimodal 31 ms split explains both why pinning to CPU 0 slowed arm64 first login by 26.5% and why median first-login ratios swing across 18- and 31-pair trials even when most individual pairs win.
 - **x86-64** (slice 6 range `39.34–47.21 ms`, correlation with translations `r = +0.655`, with lines checked `r = -0.236`): the direction reversed. The 10 servers with `lines > 1.3M` (median `1,637,404` lines, `342` translations) took **43.75 ms** (**3.33 ns/inst**), faster than the 14 servers with `lines <= 1.3M` (median `958,432` lines, `2,437` translations) at **45.69 ms** (**3.48 ns/inst**), matching the 8.22% gain when pinning to CPU 0.
 
-Because the shared machine omits the single-CPU page guards (`mprotect`), every full flush revalidates touched code pages through `wasm2blood_cpu_matches`, and a worker that translated more of `postgres` during `initdb` checks more 64-byte lines per page while also executing from a larger prior code arena. The separate [four-window CPU samples](#where-the-shared-machine-spends-time) attribute **6.93%** of `first-login` user CPU samples on arm64 and **8.65%** on x86-64 directly to `code validation` (and **7.21%** / **8.83%** during `post-bootstrap`), while `translated guest` accounts for 44.06% / 35.58%, `kernel RAM helpers` for 16.09% / 18.27%, `guest kernel` for 13.12% / 7.69% and `translator` for 6.93% / 17.31%. Isolating how much of the arm64 31 ms split comes from `same_lines` bandwidth versus host instruction-cache layout, and identifying the source of the 2,314 flushes in slice 6, remain open next steps.
+Because the shared machine omits the single-CPU page guards (`mprotect`), every full flush revalidates touched code pages through `wasm2blood_cpu_matches`, and a worker that translated more of `postgres` during `initdb` checks more 64-byte lines per page while also executing from a larger prior code arena. On `a3cee54`, the separate four-window CPU samples attributed **6.93%** of `first-login` user CPU samples on arm64 and **8.65%** on x86-64 directly to `code validation` (and **7.21%** / **8.83%** during `post-bootstrap`).
+
+#### Flush causes and direct slow-path faults
+
+Diagnostic `fe8134e` ([arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53155364291/job/164603667514) and [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53155364291/job/164603667211), four fresh servers per host) split every flush and round increment by caller (`kw_flush_tlb_all`, `kw_set_pgd`, small/large `kw_flush_tlb_range`, inlined root changes, epoch changes and `STALE = 1`). In client 0 slice 6 on both hosts, **534–557 of 535–558** full code-page invalidations (`s[ROUND] += 1`) came from `STALE = 1` in `prepare_step()`, not from `kw_set_pgd` (0), `epoch` (0) or `kw_flush_tlb_all` (0–1). The same held on reconnects: **27–47 of 27–47** in slice 6 and **23–31 of 23–31** in slice 8.
+
+The cause was missing slow-path parity in [cpu.blood](cpu/guest/cpu.blood): when a coalesced access run (`size >= 4096`) faulted on a read-only (copy-on-write after `fork()`) or unmapped page, the shared slow path skipped the direct `FAULT_EVENT` check used on one CPU and fell into `prepare_step(..., split_store = 0)`, setting `STALE = 1` and single-stepping into the Wasm emulator just to deliver the fault. Unmapped or non-executable code pages (~100 per client) and `SVC` on the slow path also bounced through the emulator.
+
+[Direct slow-path faults](https://github.com/kazhiramatsu/blood-linux/commit/73cdc18) returns `FAULT_EVENT` and `SYSCALL_EVENT` directly on the shared slow path while preserving single-stepping for permitted loads at the start of a write run, unaligned or high PCs and writable aliases of code pages. Measured against [`41fecb4`](https://github.com/kazhiramatsu/blood-linux/commit/41fecb4) in seven alternating two-CPU PostgreSQL pairs (`smp-db-pairs`, [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53157535244/job/164610440559) and [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53157538307/job/164610450625)):
+
+| Phase (7 pairs, `41fecb4` → `73cdc18`) | arm64 ms | arm64 ratio (wins) | x86-64 ms | x86-64 ratio (wins) |
+|---|---:|---:|---:|---:|
+| Mount | 893.38 → 906.98 | **1.0152** (1/7) | 920.82 → 908.67 | 0.9868 (4/7) |
+| Bootstrap | 666.05 → 657.59 | 0.9873 (5/7) | 492.19 → 489.27 | 0.9941 (3/7) |
+| Post-bootstrap | 5439.29 → 4448.36 | 0.8178 (7/7) | 3418.34 → 2750.06 | 0.8045 (7/7) |
+| TCP ready | 7912.65 → 6812.67 | 0.8610 (7/7) | 5570.90 → 4868.49 | 0.8739 (7/7) |
+| First SQL from launch | 8026.71 → 6888.70 | 0.8582 (7/7) | 5634.74 → 4929.71 | 0.8749 (7/7) |
+| First login | 145.71 → 106.10 | 0.7281 (7/7) | 61.98 → 61.22 | 0.9877 (4/7, paired 0.8687) |
+| Reconnect (35 clients) | 34.71 → 31.47 | 0.9067 (29/35) | 22.91 → 20.73 | 0.9047 (32/35) |
+| Reconnect by server | 34.71 → 31.75 | 0.9146 (7/7) | 22.44 → 20.70 | 0.9224 (7/7) |
+| Through cleanup | 8533.50 → 7362.95 | 0.8628 (7/7) | 5970.25 → 5237.84 | 0.8773 (7/7) |
+
+Host instructions through cleanup fell from 43,774.21 to 39,476.12 M on arm64 (0.9018) and from 45,063.83 to 40,921.46 M on x86-64 (0.9081). Paired launch-order medians (baseline first / candidate first) were 0.8790 / 0.8449 (arm64) and 0.8810 / 0.8795 (x86-64) for TCP ready, 0.8758 / 0.8391 and 0.8829 / 0.8785 for first SQL, 0.7416 / 0.5585 and 1.0495 / 0.8687 for first login, and 0.9318 / 0.9033 and 0.9274 / 0.9139 for reconnect by server. In the updated [four-window CPU samples](#where-the-shared-machine-spends-time), `code validation` fell to 2.07% / 2.16% in `post-bootstrap`, 1.58% / 0.84% in `first-login` and 2.28% / 2.07% in `reconnect`. On x86-64 `first-login`, `translator` rose to 23.85% of remaining samples when a backend landed on the sparser worker CPU.
 
 ## One guest or two
 
@@ -756,59 +782,59 @@ Run `smp-containers` in [Profile](.github/workflows/profile.yml). The [driver](h
 - **Direct commands** compare `blood-linux run` with the [go-linux driver](harness/programs/golinux/image/main.go) using [`CPU.Count`](https://github.com/goccy/go-linux/blob/v0.4.1/README.md) and its basic block JIT. Each engine must expose the requested online CPU list. Counters include the process tree through exit when available.
 - **Docker CLI** runs on Linux arm64. The same installed Docker client targets the private blood-linux socket and the native daemon. The harness checks the quota recorded by each endpoint and the online CPUs in the blood-linux guest. Docker's [`--cpus`](https://docs.docker.com/engine/containers/resource_constraints/#cpu) limits CPU time on the host. It can leave other CPUs visible inside a container. The profile skips counts above the daemon's capacity. Client counters alone would omit the servers, so this series reports time only.
 
-The [arm64 at `c4bd1ac`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53138912120/job/164551968199) and [x86-64 at `4f61999`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53138978072/job/164552605768) jobs measured [the guarded-loop shared JIT](https://github.com/kazhiramatsu/blood-linux/commit/a3cee54). Cells give **reply / exit** as ratios to the named engine. A ratio under one means blood-linux finished sooner. Native arm64 Docker was unavailable on x86-64.
+The [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53159638910/job/164617046185) and [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53159642186/job/164617057797) `smp-containers` jobs measured [direct slow-path faults](https://github.com/kazhiramatsu/blood-linux/commit/73cdc18). Cells give **reply / exit** as ratios to the named engine. A ratio under one means blood-linux finished sooner. The x86-64 runner lacked hardware instruction counters and had no native arm64 Docker comparison.
 
 | Host and comparison | 2 CPUs, echo | 2 CPUs, sums | 4 CPUs, echo | 4 CPUs, sums | Worst |
 |---|---:|---:|---:|---:|---:|
-| arm64 vs go-linux | 0.3102 / 0.3149 | 0.2928 / 0.2970 | 0.2946 / 0.2998 | 0.2817 / 0.2876 | 0.3149 |
-| arm64 vs Docker | 3.2032 / 2.4169 | 3.3043 / 2.4529 | 3.7156 / 2.7915 | 3.7977 / 2.9129 | 3.7977 |
-| x86-64 vs go-linux | 0.2980 / 0.3009 | 0.2977 / 0.2996 | 0.2933 / 0.2974 | 0.2841 / 0.2869 | 0.3009 |
+| arm64 vs go-linux | 0.2518 / 0.2574 | 0.2734 / 0.2794 | 0.2452 / 0.2506 | 0.2523 / 0.2593 | 0.2794 |
+| arm64 vs Docker | 2.7759 / 1.9964 | 2.8661 / 2.0393 | 2.9581 / 2.1420 | 3.1530 / 2.2118 | 3.1530 |
+| x86-64 vs go-linux | 0.2365 / 0.2423 | 0.2333 / 0.2367 | 0.2306 / 0.2366 | 0.2276 / 0.2321 | 0.2423 |
 
 <details>
 <summary>Alpine medians and host instructions</summary>
 
-Read each cell as **blood-linux / peer**. Instructions cover exit. The Docker CLI series measures wall time only.
+Read each cell as **blood-linux / peer**. Instructions cover exit when counters are available. The Docker CLI series measures wall time only. The x86-64 runner (`53159642186`) had no hardware instruction counters.
 
 | Host | Comparison | CPUs | Task | Reply ms | Exit ms | Host instructions, M |
 |---|---|---:|---|---:|---:|---:|
-| arm64 | go-linux | 2 | echo | 235.97 / 760.62 | 243.95 / 774.69 | 1029.41 / 3685.46 |
-| arm64 | go-linux | 2 | sums | 248.20 / 847.68 | 255.47 / 860.13 | 1188.55 / 4174.73 |
-| arm64 | go-linux | 4 | echo | 262.89 / 892.49 | 271.93 / 906.94 | 1171.79 / 4821.72 |
-| arm64 | go-linux | 4 | sums | 275.38 / 977.56 | 285.09 / 991.40 | 1330.78 / 5352.57 |
-| arm64 | Docker | 2 | echo | 251.37 / 78.48 | 261.91 / 108.37 | — |
-| arm64 | Docker | 2 | sums | 262.64 / 79.48 | 273.74 / 111.60 | — |
-| arm64 | Docker | 4 | echo | 282.64 / 76.07 | 294.66 / 105.56 | — |
-| arm64 | Docker | 4 | sums | 294.71 / 77.60 | 308.54 / 105.92 | — |
-| x86-64 | go-linux | 2 | echo | 229.84 / 771.29 | 234.60 / 779.64 | 1024.11 / 5582.28 |
-| x86-64 | go-linux | 2 | sums | 243.24 / 816.96 | 247.55 / 826.36 | 1203.52 / 5960.32 |
-| x86-64 | go-linux | 4 | echo | 258.23 / 880.34 | 264.70 / 889.95 | 1161.87 / 6759.85 |
-| x86-64 | go-linux | 4 | sums | 272.76 / 960.04 | 278.55 / 971.06 | 1338.11 / 7543.25 |
+| arm64 | go-linux | 2 | echo | 218.59 / 867.98 | 227.27 / 883.01 | 1024.65 / 3726.27 |
+| arm64 | go-linux | 2 | sums | 251.61 / 920.44 | 261.24 / 935.09 | 1184.91 / 4151.25 |
+| arm64 | go-linux | 4 | echo | 248.45 / 1013.48 | 258.08 / 1029.73 | 1169.51 / 4986.36 |
+| arm64 | go-linux | 4 | sums | 258.30 / 1023.70 | 270.22 / 1042.25 | 1324.27 / 5339.25 |
+| arm64 | Docker | 2 | echo | 235.53 / 84.85 | 246.27 / 123.36 | — |
+| arm64 | Docker | 2 | sums | 252.66 / 88.15 | 263.01 / 128.97 | — |
+| arm64 | Docker | 4 | echo | 266.57 / 90.12 | 280.27 / 130.85 | — |
+| arm64 | Docker | 4 | sums | 281.48 / 89.28 | 294.41 / 133.11 | — |
+| x86-64 | go-linux | 2 | echo | 206.22 / 871.96 | 214.09 / 883.66 | unavailable |
+| x86-64 | go-linux | 2 | sums | 221.08 / 947.71 | 227.88 / 962.61 | unavailable |
+| x86-64 | go-linux | 4 | echo | 244.65 / 1060.75 | 253.81 / 1072.72 | unavailable |
+| x86-64 | go-linux | 4 | sums | 253.27 / 1112.75 | 263.10 / 1133.56 | unavailable |
 
 </details>
 
-Both hosts won all eight intervals against go-linux. On arm64, native Docker won all eight (0 of 7 wins per interval). The largest gap was the four-CPU sums reply, 294.71 versus 77.60 ms. Even the two-CPU echo took 251.37 versus 78.48 ms. See the [combined score](#results-against-both-engines) for the database intervals.
+Both hosts won all eight intervals against go-linux (7 of 7 pairs each). On arm64, native Docker still won all eight (0 of 7 wins per interval). The largest gap was the four-CPU sums reply, 281.48 versus 89.28 ms (3.1530, needing a 68.3% reduction to tie). Even the two-CPU echo took 235.53 versus 84.85 ms (2.7759). See the [combined score](#results-against-both-engines) for the database intervals.
 
-For the next trial, use `smp-pairs` with [the guarded-loop shared JIT](https://github.com/kazhiramatsu/blood-linux/commit/a3cee54) as baseline. Split startup at the first user instruction and at the first session reply. An earlier response must still have all requested CPUs in the first task's affinity mask. Keep the two- and four-CPU echo and sums checks through exit. Verify the Docker CLI effect separately with `smp-containers`.
+For the next trial, use `smp-pairs` with [`73cdc18`](https://github.com/kazhiramatsu/blood-linux/commit/73cdc18) as baseline. Split startup at the first user instruction and at the first session reply. An earlier response must still have all requested CPUs in the first task's affinity mask. Keep the two- and four-CPU echo and sums checks through exit. Verify the Docker CLI effect separately with `smp-containers` and request a fresh x86-64 runner if hardware instruction counters are absent.
 
 ### PostgreSQL with two CPUs
 
-Use `smp-databases` for the [fresh database comparison](harness/blood/smp_postgres.blood). The [arm64 at `c4bd1ac`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53138912120/job/164551968199) and [x86-64 at `4f61999`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53138978072/job/164552605768) jobs each requested two CPUs and 1 GiB. They used the pinned PostgreSQL 16 Alpine image and a fresh data directory five times per engine and interface. Each trial checks the first authenticated SQL result, five reconnects, password rejection and shutdown. The harness checks CPU counts and Docker quotas outside the timed intervals. Direct commands compare with go-linux. Docker CLI clients contact both the blood-linux and native Docker sockets on arm64.
+Use `smp-databases` for the [fresh database comparison](harness/blood/smp_postgres.blood). The [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53157541136/job/164610460398) and [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53157544053/job/164610469483) jobs measured [`73cdc18`](https://github.com/kazhiramatsu/blood-linux/commit/73cdc18) with two CPUs and 1 GiB. They used the pinned PostgreSQL 16 Alpine image and a fresh data directory five times per engine and interface. Each trial checks the first authenticated SQL result, five reconnects, password rejection and shutdown. The harness checks CPU counts and Docker quotas outside the timed intervals. Direct commands compare with go-linux. Docker CLI clients contact both the blood-linux and native Docker sockets on arm64.
 
 Cells show **blood-linux / peer**. Launch to TCP and launch to first SQL are in seconds. First login starts after TCP readiness. That login and 25 fresh psql reconnects are in milliseconds.
 
 | Host and comparison | TCP ready, s | First SQL, s | Login, ms | Reconnect, ms |
 |---|---:|---:|---:|---:|
-| arm64 vs go-linux | 7.781 / 9.318 | 7.924 / 9.473 | 136.70 / 117.07 | 34.09 / 33.29 |
-| arm64 vs Docker | 7.727 / 1.124 | 7.870 / 1.145 | 138.13 / 20.24 | 33.86 / 12.91 |
-| x86-64 vs go-linux | 5.727 / 8.266 | 5.792 / 8.338 | 64.12 / 93.64 | 22.92 / 46.02 |
+| arm64 vs go-linux | 6.887 / 9.795 | 6.996 / 9.931 | 85.26 / 122.62 | 32.39 / 35.14 |
+| arm64 vs Docker | 6.773 / 1.177 | 6.855 / 1.197 | 83.03 / 20.00 | 31.43 / 13.70 |
+| x86-64 vs go-linux | 4.775 / 7.741 | 4.834 / 7.835 | 59.04 / 83.85 | 18.68 / 41.62 |
 
 The following ratios use the same medians.
 
 | Host and comparison | TCP ready | Launch to SQL | First login | Reconnect | Worst |
 |---|---:|---:|---:|---:|---:|
-| arm64 vs go-linux | 0.8351 | 0.8365 | 1.1676 | 1.0239 | 1.1676 |
-| arm64 vs Docker | 6.8762 | 6.8737 | 6.8244 | 2.6222 | 6.8762 |
-| x86-64 vs go-linux | 0.6929 | 0.6946 | 0.6848 | 0.4981 | 0.6946 |
+| arm64 vs go-linux | 0.7031 | 0.7045 | 0.6953 | 0.9216 | 0.9216 |
+| arm64 vs Docker | 5.7553 | 5.7244 | 4.1512 | 2.2945 | 5.7553 |
+| x86-64 vs go-linux | 0.6168 | 0.6170 | 0.7042 | 0.4489 | 0.7042 |
 
 #### Results against both engines
 
@@ -816,13 +842,13 @@ The worst ratio includes all eight Alpine intervals and four PostgreSQL interval
 
 | Host and comparison | Alpine (8) | PostgreSQL (4) | Worst of 12 |
 |---|---|---|---|
-| arm64 vs go-linux | All won | Missed first login (1.1676) and reconnect (1.0239) | 1.1676 (first login) |
-| arm64 vs Docker | All missed (echo and sums, reply and exit at both CPU counts) | All missed (TCP, first SQL, first login and reconnect) | 6.8762 (TCP ready) |
-| x86-64 vs go-linux | All won | All won | 0.6946 (first SQL) |
+| arm64 vs go-linux | All won | All won | 0.9216 (reconnect) |
+| arm64 vs Docker | All missed (echo and sums, reply and exit at both CPU counts) | All missed (TCP, first SQL, first login and reconnect) | 5.7553 (TCP ready) |
+| x86-64 vs go-linux | All won | All won | 0.7042 (first login) |
 
-On x86-64, built-in commands won all 12 intervals against go-linux (worst 0.6946). On arm64, built-in commands won 10 of 12 against go-linux, losing first login (136.70 versus 117.07 ms, needing a 14.4% reduction to tie) and reconnect (34.09 versus 33.29 ms, needing 2.3% to tie). With the Docker CLI on arm64, native Docker won all 12 intervals; TCP ready (7.727 versus 1.124 s, 6.8762), first SQL (6.8737) and first login (138.13 versus 20.24 ms, 6.8244) each need an 85.3–85.5% reduction to tie, and reconnect (33.86 versus 12.91 ms, 2.6222) needs 61.9%. The intervals overlap.
+With [`73cdc18`](https://github.com/kazhiramatsu/blood-linux/commit/73cdc18), built-in commands won **all 12 intervals against go-linux on both hosts**: arm64 flipped first login from 1.1676 to 0.6953 and reconnect from 1.0239 to 0.9216 (worst of 12: 0.9216), and x86-64 improved TCP ready to 0.6168 and reconnect to 0.4489 (worst of 12: 0.7042). With the Docker CLI on arm64, native Docker still won all 12 intervals; TCP ready (6.773 versus 1.177 s, 5.7553) and first SQL (5.7244) need an 82.5–82.6% reduction to tie, first login (83.03 versus 20.00 ms, 4.1512) needs 75.9%, and reconnect (31.43 versus 13.70 ms, 2.2945) needs 56.4%. The intervals overlap.
 
-For startup, compare the [initialization phases](#how-cpu-configuration-affects-initialization) in `smp-db-pairs`. For first login and reconnect, use the four-window `smp-db-samples` and `database` profiles alongside [the first-connection counters](#the-first-postgresql-connection). Keep TCP, SCRAM and a fresh psql for each connection. Check both interfaces again with `smp-databases` and include all 12 ratios with the corresponding `smp-containers` run. A single-CPU result or an initialized volume cannot close a fresh two-CPU goal.
+For startup and connections against native Docker, compare the remaining CPU hotspots in the [updated four-window samples](#where-the-shared-machine-spends-time): `Kernel RAM helpers` (13.7–23.7% on arm64 and 14.4–27.0% on x86-64, where `machine/ram.c` uses `seq_cst` loads of `closed` and `seq_cst` CAS loops for subword writes) and `translated guest` (budget/poll checks inside JIT blocks). Keep TCP, SCRAM and a fresh psql for each connection. Check both interfaces again with `smp-databases` and include all 12 ratios with the corresponding `smp-containers` run. A single-CPU result or an initialized volume cannot close a fresh two-CPU goal.
 
 ### How CPU configuration affects initialization
 
@@ -845,18 +871,18 @@ On the same two-CPU machine, translating guest instructions cut launch-to-SQL ti
 
 #### Where the shared machine spends time
 
-Use `smp-db-samples` on Linux (and `database` for the matching one-CPU windows). The [arm64 at `c4bd1ac`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53138912120/job/164551968199) and [x86-64 at `4f61999`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53138978072/job/164552605768) jobs sampled user CPU time at 997 Hz across four separate windows: `bootstrap`, `post-bootstrap`, the three `first-login` clients and 303 later `reconnect` clients. The [sampler](harness/blood/profile.blood) identifies guest code by command, process ID and the executable address range recorded privately by each VM. It deletes the range files with the recording. Only aggregate counts and class names leave the runner.
+Use `smp-db-samples` on Linux (and `database` for the matching one-CPU windows). The [arm64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53157589575/job/164610612427) and [x86-64](https://github.com/kazhiramatsu/blood-linux/actions/runs/53157592403/job/164610621588) jobs sampled [`73cdc18`](https://github.com/kazhiramatsu/blood-linux/commit/73cdc18) user CPU time at 997 Hz across four separate windows: `bootstrap`, `post-bootstrap`, the three `first-login` clients and 303 later `reconnect` clients. The [sampler](harness/blood/profile.blood) identifies guest code by command, process ID and the executable address range recorded privately by each VM. It deletes the range files with the recording. Only aggregate counts and class names leave the runner.
 
 | Host and phase (2 CPUs) | Samples | Translated guest | Translator | Code validation | Guest kernel | psql | Unresolved |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| arm64, bootstrap | 2,002 | 60.59% | 4.15% | 2.65% | 6.44% | — | 1.30% |
-| arm64, post-bootstrap | 16,457 | 57.02% | 5.01% | 7.21% | 8.45% | — | 1.09% |
-| arm64, first-login | 404 | 44.06% | 6.93% | 6.93% | 13.12% | 4.46% | 0.99% |
-| arm64, reconnect | 10,458 | 33.21% | 4.26% | 4.25% | 10.17% | 18.52% | 1.62% |
-| x86-64, bootstrap | 1,568 | 57.72% | 8.04% | 1.85% | 5.93% | — | 0.38% |
-| x86-64, post-bootstrap | 11,196 | 58.22% | 6.46% | 8.83% | 5.79% | — | 0.59% |
-| x86-64, first-login | 208 | 35.58% | 17.31% | 8.65% | 7.69% | 7.69% | 0.48% |
-| x86-64, reconnect | 7,030 | 31.51% | 3.64% | 4.50% | 7.64% | 22.42% | 0.85% |
+| arm64, bootstrap | 2,150 | 59.67% | 4.23% | 2.05% | 7.95% | — | 0.98% |
+| arm64, post-bootstrap | 15,621 | 62.36% | 2.70% | 2.07% | 8.89% | — | 1.05% |
+| arm64, first-login | 316 | 45.89% | 4.11% | 1.58% | 10.44% | 7.59% | 2.22% |
+| arm64, reconnect | 10,377 | 33.23% | 2.89% | 2.28% | 10.66% | 21.26% | 1.63% |
+| x86-64, bootstrap | 2,032 | 58.46% | 6.64% | 2.21% | 7.48% | — | 0.64% |
+| x86-64, post-bootstrap | 11,207 | 60.66% | 5.26% | 2.16% | 6.09% | — | 0.69% |
+| x86-64, first-login | 239 | 37.24% | 23.85% | 0.84% | 7.11% | 7.53% | 1.26% |
+| x86-64, reconnect | 8,367 | 29.77% | 3.24% | 2.07% | 8.33% | 23.35% | 1.11% |
 
 Each percentage uses all samples in that window, including the clients. The table shows selected groups. Running translated code includes memory checks, block entry polls and jumps. The translator column covers generating that code. A CPU sample does not measure wall time spent waiting for a device or another CPU.
 
@@ -864,16 +890,16 @@ The same JIT samples also show how much CPU time is attributed to the helpers di
 
 | Host and phase (2 CPUs) | Kernel RAM helpers | Admission and exclusivity | Dispatch | pg_isready |
 |---|---:|---:|---:|---:|
-| arm64, bootstrap | 14.49% | 0.55% | 1.90% | 4.10% |
-| arm64, post-bootstrap | 12.53% | 0.33% | 1.60% | 4.33% |
-| arm64, first-login | 16.09% | 0.50% | 2.48% | 0.00% |
-| arm64, reconnect | 21.23% | 0.72% | 1.32% | 0.00% |
-| x86-64, bootstrap | 15.24% | 1.28% | 1.47% | 6.31% |
-| x86-64, post-bootstrap | 12.35% | 0.91% | 1.01% | 4.70% |
-| x86-64, first-login | 18.27% | 2.40% | 1.44% | 0.00% |
-| x86-64, reconnect | 24.88% | 1.24% | 0.94% | 0.00% |
+| arm64, bootstrap | 14.09% | 0.42% | 1.44% | 6.05% |
+| arm64, post-bootstrap | 13.69% | 0.36% | 1.22% | 5.27% |
+| arm64, first-login | 23.73% | 0.63% | 0.95% | 0.00% |
+| arm64, reconnect | 21.94% | 0.50% | 1.12% | 0.00% |
+| x86-64, bootstrap | 14.42% | 1.33% | 1.38% | 5.71% |
+| x86-64, post-bootstrap | 15.21% | 1.40% | 0.81% | 6.41% |
+| x86-64, first-login | 19.67% | 0.84% | 1.26% | 0.00% |
+| x86-64, reconnect | 26.99% | 1.88% | 0.88% | 0.00% |
 
-The same jobs ran the one-CPU `database` sampler across the identical four windows. One CPU uses page guards instead of shared code validation and executes guest kernel memory accesses directly.
+For the one-CPU baseline across the identical four windows, the [arm64 at `c4bd1ac`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53138912120/job/164551968199) and [x86-64 at `4f61999`](https://github.com/kazhiramatsu/blood-linux/actions/runs/53138978072/job/164552605768) jobs ran the `database` sampler on `a3cee54`. One CPU uses page guards instead of shared code validation and executes guest kernel memory accesses directly.
 
 | Host and phase (1 CPU) | Samples | Translated guest | Translator | Guest kernel | psql | pg_isready | Machine runtime |
 |---|---:|---:|---:|---:|---:|---:|---:|
