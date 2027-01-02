@@ -1793,18 +1793,28 @@ static int shared_jit(void) {
     REQUIRE(!pthread_join(thread, NULL));
     REQUIRE(result == 1 && peer.event == 1 && r.x[3] == 2 && peer.regs.x[3] == 1);
 
-    // Interrupt a single branch and a loop with a conditional exit.
-    // An epoch change must revalidate the target without a TLB flush.
+    // Interrupt unconditional, guarded, conditional-back, indirect and
+    // cross-page loops. An epoch change must revalidate without a flush.
+    map_page(GUEST + 4096, CODE + 4096, 0x5b);
+    code[1024 + 6] = 0x17fffc00; // b -4096 (back to GUEST + 24)
     code[7] = 0x17ffffff; // b .-4
     code[8] = svc;
-    for (int guarded = 0; guarded < 2; ++guarded) for (int k = 0; k < 3; ++k) {
-        peer.regs = (regs_t){.pc = GUEST + 8, .sp = STACK, .x = {1, BOTH_DATA, BOTH_DATA + 8}};
+    const u32 loops[] = {
+        0x14000000, // b .
+        0xb4000040, // cbz x0,+8 (guarded loop with b .-4)
+        0xb5000000, // cbnz x0,.
+        0x54000001, // b.ne .
+        0xd61f0040, // br x2
+        0x14000400, // b +4096 (cross-page loop)
+    };
+    for (int mode = 0; mode < 6; ++mode) for (int k = 0; k < 3; ++k) {
+        peer.regs = (regs_t){.pc = GUEST + 8, .sp = STACK, .x = {1, BOTH_DATA, GUEST + 24}};
         *q(DATA) = 0;
         code[3] = 0x14000003; // b .+12
-        code[6] = guarded ? 0xb4000040 : 0x14000000; // cbz x0,+8 or b .
-        wasm2blood_guest_invalidate(1, GUEST, GUEST + 4096);
-        regs_t hot = {.pc = GUEST + 24, .sp = STACK, .x = {1}};
-        REQUIRE(run_shared(1, &hot, 64) == 0 && hot.pc == GUEST + 24);
+        code[6] = loops[mode];
+        wasm2blood_guest_invalidate(1, GUEST, GUEST + 8192);
+        regs_t hot = {.pc = GUEST + 24, .sp = STACK, .x = {1, 0, GUEST + 24}};
+        REQUIRE(run_shared(1, &hot, 64) == 0 && (hot.pc == GUEST + 24 || (mode == 5 && hot.pc == GUEST + 4120)));
         REQUIRE(!pthread_create(&thread, NULL, on_cpu, &peer));
         while (!__atomic_load_n(q(DATA), __ATOMIC_ACQUIRE)) sched_yield();
         if (!k) atomic_store(&closed, 1);
@@ -1816,11 +1826,13 @@ static int shared_jit(void) {
         REQUIRE(!pthread_join(thread, NULL));
         REQUIRE(peer.event == 7);
         REQUIRE(peer.regs.pc == GUEST + 24 || peer.regs.pc == GUEST + 12 ||
-                (guarded && peer.regs.pc == GUEST + 28));
+                (mode == 1 && peer.regs.pc == GUEST + 28) ||
+                (mode == 5 && peer.regs.pc == GUEST + 4120));
         atomic_store(&closed, 0);
         *q(IRQ_AT) = 0;
         if (k == 2) REQUIRE(run_shared(1, &peer.regs, 10) == 1 && peer.regs.pc == GUEST + 28);
     }
+    map_page(GUEST + 4096, 0, 0);
     alarm(0);
 
     // Both CPUs may hold translations. Drop write access, then revoke

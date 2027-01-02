@@ -287,6 +287,7 @@ fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there:
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
+        if b.host & guest.SHARED != 0 { poll(mut c, mut p, mut b, to, b.done) }
         if guest.linked(p, to) is .Some((index, there)) {
             // The guest flags are already saved. TEST checks one bit
             // in memory without consuming a temporary register.
@@ -299,6 +300,7 @@ fn go(mut c: [u32], mut p: [u32], mut b: guest.Block, to: u64) -> u32 {
         pending_branch(mut c, mut b, to)
         return guest.ENDED
     }
+    if b.host & guest.SHARED != 0 && to <= b.pc { poll(mut c, mut p, mut b, to, b.done) }
     let there = guest.start_of(p, b, to)
     if there == 0 {
         b.pc = to
@@ -317,9 +319,10 @@ fn branch(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, co
         return guest.ON
     }
     b.done += 1
-    let there = if to >> 12 == b.pc >> 12 { guest.start_of(p, b, to) } else { 0 }
+    let needs_poll = b.host & guest.SHARED != 0 && (to >> 12 != b.pc >> 12 || to <= b.pc)
+    let there = if !needs_poll && to >> 12 == b.pc >> 12 { guest.start_of(p, b, to) } else { 0 }
     let _at = jump_if(mut c, mut b.o, condition, there.to_u64())
-    if there == 0 { part(mut p, mut b, guest.GO, to, b.done, 0, 0, 0) }
+    if there == 0 { part(mut p, mut b, if needs_poll { guest.POLL_GO } else { guest.GO }, to, b.done, 0, 0, 0) }
     go(mut c, mut p, mut b, b.pc + 4)
 }
 
@@ -772,6 +775,7 @@ fn control(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w
             store(mut c, mut b.o, T1, 30 * 8)
         }
         b.done += 1
+        if b.host & guest.SHARED != 0 { poll_anywhere(mut c, mut p, mut b) }
         go_anywhere(mut c, mut p, mut b)
         return guest.ENDED
     }
@@ -895,9 +899,9 @@ fn step(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block, w: u
     }
 }
 
-/// As on arm64, poll even on direct branches. At a block boundary
-/// the flags of the guest are already saved.
-priv fn poll(mut c: [u32], mut p: [u32], mut b: guest.Block) {
+/// As on arm64, poll on every backward, cross-page or indirect edge.
+/// At a block boundary the flags of the guest are already saved.
+priv fn poll(mut c: [u32], mut p: [u32], mut b: guest.Block, pc: u64, done: u32) {
     load(mut c, mut b.o, T0, guest.IRQ)
     load(mut c, mut b.o, T1, guest.CLOSED)
     ins(mut c, mut b.o, MOV, false, T0, near(T0, 0))
@@ -907,7 +911,21 @@ priv fn poll(mut c: [u32], mut p: [u32], mut b: guest.Block) {
     ins(mut c, mut b.o, XOR, true, T1, state(guest.SEEN))
     ins(mut c, mut b.o, OR, true, T0, reg(T1))
     let _at = jump_if(mut c, mut b.o, NOT_ZERO, 0)
-    part(mut p, mut b, guest.POLL, b.pc, 0, 0, 0, 0)
+    part(mut p, mut b, guest.POLL, pc, done, 0, 0, 0)
+}
+
+/// Same poll for an indirect jump whose target lives in T0. Uses only T1 and T2.
+priv fn poll_anywhere(mut c: [u32], mut p: [u32], mut b: guest.Block) {
+    load(mut c, mut b.o, T1, guest.IRQ)
+    load(mut c, mut b.o, T2, guest.CLOSED)
+    ins(mut c, mut b.o, MOV, false, T1, near(T1, 0))
+    ins(mut c, mut b.o, OR, false, T1, near(T2, 0))
+    load(mut c, mut b.o, T2, guest.EPOCH)
+    ins(mut c, mut b.o, MOV, true, T2, near(T2, 0))
+    ins(mut c, mut b.o, XOR, true, T2, state(guest.SEEN))
+    ins(mut c, mut b.o, OR, true, T1, reg(T2))
+    let _at = jump_if(mut c, mut b.o, NOT_ZERO, 0)
+    part(mut p, mut b, guest.POLL_REG, 0, b.done, 0, 0, 0)
 }
 
 /// Translates the code at `pc`, whose page is at `page` of the memory, and returns where it starts.
@@ -931,7 +949,6 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: guest.Block)
         with_number(mut c, mut b.o, SUB, true, reg(LEFT), 1)
         let _at = jump_if(mut c, mut b.o, BELOW, 0)
         part(mut p, mut b, guest.SPENT, first, 0, 0, 0, 0)
-        if b.host & guest.SHARED != 0 { poll(mut c, mut p, mut b) }
         let how = guest.ON
         while how == guest.ON {
             b.at = b.o.at
@@ -988,6 +1005,23 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
         with_number(mut c, mut b.o, ADD, true, reg(LEFT), left.to_i64())
         from = jump(mut c, mut b.o, 0)
     }
+    if why == guest.POLL_GO {
+        aim(mut c, from, b.o.at)
+        poll(mut c, mut p, mut b, pc, 0)
+        if pc >> 12 == b.pc >> 12 {
+            let there = guest.start_of(p, b, pc)
+            if there != 0 {
+                let _at = jump(mut c, mut b.o, there.to_u64())
+                return
+            }
+            from = jump(mut c, mut b.o, 0)
+            aim(mut c, from, b.o.at)
+            leave(mut c, mut b, pc, guest.LOOKUP.to_u64() | (from + 1) << 32)
+            return
+        }
+        pending_branch(mut c, mut b, pc)
+        return
+    }
     if why == guest.GO && pc >> 12 == b.pc >> 12 {
         let there = guest.start_of(p, b, pc)
         if there != 0 {
@@ -1006,6 +1040,10 @@ priv fn finish(mut c: [u32], mut p: [u32], mut b: guest.Block, i: u32) {
             go_anywhere(mut c, mut p, mut b)
         }
         guest.MISSING => { let _at = jump(mut c, mut b.o, b.common.second) }
+        guest.POLL_REG => {
+            number(mut c, mut b.o, T1, guest.POLL.to_u64())
+            let _at = jump(mut c, mut b.o, b.common.leave)
+        }
         guest.VECTORS_NEEDED => {
             // T2 is where to go on.
             place_of(mut c, mut b.o, T2, from + 4)

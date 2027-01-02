@@ -58,6 +58,8 @@ const MISSING: u32 = 17
 const VECTORS_NEEDED: u32 = 18
 const CONSTANT: u32 = 19
 const UNLINKED: u32 = 20
+const POLL_GO: u32 = 21
+const POLL_REG: u32 = 22
 
 const MOST_IN_BLOCK: u32 = 64
 const MOST_BLOCKS: u32 = 12
@@ -483,6 +485,7 @@ fn resolve_branch(mut c: [u32], p: [u32], site: u64, pc: u64, index: u32, there:
 /// Ends the block by going to `to`.
 fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
     if to >> 12 != b.pc >> 12 {
+        if b.host & SHARED != 0 { poll(mut c, mut p, mut b, to, b.done) }
         if linked(p, to) is .Some((index, there)) {
             load(mut c, mut b.o, T1, (LINKS + index / 64) * 8)
             put(mut c, mut b.o, 0x36000000 | (index & 32) << 26 | (index & 31) << 19 | T1)
@@ -493,6 +496,7 @@ fn go(mut c: [u32], mut p: [u32], mut b: Block, to: u64) -> u32 {
         pending_branch(mut c, mut b, to)
         return ENDED
     }
+    if b.host & SHARED != 0 && to <= b.pc { poll(mut c, mut p, mut b, to, b.done) }
     let there = start_of(p, b, to)
     if there == 0 {
         b.pc = to
@@ -526,9 +530,10 @@ fn taken(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, to: u64) 
         return ON
     }
     b.done += 1
-    let there = if to >> 12 == b.pc >> 12 { start_of(p, b, to) } else { 0 }
+    let needs_poll = b.host & SHARED != 0 && (to >> 12 != b.pc >> 12 || to <= b.pc)
+    let there = if !needs_poll && to >> 12 == b.pc >> 12 { start_of(p, b, to) } else { 0 }
     if there == 0 || !aim(mut c, b.o.at - 1, there.to_u64()) {
-        part(mut p, mut b, GO, to, b.done, 0, 0)
+        part(mut p, mut b, if needs_poll { POLL_GO } else { GO }, to, b.done, 0, 0)
     }
     go(mut c, mut p, mut b, b.pc + 4)
 }
@@ -1065,6 +1070,7 @@ fn control(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block, w: u32)
         }
         if calls { constant(mut c, mut p, mut b, 30, next) }
         b.done += 1
+        if b.host & SHARED != 0 { poll_anywhere(mut c, mut p, mut b, from) }
         go_anywhere(mut c, mut p, mut b, from)
         return ENDED
     }
@@ -1195,10 +1201,10 @@ fn leave(mut c: [u32], mut b: Block, pc: u64, why: u64) {
     jump(mut c, mut b.o, b.common.leave)
 }
 
-/// Poll at the entry of every block, including linked targets and
-/// back edges. Preserve the guest's flags. Refund the whole block on
-/// a hit, just as for a budget exit before its first instruction.
-priv fn poll(mut c: [u32], mut p: [u32], mut b: Block) {
+/// Poll on every backward, cross-page or indirect edge. Strictly
+/// forward edges within one 4 KiB page are acyclic and bounded to one
+/// page without polling. Preserve the guest's flags.
+priv fn poll(mut c: [u32], mut p: [u32], mut b: Block, pc: u64, done: u32) {
     load(mut c, mut b.o, T0, IRQ)
     load(mut c, mut b.o, T1, CLOSED)
     put(mut c, mut b.o, 0xb9400000 | T0 << 5 | T0)
@@ -1212,7 +1218,24 @@ priv fn poll(mut c: [u32], mut p: [u32], mut b: Block) {
     put(mut c, mut b.o, 0xca000000 | T2 << 16 | T1 << 5 | T1)
     put(mut c, mut b.o, 0xaa000000 | T1 << 16 | T0 << 5 | T0)
     put(mut c, mut b.o, 0xb5000000 | T0)
-    part(mut p, mut b, POLL, b.pc, 0, 0, 0)
+    part(mut p, mut b, POLL, pc, done, 0, 0)
+}
+
+/// Same poll for an indirect jump whose target lives in register `to`
+/// (which may be T0). Uses only T1, T2 and the dead RUN scratch register.
+priv fn poll_anywhere(mut c: [u32], mut p: [u32], mut b: Block, to: u32) {
+    load(mut c, mut b.o, T1, IRQ)
+    load(mut c, mut b.o, T2, CLOSED)
+    put(mut c, mut b.o, 0xb9400000 | T1 << 5 | T1)
+    put(mut c, mut b.o, 0xb9400000 | T2 << 5 | T2)
+    put(mut c, mut b.o, 0x2a000000 | T2 << 16 | T1 << 5 | T1)
+    load(mut c, mut b.o, T2, EPOCH)
+    load(mut c, mut b.o, RUN, SEEN)
+    put(mut c, mut b.o, 0xf9400000 | T2 << 5 | T2)
+    put(mut c, mut b.o, 0xca000000 | RUN << 16 | T2 << 5 | T2)
+    put(mut c, mut b.o, 0xaa000000 | T2 << 16 | T1 << 5 | T1)
+    put(mut c, mut b.o, 0xb5000000 | T1)
+    part(mut p, mut b, POLL_REG, 0, b.done, to, 0)
 }
 
 /// Translates the code at `pc`, whose page is at `page` of the memory, and returns where it starts.
@@ -1234,7 +1257,6 @@ fn translate(m: [u8], page: u64, mut c: [u32], mut p: [u32], mut b: Block) -> u6
         put(mut c, mut b.o, 0xd1000000 | LEFT << 5 | LEFT)
         put(mut c, mut b.o, 0xb7f80000 | LEFT)
         part(mut p, mut b, SPENT, first, 0, 0, 0)
-        if b.host & SHARED != 0 { poll(mut c, mut p, mut b) }
         let how = ON
         while how == ON {
             b.at = b.o.at
@@ -1317,6 +1339,24 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         from = b.o.at
         put(mut c, mut b.o, 0x14000000)
     }
+    if why == POLL_GO {
+        let _near = aim(mut c, from, b.o.at)
+        poll(mut c, mut p, mut b, pc, 0)
+        if pc >> 12 == b.pc >> 12 {
+            let there = start_of(p, b, pc)
+            if there != 0 {
+                jump(mut c, mut b.o, there.to_u64())
+                return
+            }
+            from = b.o.at
+            put(mut c, mut b.o, 0x14000000)
+            let _ok = aim(mut c, from, b.o.at)
+            leave(mut c, mut b, pc, LOOKUP.to_u64() | (from + 1) << 32)
+            return
+        }
+        pending_branch(mut c, mut b, pc)
+        return
+    }
     if why == GO && pc >> 12 == b.pc >> 12 {
         let there = start_of(p, b, pc)
         if there != 0 && aim(mut c, from, there.to_u64()) { return }
@@ -1335,6 +1375,11 @@ fn finish(mut c: [u32], mut p: [u32], mut b: Block, i: u32) {
         MISSING => {
             if p[at + PART_REGISTER] != T0 { copy_to(mut c, mut b.o, T0, p[at + PART_REGISTER]) }
             jump(mut c, mut b.o, b.common.second)
+        }
+        POLL_REG => {
+            if p[at + PART_REGISTER] != T0 { copy_to(mut c, mut b.o, T0, p[at + PART_REGISTER]) }
+            number(mut c, mut b.o, T1, POLL.to_u64())
+            jump(mut c, mut b.o, b.common.leave)
         }
         VECTORS_NEEDED => {
             // T2 is where to go on.
