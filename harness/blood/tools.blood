@@ -7,7 +7,7 @@ namespace harness
 const WASM2BLOOD: str = "https://github.com/kazhiramatsu/wasm2blood.git"
 const WASM2BLOOD_COMMIT: str = "c92048405e90a06b94f808b0bf4b3ab2a0cbfd10"
 /// Shared machines and the standalone memory test use the newer API.
-const SHARED_COMMIT: str = "2554f9871f58c58b2e711224e8d623fcd858cd64"
+const SHARED_COMMIT: str = "6614ae3ea0dc6317b61c59293a634f9dbaf4a912"
 /// The kernel, and the JavaScript host that it is compared with.
 const UNKERNEL: str = "https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261211-8c60aa6.tgz"
 const UNKERNEL_SHA: str = "8171889657a74a951d824f1bc9ab8b0347b3f124aa313a3cf4f6acd64ec75a74"

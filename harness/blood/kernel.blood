@@ -475,6 +475,37 @@ priv fn unpack(text: str, size: u64, mut out: Vec<u8>) {
     }
 }
 
+priv fn hex_digit(c: u8) -> u8 fails { Failure } {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+    else { fail Failure { message: "bad hex escape in data literal" } }
+}
+
+/// Decodes a Blood byte literal written by wasm2blood (`write_literal`).
+priv fn unquote(text: str, mut out: Vec<u8>) fails { Failure } {
+    let i = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c != '\\' {
+            out.push(c)
+            i += 1
+            continue
+        }
+        if i + 1 >= text.len() { fail Failure { message: "truncated escape in data literal" } }
+        let esc = text.byte(i + 1)
+        if esc == 'n' { out.push(10); i += 2 }
+        else if esc == 'r' { out.push(13); i += 2 }
+        else if esc == 't' { out.push(9); i += 2 }
+        else if esc == '\\' || esc == '"' || esc == '\'' { out.push(esc); i += 2 }
+        else if esc == 'x' {
+            if i + 3 >= text.len() { fail Failure { message: "truncated hex escape in data literal" } }
+            out.push((hex_digit(text.byte(i + 2))? << 4) | hex_digit(text.byte(i + 3))?)
+            i += 4
+        } else { fail Failure { message: "unsupported escape in data literal" } }
+    }
+}
+
 priv fn push_word(mut out: Vec<u8>, value: u64) { for i in 0u64..8 { out.push((value >> (8 * i) & 255).to_u8()) } }
 
 /// Takes the kernel's data out of its source, where it is text that a machine would have to read whenever it boots. The bytes go
@@ -484,16 +515,38 @@ priv fn take_data(package: str, to: str) needs { std.sys.Fs } fails { Failure } 
     if exists("$package/data_1.blood") { fail Failure { message: "the kernel has more data than blood-linux knows" } }
     let path = "$package/data_0.blood"
     let (pieces, bytes, count): (Vec<u8>, Vec<u8>, u64) = ([], [], 0)
+    let inside = false
     for line in read_text(path)?.lines() {
-        if !line.contains("unpack(") { continue }
-        let .Some((at, size)) = cut(between(line, "unpack(mut m, ", "u64, b")?, "u64, ") else { fail Failure { message: "data of another shape" } }
-        let end = bytes.len() + whole(size)?
-        unpack(between(line, "b\"", "\"")?, whole(size)?, mut bytes)
-        if bytes.len() != end { fail Failure { message: "a piece of the kernel's data has another size than it should" } }
-        push_word(mut pieces, whole(at)?)
-        push_word(mut pieces, whole(size)?)
-        count += 1
+        if line == "priv fn data_0(mut m: [u8]) {" { inside = true; continue }
+        if !inside { continue }
+        if line == "}" { inside = false; continue }
+        if line.trim().is_empty() { continue }
+        if line.contains("unpack(") {
+            let .Some((at, size)) = cut(between(line, "unpack(mut m, ", "u64, b")?, "u64, ") else { fail Failure { message: "data of another shape" } }
+            let want = whole(size)?
+            let end = bytes.len() + want
+            unpack(between(line, "b\"", "\")")?, want, mut bytes)
+            if bytes.len() != end { fail Failure { message: "a piece of the kernel's data has another size than it should" } }
+            push_word(mut pieces, whole(at)?)
+            push_word(mut pieces, want)
+            count += 1
+        } else if line.contains("std.slice.copy_from(mut m[") {
+            let .Some((at_str, end_str)) = cut(between(line, "mut m[", "u64], b\"")?, "u64..") else { fail Failure { message: "literal data of another shape" } }
+            let at = whole(at_str)?
+            let finish = whole(end_str)?
+            if finish < at { fail Failure { message: "invalid literal data range" } }
+            let want = finish - at
+            let end = bytes.len() + want
+            unquote(between(line, "u64], b\"", "\")")?, mut bytes)?
+            if bytes.len() != end { fail Failure { message: "a literal piece of the kernel's data has another size than it should" } }
+            push_word(mut pieces, at)
+            push_word(mut pieces, want)
+            count += 1
+        } else {
+            fail Failure { message: "unsupported data initializer: $line" }
+        }
     }
+    if count == 0 { fail Failure { message: "the kernel has no data pieces" } }
     let all: Vec<u8> = []
     push_word(mut all, count)
     all.push_bytes(pieces)
@@ -542,7 +595,7 @@ fn Tools.translate_shared(t: Tools, file: str) needs { Machine } fails { Failure
     }
     if !initrd { fail bad("a shared module needs an initramfs") }
     warn("smp: prepared shared memory")
-    run(program(t.converter(SHARED_COMMIT)?, ["$root/kernel.wasm", "--shared", "-o", package.clone(), "--name", "kernel"]))?
+    run(program(t.converter(SHARED_COMMIT)?, ["$root/kernel.wasm", "--shared-host", "-o", package.clone(), "--name", "kernel"]))?
     let lib = read_text("$package/lib.blood")?
     for entry in ["kw_secondary_entry", "wasm_host_irqs", "__wasm_init_memory_flag", "new_in"] {
         if !lib.contains("pub fn $entry(") { fail bad("missing shared kernel entry: $entry") }
@@ -550,11 +603,11 @@ fn Tools.translate_shared(t: Tools, file: str) needs { Machine } fails { Failure
     warn("smp: translated both processor entries")
     // Each worker owns its passive segment buffer. The Wasm
     // initialization protocol decides when to copy it to shared RAM.
-    if !lib.contains("  data_0(mut g.passive)") || exists("$package/data_1.blood") {
+    if !lib.contains("    data_0(mut g.passive)") || exists("$package/data_1.blood") {
         fail bad("expected one passive data file in the shared module")
     }
     let data = read_text("$package/data_0.blood")?
-    if !data.contains("unpack(mut m, ") || data.contains("std.slice.fill(") { fail bad("unsupported shared data initialization") }
+    if (!data.contains("unpack(mut m, ") && !data.contains("std.slice.copy_from(mut m[")) || data.contains("std.slice.fill(") { fail bad("unsupported shared data initialization") }
     take_data(package, "$root/data")?
     connect_shared(package, t.at("machine"), parts)?
     write_text("$root/workspace.blood", "Workspace { members: [\"kernel\"] }\n")?
@@ -598,32 +651,6 @@ priv fn parked_cpu(lib: str) -> str fails { Failure } {
     "G { ${std.text.join(fields, ", ")} }"
 }
 
-/// The converter groups some accesses inside one mutex callback.
-/// Redirect each call to the same checked helper as an ungrouped access.
-/// Keeping the callbacks at all sites exceeds the compiler's memory budget.
-priv fn shared_accesses(source: str) -> str fails { Failure } {
-    let out = ""
-    let group = false
-    for line in source.lines() {
-        if line.trim() == "g.shared.state.with_mutex { mut lock => lock.access { mut ram, pages =>" {
-            if group { fail bad("nested group of shared accesses") }
-            group = true
-            continue
-        }
-        if group && line.trim() == "} }" { group = false; continue }
-        if group {
-            let call = line.replace("_held(mut ram, ", "_in(g.shared, ").replace("_held(ram, ", "_in(g.shared, ").replace(", pages)", ")")
-            if call.contains("_held(") || call.contains("mut ram") || call.contains(", pages)") { fail bad("unexpected grouped access") }
-            out.push(call)
-        } else if line.contains("_in(handle: SharedMemory, ") {
-            out.push(line.replace("@inline(always) ", ""))
-        } else { out.push(line) }
-        out.push("\n")
-    }
-    if group { fail bad("unterminated group of shared accesses") }
-    out
-}
-
 priv fn connect_shared(package: str, machine: str, parts: Parts) needs { std.sys.Fs } fails { Failure } {
     let service = read_text("$machine/host.blood")?
     let initial = line_at(service, place(service, "fn initial_pages(", "missing page count")?)
@@ -649,17 +676,15 @@ priv fn connect_shared(package: str, machine: str, parts: Parts) needs { std.sys
     let released = false
     let notifies = false
     for name in names(package) {
-        if !name.ends_with(".blood") || name == "package.blood" { continue }
+        if !name.ends_with(".blood") || name == "package.blood" || name == "shared_memory.blood" { continue }
         let path = "$package/$name"
-        let raw = read_text(path)?
-        let source = shared_accesses(raw)?
-        if name == "runtime.blood" { source = host_memory(source)? }
+        let source = read_text(path)?
         if name == "lib.blood" {
             parked = parked_cpu(source)?
             source = source.replace("priv shared: SharedMemory", "priv shared: SharedMemory, priv wake: Vec<std.sync.Shared<Wake>> = [], priv marker: u64 = 0, priv index: u64 = 0, priv irq: u64 = 0")
         }
-        if name.starts_with("code_") && source.contains("g.shared.notify(") {
-            source = source.replace("g.shared.notify(", "notify_cpu(g, ")
+        if name.starts_with("code_") && source.contains("g.shared.notify_at(") {
+            source = source.replace("g.shared.notify_at(", "notify_cpu(g, ")
             notifies = true
         }
         if name == "imports.blood" { source = imports(source, true)? }
@@ -675,6 +700,7 @@ priv fn connect_shared(package: str, machine: str, parts: Parts) needs { std.sys
     if !notifies { fail bad("missing shared memory notification") }
     if !released || parked.is_empty() { fail bad("unrecognized shared instance layout") }
     for r in replaced { if r.found != 1 { fail bad("missing or repeated shared function ${r.index}") } }
+    write_text("$package/shared_memory.blood", read_text("$machine/shared_memory.blood")?)?
     write_text("$package/shared_host.blood", host.replace("EMPTY_CPU", parked)
         .replace("EMULATE", "o${parts.index("kw_run")?}")
         .replace("DROP_MAPPINGS", "x${parts.index("kw_flush_tlb_all")?}"))?
@@ -695,152 +721,6 @@ test "a shared memory import keeps its limits and shared flag" {
     assert unshared
 }
 
-test "shared access conversion refuses open, nested and unknown locked operations" {
-    let open = "g.shared.state.with_mutex { mut lock => lock.access { mut ram, pages =>"
-    let converted = shared_accesses("$open\n  store_held(mut ram, a, v, pages)\n  read_held(ram, a, pages)\n} }\n")?
-    assert converted.trim() == "store_in(g.shared, a, v)\n  read_in(g.shared, a)"
-    for src in ["$open\n", "$open\n$open\n} }\n", "$open\nother_held(mut ram)\n} }\n"] {
-        let rejected = try { let _ = shared_accesses(src)?; false } catch { _ => true }
-        assert rejected
-    }
-}
-
-// The SMP machine has one fixed address space. Every scalar access is
-// checked against that address space before it reaches the host.
-priv fn ram_scalar(name: str, sig: str, old: str) -> Option<str> fails { Failure } {
-    let size = match name {
-        "ld64" | "st64" | "stf64" | "ldf64" => 8u64
-        "ld32" | "ld32s64" | "ld32u64" | "st32" | "st32w" | "stf32" | "ldf32" => 4u64
-        "ld16s" | "ld16u" | "ld16s64" | "ld16u64" | "st16" | "st16w" => 2u64
-        "ld8s" | "ld8u" | "ld8s64" | "ld8u64" | "st8" | "st8w" => 1u64
-        _ => return .None
-    }
-    if !old.contains("within(address, offset, ${size}u64, pages)") { fail bad("unexpected checked scalar operation $name") }
-    let at = "within(address, offset, ${size}u64, handle.extent).to_u32().to_u64()"
-    let load = "Host.read_$size($at)"
-    let body = match name {
-        "ld64" => "$load.to_i64()"
-        "ld32" => "$load.to_i32()"
-        "ld32s64" => "$load.to_i32().to_i64()"
-        "ld32u64" => "$load.to_u32().to_i64()"
-        "ld8s" => "$load.to_i8().to_i32()"
-        "ld8u" => "$load.to_u8().to_i32()"
-        "ld8s64" => "$load.to_i8().to_i64()"
-        "ld8u64" => "$load.to_u8().to_i64()"
-        "ld16s" => "$load.to_i16().to_i32()"
-        "ld16u" => "$load.to_u16().to_i32()"
-        "ld16s64" => "$load.to_i16().to_i64()"
-        "ld16u64" => "$load.to_u16().to_i64()"
-        "ldf32" => "std.f32.from_bits($load.to_u32())"
-        "ldf64" => "std.f64.from_bits($load)"
-        "stf32" => "Host.write_$size($at, value.to_bits().to_u64())"
-        "stf64" => "Host.write_$size($at, value.to_bits())"
-        _ => "Host.write_$size($at, value.to_u64())"
-    }
-    .Some("$sig needs { Host } { $body }")
-}
-
-/// Adapt the pinned converter's runtime to one fixed host allocation.
-/// Keep the wait queue and its lock. All guest accesses must now go
-/// through the host, including the expected-value check under that lock.
-priv fn host_memory(source: str) -> str fails { Failure } {
-    let begin = place(source, "/// Lend only the visible bytes", "missing memory access helper")?
-    let after = end_of(source, begin)? + 2
-    // This executable has no linked clients. Drop the converter's unused
-    // public helpers for copying bytes from a second Wasm module.
-    let read = place(source, "/// A borrowed slice could outlive", "missing shared read")?
-    let write = place(source, "pub fn write_bytes(mut i: Instance,", "missing shared write")?
-    let end = end_of(source, write)? + 2
-    if read < after || write < read { fail bad("unknown shared helper order") }
-    let text = "${source[0..begin]}${source[after..read]}${source[end..source.len()]}"
-        .replace("pub struct SharedMemory { state:", "pub struct SharedMemory { priv extent: i32, state:")
-        .replace("pub linear struct SharedBytes { priv bytes: Vec<u8>", "pub linear struct SharedBytes { priv length: u64")
-        .replace("  SharedMemory { state: std.sync.Shared.new_mutex(SharedBytes { bytes: std.Vec.zeroed_u8(length),", "  assert pages == limit\n  SharedMemory { extent: pages, state: std.sync.Shared.new_mutex(SharedBytes { length,")
-        .replace("SharedMemory { state: m.state.share() }", "SharedMemory { state: m.state.share(), extent: m.extent }")
-        .replace("  let SharedMemory { state } = move m", "  let SharedMemory { state, .. } = move m")
-        .replace("    let SharedBytes { bytes: _,", "    let SharedBytes { length: _,")
-        .replace("offset <= ram.bytes.len()", "offset <= ram.length")
-    let out = ""
-    let multi = false
-    let scalars = 0u64
-    let updates = 0u64
-    let locks = 0u64
-    for line in text.lines() {
-        let result = line.clone()
-        if multi {
-            if line.trim() == "} } }" { multi = false; result = "  0i64\n} }" }
-        } else if line.contains("_in(handle: SharedMemory, ") {
-            let name = between(line, "priv fn ", "_in(")?
-            let .Some((sig, body)) = cut(line, " { handle.state.with_mutex { mut lock => lock.access { mut m, pages =>") else { fail bad("unexpected access $name") }
-            if ram_scalar(name, sig, body)? is .Some(fast) {
-                scalars += 1
-                result = fast
-            } else {
-                let start = "$sig needs { Host } { let pages = handle.extent; "
-                if name == "copy" || name == "init" {
-                    if !body.trim().is_empty() { fail bad("unexpected bulk access") }
-                    multi = true
-                    result = "${start}let _ = Host.exclusive { mut m =>"
-                } else {
-                    if !body.ends_with(" } } }") { fail bad("unexpected end of $name") }
-                    let call = body[0..body.len() - 6].trim().clone()
-                    if name == "fill" { result = "${start}let _ = Host.exclusive { mut m => $call; 0i64 } }" }
-                    else if name.starts_with("rmw") || name.starts_with("cas") {
-                        // Execute atomic updates directly in C at their fixed width.
-                        let width = between(call, "within(address, offset, ", ", pages)")?
-                        if width != "1u64" && width != "2u64" && width != "4u64" && width != "8u64" { fail bad("unsupported atomic width") }
-                        let at = "within(address, offset, $width, pages)"
-                        let arg = "$name(mut m, $at, 0u64, "
-                        if !call.starts_with(arg) { fail bad("unexpected address for $name") }
-                        let n = width[0..1]
-                        let direct = if name.starts_with("rmw") {
-                            if !call.ends_with(", what, x)") { fail bad("unexpected arguments for $name") }
-                            "Host.rmw_$n($at.to_u32().to_u64(), what.to_u32(), x.to_u64())"
-                        } else {
-                            if !call.ends_with(", expected, x)") { fail bad("unexpected arguments for $name") }
-                            "Host.cas_$n($at.to_u32().to_u64(), expected.to_u64(), x.to_u64())"
-                        }
-                        if sig.ends_with(" -> i32") { result = "$start$direct.to_i32() }" }
-                        else if sig.ends_with(" -> i64") { result = "$start$direct.to_i64() }" }
-                        else { fail bad("unexpected update result") }
-                        updates += 1
-                    }
-                    else if name == "notify" || name == "wait32" || name == "wait64" {
-                        // Shared code uses the handle's wait queue directly.
-                        // Omit the converter's single-instance fallback.
-                        continue
-                    } else { fail bad("unknown access $name") }
-                }
-            }
-        } else if line.starts_with("pub fn SharedMemory.limits(") {
-            result = line.replace("bool) {", "bool) needs { Host } {")
-        } else if line.starts_with("pub fn SharedMemory.notify(") || line.starts_with("pub fn SharedMemory.grow(") ||
-            line.starts_with("pub fn SharedMemory.wait") || line.starts_with("priv fn shared_wait(") {
-            result = line.replace(" -> i32 {", " -> i32 needs { Host } {")
-        } else if line.contains("let found = if wide { std.bytes.load_u64_le(ram.bytes, key)") {
-            result = "    let bits = provide { Host } { let old = Host.read_ram(key, width); Host.quiesce(); old }\n    let found = if wide { bits.to_i64() } else { bits.to_i32().to_i64() }"
-        }
-        // Never block on the queue while an exclusive access is
-        // waiting for this CPU. The page count is fixed for this guest.
-        if result.contains("m.state.with_mutex") {
-            if result.starts_with("pub fn SharedMemory.pages(") {
-                result = "pub fn SharedMemory.pages(m: SharedMemory) -> i32 { m.extent }"
-            } else {
-                if !result.starts_with("  ") { fail bad("unrecognized memory queue acquisition") }
-                out.push("  Host.quiesce()\n")
-            }
-            locks += 1
-        }
-        out.push(result)
-        out.push("\n")
-    }
-    if locks != 6 { fail bad("expected six memory queue operations, saw $locks") }
-    if multi || scalars != 23 || updates != 14 { fail bad("unexpected shared runtime: $scalars scalars, $updates updates") }
-    if out.contains("ram.bytes") { fail bad("unexpected direct memory use") }
-    if out.contains("lock.access {") { fail bad("unexpected locked memory use") }
-    out
-}
-
 test "shared imports yield their access slot before a switch, a wait or an exclusive call" {
     for (name, body) in [
         ("unkernel_wasm_switch_to", "hand_over(mut g,")
@@ -854,14 +734,10 @@ test "shared imports yield their access slot before a switch, a wait or an exclu
     }
 }
 
-test "the host access adapter checks widths before replacing a scalar helper" {
-    let src = "within(address, offset, 4u64, pages)"
-    let .Some(load) = ram_scalar("ld32s64", "fn read()", src)? else { assert false; return }
-    assert load.contains("Host.read_4(within(address, offset, 4u64, handle.extent)")
-    assert load.contains(".to_i32().to_i64()")
-    assert ram_scalar("copy", "fn copy()", src)?.is_none()
-    for name in ["ld64", "st16", "st8w"] {
-        let rejected = try { let _ = ram_scalar(name, "", src)?; false } catch { _ => true }
-        assert rejected
-    }
+test "unquote decodes wasm2blood literal data escapes" {
+    let out: Vec<u8> = []
+    unquote(r#"hi\n\x00\x22\x24\x5c\xff!"#, mut out)?
+    assert out == [104u8, 105, 10, 0, 34, 36, 92, 255, 33]
+    let bad_escape = try { let tmp: Vec<u8> = []; unquote(r#"\x0"#, mut tmp)?; false } catch { _ => true }
+    assert bad_escape
 }

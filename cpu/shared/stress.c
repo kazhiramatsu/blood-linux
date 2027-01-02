@@ -17,6 +17,15 @@ void wasm2blood_write_1(uint64_t, uint64_t);
 void wasm2blood_write_2(uint64_t, uint64_t);
 void wasm2blood_write_4(uint64_t, uint64_t);
 void wasm2blood_write_8(uint64_t, uint64_t);
+uint64_t wasm2blood_atomic_read_1(uint64_t);
+uint64_t wasm2blood_atomic_read_2(uint64_t);
+uint64_t wasm2blood_atomic_read_4(uint64_t);
+uint64_t wasm2blood_atomic_read_8(uint64_t);
+void wasm2blood_atomic_write_1(uint64_t, uint64_t);
+void wasm2blood_atomic_write_2(uint64_t, uint64_t);
+void wasm2blood_atomic_write_4(uint64_t, uint64_t);
+void wasm2blood_atomic_write_8(uint64_t, uint64_t);
+void wasm2blood_fence(void);
 int64_t wasm2blood_exclusive(int64_t (*)(uint8_t *, size_t));
 
 uint64_t wasm2blood_rmw_1(uint64_t, uint32_t, uint64_t);
@@ -70,8 +79,24 @@ static void *worker(void *arg) {
             if (wasm2blood_cas_4(176, cur, cur + 1) == cur) break;
         }
         for (;;) {
-            uint64_t cur = wasm2blood_read_8(184);
+            uint64_t cur = wasm2blood_atomic_read_8(184);
             if (wasm2blood_cas_8(184, cur, cur + 1) == cur) break;
+        }
+        // Publish ordinary stores through an atomic store/load pair and through a fence.
+        if (id == 0) {
+            wasm2blood_write_8(200, i + 1);
+            wasm2blood_atomic_write_4(208, i + 1);
+        } else if (id == 1) {
+            uint64_t seq = wasm2blood_atomic_read_4(208);
+            if (seq) assert(wasm2blood_read_8(200) >= seq);
+        } else if (id == 2) {
+            wasm2blood_write_4(216, i + 1);
+            wasm2blood_fence();
+            wasm2blood_write_4(220, i + 1);
+        } else if (id == 3) {
+            uint64_t seq = wasm2blood_read_4(220);
+            wasm2blood_fence();
+            if (seq) assert(wasm2blood_read_4(216) >= seq);
         }
         if (i % 13 == 0) {
             wasm2blood_write_8(61, v);
@@ -121,7 +146,7 @@ int main(void) {
         wasm2blood_write_8(0, 0);
         wasm2blood_write_8(61, A);
         wasm2blood_write_8(80, A);
-        for (unsigned j = 128; j < 192; j += 8) wasm2blood_write_8(j, 0);
+        for (unsigned j = 128; j < 232; j += 8) wasm2blood_write_8(j, 0);
         pthread_t threads[THREADS];
         for (uintptr_t id = 0; id < THREADS; id++)
             assert(!pthread_create(&threads[id], NULL, worker, (void *)id));

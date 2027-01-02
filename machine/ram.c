@@ -94,33 +94,41 @@ static __attribute__((noinline)) slot *admit(uint64_t at, uint64_t size) {
 // bounds check and the test for another worker in the caller.
 static inline int admitted(uint64_t at, uint64_t size) {
     if (!size || size > 8 || at >= length || size > length - at) abort();
-    return active && (at & 7) + size <= 8 && !atomic_load(&closed);
+    return active && (at & 7) + size <= 8 && !atomic_load_explicit(&closed, memory_order_relaxed);
 }
 
+typedef uint8_t u8_word __attribute__((may_alias));
+typedef uint16_t u16_word __attribute__((may_alias));
+typedef uint32_t u32_word __attribute__((may_alias));
 typedef uint64_t word __attribute__((may_alias));
 static inline word *lane(uint64_t at) { return (word *)(memory + (at & ~UINT64_C(7))); }
 static inline uint64_t mask(uint64_t size) { return UINT64_MAX >> ((8 - size) * 8); }
 
-static inline uint64_t read_word(uint64_t at, uint64_t size) {
-    uint64_t v = __atomic_load_n(lane(at), __ATOMIC_SEQ_CST);
+static inline uint64_t read_word_order(uint64_t at, uint64_t size, int order) {
+    if (size == 1) return __atomic_load_n((u8_word *)(memory + at), order);
+    if (size == 2 && !(at & 1)) return __atomic_load_n((u16_word *)(memory + at), order);
+    if (size == 4 && !(at & 3)) return __atomic_load_n((u32_word *)(memory + at), order);
+    if (size == 8 && !(at & 7)) return __atomic_load_n((word *)(memory + at), order);
+    uint64_t v = __atomic_load_n(lane(at), order);
     return (v >> (8 * (at & 7))) & mask(size);
 }
 
-static inline void write_word(uint64_t at, uint64_t size, uint64_t value) {
+static inline void write_word_order(uint64_t at, uint64_t size, uint64_t value, int order) {
+    if (size == 1) { __atomic_store_n((u8_word *)(memory + at), (uint8_t)value, order); return; }
+    if (size == 2 && !(at & 1)) { __atomic_store_n((u16_word *)(memory + at), (uint16_t)value, order); return; }
+    if (size == 4 && !(at & 3)) { __atomic_store_n((u32_word *)(memory + at), (uint32_t)value, order); return; }
+    if (size == 8 && !(at & 7)) { __atomic_store_n((word *)(memory + at), value, order); return; }
     word *p = lane(at);
-    if (size == 8) __atomic_store_n(p, value, __ATOMIC_SEQ_CST);
-    else {
-        unsigned shift = (at & 7) * 8;
-        uint64_t bits = mask(size) << shift;
-        uint64_t old = __atomic_load_n(p, __ATOMIC_SEQ_CST);
-        uint64_t part = (value << shift) & bits;
-        while (!__atomic_compare_exchange_n(p, &old, (old & ~bits) | part, 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
-    }
+    unsigned shift = (at & 7) * 8;
+    uint64_t bits = mask(size) << shift;
+    uint64_t old = __atomic_load_n(p, order);
+    uint64_t part = (value << shift) & bits;
+    while (!__atomic_compare_exchange_n(p, &old, (old & ~bits) | part, 1, order, order)) {}
 }
 
 // Only a fresh admission may need to release a slot after one access.
 // Keep the existing guest slot on the common path.
-static __attribute__((noinline)) uint64_t first_read(uint64_t at, uint64_t size) {
+static __attribute__((noinline)) uint64_t first_read(uint64_t at, uint64_t size, int order) {
     slot *s = admit(at, size);
     if (!s) {
         uint64_t v = 0;
@@ -128,29 +136,29 @@ static __attribute__((noinline)) uint64_t first_read(uint64_t at, uint64_t size)
         release_all();
         return v;
     }
-    uint64_t v = read_word(at, size);
+    uint64_t v = read_word_order(at, size, order);
     if (!active) atomic_store_explicit(&s->active, 0, memory_order_release);
     return v;
 }
 
-static __attribute__((noinline)) void first_write(uint64_t at, uint64_t size, uint64_t value) {
+static __attribute__((noinline)) void first_write(uint64_t at, uint64_t size, uint64_t value, int order) {
     slot *s = admit(at, size);
     if (!s) {
         memcpy(memory + at, &value, size);
         release_all();
         return;
     }
-    write_word(at, size, value);
+    write_word_order(at, size, value, order);
     if (!active) atomic_store_explicit(&s->active, 0, memory_order_release);
 }
 
-static inline uint64_t read_ram(uint64_t at, uint64_t size) {
-    return admitted(at, size) ? read_word(at, size) : first_read(at, size);
+static inline uint64_t read_ram(uint64_t at, uint64_t size, int order) {
+    return admitted(at, size) ? read_word_order(at, size, order) : first_read(at, size, order);
 }
 
-static inline void write_ram(uint64_t at, uint64_t size, uint64_t value) {
-    if (admitted(at, size)) write_word(at, size, value);
-    else first_write(at, size, value);
+static inline void write_ram(uint64_t at, uint64_t size, uint64_t value, int order) {
+    if (admitted(at, size)) write_word_order(at, size, value, order);
+    else first_write(at, size, value, order);
 }
 
 enum { RMW_ADD = 0, RMW_SUB = 1, RMW_AND = 2, RMW_OR = 3, RMW_XOR = 4, RMW_SWAP = 5 };
@@ -167,19 +175,36 @@ static inline uint64_t rmw_apply(uint32_t op, uint64_t old, uint64_t value) {
     }
 }
 
+#define NATIVE_ATOMIC(NAME, T) \
+static inline uint64_t rmw_##NAME(T *p, uint32_t op, uint64_t value) { \
+    T v = (T)value; \
+    switch (op) { \
+        case RMW_ADD:  return __atomic_fetch_add(p, v, __ATOMIC_SEQ_CST); \
+        case RMW_SUB:  return __atomic_fetch_sub(p, v, __ATOMIC_SEQ_CST); \
+        case RMW_AND:  return __atomic_fetch_and(p, v, __ATOMIC_SEQ_CST); \
+        case RMW_OR:   return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST); \
+        case RMW_XOR:  return __atomic_fetch_xor(p, v, __ATOMIC_SEQ_CST); \
+        case RMW_SWAP: return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); \
+        default: abort(); \
+    } \
+} \
+static inline uint64_t cas_##NAME(T *p, uint64_t expected, uint64_t value) { \
+    T got = (T)expected; \
+    __atomic_compare_exchange_n(p, &got, (T)value, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+    return got; \
+}
+NATIVE_ATOMIC(u8, u8_word)
+NATIVE_ATOMIC(u16, u16_word)
+NATIVE_ATOMIC(u32, u32_word)
+NATIVE_ATOMIC(u64, word)
+#undef NATIVE_ATOMIC
+
 static inline uint64_t rmw_word(uint64_t at, uint64_t size, uint32_t op, uint64_t value) {
+    if (size == 1) return rmw_u8((u8_word *)(memory + at), op, value);
+    if (size == 2 && !(at & 1)) return rmw_u16((u16_word *)(memory + at), op, value);
+    if (size == 4 && !(at & 3)) return rmw_u32((u32_word *)(memory + at), op, value);
+    if (size == 8 && !(at & 7)) return rmw_u64((word *)(memory + at), op, value);
     word *p = lane(at);
-    if (size == 8) {
-        switch (op) {
-            case RMW_ADD:  return __atomic_fetch_add(p, value, __ATOMIC_SEQ_CST);
-            case RMW_SUB:  return __atomic_fetch_sub(p, value, __ATOMIC_SEQ_CST);
-            case RMW_AND:  return __atomic_fetch_and(p, value, __ATOMIC_SEQ_CST);
-            case RMW_OR:   return __atomic_fetch_or(p, value, __ATOMIC_SEQ_CST);
-            case RMW_XOR:  return __atomic_fetch_xor(p, value, __ATOMIC_SEQ_CST);
-            case RMW_SWAP: return __atomic_exchange_n(p, value, __ATOMIC_SEQ_CST);
-            default: abort();
-        }
-    }
     unsigned shift = (at & 7) * 8;
     uint64_t m = mask(size);
     uint64_t bits = m << shift;
@@ -193,12 +218,11 @@ static inline uint64_t rmw_word(uint64_t at, uint64_t size, uint32_t op, uint64_
 }
 
 static inline uint64_t cas_word(uint64_t at, uint64_t size, uint64_t expected, uint64_t value) {
+    if (size == 1) return cas_u8((u8_word *)(memory + at), expected, value);
+    if (size == 2 && !(at & 1)) return cas_u16((u16_word *)(memory + at), expected, value);
+    if (size == 4 && !(at & 3)) return cas_u32((u32_word *)(memory + at), expected, value);
+    if (size == 8 && !(at & 7)) return cas_u64((word *)(memory + at), expected, value);
     word *p = lane(at);
-    if (size == 8) {
-        uint64_t got = expected;
-        __atomic_compare_exchange_n(p, &got, value, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-        return got;
-    }
     unsigned shift = (at & 7) * 8;
     uint64_t m = mask(size);
     uint64_t bits = m << shift;
@@ -256,10 +280,13 @@ static inline uint64_t cas_ram(uint64_t at, uint64_t size, uint64_t expected, ui
 }
 
 // The translated machine knows the width at every scalar and atomic access.
-// The wait queue and standalone checks can also supply a width at run time.
+// Ordinary loads and stores use relaxed ordering; atomic loads, stores,
+// updates and fences are sequentially consistent.
 #define WIDTH(N) \
-    uint64_t wasm2blood_read_##N(uint64_t at) { return read_ram(at, N); } \
-    void wasm2blood_write_##N(uint64_t at, uint64_t value) { write_ram(at, N, value); } \
+    uint64_t wasm2blood_read_##N(uint64_t at) { return read_ram(at, N, __ATOMIC_RELAXED); } \
+    void wasm2blood_write_##N(uint64_t at, uint64_t value) { write_ram(at, N, value, __ATOMIC_RELAXED); } \
+    uint64_t wasm2blood_atomic_read_##N(uint64_t at) { return read_ram(at, N, __ATOMIC_SEQ_CST); } \
+    void wasm2blood_atomic_write_##N(uint64_t at, uint64_t value) { write_ram(at, N, value, __ATOMIC_SEQ_CST); } \
     uint64_t wasm2blood_rmw_##N(uint64_t at, uint32_t op, uint64_t value) { return rmw_ram(at, N, op, value); } \
     uint64_t wasm2blood_cas_##N(uint64_t at, uint64_t expected, uint64_t value) { return cas_ram(at, N, expected, value); }
 WIDTH(1)
@@ -268,7 +295,9 @@ WIDTH(4)
 WIDTH(8)
 #undef WIDTH
 
-uint64_t wasm2blood_read_ram(uint64_t at, uint64_t size) { return read_ram(at, size); }
+void wasm2blood_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+uint64_t wasm2blood_read_ram(uint64_t at, uint64_t size) { return read_ram(at, size, __ATOMIC_SEQ_CST); }
 
 #ifdef BLOOD_SHARED
 void wasm2blood_plug_pool(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t);

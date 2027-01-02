@@ -171,7 +171,7 @@ jobs:
           # Only identical inputs can share the translated library. All files
           # stay on this runner. Each checkout links its own machine.
           if (( ${#options[@]} )); then
-            if git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/{host,shared}.blood harness/blood/{kernel,outline,tools,shared}.blood; then
+            if git diff --quiet HEAD "$(git -C "$before" rev-parse HEAD)" -- harness/blood.txt machine/{host,shared,shared_memory}.blood harness/blood/{kernel,outline,tools,shared}.blood; then
               mkdir -p "$before/target/smp"
               cp target/smp/{libkernel.a,kernel.stamp} "$before/target/smp/"
             fi

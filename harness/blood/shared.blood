@@ -368,14 +368,12 @@ priv fn Tools.check_ram(t: Tools, input: str) needs { Machine, std.os.Libc } fai
     let dir = temporary()?
     defer discard(dir)
     let package = "$dir/kernel"
-    run(program(t.converter(SHARED_COMMIT)?, [input.clone(), "--shared", "-o", package.clone(), "--name", "kernel"]))?
+    run(program(t.converter(SHARED_COMMIT)?, [input.clone(), "--shared-host", "-o", package.clone(), "--name", "kernel"]))?
+    write_text("$package/shared_memory.blood", read_text(t.at("machine/shared_memory.blood"))?)?
     for name in names(package) {
-        if !name.ends_with(".blood") || name == "package.blood" { continue }
+        if name != "lib.blood" && !name.starts_with("code_") { continue }
         let path = "$package/$name"
-        let src = shared_accesses(read_text(path)?)?
-        if name == "runtime.blood" { src = host_memory(src)? }
-        if name == "lib.blood" || name.starts_with("code_") { src = needs_host(src) }
-        write_text(path, src)?
+        write_text(path, needs_host(read_text(path)?))?
     }
     let host = read_text(t.at("machine/shared.blood"))?
     let calls = between(host, "    fn read_ram(", "    HOST_CALLS")?

@@ -1,0 +1,213 @@
+// Shared memory backend for the multi-CPU host allocation (`--shared-host`).
+// Scalar, atomic and fence operations call the C RAM adapter directly.
+// Wait queues stay in Blood and yield the CPU's access slot before locking.
+namespace kernel
+
+priv linear struct Registration { at: u64, id: u64, gate: std.sync.Shared<std.sync.Latch> }
+pub linear struct SharedBytes { priv length: u64, priv pages: i32, priv limit: i32, priv waiters: Vec<Registration> }
+pub struct SharedMemory { priv extent: i32, state: std.sync.Shared<std.sync.Mutex<SharedBytes>>, priv order: u64 }
+
+pub fn shared_memory(pages: i32, limit: i32) -> SharedMemory {
+  shared_memory_for(pages, limit, false)
+}
+
+pub fn shared_memory_for(pages: i32, limit: i32, wide: bool) -> SharedMemory {
+  assert !wide && pages >= 0 && pages == limit && limit <= 65536
+  let length = limit.to_u32().to_u64() << 16u64
+  let state = std.sync.Shared.new_mutex(SharedBytes { length, pages, limit, waiters: std.Vec.with_capacity(1u64) })
+  SharedMemory { extent: pages, state, order: std.sync.next_unique_id() }
+}
+
+pub fn SharedMemory.share(m: SharedMemory) -> SharedMemory {
+  SharedMemory { extent: m.extent, state: m.state.share(), order: m.order }
+}
+
+priv fn forget_wait(move line: Registration) {
+  let Registration { at: _, id: _, gate } = move line
+  std.sync.Shared.release(move gate)
+}
+
+pub fn SharedMemory.release(move m: SharedMemory) {
+  let SharedMemory { state, .. } = move m
+  std.sync.Shared.release_mutex_with(move state) { move locked =>
+    let SharedBytes { waiters, .. } = move locked
+    std.Vec.drain_with(move waiters) { move w => forget_wait(move w) }
+  }
+}
+
+pub fn SharedMemory.limits(m: SharedMemory) -> (i32, i32, bool) { (m.extent, m.extent, false) }
+
+pub fn SharedMemory.serial(m: SharedMemory) -> u64 { m.order }
+
+pub fn SharedMemory.pages(m: SharedMemory) -> i32 { m.extent }
+
+pub fn SharedMemory.grow(m: SharedMemory, count: i32) -> i32 {
+  if count == 0i32 { m.extent } else { -1i32 }
+}
+
+priv fn wait_address(pages: i32, start: u64, offset: u64, width: u64) -> u64 {
+  let end = pages.to_u32().to_u64() << 16u64
+  assert start <= end && offset <= end - start && width <= end - start - offset
+  let key = start + offset
+  assert key & (width - 1) == 0
+  key
+}
+
+pub fn SharedMemory.notify(m: SharedMemory, address: i32, offset: u64, count: i32) -> i32 needs { Host } {
+  m.notify_at(address.to_u32().to_u64(), offset, count)
+}
+
+pub fn SharedMemory.notify_at(m: SharedMemory, start: u64, offset: u64, count: i32) -> i32 needs { Host } {
+  Host.quiesce()
+  m.state.with_mutex { mut ram =>
+    let key = wait_address(ram.pages, start, offset, 4u64)
+    let n = 0u32
+    let i = 0u64
+    while i < ram.waiters.len() && n < count.to_u32() {
+      if ram.waiters[i].at == key {
+        if ram.waiters[i].gate.with({ gate =>
+          if gate.try_wait() { false } else { gate.count_down(); true }
+        }) { n += 1 }
+      }
+      i += 1
+    }
+    n.to_i32()
+  }
+}
+
+pub fn SharedMemory.wait32(m: SharedMemory, address: i32, offset: u64, expected: i32, limit: i64) -> i32 needs { Host } {
+  m.wait32_at(address.to_u32().to_u64(), offset, expected, limit)
+}
+
+pub fn SharedMemory.wait32_at(m: SharedMemory, start: u64, offset: u64, expected: i32, limit: i64) -> i32 needs { Host } {
+  shared_wait(m, start, offset, expected.to_i64(), limit, false)
+}
+
+pub fn SharedMemory.wait64(m: SharedMemory, address: i32, offset: u64, expected: i64, limit: i64) -> i32 needs { Host } {
+  m.wait64_at(address.to_u32().to_u64(), offset, expected, limit)
+}
+
+pub fn SharedMemory.wait64_at(m: SharedMemory, start: u64, offset: u64, expected: i64, limit: i64) -> i32 needs { Host } {
+  shared_wait(m, start, offset, expected, limit, true)
+}
+
+priv fn shared_wait(m: SharedMemory, start: u64, offset: u64, expected: i64, limit: i64, wide: bool) -> i32 needs { Host } {
+  Host.quiesce()
+  let registered: Result<Registration, i32> = m.state.with_mutex { mut ram =>
+    let width = if wide { 8u64 } else { 4u64 }
+    let key = wait_address(ram.pages, start, offset, width)
+    let bits = provide { Host } { let old = Host.read_ram(key, width); Host.quiesce(); old }
+    let found = if wide { bits.to_i64() } else { bits.to_i32().to_i64() }
+    if found != expected { .Err(1i32) }
+    else if limit == 0 { .Err(2i32) }
+    else {
+      let line = Registration { at: key, id: std.sync.next_unique_id(), gate: std.sync.Shared.new(std.sync.Latch.new(1)) }
+      ram.waiters.push(Registration { at: line.at, id: line.id, gate: line.gate.share() })
+      .Ok(move line)
+    }
+  }
+  let line = match move registered { .Err(status) => return status, .Ok(item) => move item }
+  line.gate.with { gate =>
+    if limit < 0 { gate.wait() }
+    else { let _ = gate.wait_timeout(std.time.Duration { ns: limit }) }
+  }
+  Host.quiesce()
+  let status = m.state.with_mutex { mut ram =>
+    let i = 0u64
+    while i < ram.waiters.len() && ram.waiters[i].id != line.id { i += 1 }
+    if ram.waiters.try_remove(i) is .Some(w) { forget_wait(move w) } else { assert false }
+    if line.gate.with({ gate => gate.try_wait() }) { 0i32 } else { 2i32 }
+  }
+  forget_wait(move line)
+  status
+}
+
+priv fn shared_data(m: SharedMemory, apply: (mut [u8]) -> ()) needs { Host } {
+  let _ = Host.exclusive { mut ram => apply(mut ram); 0i64 }
+}
+
+priv fn shared_segment(m: SharedMemory, at: u64, count: u64, apply: (mut [u8]) -> ()) -> bool needs { Host } {
+  Host.exclusive({ mut ram =>
+    if at > ram.len() || count > ram.len() - at { 0i64 } else {
+      apply(mut ram[at..at + count])
+      1i64
+    }
+  }) != 0i64
+}
+
+pub fn memory_handle(i: Instance) -> SharedMemory { i.g.shared.share() }
+
+// Bulk memory operations.
+priv fn copy_in(handle: SharedMemory, d: i32, s: i32, n: i32) needs { Host } {
+  let pages = handle.extent
+  let size: u64 = n.to_u32().to_u64()
+  let dst = within(d, 0u64, size, pages)
+  let src = within(s, 0u64, size, pages)
+  let _ = Host.exclusive { mut m => copy(mut m, dst, src, n); 0i64 }
+}
+
+priv fn fill_in(handle: SharedMemory, d: i32, v: i32, n: i32) needs { Host } {
+  let dst = within(d, 0u64, n.to_u32().to_u64(), handle.extent)
+  let _ = Host.exclusive { mut m => fill(mut m, dst, v, n); 0i64 }
+}
+
+priv fn init_in(handle: SharedMemory, all: [u8], from: u64, size: i32, d: i32, s: i32, n: i32) needs { Host } {
+  assert d.to_u32().to_u64() + n.to_u32().to_u64() <= handle.extent.to_u32().to_u64() << 16u64
+  let _ = Host.exclusive { mut m => init_all(move m, all, from, size, d, s, n); 0i64 }
+}
+
+// Ordinary scalar loads and stores (relaxed ordering in C).
+priv fn ld32_in(handle: SharedMemory, address: i32, offset: u64) -> i32 needs { Host } { Host.read_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64()).to_i32() }
+priv fn ld64_in(handle: SharedMemory, address: i32, offset: u64) -> i64 needs { Host } { Host.read_8(within(address, offset, 8u64, handle.extent).to_u32().to_u64()).to_i64() }
+priv fn ldf32_in(handle: SharedMemory, address: i32, offset: u64) -> f32 needs { Host } { std.f32.from_bits(Host.read_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64()).to_u32()) }
+priv fn ldf64_in(handle: SharedMemory, address: i32, offset: u64) -> f64 needs { Host } { std.f64.from_bits(Host.read_8(within(address, offset, 8u64, handle.extent).to_u32().to_u64())) }
+priv fn ld8s_in(handle: SharedMemory, address: i32, offset: u64) -> i32 needs { Host } { Host.read_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64()).to_i8().to_i32() }
+priv fn ld8u_in(handle: SharedMemory, address: i32, offset: u64) -> i32 needs { Host } { Host.read_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64()).to_u8().to_i32() }
+priv fn ld16s_in(handle: SharedMemory, address: i32, offset: u64) -> i32 needs { Host } { Host.read_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64()).to_i16().to_i32() }
+priv fn ld16u_in(handle: SharedMemory, address: i32, offset: u64) -> i32 needs { Host } { Host.read_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64()).to_u16().to_i32() }
+priv fn ld8s64_in(handle: SharedMemory, address: i32, offset: u64) -> i64 needs { Host } { Host.read_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64()).to_i8().to_i64() }
+priv fn ld8u64_in(handle: SharedMemory, address: i32, offset: u64) -> i64 needs { Host } { Host.read_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64()).to_u8().to_i64() }
+priv fn ld16s64_in(handle: SharedMemory, address: i32, offset: u64) -> i64 needs { Host } { Host.read_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64()).to_i16().to_i64() }
+priv fn ld16u64_in(handle: SharedMemory, address: i32, offset: u64) -> i64 needs { Host } { Host.read_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64()).to_u16().to_i64() }
+priv fn ld32s64_in(handle: SharedMemory, address: i32, offset: u64) -> i64 needs { Host } { Host.read_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64()).to_i32().to_i64() }
+priv fn ld32u64_in(handle: SharedMemory, address: i32, offset: u64) -> i64 needs { Host } { Host.read_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64()).to_u32().to_i64() }
+priv fn st32_in(handle: SharedMemory, address: i32, offset: u64, value: i32) needs { Host } { Host.write_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn st64_in(handle: SharedMemory, address: i32, offset: u64, value: i64) needs { Host } { Host.write_8(within(address, offset, 8u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn stf32_in(handle: SharedMemory, address: i32, offset: u64, value: f32) needs { Host } { Host.write_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64(), value.to_bits().to_u64()) }
+priv fn stf64_in(handle: SharedMemory, address: i32, offset: u64, value: f64) needs { Host } { Host.write_8(within(address, offset, 8u64, handle.extent).to_u32().to_u64(), value.to_bits()) }
+priv fn st8_in(handle: SharedMemory, address: i32, offset: u64, value: i32) needs { Host } { Host.write_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn st16_in(handle: SharedMemory, address: i32, offset: u64, value: i32) needs { Host } { Host.write_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn st8w_in(handle: SharedMemory, address: i32, offset: u64, value: i64) needs { Host } { Host.write_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn st16w_in(handle: SharedMemory, address: i32, offset: u64, value: i64) needs { Host } { Host.write_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn st32w_in(handle: SharedMemory, address: i32, offset: u64, value: i64) needs { Host } { Host.write_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+
+// Atomic loads, stores, RMW, CAS and fence (sequentially consistent in C).
+priv fn atomic_fence() needs { Host } { Host.fence() }
+priv fn ald32_in(handle: SharedMemory, address: i32, offset: u64) -> i32 needs { Host } { Host.atomic_read_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64()).to_i32() }
+priv fn ald64_in(handle: SharedMemory, address: i32, offset: u64) -> i64 needs { Host } { Host.atomic_read_8(within(address, offset, 8u64, handle.extent).to_u32().to_u64()).to_i64() }
+priv fn ald8u_in(handle: SharedMemory, address: i32, offset: u64) -> i32 needs { Host } { Host.atomic_read_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64()).to_u8().to_i32() }
+priv fn ald16u_in(handle: SharedMemory, address: i32, offset: u64) -> i32 needs { Host } { Host.atomic_read_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64()).to_u16().to_i32() }
+priv fn ald8u64_in(handle: SharedMemory, address: i32, offset: u64) -> i64 needs { Host } { Host.atomic_read_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64()).to_u8().to_i64() }
+priv fn ald16u64_in(handle: SharedMemory, address: i32, offset: u64) -> i64 needs { Host } { Host.atomic_read_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64()).to_u16().to_i64() }
+priv fn ald32u64_in(handle: SharedMemory, address: i32, offset: u64) -> i64 needs { Host } { Host.atomic_read_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64()).to_u32().to_i64() }
+priv fn ast32_in(handle: SharedMemory, address: i32, offset: u64, value: i32) needs { Host } { Host.atomic_write_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn ast64_in(handle: SharedMemory, address: i32, offset: u64, value: i64) needs { Host } { Host.atomic_write_8(within(address, offset, 8u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn ast8_in(handle: SharedMemory, address: i32, offset: u64, value: i32) needs { Host } { Host.atomic_write_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn ast16_in(handle: SharedMemory, address: i32, offset: u64, value: i32) needs { Host } { Host.atomic_write_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn ast8w_in(handle: SharedMemory, address: i32, offset: u64, value: i64) needs { Host } { Host.atomic_write_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn ast16w_in(handle: SharedMemory, address: i32, offset: u64, value: i64) needs { Host } { Host.atomic_write_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn ast32w_in(handle: SharedMemory, address: i32, offset: u64, value: i64) needs { Host } { Host.atomic_write_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64(), value.to_u64()) }
+priv fn rmw32_in(handle: SharedMemory, address: i32, offset: u64, what: u8, x: i32) -> i32 needs { Host } { Host.rmw_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64(), what.to_u32(), x.to_u64()).to_i32() }
+priv fn rmw64_in(handle: SharedMemory, address: i32, offset: u64, what: u8, x: i64) -> i64 needs { Host } { Host.rmw_8(within(address, offset, 8u64, handle.extent).to_u32().to_u64(), what.to_u32(), x.to_u64()).to_i64() }
+priv fn rmw8_in(handle: SharedMemory, address: i32, offset: u64, what: u8, x: i32) -> i32 needs { Host } { Host.rmw_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64(), what.to_u32(), x.to_u64()).to_i32() }
+priv fn rmw16_in(handle: SharedMemory, address: i32, offset: u64, what: u8, x: i32) -> i32 needs { Host } { Host.rmw_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64(), what.to_u32(), x.to_u64()).to_i32() }
+priv fn rmw8w_in(handle: SharedMemory, address: i32, offset: u64, what: u8, x: i64) -> i64 needs { Host } { Host.rmw_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64(), what.to_u32(), x.to_u64()).to_i64() }
+priv fn rmw16w_in(handle: SharedMemory, address: i32, offset: u64, what: u8, x: i64) -> i64 needs { Host } { Host.rmw_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64(), what.to_u32(), x.to_u64()).to_i64() }
+priv fn rmw32w_in(handle: SharedMemory, address: i32, offset: u64, what: u8, x: i64) -> i64 needs { Host } { Host.rmw_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64(), what.to_u32(), x.to_u64()).to_i64() }
+priv fn cas32_in(handle: SharedMemory, address: i32, offset: u64, expected: i32, x: i32) -> i32 needs { Host } { Host.cas_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64(), expected.to_u64(), x.to_u64()).to_i32() }
+priv fn cas64_in(handle: SharedMemory, address: i32, offset: u64, expected: i64, x: i64) -> i64 needs { Host } { Host.cas_8(within(address, offset, 8u64, handle.extent).to_u32().to_u64(), expected.to_u64(), x.to_u64()).to_i64() }
+priv fn cas8_in(handle: SharedMemory, address: i32, offset: u64, expected: i32, x: i32) -> i32 needs { Host } { Host.cas_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64(), expected.to_u64(), x.to_u64()).to_i32() }
+priv fn cas16_in(handle: SharedMemory, address: i32, offset: u64, expected: i32, x: i32) -> i32 needs { Host } { Host.cas_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64(), expected.to_u64(), x.to_u64()).to_i32() }
+priv fn cas8w_in(handle: SharedMemory, address: i32, offset: u64, expected: i64, x: i64) -> i64 needs { Host } { Host.cas_1(within(address, offset, 1u64, handle.extent).to_u32().to_u64(), expected.to_u64(), x.to_u64()).to_i64() }
+priv fn cas16w_in(handle: SharedMemory, address: i32, offset: u64, expected: i64, x: i64) -> i64 needs { Host } { Host.cas_2(within(address, offset, 2u64, handle.extent).to_u32().to_u64(), expected.to_u64(), x.to_u64()).to_i64() }
+priv fn cas32w_in(handle: SharedMemory, address: i32, offset: u64, expected: i64, x: i64) -> i64 needs { Host } { Host.cas_4(within(address, offset, 4u64, handle.extent).to_u32().to_u64(), expected.to_u64(), x.to_u64()).to_i64() }

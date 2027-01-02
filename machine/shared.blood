@@ -21,6 +21,14 @@ shareable extern service Host {
     fn write_4(at: u64, value: u64) = "wasm2blood_write_4"
     fn read_8(at: u64) -> u64 = "wasm2blood_read_8"
     fn write_8(at: u64, value: u64) = "wasm2blood_write_8"
+    fn atomic_read_1(at: u64) -> u64 = "wasm2blood_atomic_read_1"
+    fn atomic_write_1(at: u64, value: u64) = "wasm2blood_atomic_write_1"
+    fn atomic_read_2(at: u64) -> u64 = "wasm2blood_atomic_read_2"
+    fn atomic_write_2(at: u64, value: u64) = "wasm2blood_atomic_write_2"
+    fn atomic_read_4(at: u64) -> u64 = "wasm2blood_atomic_read_4"
+    fn atomic_write_4(at: u64, value: u64) = "wasm2blood_atomic_write_4"
+    fn atomic_read_8(at: u64) -> u64 = "wasm2blood_atomic_read_8"
+    fn atomic_write_8(at: u64, value: u64) = "wasm2blood_atomic_write_8"
     fn rmw_1(at: u64, op: u32, value: u64) -> u64 = "wasm2blood_rmw_1"
     fn cas_1(at: u64, expected: u64, value: u64) -> u64 = "wasm2blood_cas_1"
     fn rmw_2(at: u64, op: u32, value: u64) -> u64 = "wasm2blood_rmw_2"
@@ -29,6 +37,7 @@ shareable extern service Host {
     fn cas_4(at: u64, expected: u64, value: u64) -> u64 = "wasm2blood_cas_4"
     fn rmw_8(at: u64, op: u32, value: u64) -> u64 = "wasm2blood_rmw_8"
     fn cas_8(at: u64, expected: u64, value: u64) -> u64 = "wasm2blood_cas_8"
+    fn fence() = "wasm2blood_fence"
     fn enter_guest() = "wasm2blood_enter_guest"
     fn leave_guest() = "wasm2blood_leave_guest"
     fn quiesce() = "wasm2blood_quiesce"
@@ -94,9 +103,9 @@ priv fn start_cpu(g: G, cpu: i32, idle: i64) -> i32 needs { Host } {
 
 /// The boot CPU can be in a host poll instead of a Wasm atomic wait.
 /// Keep both wakeups outside the memory lock.
-priv fn notify_cpu(g: G, address: i32, offset: u64, count: i32) -> i32 needs { Host } {
-    let n = g.shared.notify(address, offset, count)
-    if address.to_u32().to_u64() + offset == g.irq && count != 0 { Host.wake_idle() }
+priv fn notify_cpu(g: G, start: u64, offset: u64, count: i32) -> i32 needs { Host } {
+    let n = g.shared.notify_at(start, offset, count)
+    if start + offset == g.irq && count != 0 { Host.wake_idle() }
     n
 }
 

@@ -94,6 +94,32 @@ shareable extern service Host {
         assert park_wide(mut control, 304, 1, 1000000) == 1
         assert park(mut control, 0, 42, -1) == 1
         assert park(mut control, 0, 16384, 1000000) == 2
+        // Exercise separate atomic load/store helpers and fence through Wasm.
+        ast8_in(memory, 400, 0, 0x5a)
+        ast16_in(memory, 402, 0, 0x1234)
+        ast32_in(memory, 404, 0, 0x76543210)
+        ast64_in(memory, 408, 0, 0x0102030405060708i64)
+        atomic_fence()
+        assert ald8u_in(memory, 400, 0) == 0x5a
+        assert ald16u_in(memory, 402, 0) == 0x1234
+        assert ald32_in(memory, 404, 0) == 0x76543210
+        assert ald64_in(memory, 408, 0) == 0x0102030405060708i64
+        st64_in(memory, 432, 0, 0)
+        st64_in(memory, 440, 0, 0)
+        let got_atomic = std.tasks.run_workers(2) { worker =>
+            let cpu = new_in(memory)
+            Host.enter_guest()
+            let v = if worker == 0 {
+                publish_atomic(mut cpu, 432, 0x0123456789abcdefi64)
+                0i64
+            } else {
+                consume_atomic(mut cpu, 432)
+            }
+            Host.leave_guest()
+            close_instance(move cpu)
+            v
+        }
+        assert got_atomic[1] == 0x0123456789abcdefi64
         42
     }
 }
