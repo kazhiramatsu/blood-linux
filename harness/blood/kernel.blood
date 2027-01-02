@@ -786,17 +786,22 @@ priv fn host_memory(source: str) -> str fails { Failure } {
                     let call = body[0..body.len() - 6].trim().clone()
                     if name == "fill" { result = "${start}let _ = Host.exclusive { mut m => $call; 0i64 } }" }
                     else if name.starts_with("rmw") || name.starts_with("cas") {
-                        // The Wasm converter still computes the value and return
-                        // width. Give it the addressed bytes at offset zero.
+                        // Execute atomic updates directly in C at their fixed width.
                         let width = between(call, "within(address, offset, ", ", pages)")?
                         if width != "1u64" && width != "2u64" && width != "4u64" && width != "8u64" { fail bad("unsupported atomic width") }
                         let at = "within(address, offset, $width, pages)"
                         let arg = "$name(mut m, $at, 0u64, "
                         if !call.starts_with(arg) { fail bad("unexpected address for $name") }
-                        let local = call.replace(arg, "$name(mut m, 0, 0u64, ")
-                        let update = "Host.update_ram($at.to_u32().to_u64(), $width, { mut m => "
-                        if sig.ends_with(" -> i32") { result = "${start}${update}$local.to_i64() }).to_i32() }" }
-                        else if sig.ends_with(" -> i64") { result = "${start}${update}$local }) }" }
+                        let n = width[0..1]
+                        let direct = if name.starts_with("rmw") {
+                            if !call.ends_with(", what, x)") { fail bad("unexpected arguments for $name") }
+                            "Host.rmw_$n($at.to_u32().to_u64(), what.to_u32(), x.to_u64())"
+                        } else {
+                            if !call.ends_with(", expected, x)") { fail bad("unexpected arguments for $name") }
+                            "Host.cas_$n($at.to_u32().to_u64(), expected.to_u64(), x.to_u64())"
+                        }
+                        if sig.ends_with(" -> i32") { result = "$start$direct.to_i32() }" }
+                        else if sig.ends_with(" -> i64") { result = "$start$direct.to_i64() }" }
                         else { fail bad("unexpected update result") }
                         updates += 1
                     }

@@ -153,11 +153,115 @@ static inline void write_ram(uint64_t at, uint64_t size, uint64_t value) {
     else first_write(at, size, value);
 }
 
-// The translated machine knows the width at every scalar access.
+enum { RMW_ADD = 0, RMW_SUB = 1, RMW_AND = 2, RMW_OR = 3, RMW_XOR = 4, RMW_SWAP = 5 };
+
+static inline uint64_t rmw_apply(uint32_t op, uint64_t old, uint64_t value) {
+    switch (op) {
+        case RMW_ADD:  return old + value;
+        case RMW_SUB:  return old - value;
+        case RMW_AND:  return old & value;
+        case RMW_OR:   return old | value;
+        case RMW_XOR:  return old ^ value;
+        case RMW_SWAP: return value;
+        default: abort();
+    }
+}
+
+static inline uint64_t rmw_word(uint64_t at, uint64_t size, uint32_t op, uint64_t value) {
+    word *p = lane(at);
+    if (size == 8) {
+        switch (op) {
+            case RMW_ADD:  return __atomic_fetch_add(p, value, __ATOMIC_SEQ_CST);
+            case RMW_SUB:  return __atomic_fetch_sub(p, value, __ATOMIC_SEQ_CST);
+            case RMW_AND:  return __atomic_fetch_and(p, value, __ATOMIC_SEQ_CST);
+            case RMW_OR:   return __atomic_fetch_or(p, value, __ATOMIC_SEQ_CST);
+            case RMW_XOR:  return __atomic_fetch_xor(p, value, __ATOMIC_SEQ_CST);
+            case RMW_SWAP: return __atomic_exchange_n(p, value, __ATOMIC_SEQ_CST);
+            default: abort();
+        }
+    }
+    unsigned shift = (at & 7) * 8;
+    uint64_t m = mask(size);
+    uint64_t bits = m << shift;
+    uint64_t old = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+    for (;;) {
+        uint64_t part = (old >> shift) & m;
+        uint64_t next = (old & ~bits) | ((rmw_apply(op, part, value) & m) << shift);
+        if (__atomic_compare_exchange_n(p, &old, next, 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            return part;
+    }
+}
+
+static inline uint64_t cas_word(uint64_t at, uint64_t size, uint64_t expected, uint64_t value) {
+    word *p = lane(at);
+    if (size == 8) {
+        uint64_t got = expected;
+        __atomic_compare_exchange_n(p, &got, value, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        return got;
+    }
+    unsigned shift = (at & 7) * 8;
+    uint64_t m = mask(size);
+    uint64_t bits = m << shift;
+    uint64_t want = expected & m;
+    uint64_t rep = (value & m) << shift;
+    uint64_t old = __atomic_load_n(p, __ATOMIC_SEQ_CST);
+    for (;;) {
+        uint64_t part = (old >> shift) & m;
+        if (part != want) return part;
+        uint64_t next = (old & ~bits) | rep;
+        if (__atomic_compare_exchange_n(p, &old, next, 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            return part;
+    }
+}
+
+static __attribute__((noinline)) uint64_t first_rmw(uint64_t at, uint64_t size, uint32_t op, uint64_t value) {
+    slot *s = admit(at, size);
+    if (!s) {
+        uint64_t old = 0;
+        memcpy(&old, memory + at, size);
+        uint64_t next = rmw_apply(op, old, value) & mask(size);
+        memcpy(memory + at, &next, size);
+        release_all();
+        return old;
+    }
+    uint64_t old = rmw_word(at, size, op, value);
+    if (!active) atomic_store_explicit(&s->active, 0, memory_order_release);
+    return old;
+}
+
+static __attribute__((noinline)) uint64_t first_cas(uint64_t at, uint64_t size, uint64_t expected, uint64_t value) {
+    slot *s = admit(at, size);
+    if (!s) {
+        uint64_t old = 0;
+        memcpy(&old, memory + at, size);
+        if (old == (expected & mask(size))) {
+            uint64_t next = value & mask(size);
+            memcpy(memory + at, &next, size);
+        }
+        release_all();
+        return old;
+    }
+    uint64_t old = cas_word(at, size, expected, value);
+    if (!active) atomic_store_explicit(&s->active, 0, memory_order_release);
+    return old;
+}
+
+static inline uint64_t rmw_ram(uint64_t at, uint64_t size, uint32_t op, uint64_t value) {
+    if (op > RMW_SWAP) abort();
+    return admitted(at, size) ? rmw_word(at, size, op, value) : first_rmw(at, size, op, value);
+}
+
+static inline uint64_t cas_ram(uint64_t at, uint64_t size, uint64_t expected, uint64_t value) {
+    return admitted(at, size) ? cas_word(at, size, expected, value) : first_cas(at, size, expected, value);
+}
+
+// The translated machine knows the width at every scalar and atomic access.
 // The wait queue and standalone checks can also supply a width at run time.
 #define WIDTH(N) \
     uint64_t wasm2blood_read_##N(uint64_t at) { return read_ram(at, N); } \
-    void wasm2blood_write_##N(uint64_t at, uint64_t value) { write_ram(at, N, value); }
+    void wasm2blood_write_##N(uint64_t at, uint64_t value) { write_ram(at, N, value); } \
+    uint64_t wasm2blood_rmw_##N(uint64_t at, uint32_t op, uint64_t value) { return rmw_ram(at, N, op, value); } \
+    uint64_t wasm2blood_cas_##N(uint64_t at, uint64_t expected, uint64_t value) { return cas_ram(at, N, expected, value); }
 WIDTH(1)
 WIDTH(2)
 WIDTH(4)
@@ -165,31 +269,6 @@ WIDTH(8)
 #undef WIDTH
 
 uint64_t wasm2blood_read_ram(uint64_t at, uint64_t size) { return read_ram(at, size); }
-
-// Run one bounded Wasm update on a private copy of the addressed bytes.
-// The callback only changes these bytes and can run again on a failed
-// compare-exchange. Other bytes of the same word must survive the update.
-int64_t wasm2blood_update_ram(uint64_t at, uint64_t size, int64_t (*change)(uint8_t *, size_t)) {
-    slot *s = admitted(at, size) ? active : admit(at, size);
-    if (!s) {
-        int64_t result = change(memory + at, size);
-        release_all();
-        return result;
-    }
-    word *p = lane(at);
-    unsigned shift = (at & 7) * 8;
-    uint64_t bits = mask(size) << shift;
-    uint64_t old = __atomic_load_n(p, __ATOMIC_SEQ_CST);
-    for (;;) {
-        uint64_t part = (old & bits) >> shift;
-        int64_t result = change((uint8_t *)&part, size);
-        uint64_t next = (old & ~bits) | ((part << shift) & bits);
-        if (__atomic_compare_exchange_n(p, &old, next, 1, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-            if (!active) atomic_store_explicit(&s->active, 0, memory_order_release);
-            return result;
-        }
-    }
-}
 
 #ifdef BLOOD_SHARED
 void wasm2blood_plug_pool(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t);

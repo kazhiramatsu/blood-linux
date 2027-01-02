@@ -451,7 +451,9 @@ priv fn shared_category(symbol: str) -> str {
     if symbol == "enter" || symbol == "admit" || symbol.starts_with("wasm2blood_quiesce") ||
         symbol.starts_with("wasm2blood_begin_group") || symbol.starts_with("wasm2blood_end_group") { return "memory admission" }
     if symbol == "take_all" || symbol == "release_all" || symbol.starts_with("wasm2blood_exclusive") { return "exclusive memory" }
-    if symbol.starts_with("wasm2blood_update_ram") || symbol.contains("kernel_kernel.rmw") || symbol.contains("kernel_kernel.cas") { return "atomic updates" }
+    if symbol.starts_with("wasm2blood_update_ram") || symbol.starts_with("wasm2blood_rmw_") ||
+        symbol.starts_with("wasm2blood_cas_") || symbol == "first_rmw" || symbol == "first_cas" ||
+        symbol.contains("kernel_kernel.rmw") || symbol.contains("kernel_kernel.cas") { return "atomic updates" }
     for width in ["1", "2", "4", "8"] {
         if symbol == "wasm2blood_read_$width" { return "$width-byte loads" }
         if symbol == "wasm2blood_write_$width" { return "$width-byte stores" }
@@ -511,7 +513,9 @@ test "shared profiles keep only counts from the machine executable" {
     assert shared_category("wasm2blood_write_2") == "2-byte stores"
     assert shared_category("kernel_kernel.start_cpu") == "guest kernel"
     assert shared_category("std.sync.mutex_lock_impl") == "mutex"
-    assert shared_category("wasm2blood_update_ram") == "atomic updates"
+    assert shared_category("wasm2blood_rmw_4") == "atomic updates"
+    assert shared_category("wasm2blood_cas_8") == "atomic updates"
+    assert shared_category("first_rmw") == "atomic updates"
     assert shared_samples("\n\nenter (blood-linux)\n").total == 0
     let samples = shared_samples("  1e enter (blood-linux)\n2f wasm2blood_read_ram (/tmp/blood-linux)\n34 private (harness.exe)\n48 [unknown] (blood-linux)\n")
     assert samples.total == 3
